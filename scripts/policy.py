@@ -22,7 +22,7 @@ def require(condition, gate):
 
 
 def packaging(paths):
-    if not paths:
+    if paths is None:
         return True
     for p in paths:
         if p.startswith(("docs/", ".codex/", "crates/i18n/tests/", "crates/i18n/examples/")) or p in {
@@ -34,7 +34,7 @@ def packaging(paths):
             return True
         if Path(p).name in ("Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "build.rs"):
             return True
-        if p.startswith(("crates/adapter-fuse/", ".cargo/")):
+        if p.startswith(".cargo/"):
             return True
         if not p.endswith((".rs", ".md")):
             return True
@@ -79,7 +79,8 @@ def label(records, version, channel, sha):
 
 def provenance(run_id):
     require(str(run_id).isdigit(), "run id")
-    return dict(base_version=VERSION,run=f"https://github.com/{REPO}/actions/runs/{run_id}",
+    tags=",".join(sorted(p.parent.name for p in Path("crates/i18n/locales").glob("*/main.ftl")))
+    return dict(catalogs=tags,base_version=VERSION,run=f"https://github.com/{REPO}/actions/runs/{run_id}",
                 lock=hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
                 manifest=hashlib.sha256(Path("flatpak/io.github.kasiol67.RevolutionDrive.yml").read_bytes()).hexdigest())
 
@@ -194,8 +195,8 @@ if __name__ == "__main__":
         approval(json.load(sys.stdin))
     elif mode == "impact":
         paths = changed(env.get("BEFORE",""), sha)
-        if not paths:
-            print("Unknown or empty push range, requesting a preview after regression")
+        if paths is None:
+            print("Unknown push range, requesting a preview after regression")
         output(build=str(packaging(paths)).lower())
     elif mode == "pair":
         check_set(Path("pair"), env["LABEL"], sha, env["BRANCH"], env["GITHUB_RUN_ID"])

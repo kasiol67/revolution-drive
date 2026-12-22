@@ -57,7 +57,8 @@ def ci01():
 
 
 def ci02():
-    for path in ("crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py","README.md","docs/examples/locales/pl/main.ftl"):
+    assert not packaging([])
+    for path in ("crates/adapter-fuse/src/lib.rs","crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py","README.md","docs/examples/locales/pl/main.ftl"):
         assert not packaging([path])
     assert load("tests")["jobs"]["preview"]["with"]["channel"] == "dev"
 
@@ -82,7 +83,7 @@ def ci03():
         with patch("policy.sp.run", lambda *a,**kw: original(*a,cwd=tmp,**kw)):
             assert packaging(changed(base,head))
             assert packaging(changed("f"*len(base),head))
-    for path in ("flatpak/fusermount3-host","Cargo.lock","crates/gui/Cargo.toml",
+    for path in ("scripts/metadata.py","flatpak/fusermount3-host","Cargo.lock","crates/gui/Cargo.toml",
                  "scripts/verify-flatpak.sh","rust-toolchain.toml",str(MANIFEST)):
         assert packaging(["README.md",path])
     assert packaging(None)
@@ -213,7 +214,7 @@ def ci08():
         deny(check_set,root,VERSION,SHA,"dev",1)
         deny(check_set,root,VERSION,"b"*64,"stable",1)
         valid=info.read_text()
-        for field in ("startup","credentials","languages","run","lock","manifest","base_version"):
+        for field in ("startup","credentials","languages","run","lock","manifest","base_version","catalogs"):
             info.write_text("\n".join(line for line in valid.splitlines() if not line.startswith(field+"=")))
             deny(check_set,root,VERSION,SHA,"stable",1)
             info.write_text(valid.replace(field+"=",field+"=failed"))

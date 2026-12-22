@@ -5,6 +5,7 @@ import shutil
 import subprocess as sp
 import tempfile
 from inputs import LOCALES
+from metadata import effective
 
 PROBE = Path("/target/debug/examples/catalog_probe")
 
@@ -18,13 +19,6 @@ def build(cwd, valid=True):
 
 def probe(lang, target=PROBE):
     return sp.check_output([target],env={**os.environ,"LANG":lang,"LC_ALL":lang},text=True).splitlines()
-
-
-def effective(lang,default):
-    tag=lang.split(".")[0].replace("_","-")
-    base=tag.split("-")[0]
-    tags=sorted(p.name for p in LOCALES.iterdir())
-    return next((value for value in [tag,base,default] if value in tags),default)
 
 
 def lc02():

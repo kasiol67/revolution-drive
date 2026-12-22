@@ -103,7 +103,7 @@ For every preview, beta, RC and stable build, test the actual installed Flatpak 
 1. Compare the embedded language list with the production catalog set for this SHA. Require complete English and Polish resources even on a builder configured for one language. Confirm that the retained Spanish and Brazilian Portuguese catalogs are selectable. Reject sample catalogs and stale cached messages.
 2. Launch with a fresh profile under Polish and English system locales, then an unsupported locale. Check the first sign-in screen, accessible labels, CLI help and fallback against [the selection rules](localization.md#selection-and-fallback). Confirm the profile contains no account or credential data.
 3. Choose the other language without signing in. Restart, verify persistence and return to **System default**. Check launcher and AppStream localization separately against the desktop locale. An application override does not change the desktop language.
-4. Record architecture, SHA, effective languages and results with the package report. A missing language or failed check blocks distribution. Correct the inputs, run the full suite and verify a newly built bundle.
+4. Check the entire accessible selector for extra or missing options. Record architecture, SHA, effective languages and results with the package report. The `catalogs` field lists the verified tags in sorted order. A missing language or failed check blocks distribution. Correct the inputs, run the full suite and verify a newly built bundle.
 
 These checks supplement the [mandatory localization cases](tests.md#localization-tests). The routine suite validates inputs and behavior without requiring a local package.
 

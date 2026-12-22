@@ -294,8 +294,24 @@ mod tests {
             // An added regional catalog takes precedence over the initial
             // four catalogs' fallback, including in incremental build tests.
             let normalized = tag.split('.').next().unwrap().replace('_', "-");
-            let exact = LOCALES.locales().find(|id| id.to_string() == normalized);
-            let expected = exact.map_or_else(|| expected.to_owned(), ToString::to_string);
+            let base = normalized.split('-').next().unwrap();
+            let available = available_languages()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>();
+            let expected = if available.contains(&normalized) {
+                normalized.clone()
+            } else if available.contains(base) {
+                base.to_string()
+            } else if expected.split('-').next() == Some(base) && available.contains(expected) {
+                expected.to_string()
+            } else {
+                available
+                    .iter()
+                    .find(|id| id.starts_with(&format!("{base}-")))
+                    .cloned()
+                    .unwrap_or_else(|| "en-US".to_owned())
+            };
             assert_eq!(
                 Localizer::new(tag).language().to_string(),
                 expected,

@@ -27,8 +27,9 @@ python3 scripts/metadata.py "$work/expected"
 cmp "$work/expected/$app.desktop" "$install/files/share/applications/$app.desktop"
 cmp "$work/expected/$app.metainfo.xml" "$install/files/share/metainfo/$app.metainfo.xml"
 # Use the actual installed applications with no host bus, network or host home.
-export ref app
+export ref app RD_LANGUAGE_REPORT="$work/installed-languages"
 unshare --net -- dbus-run-session -- xvfb-run -a bash scripts/installed.sh
+test -s "$RD_LANGUAGE_REPORT"
 mkdir verified
 mv "$file" verified/
 cd verified
@@ -39,6 +40,6 @@ printf '%s\n' "base_version=$base_version" "commit=$GITHUB_SHA" "build_label=$LA
   "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
   "manifest=$(sha256sum ../flatpak/$app.yml | cut -d' ' -f1)" \
   "lock=$(sha256sum ../Cargo.lock | cut -d' ' -f1)" \
-  "installation=passed" "credentials=clean" "startup=passed" "languages=passed" \
+  "installation=passed" "credentials=clean" "startup=passed" "languages=passed" "catalogs=$(cat "$RD_LANGUAGE_REPORT")" \
   "fuse=pending" "manual-login=pending" > BUILD-INFO.txt
 python3 -B ../scripts/inputs.py .

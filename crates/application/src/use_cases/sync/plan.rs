@@ -117,11 +117,22 @@ pub(super) fn plan(
         .map(|b| b.path.clone())
         .chain(remote.values().map(|w| w.path.clone()))
         .collect();
-    let by_inode: HashMap<u64, PathBuf> = local
-        .iter()
-        .filter(|(path, meta)| !meta.is_dir && !known.contains(*path))
-        .map(|(path, meta)| (meta.inode, path.clone()))
-        .collect();
+    let mut by_inode: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut unassigned: HashMap<DriveItemId, Vec<&PathBuf>> = HashMap::new();
+    for (path, meta) in &local {
+        if !meta.is_dir
+            && !known.contains(path)
+            && let Some(root) = root_of(roots, path)
+        {
+            unassigned
+                .entry(root.selection.clone())
+                .or_default()
+                .push(path);
+        }
+        if !meta.is_dir && meta.inode != 0 && !known.contains(path) {
+            by_inode.entry(meta.inode).or_default().push(path.clone());
+        }
+    }
 
     let handled = trash_deleted_folders(&mut planner, &base, &remote, &local, missing);
     for b in base.values().filter(|b| !handled.contains(&b.id)) {
@@ -129,10 +140,37 @@ pub(super) fn plan(
         if b.kind == SyncedKind::Folder {
             planner.tracked_folder(b, r, local.get(&b.path));
         } else {
-            let moved_to = by_inode
-                .get(&b.local_inode)
-                .filter(|path| local.get(*path).is_some_and(|m| unchanged(b, m)));
-            planner.tracked_file(b, r, local.get(&b.path), moved_to, missing);
+            let alternatives = by_inode.get(&b.local_inode).map_or(&[][..], Vec::as_slice);
+            if r.is_none() && !local.contains_key(&b.path) && alternatives.is_empty() {
+                // Both the ID and the last local path disappeared. A save by
+                // replacement followed by a rename leaves no inode to match.
+                // Do not publish unassigned files from the same selection as new.
+                if let Some(paths) = unassigned.get_mut(&b.selection) {
+                    for path in paths.drain(..) {
+                        planner.keep(path, ConflictReason::RemoteDeletion);
+                    }
+                    continue;
+                }
+            }
+            if !local.contains_key(&b.path)
+                && !alternatives.is_empty()
+                && (alternatives.len() != 1 || !unchanged(b, &local[&alternatives[0]]))
+            {
+                // A rename during exclusion may carry an unsent edit. Preserve the
+                // original identity even when metadata changed or links are ambiguous.
+                for path in alternatives {
+                    planner.keep(
+                        path,
+                        if r.is_none() {
+                            ConflictReason::RemoteDeletion
+                        } else {
+                            ConflictReason::LocalVersion
+                        },
+                    );
+                }
+                continue;
+            }
+            planner.tracked_file(b, r, local.get(&b.path), alternatives.first(), missing);
         }
     }
 
@@ -657,8 +695,9 @@ fn trash_deleted_folders(
         .filter(|b| remote.get(&b.id).is_some_and(|w| w.path == b.path))
         .collect();
     folders.sort_by_key(|b| b.path.components().count());
+    let mut protected = Vec::<PathBuf>::new();
     for folder in folders {
-        if handled.contains(&folder.id) {
+        if handled.contains(&folder.id) || protected.iter().any(|p| folder.path.starts_with(p)) {
             continue; // Inside a folder already trashed.
         }
         let inside = |path: &Path| path != folder.path && path.starts_with(&folder.path);
@@ -669,10 +708,24 @@ fn trash_deleted_folders(
                     .get(&b.id)
                     .is_none_or(|w| w.path == b.path && !remote_changed(b, &w.item))
         });
-        let added_in_drive = remote
-            .iter()
-            .any(|(id, w)| inside(&w.path) && !base.contains_key(id));
-        if !untouched || added_in_drive {
+        let added_in_drive = remote.iter().any(|(id, w)| {
+            inside(&w.path)
+                && !base
+                    .get(id)
+                    .is_some_and(|prior| prior.path == w.path && prior.selection == w.selection)
+        });
+        if !untouched || added_in_drive || remote_changed(folder, &remote[&folder.id].item) {
+            protected.push(folder.path.clone());
+            planner.keep(&folder.path, ConflictReason::DeletionUnconfirmed);
+            for b in tracked {
+                if b.kind != SyncedKind::Folder
+                    && !local.contains_key(&b.path)
+                    && remote.get(&b.id).is_some_and(|w| w.path == b.path)
+                {
+                    handled.insert(b.id.clone());
+                    planner.files.push(Op::Download(b.id.clone()));
+                }
+            }
             continue;
         }
         planner.deletions += tracked

@@ -294,7 +294,14 @@ where
                     .count()
                     == 1
         });
+        let incomplete_folder = w.item.kind == ItemKind::Folder
+            && self
+                .report
+                .skipped
+                .iter()
+                .any(|(path, _)| path.starts_with(&w.path));
         if !verified
+            || incomplete_folder
             || self
                 .fs
                 .metadata(&self.dir.join(&w.path))

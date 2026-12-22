@@ -97,7 +97,9 @@ pub(super) async fn list<D: DriveService>(
                     ItemKind::Shortcut => SkipReason::Shortcut,
                     _ => SkipReason::NotDownloadable,
                 };
-                report.skipped.push((path.join(&item.name), reason));
+                report
+                    .skipped
+                    .push((path.join(local_name(&item.name, &item.kind)), reason));
             }
             let assigned = names.assign(&folder, &local);
             for item in local {

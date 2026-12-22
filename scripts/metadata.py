@@ -8,6 +8,17 @@ from xml.sax.saxutils import escape
 APP = "io.github.kasiol67.RevolutionDrive"
 
 
+def effective(lang,default):
+    tag=lang.split(".")[0].replace("_","-")
+    base=tag.split("-")[0]
+    tags=sorted(p.parent.name for p in Path("crates/i18n/locales").glob("*/main.ftl"))
+    preferred=[tag,base]
+    if default.split("-")[0]==base:
+        preferred.append(default)
+    preferred.extend(t for t in tags if t.startswith(base+"-"))
+    return next((value for value in preferred if value in tags),"en-US")
+
+
 def generate(destination, catalogs=Path("crates/i18n/locales")):
     destination.mkdir(exist_ok=True, parents=True)
     desktop = (Path("data")/(APP+".desktop")).read_text()

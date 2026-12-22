@@ -70,8 +70,9 @@ def run(work):
     if hosted:
         if os.environ.get("RD_RUNNER_TYPE") != "github-hosted" or "RD_TARGET" in os.environ:
             raise ValueError("hosted bootstrap requires disposable GitHub runner storage")
-        # Host user files may be private. Copy the registry under the private
-        # temporary parent, granting read access only inside the snapshot.
+        # Mapped users must be able to traverse the temporary parent. Allow
+        # traversal without directory listing on this single-use runner only.
+        work.chmod(0o711)
         copy=work/"registry"
         shutil.copytree(registry,copy,symlinks=True)
         registry=copy
@@ -88,7 +89,16 @@ def run(work):
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
             "--dir", "/home/test", "--dir", "/run/test", "--chdir", "/src"]
-    for entry in ("ld.so.cache", "fonts", "dbus-1", "hosts", "passwd", "group", "alternatives", "xdg", "machine-id"):
+    uid,gid = (1001,1001) if hosted else (os.getuid(),os.getgid())
+    identity={"passwd":f"test:x:{uid}:{gid}:Isolated test:/home/test:/bin/bash\n",
+              "group":f"test:x:{gid}:\n", "hosts":"127.0.0.1 localhost\n::1 localhost\n",
+              "machine-id":"1234567890abcdef1234567890abcdef\n"}
+    for entry,contents in identity.items():
+        path=work/entry
+        path.write_text(contents)
+        path.chmod(0o644)
+        args += ["--ro-bind",str(path),"/etc/"+entry]
+    for entry in ("ld.so.cache", "fonts", "dbus-1", "alternatives", "xdg"):
         path = "/etc/" + entry
         args += ["--ro-bind-try", path, path]
     for path, dest in [(snapshot, "/src"), (registry, "/cargo/registry")]:
@@ -97,6 +107,14 @@ def run(work):
     tools = "/usr/bin:/bin"
     if shutil.which("rustup") and not str(Path(shutil.which("rustc")).resolve()).startswith("/usr/"):
         sysroot = sp.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        if hosted:
+            rust=work/"rust"
+            shutil.copytree(sysroot,rust,symlinks=True)
+            rust.chmod(0o755)
+            for path in rust.rglob("*"):
+                if not path.is_symlink():
+                    path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
+            sysroot=str(rust)
         args += ["--ro-bind", sysroot, "/rust"]
         tools = "/rust/bin:" + tools
     env = dict(PATH=tools, HOME="/home/test", CARGO_HOME="/cargo", CARGO_TARGET_DIR="/target",

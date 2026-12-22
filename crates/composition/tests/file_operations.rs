@@ -614,3 +614,91 @@ async fn au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback() 
         assert_eq!(f.drive.raw("sample"), b"first");
     }
 }
+
+#[tokio::test]
+async fn tr02_moved_in_child_invalidates_folder_confirmation() {
+    let f = Fixture::new();
+    f.pass().await;
+    let evidence = f.evidence("sub");
+    fs::remove_dir_all(f.root.join("Sub")).unwrap();
+    f.drive.move_to("sample", "sub");
+    let report = f.run(std::slice::from_ref(&evidence)).await;
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.path == f.root.join("Sub"))
+    );
+    assert_eq!(report.trashed, 0);
+    f.check("sample", "Sub/résumé.txt", b"first");
+    f.check("child", "Sub/inner", b"nested");
+    f.run(&[evidence]).await;
+    f.idle().await;
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn ex04_renamed_edit_is_not_a_new_upload() {
+    for atomic in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        if atomic {
+            let incoming = f.root.join("incoming");
+            fs::write(&incoming, b"longer local edit").unwrap();
+            fs::rename(incoming, &path).unwrap();
+        } else {
+            fs::write(&path, b"longer local edit").unwrap();
+        }
+        let docs = DriveItemId::new("docs");
+        let report =
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap();
+        assert!(report.kept.contains(&path));
+        let renamed = f.root.join("changed name.txt");
+        fs::rename(&path, &renamed).unwrap();
+        f.drive.remove("sample");
+        f.idle().await;
+        for _ in 0..2 {
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .select(&f.owner, &docs)
+                .await
+                .unwrap();
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|c| c.path == renamed
+                && c.reason
+                    == revolution_drive_application::use_cases::ConflictReason::RemoteDeletion));
+            assert_eq!(fs::read(&renamed).unwrap(), b"longer local edit");
+            assert_eq!(f.mapped("sample"), path);
+            assert!(f.drive.find("docs", "changed name.txt").is_none());
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+#[tokio::test]
+async fn tr02_skipped_shortcut_prevents_trashing_its_parent() {
+    let mut f = Fixture::new();
+    f.pass().await;
+    let evidence = f.evidence("sub");
+    fs::remove_dir_all(f.root.join("Sub")).unwrap();
+    f.drive = f.drive.with_item(
+        "sub",
+        "shortcut",
+        "/new shortcut",
+        revolution_drive_domain::ItemKind::Shortcut,
+    );
+    for _ in 0..2 {
+        let report = f.run(std::slice::from_ref(&evidence)).await;
+        assert_eq!(report.trashed, 0);
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .any(|c| c.path == f.root.join("Sub"))
+        );
+        assert!(f.drive.has("shortcut") && f.drive.has("sub") && f.drive.has("child"));
+        assert_eq!(f.mapped("child"), f.root.join("Sub/inner"));
+        assert!(f.drive.requests().is_empty());
+    }
+}
