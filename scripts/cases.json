@@ -25,6 +25,8 @@
   "FS04": {
     "tests": [
       "file_operations/fs04_atomic_save",
+      "file_operations/fs04_missing_remote_digest_defers_the_replacement",
+      "file_operations/fs04_equal_metadata_replacement_verifies_bytes_before_rebinding",
       "revolution_drive_application/streaming::tests::saving_through_a_temporary_file_keeps_the_files_identity"
     ]
   },

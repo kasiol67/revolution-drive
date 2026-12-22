@@ -155,6 +155,12 @@ where
                         }
                         return self.record(&w.item, &selection, &path, &after);
                     }
+                } else {
+                    // Without a Drive digest we cannot distinguish a real
+                    // edit from an identical replacement. Keep both versions.
+                    self.report
+                        .conflict(self.dir.join(&path), ConflictReason::LocalVersion);
+                    return Ok(());
                 }
                 if self
                     .state

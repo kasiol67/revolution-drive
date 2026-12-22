@@ -1252,3 +1252,76 @@ async fn fs03_cross_root_move_and_replacement_preserve_the_original_id() {
         }
     }
 }
+
+#[tokio::test]
+async fn fs04_equal_metadata_replacement_verifies_bytes_before_rebinding() {
+    use std::os::unix::fs::MetadataExt;
+    for identical in [true, false] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let before = fs::metadata(&path).unwrap();
+        let tmp = f.root.join(".writing");
+        let bytes = if identical { b"first" } else { b"other" };
+        fs::write(&tmp, bytes).unwrap();
+        fs::File::open(&tmp)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(&tmp, &path).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_ne!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before.len(), after.len());
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty());
+        assert_eq!(f.evidence("sample").1.local_inode, after.ino());
+        assert_eq!(f.drive.raw("sample"), bytes);
+        if identical {
+            assert!(f.drive.requests().is_empty());
+        } else {
+            assert_eq!(
+                f.drive.requests(),
+                [("A".into(), "update", "sample".into())]
+            );
+        }
+        let requests = f.drive.requests();
+        f.drive.set_content("sample", "remote update");
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.downloaded, 1);
+        f.check("sample", "résumé.txt", b"remote update");
+        f.idle().await;
+        assert_eq!(f.drive.requests(), requests);
+    }
+}
+
+#[tokio::test]
+async fn fs04_missing_remote_digest_defers_the_replacement() {
+    for bytes in [b"first", b"other"] {
+        let mut f = Fixture::new();
+        // Keep the fake media bytes but model a listing with no checksum.
+        f.drive = f.drive.with_item(
+            "docs",
+            "sample",
+            "résumé.txt",
+            revolution_drive_domain::ItemKind::File { size: 5, md5: None },
+        );
+        f.pass().await;
+        let prior = f.evidence("sample");
+        let path = f.mapped("sample");
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let tmp = f.root.join(".writing");
+        fs::write(&tmp, bytes).unwrap();
+        fs::File::open(&tmp).unwrap().set_modified(time).unwrap();
+        fs::rename(tmp, &path).unwrap();
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|c| c.path == path));
+            assert_eq!(f.evidence("sample"), prior);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(f.drive.raw("sample"), b"first");
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}

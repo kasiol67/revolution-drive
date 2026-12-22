@@ -445,7 +445,10 @@ impl Planner {
             Some(meta) if meta.is_dir => self.keep(&b.path, ConflictReason::TypeClash),
             Some(meta) => {
                 self.claimed.insert(b.path.clone());
-                let changed_locally = !unchanged(b, meta);
+                // An editor can preserve both the size and timestamp while
+                // replacing the inode. The executor compares the bytes before
+                // recording the new identity or publishing an edit.
+                let changed_locally = b.local_inode != meta.inode || !unchanged(b, meta);
                 let Some(w) = r else {
                     if changed_locally && !doc {
                         self.keep(&b.path, ConflictReason::RemoteDeletion);
