@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+tempfile = "3.27.0"
 md-5 = "0.11.0"
 revolution-drive-application = { path = "../application" }
 revolution-drive-domain = { path = "../domain" }
@@ -19,5 +21,4 @@ serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["fs", "io-util"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt", "macros"] }

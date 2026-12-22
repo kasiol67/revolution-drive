@@ -83,7 +83,13 @@ pub trait LocalFileSystem: Sync {
     /// Fails if something already exists at `to`.
     fn rename(&self, from: &Path, to: &Path) -> Result<(), PortError>;
 
-    fn remove_file(&self, path: &Path) -> Result<(), PortError>;
+    /// Revalidate the claimed entry before removing it. Never unlink a replacement.
+    fn remove_verified(
+        &self,
+        path: &Path,
+        expected: &LocalMetadata,
+        digest: Option<&str>,
+    ) -> Result<bool, PortError>;
 
     /// Removes the directory only if it is empty. Returns whether it was removed.
     fn remove_dir_if_empty(&self, path: &Path) -> Result<bool, PortError>;

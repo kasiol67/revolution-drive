@@ -19,6 +19,8 @@ runs:
       shell: bash
       env:
         RUSTUP_TOOLCHAIN: 1.93.1
+        RD_RUNNER_TYPE: ${{ runner.environment }}
+        RD_HOSTED_BOOTSTRAP: "1"
       run: |
         set -euo pipefail
         bash scripts/test-regression.sh | tee "$RUNNER_TEMP/regression-summary.txt"

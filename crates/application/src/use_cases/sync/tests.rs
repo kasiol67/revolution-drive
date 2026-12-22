@@ -252,7 +252,7 @@ async fn renamed_google_doc_gets_a_fresh_shortcut() {
 }
 
 #[tokio::test]
-async fn deselected_folders_are_forgotten_but_kept() {
+async fn deselected_folders_do_not_lose_mappings_during_rescan() {
     let w = world();
     w.sync().await;
     w.settings
@@ -262,7 +262,8 @@ async fn deselected_folders_are_forgotten_but_kept() {
 
     assert_eq!((report.removed, report.trashed), (0, 0));
     assert_eq!(w.files().len(), 3);
-    assert!(w.state.items(&w.account.id).unwrap().is_empty());
+    assert!(!w.state.items(&w.account.id).unwrap().is_empty());
+    assert!(w.drive.requests().is_empty());
 }
 
 #[tokio::test]
@@ -565,23 +566,20 @@ async fn changed_on_both_sides_keeps_both_versions() {
 
     let report = w.sync().await;
 
-    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("their edit"));
-    assert_eq!(w.file("Docs/a (conflict).txt").as_deref(), Some("my edit"));
-    let copy = w.drive.find("docs", "a (conflict).txt").unwrap();
-    assert_eq!(
-        w.drive.content(copy.id.as_str()).as_deref(),
-        Some("my edit")
-    );
-    assert_eq!(
-        report.conflict_copies,
-        [PathBuf::from(w.path("Docs/a (conflict).txt"))]
-    );
-    let again = w.sync().await;
-    assert_eq!((again.uploaded, again.downloaded), (0, 0));
+    for pass in [report, w.sync().await] {
+        assert_eq!(
+            pass.conflicts,
+            [conflict("Docs/a.txt", ConflictReason::LocalVersion)]
+        );
+        assert_eq!((pass.uploaded, pass.downloaded), (0, 0));
+    }
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("my edit"));
+    assert_eq!(w.drive.content("a").as_deref(), Some("their edit"));
+    assert!(w.drive.requests().is_empty());
 }
 
 #[tokio::test]
-async fn edited_here_and_deleted_in_drive_is_uploaded_again() {
+async fn edited_here_and_deleted_in_drive_waits_for_review() {
     let w = world();
     w.sync().await;
     w.edit("Docs/a.txt", "my edit");
@@ -589,43 +587,48 @@ async fn edited_here_and_deleted_in_drive_is_uploaded_again() {
 
     let report = w.sync().await;
 
-    assert_eq!(report.uploaded, 1);
-    let back = w.drive.find("docs", "a.txt").unwrap();
-    assert_eq!(
-        w.drive.content(back.id.as_str()).as_deref(),
-        Some("my edit")
-    );
+    for pass in [report, w.sync().await] {
+        assert_eq!(pass.uploaded, 0);
+        assert_eq!(
+            pass.conflicts,
+            [conflict("Docs/a.txt", ConflictReason::RemoteDeletion)]
+        );
+    }
+    assert!(w.drive.find("docs", "a.txt").is_none());
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("my edit"));
+    assert!(w.drive.requests().is_empty());
 }
 
 #[tokio::test]
-async fn different_untracked_file_becomes_a_conflict_copy() {
+async fn different_untracked_file_waits_for_review() {
     let w = world();
     w.edit("Docs/a.txt", "already here");
-
-    let report = w.sync().await;
-
-    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha"));
-    assert_eq!(
-        w.file("Docs/a (conflict).txt").as_deref(),
-        Some("already here")
-    );
-    assert_eq!(report.conflict_copies.len(), 1);
+    for _ in 0..2 {
+        let report = w.sync().await;
+        assert_eq!(
+            report.conflicts,
+            [conflict("Docs/a.txt", ConflictReason::LocalVersion)]
+        );
+        assert_eq!(w.file("Docs/a.txt").as_deref(), Some("already here"));
+        assert_eq!(w.drive.content("a").as_deref(), Some("alpha"));
+        assert!(w.drive.requests().is_empty());
+    }
 }
 
 #[tokio::test]
-async fn edited_shortcut_is_rewritten_and_the_document_untouched() {
+async fn edited_shortcut_and_original_are_preserved() {
     let w = world();
     w.sync().await;
     w.edit("Docs/Budget.html", "scribbles");
-
-    let report = w.sync().await;
-
-    assert_eq!(report.uploaded, 0);
-    assert!(
-        w.file("Docs/Budget.html")
-            .unwrap()
-            .contains("<title>Budget</title>")
-    );
+    for _ in 0..2 {
+        let report = w.sync().await;
+        assert_eq!(
+            report.conflicts,
+            [conflict("Docs/Budget.html", ConflictReason::LocalVersion)]
+        );
+        assert_eq!(w.file("Docs/Budget.html").as_deref(), Some("scribbles"));
+        assert!(w.drive.requests().is_empty());
+    }
 }
 
 // --- Safety guards ---------------------------------------------------------
@@ -939,18 +942,13 @@ async fn a_renamed_google_doc_never_overwrites_a_local_file() {
     assert_eq!(first.failures.len(), 1, "{:?}", first.failures);
     assert_eq!(w.file("Docs/Notes.html").as_deref(), Some("my own notes"));
 
-    // Next time it is an untracked file in the shortcut's place: kept as a copy.
     let second = w.sync().await;
-    assert_eq!(second.conflict_copies.len(), 1);
     assert_eq!(
-        w.file("Docs/Notes (conflict).html").as_deref(),
-        Some("my own notes")
+        second.conflicts,
+        [conflict("Docs/Notes.html", ConflictReason::LocalVersion)]
     );
-    assert!(
-        w.file("Docs/Notes.html")
-            .unwrap()
-            .contains("spreadsheets/d/sheet")
-    );
+    assert_eq!(w.file("Docs/Notes.html").as_deref(), Some("my own notes"));
+    assert!(w.drive.requests().is_empty());
 }
 
 /// `Docs` holds two folders named `Sub` (the second with `c2.txt`); a third

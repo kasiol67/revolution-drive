@@ -234,6 +234,8 @@ impl Localizer {
         self.tr(match reason {
             ConflictReason::TypeClash => "conflict-type-clash",
             ConflictReason::ReadOnly => "conflict-read-only",
+            ConflictReason::LocalVersion => "conflict-local-version",
+            ConflictReason::RemoteDeletion => "conflict-remote-deletion",
             ConflictReason::DeletionUnconfirmed => "conflict-deletion-unconfirmed",
             ConflictReason::CannotDelete => "conflict-cannot-delete",
         })

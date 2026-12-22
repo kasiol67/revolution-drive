@@ -61,11 +61,6 @@ pub(super) enum Op {
         path: PathBuf,
         selection: DriveItemId,
     },
-    /// Changed on both sides: keep the local version as a copy, then download.
-    ConflictCopy {
-        id: DriveItemId,
-        path: PathBuf,
-    },
     /// Nothing changed but the recorded path or selection.
     Record(DriveItemId),
     /// Leave it alone and report it.
@@ -106,9 +101,8 @@ pub(super) fn plan(
     for item in state.values() {
         if is_selected(&item.selection) {
             base.insert(item.id.clone(), item.clone());
-        } else {
-            planner.delete.push(Op::Forget(item.id.clone()));
         }
+        // Excluded items with unsent work retain their identity across restart.
     }
     let tracked_files = base
         .values()
@@ -327,12 +321,7 @@ impl Planner {
                 let changed_locally = !unchanged(b, meta);
                 let Some(w) = r else {
                     if changed_locally && !doc {
-                        // Edited here, deleted in Drive: the edit wins.
-                        self.files.push(Op::UploadNew {
-                            path: b.path.clone(),
-                            selection: b.selection.clone(),
-                        });
-                        self.delete.push(Op::Forget(id()));
+                        self.keep(&b.path, ConflictReason::RemoteDeletion);
                     } else {
                         self.delete.push(Op::RemoveLocal {
                             id: id(),
@@ -348,23 +337,23 @@ impl Planner {
                     self.claimed.insert(w.path.clone());
                 }
                 if doc {
-                    // Shortcuts are generated: Drive always wins, and a moved
-                    // or renamed one is written afresh.
-                    if moved && !changed_locally {
+                    // Editing a generated shortcut never authorizes an overwrite.
+                    if changed_locally {
+                        self.keep(&b.path, ConflictReason::LocalVersion);
+                        return;
+                    }
+                    if moved {
                         self.delete.push(Op::RemoveLocal {
                             id: id(),
                             path: b.path.clone(),
                         });
                         self.free(&b.path);
                     }
-                    if moved || changed_remotely || changed_locally {
+                    if moved || changed_remotely {
                         self.files.push(Op::Download(id()));
                     }
                 } else if changed_locally && changed_remotely {
-                    self.files.push(Op::ConflictCopy {
-                        id: id(),
-                        path: b.path.clone(),
-                    });
+                    self.keep(&b.path, ConflictReason::LocalVersion);
                 } else {
                     if moved {
                         self.moves.push(LocalMove {
@@ -392,11 +381,7 @@ impl Planner {
             None => match (moved_to, r) {
                 (Some(to), None) => {
                     self.claimed.insert(to.clone());
-                    self.files.push(Op::UploadNew {
-                        path: to.clone(),
-                        selection: b.selection.clone(),
-                    });
-                    self.delete.push(Op::Forget(id()));
+                    self.keep(to, ConflictReason::RemoteDeletion);
                 }
                 (Some(to), Some(w)) if w.path == b.path && !remote_changed(b, &w.item) => {
                     self.claimed.insert(to.clone());

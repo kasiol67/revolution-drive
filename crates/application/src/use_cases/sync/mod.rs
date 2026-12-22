@@ -84,6 +84,8 @@ pub enum ConflictReason {
     /// Deleted locally, but the user may not delete it in Drive; restored.
     CannotDelete,
     DeletionUnconfirmed,
+    RemoteDeletion,
+    LocalVersion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +117,7 @@ pub enum Deletions {
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
-    /// Inserted in the names of conflict copies, e.g. "conflicted copy
-    /// 2026-10-23 14-30". Front-ends translate it.
+    /// Retained for caller compatibility. Mirror waits for a decision before copying.
     pub conflict_label: String,
     pub deletions: Deletions,
 }
@@ -241,7 +242,6 @@ where
             store: self.state,
             account,
             dir,
-            conflict_label: options.conflict_label.clone(),
             remote: plan.remote,
             state,
             folders,

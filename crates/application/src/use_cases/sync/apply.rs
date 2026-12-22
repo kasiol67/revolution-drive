@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use revolution_drive_domain::local_name::{conflict_copy_name, drive_name, google_doc_shortcut};
+use revolution_drive_domain::local_name::{drive_name, google_doc_shortcut};
 use revolution_drive_domain::{Account, DriveItem, DriveItemId, ItemKind};
 
 use super::plan::{Op, is_aside, replace_prefix};
@@ -31,7 +31,6 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     pub confirmed: &'a [(revolution_drive_domain::AccountId, SyncedItem)],
     /// Absolute account folder; every other path is relative to it.
     pub dir: PathBuf,
-    pub conflict_label: String,
     pub remote: BTreeMap<DriveItemId, Wanted>,
     pub state: HashMap<DriveItemId, SyncedItem>,
     /// Drive folder id for each local folder path.
@@ -57,7 +56,7 @@ where
     ) -> Result<(), AppError> {
         for op in &ops {
             match op {
-                Op::Download(id) | Op::DownloadOrAdopt(id) | Op::ConflictCopy { id, .. } => {
+                Op::Download(id) | Op::DownloadOrAdopt(id) => {
                     self.progress.files_total += 1;
                     self.progress.bytes_total +=
                         self.remote.get(id).map_or(0, |w| file_size(&w.item));
@@ -71,17 +70,20 @@ where
             }
         }
         on_progress(&self.progress);
+        let mut blocked: Vec<PathBuf> = Vec::new();
         for op in ops {
             let counted = matches!(
                 op,
                 Op::Download(_)
                     | Op::DownloadOrAdopt(_)
-                    | Op::ConflictCopy { .. }
                     | Op::UploadNew { .. }
                     | Op::UploadUpdate { .. }
             );
             let label = op_path(&op, &self.remote);
-            let held = op_item(&op).is_some_and(|id| self.held.contains(id));
+            let held = op_item(&op).is_some_and(|id| self.held.contains(id))
+                || label
+                    .as_ref()
+                    .is_some_and(|p| blocked.iter().any(|parent| p.starts_with(parent)));
             let failed_move = match &op {
                 Op::MoveLocal { id, from, .. } => Some((id.clone(), from.clone())),
                 Op::Trash(id) => self.state.get(id).map(|s| (id.clone(), s.path.clone())),
@@ -95,6 +97,9 @@ where
                 Err(e) => {
                     if let Some((id, from)) = failed_move {
                         self.hold(&id, &from);
+                    }
+                    if let Some(path) = &label {
+                        blocked.push(path.clone());
                     }
                     let path = self.dir.join(label.unwrap_or_default());
                     self.report.failures.push((path, e));
@@ -157,7 +162,6 @@ where
             Op::UploadNew { path, selection } => {
                 self.upload(UploadKind::New, &path, &selection).await
             }
-            Op::ConflictCopy { id, path } => self.conflict_copy(&id, &path).await,
             Op::Record(id) => {
                 let w = self.wanted(&id)?.clone();
                 let meta = self.local_meta(&w.path)?;
@@ -258,9 +262,17 @@ where
             },
         ) {
             Ok(Removal::Removed) => self.report.removed += 1,
-            Ok(Removal::KeptChanged) => self.report.conflict(absolute, ConflictReason::TypeClash),
-            Ok(Removal::KeptNotEmpty | Removal::Absent) => {}
-            Err(e) => self.report.failures.push((absolute, AppError::Storage(e))),
+            Ok(Removal::KeptChanged | Removal::KeptNotEmpty) => {
+                self.hold(id, path);
+                self.report
+                    .conflict(absolute, ConflictReason::RemoteDeletion);
+                return Ok(());
+            }
+            Ok(Removal::Absent) => {}
+            Err(e) => {
+                self.hold(id, path);
+                return Err(AppError::Storage(e));
+            }
         }
         self.forget(id)
     }
@@ -470,19 +482,47 @@ where
         );
     }
 
+    fn safe_to_replace(
+        &self,
+        id: &DriveItemId,
+        path: &Path,
+        original: Option<LocalMetadata>,
+    ) -> Result<bool, AppError> {
+        let current = self.fs.metadata(path).map_err(AppError::Storage)?;
+        if current != original {
+            return Ok(false);
+        }
+        let Some(meta) = current else {
+            return Ok(true);
+        };
+        let Some(saved) = self.state.get(id) else {
+            return Ok(false);
+        };
+        if meta.is_dir
+            || saved.local_inode == 0
+            || saved.local_inode != meta.inode
+            || saved.local_size != meta.size
+        {
+            return Ok(false);
+        }
+        let Some(digest) = &saved.remote_md5 else {
+            return Ok(false);
+        };
+        Ok(self.fs.cleanup_digest(path).map_err(AppError::Storage)? == *digest)
+    }
+
     async fn download(&mut self, id: &DriveItemId) -> Result<(), AppError> {
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
         // Only the item's own copy may be replaced. Anything else there is
         // another item's file that could not move away, or the user's.
         let own = self.state.get(id).is_some_and(|s| s.path == w.path);
-        if !own
-            && self
-                .fs
-                .metadata(&path)
-                .map_err(AppError::Storage)?
-                .is_some()
-        {
+        let existing = self.fs.metadata(&path).map_err(AppError::Storage)?;
+        if own && existing.is_some() && !self.safe_to_replace(id, &path, existing)? {
+            self.report.conflict(path, ConflictReason::LocalVersion);
+            return Ok(());
+        }
+        if !own && existing.is_some() {
             return Err(AppError::Storage(PortError::new(format!(
                 "{} is in the way",
                 path.display()
@@ -520,6 +560,10 @@ where
             }
             _ => return Err(AppError::NotAFolder(id.clone())),
         }
+        if !self.safe_to_replace(id, &path, existing)? {
+            self.report.conflict(path, ConflictReason::LocalVersion);
+            return Ok(());
+        }
         let meta = self
             .fs
             .commit(writer, w.item.modified)
@@ -552,45 +596,8 @@ where
             let meta = self.local_meta(&w.path)?;
             return self.record(&w.item, &w.selection, &w.path, &meta);
         }
-        self.conflict_copy(id, &w.path).await
-    }
-
-    /// Keeps the local version under a new name and uploads it, then puts
-    /// Drive's version at its own path.
-    async fn conflict_copy(&mut self, id: &DriveItemId, path: &Path) -> Result<(), AppError> {
-        let w = self.wanted(id)?.clone();
-        let copy = self.free_copy_name(path)?;
-        self.fs
-            .rename(&self.dir.join(path), &self.dir.join(&copy))
-            .map_err(AppError::Storage)?;
-        self.state.remove(id);
-        self.report.conflict_copies.push(self.dir.join(&copy));
-        self.upload(UploadKind::New, &copy, &w.selection).await?;
-        self.download(id).await
-    }
-
-    fn free_copy_name(&self, path: &Path) -> Result<PathBuf, AppError> {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for n in 1.. {
-            let label = if n == 1 {
-                self.conflict_label.clone()
-            } else {
-                format!("{} {n}", self.conflict_label)
-            };
-            let candidate = path.with_file_name(conflict_copy_name(&name, &label));
-            if self
-                .fs
-                .metadata(&self.dir.join(&candidate))
-                .map_err(AppError::Storage)?
-                .is_none()
-            {
-                return Ok(candidate);
-            }
-        }
-        unreachable!("an unused name always exists")
+        self.report.conflict(path, ConflictReason::LocalVersion);
+        Ok(())
     }
 
     async fn upload(
@@ -655,8 +662,7 @@ fn op_item(op: &Op) -> Option<&DriveItemId> {
         | Op::RemoveLocal { id, .. }
         | Op::MoveLocal { id, .. }
         | Op::MoveRemote { id, .. }
-        | Op::UploadUpdate { id, .. }
-        | Op::ConflictCopy { id, .. } => Some(id),
+        | Op::UploadUpdate { id, .. } => Some(id),
         Op::MakeRemoteDir { .. } | Op::UploadNew { .. } | Op::Keep { .. } => None,
     }
 }
@@ -670,7 +676,6 @@ fn op_path(op: &Op, remote: &BTreeMap<DriveItemId, Wanted>) -> Option<PathBuf> {
         | Op::MakeRemoteDir { path, .. }
         | Op::UploadUpdate { path, .. }
         | Op::UploadNew { path, .. }
-        | Op::ConflictCopy { path, .. }
         | Op::Keep { path, .. } => Some(path.clone()),
         Op::MoveLocal { to, .. } | Op::MoveRemote { to, .. } => Some(to.clone()),
         Op::Trash(id)

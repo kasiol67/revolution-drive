@@ -1,5 +1,8 @@
 """Offline policy tests. No credentials, dispatch, delivery, or network."""
 import hashlib
+import zipfile
+import shutil
+from metadata import generate
 import os
 import json
 import policy
@@ -132,9 +135,14 @@ def ci06():
     request(REPO,"workflow_dispatch",MAIN,SHA,SHA,"stable",OWNER,VERSION)
     approval = dict(user={"login":OWNER},state="approved",environments=[{"name":"production"}])
     policy.approval([approval])
+    deny(policy.approval,[approval,approval | {"state":"rejected"}])
     for change in (dict(user={"login":"automation"}),dict(state="rejected"),dict(environments=[])):
         deny(policy.approval,[approval | change])
     simulate_publication()
+
+
+def fixture_origin():
+    return "".join(f"{key}={value}\n" for key,value in policy.provenance(1).items())
 
 
 def ci07():
@@ -166,6 +174,26 @@ def ci07():
         assert [line for line in output.read_text().splitlines() if line.startswith("label=")] == [
             "label="+VERSION+"-"+i for i in ("dev.1","dev.1","dev.2","rc.1")]
         assert len(ledger)==3
+        run=dict(id=1,path=".github/workflows/tests.yml",event="push",head_sha=SHA,
+                 head_branch="dev",head_repository=dict(full_name=REPO),conclusion="success")
+        name=VERSION+"-dev.1"
+        assert not policy.verified_reuse(run|{"event":"pull_request"},name,SHA)
+        assert not policy.verified_reuse(run|{"head_sha":"c"*64},name,SHA)
+        for status in ("passed","failed"):
+            artifacts=[]
+            for arch in ARCHES:
+                stem=f"RevolutionDrive-{name}-{arch}"
+                file=Path(temp)/(arch+".zip")
+                with zipfile.ZipFile(file,"w") as z:
+                    z.writestr(stem+".flatpak",b"fixture")
+                    z.writestr("SHA256SUMS",hashlib.sha256(b"fixture").hexdigest()+"  "+stem+".flatpak\n")
+                    z.writestr("BUILD-INFO.txt",fixture_origin()+f"app_id={APP}\ncommit={SHA}\nruntime=org.gnome.Platform//51\narch={arch}\nbranch=dev\nbuild_label={name}\ncredentials=clean\ninstallation=passed\nstartup={status}\nlanguages=passed\n")
+                artifacts.append(dict(name=stem,expired=False,file=file,digest="sha256:"+hashlib.sha256(file.read_bytes()).hexdigest()))
+            with patch("policy.gh",return_value=dict(artifacts=artifacts)), patch("policy.download_archive",lambda a,d:shutil.copyfile(a["file"],d)):
+                if status=="passed":
+                    assert policy.verified_reuse(run,name,SHA)
+                    artifacts[0]["digest"]="wrong"
+                deny(policy.verified_reuse,run,name,SHA)
 
 
 def ci08():
@@ -178,38 +206,45 @@ def ci08():
             (folder/name).write_bytes(b"fixture")
             (folder/"SHA256SUMS").write_text(hashlib.sha256(b"fixture").hexdigest()+"  "+name+"\n")
             info=folder/"BUILD-INFO.txt"
-            info.write_text(f"app_id={APP}\ncommit={SHA}\nruntime=org.gnome.Platform//51\narch={arch}\nbranch=stable\nbuild_label={VERSION}\ncredentials=clean\ninstallation=passed\nstartup=passed\nlanguages=passed\n")
+            info.write_text(fixture_origin()+f"app_id={APP}\ncommit={SHA}\nruntime=org.gnome.Platform//51\narch={arch}\nbranch=stable\nbuild_label={VERSION}\ncredentials=clean\ninstallation=passed\nstartup=passed\nlanguages=passed\n")
             if arch==ARCHES[0]:
-                deny(check_set,root,VERSION,SHA,"stable")
-        check_set(root,VERSION,SHA,"stable")
-        deny(check_set,root,VERSION,SHA,"dev")
-        deny(check_set,root,VERSION,"b"*64,"stable")
+                deny(check_set,root,VERSION,SHA,"stable",1)
+        check_set(root,VERSION,SHA,"stable",1)
+        deny(check_set,root,VERSION,SHA,"dev",1)
+        deny(check_set,root,VERSION,"b"*64,"stable",1)
         valid=info.read_text()
-        for field in ("startup","credentials","languages"):
+        for field in ("startup","credentials","languages","run","lock","manifest","base_version"):
+            info.write_text("\n".join(line for line in valid.splitlines() if not line.startswith(field+"=")))
+            deny(check_set,root,VERSION,SHA,"stable",1)
             info.write_text(valid.replace(field+"=",field+"=failed"))
-            deny(check_set,root,VERSION,SHA,"stable")
+            deny(check_set,root,VERSION,SHA,"stable",1)
         info.write_text(valid)
         (folder/name).write_bytes(b"corrupt")
-        deny(check_set,root,VERSION,SHA,"stable")
+        deny(check_set,root,VERSION,SHA,"stable",1)
         (folder/name).write_bytes(b"AIza" + b"x"*32)
         deny(scan,root)
 
 
 def lc08():
-    metadata()
     ci01()
     for path in (LOCALES/"pl/main.ftl",LOCALES/"fr/main.ftl"):
         assert packaging([str(path)])
     assert not packaging(["docs/examples/locales/pl/main.ftl"])
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
+        catalogs=base/"catalogs"
+        shutil.copytree(LOCALES,catalogs)
+        shutil.copytree(LOCALES/"en-US",catalogs/"de",dirs_exist_ok=True)
+        generate(base,catalogs)
+        metadata(base,catalogs)
         for ext in (".desktop",".metainfo.xml"):
+            generate(base,catalogs)
             for name in (APP+".desktop", APP+".metainfo.xml"):
-                text=(Path("data")/name).read_text()
+                text=(base/name).read_text()
                 if name.endswith(ext):
-                    text=text.replace("Klient Dysku Google","obsolete")
+                    text=text.replace("Comment[pl]=", "Comment[pl]=obsolete ").replace('<p xml:lang="pl">', '<p xml:lang="pl">obsolete ')
                 (base/name).write_text(text)
-            deny(metadata,base)
+            deny(metadata,base,catalogs)
 
 
 def simulate_publication():

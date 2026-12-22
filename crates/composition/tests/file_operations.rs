@@ -362,3 +362,255 @@ async fn tr05_foreign_confirmation_and_symlink_are_not_deletions() {
     assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
     assert!(f.drive.requests().is_empty());
 }
+
+#[tokio::test]
+async fn ex04_remote_removal_preserves_local_edit_and_identity() {
+    for excluded in [true, false] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let timestamp = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, b"other").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        let docs = DriveItemId::new("docs");
+        if excluded {
+            let report =
+                ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                    .deselect(&f.owner, &docs, LocalCopies::Remove)
+                    .unwrap();
+            assert!(report.kept.contains(&path));
+            assert!(report.failures.is_empty());
+            f.idle().await;
+        }
+        f.drive.remove("sample");
+        for _ in 0..2 {
+            if excluded {
+                ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                    .select(&f.owner, &docs)
+                    .await
+                    .unwrap();
+            }
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|c| c.path == path
+                && c.reason
+                    == revolution_drive_application::use_cases::ConflictReason::RemoteDeletion));
+            assert_eq!(f.mapped("sample"), path);
+            assert_eq!(fs::read(&path).unwrap(), b"other");
+            assert!(f.drive.find("docs", "résumé.txt").is_none());
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ex01_replaced_entries_survive_cleanup() {
+    let f = Fixture::new();
+    f.pass().await;
+    let path = f.mapped("sample");
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::rename(&path, f.tmp.path().join("old")).unwrap();
+    fs::write(&path, b"first").unwrap();
+    fs::File::open(&path).unwrap().set_modified(time).unwrap();
+    let sub = f.root.join("Sub");
+    fs::rename(&sub, f.tmp.path().join("original")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    let report = ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .deselect(&f.owner, &DriveItemId::new("docs"), LocalCopies::Remove)
+        .unwrap();
+    assert!(report.kept.contains(&path) && report.kept.contains(&sub));
+    assert!(report.failures.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert!(sub.is_dir());
+    f.idle().await;
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fs08_remote_update_never_traverses_a_replaced_parent() {
+    let f = Fixture::new();
+    f.pass().await;
+    let sub = f.root.join("Sub");
+    let outside = f.tmp.path().join("outside");
+    fs::rename(&sub, f.tmp.path().join("safe")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("inner"), b"sentinel").unwrap();
+    std::os::unix::fs::symlink(&outside, &sub).unwrap();
+    f.drive.set_content("child", "remote edit");
+    for _ in 0..2 {
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert!(!report.failures.is_empty() || !report.conflicts.is_empty());
+        assert_eq!(fs::read(outside.join("inner")).unwrap(), b"sentinel");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.drive.raw("child"), b"remote edit");
+        assert_eq!(f.mapped("child"), sub.join("inner"));
+    }
+}
+
+#[tokio::test]
+async fn cf01_reselection_never_overwrites_or_uploads_divergent_edits() {
+    for identical_timestamp in [true, false] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let timestamp = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(
+            &path,
+            if identical_timestamp {
+                b"other".as_slice()
+            } else {
+                b"local edit"
+            },
+        )
+        .unwrap();
+        if identical_timestamp {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        let docs = DriveItemId::new("docs");
+        let report =
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap();
+        assert!(report.kept.contains(&path));
+        f.idle().await;
+        f.drive.set_content("sample", "remote edit");
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &docs)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|c| c.path == path
+                && c.reason
+                    == revolution_drive_application::use_cases::ConflictReason::LocalVersion));
+            assert_eq!(f.mapped("sample"), path);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(f.drive.raw("sample"), b"remote edit");
+            assert!(f.drive.requests().is_empty());
+            f.check("child", "Sub/inner", b"nested");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gd05_ordinary_office_file_does_not_replace_native_document() {
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_item(
+            "docs",
+            "native",
+            "Report",
+            revolution_drive_domain::ItemKind::GoogleDoc {
+                url: "https://example.invalid/mock/doc".into(),
+            },
+        )
+        .with_content("docs", "office", "Report.docx", "ordinary");
+    f.pass().await;
+    let shortcut = f.mapped("native");
+    let bytes = fs::read(&shortcut).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("https://example.invalid/mock/doc"));
+    fs::write(f.mapped("office"), b"edited ordinary file").unwrap();
+    assert_eq!(f.pass().await.uploaded, 1);
+    f.check("office", "Report.docx", b"edited ordinary file");
+    assert_eq!(fs::read(f.mapped("native")).unwrap(), bytes);
+    assert_eq!(
+        f.drive.requests(),
+        [("A".into(), "update", "office".into())]
+    );
+    f.idle().await;
+}
+
+#[tokio::test]
+async fn lc07_replay_actions_under_two_languages() {
+    let mut traces = Vec::new();
+    let mut labels = Vec::new();
+    for lang in ["pl", "en-US"] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_content("docs", "duplicate", "résumé.txt", "other");
+        f.pass().await;
+        let sample = f.mapped("sample");
+        let other = f.mapped("duplicate");
+        let before = f.state().items(&f.owner.id).unwrap();
+        let loc = revolution_drive_i18n::Localizer::new(lang);
+        let mut after = f.state().items(&f.owner.id).unwrap();
+        after.sort_by_key(|s| s.id.clone());
+        let mut sorted = before;
+        sorted.sort_by_key(|s| s.id.clone());
+        assert_eq!(sorted, after);
+        assert!(f.drive.requests().is_empty());
+        let evidence = f.evidence("sample");
+        fs::remove_file(&sample).unwrap();
+        let report = f.pass().await;
+        let conflict = report.conflicts.first().unwrap();
+        labels.push(loc.conflict_reason(conflict.reason));
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.run(&[evidence]).await.trashed, 1);
+        assert_eq!(f.mapped("duplicate"), other);
+        assert_eq!(fs::read(other).unwrap(), b"other");
+        let report =
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .deselect(&f.owner, &DriveItemId::new("docs"), LocalCopies::Remove)
+                .unwrap();
+        assert!(report.failures.is_empty());
+        f.idle().await;
+        assert_eq!(f.drive.requests(), [("A".into(), "trash", "sample".into())]);
+        traces.push(f.drive.requests());
+    }
+    assert_eq!(traces[0], traces[1]);
+    assert_ne!(labels[0], labels[1]);
+}
+
+struct LockedStore;
+
+impl ports::CredentialStore for LockedStore {
+    async fn store(
+        &self,
+        _: &revolution_drive_domain::AccountId,
+        _: &ports::RefreshToken,
+    ) -> Result<(), ports::PortError> {
+        Err(ports::PortError::new("fixture.locked"))
+    }
+    async fn load(
+        &self,
+        _: &revolution_drive_domain::AccountId,
+    ) -> Result<Option<ports::RefreshToken>, ports::PortError> {
+        Err(ports::PortError::new("fixture.locked"))
+    }
+    async fn delete(&self, _: &revolution_drive_domain::AccountId) -> Result<(), ports::PortError> {
+        Err(ports::PortError::new("fixture.locked"))
+    }
+}
+
+#[tokio::test]
+async fn au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback() {
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.mapped("sample"), b"pending").unwrap();
+    for _ in 0..2 {
+        let tokens = TokenProvider::new(FakeAuth::scoped("A"), LockedStore);
+        let outcome = SyncAccount::new(&tokens, &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(revolution_drive_application::AppError::Credentials(_))
+        ));
+        assert_eq!(tokens.auth().refresh_count(), 0);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"pending");
+        assert_eq!(f.drive.raw("sample"), b"first");
+    }
+}

@@ -1,5 +1,8 @@
 """Gate trusted requests independently of the matrix and builder."""
 import hashlib
+import tempfile
+import zipfile
+import shutil
 import json
 import os
 from pathlib import Path
@@ -74,7 +77,14 @@ def label(records, version, channel, sha):
     return seen.get(sha, len(seen) + 1), sha in seen
 
 
-def check_set(root, version, sha, branch):
+def provenance(run_id):
+    require(str(run_id).isdigit(), "run id")
+    return dict(base_version=VERSION,run=f"https://github.com/{REPO}/actions/runs/{run_id}",
+                lock=hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
+                manifest=hashlib.sha256(Path("flatpak/io.github.kasiol67.RevolutionDrive.yml").read_bytes()).hexdigest())
+
+
+def check_set(root, version, sha, branch, run_id):
     require(branch in ("dev","stable"), "branch")
     require(version == VERSION if branch == "stable" else re.fullmatch(re.escape(VERSION) + r"-(dev|beta|rc)\.[1-9]\d*",version), "build label")
     for arch in ARCHES:
@@ -86,17 +96,20 @@ def check_set(root, version, sha, branch):
         with bundle.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         require((folder/"SHA256SUMS").read_text() == f"{digest}  {filename}\n", "checksum")
-        info = dict(line.split("=", 1) for line in (folder/"BUILD-INFO.txt").read_text().splitlines())
+        rows = (folder/"BUILD-INFO.txt").read_text().splitlines()
+        info = dict(line.split("=", 1) for line in rows)
+        require(len(info)==len(rows),"ambiguous metadata")
         for key, value in dict(commit=sha, arch=arch, branch=branch, build_label=version, credentials="clean",
                                app_id="io.github.kasiol67.RevolutionDrive",runtime="org.gnome.Platform//51",
-                               startup="passed", installation="passed", languages="passed").items():
+                               startup="passed", installation="passed", languages="passed", **provenance(run_id)).items():
             require(info.get(key) == value, key)
 
 
 def approval(history):
-    require(any(entry.get("user",{}).get("login") == "kasiol67" and entry.get("state") == "approved"
-                and any(env.get("name") == "production" for env in entry.get("environments",[]))
-                for entry in history), "owner approval")
+    decisions = [entry for entry in history
+                 if any(env.get("name") == "production" for env in entry.get("environments",[]))]
+    require(len(decisions) == 1 and decisions[0].get("user",{}).get("login") == "kasiol67"
+            and decisions[0].get("state") == "approved", "owner approval")
 
 
 def output(**values):
@@ -109,6 +122,45 @@ def gh(*args, body=None):
     raw = sp.check_output(["gh", "api", f"repos/{REPO}/" + args[0], *args[1:]],
                           input=json.dumps(body).encode() if body else None)
     return json.loads(raw)
+
+
+def download_archive(artifact, dest):
+    require(isinstance(artifact["id"],int), "artifact id")
+    with dest.open("wb") as stream:
+        sp.run(["gh","api",f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"], stdout=stream,check=True)
+
+
+def verified_reuse(run, name, sha):
+    events = {(".github/workflows/tests.yml","push"),
+              (".github/workflows/flatpak-preview.yml","workflow_dispatch")}
+    if ((run["path"],run["event"]) not in events or run["head_sha"] != sha
+            or run["head_branch"] != "dev" or run["conclusion"] != "success"
+            or run["head_repository"]["full_name"] != REPO):
+        return False
+    artifacts = gh(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        for arch in ARCHES:
+            stem=f"RevolutionDrive-{name}-{arch}"
+            matches=[a for a in artifacts if not a["expired"] and a["name"]==stem]
+            if not matches:
+                return False
+            require(len(matches)==1, "ambiguous artifacts")
+            artifact=matches[0]
+            archive=root/(arch+".zip")
+            download_archive(artifact,archive)
+            with archive.open("rb") as stream:
+                require("sha256:"+hashlib.file_digest(stream,"sha256").hexdigest()==artifact["digest"], "archive digest")
+            folder=root/arch
+            folder.mkdir()
+            with zipfile.ZipFile(archive) as bundle:
+                expected={stem+".flatpak","BUILD-INFO.txt","SHA256SUMS"}
+                require(len(bundle.namelist())==3 and set(bundle.namelist())==expected, "archive contents")
+                for filename in expected:
+                    with bundle.open(filename) as src, (folder/filename).open("xb") as dst:
+                        shutil.copyfileobj(src,dst)
+        check_set(root,name,sha,"dev",run["id"])
+    return True
 
 
 def reserve(channel, sha):
@@ -127,11 +179,7 @@ def reserve(channel, sha):
     else:
         pages = gh(f"actions/runs?branch=dev&head_sha={sha}&status=success&per_page=100","--paginate","--slurp")
         for run in (run for page in pages for run in page["workflow_runs"]):
-            if run["path"] not in [".github/workflows/tests.yml", ".github/workflows/flatpak-preview.yml"]:
-                continue
-            artifacts = gh(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
-            names = {a["name"] for a in artifacts if not a["expired"]}
-            if all(f"RevolutionDrive-{name}-{arch}" in names for arch in ARCHES):
+            if verified_reuse(run,name,sha):
                 print("Verified pair already available", run["html_url"])
                 return output(label=name, reuse="true")
     output(label=name, reuse="false")
@@ -150,7 +198,7 @@ if __name__ == "__main__":
             print("Unknown or empty push range, requesting a preview after regression")
         output(build=str(packaging(paths)).lower())
     elif mode == "pair":
-        check_set(Path("pair"), env["LABEL"], sha, env["BRANCH"])
+        check_set(Path("pair"), env["LABEL"], sha, env["BRANCH"], env["GITHUB_RUN_ID"])
     else:
         channel = env["CHANNEL"]
         request(env["GITHUB_REPOSITORY"], env["GITHUB_EVENT_NAME"], env["GITHUB_REF"], sha,

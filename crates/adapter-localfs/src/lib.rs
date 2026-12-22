@@ -4,9 +4,11 @@ mod staging;
 
 pub use staging::DiskStaging;
 
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -55,7 +57,73 @@ pub fn watch(
     Ok(ChangeWatcher { _watcher: watcher })
 }
 
+// Resolve directories one component at a time. Never follow a replaced parent,
+// including during commit, rollback or Drop after an interrupted download.
+fn directory(path: &Path, create: bool) -> io::Result<fs::File> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut dir = fs::File::open("/")?;
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::PATH | OFlags::CLOEXEC;
+        let mut next = openat(&dir, name, flags, Mode::empty());
+        if create && matches!(next, Err(rustix::io::Errno::NOENT)) {
+            match mkdirat(&dir, name, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            next = openat(&dir, name, flags, Mode::empty());
+        }
+        dir = next?.into();
+    }
+    Ok(dir)
+}
+
+fn pinned(dir: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn entry(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let dir = directory(path.parent().ok_or(ErrorKind::InvalidInput)?, false)?;
+    let name = pinned(&dir).join(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+    Ok((dir, name))
+}
+
+fn checked_metadata(path: &Path) -> io::Result<Option<LocalMetadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() || meta.is_file() => Ok(Some(to_metadata(&meta)?)),
+        Ok(_) => Err(ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_input(path: &Path) -> io::Result<fs::File> {
+    let (_parent, name) = entry(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(name)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn move_unique(from: &Path, to: &Path) -> io::Result<()> {
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
 pub struct Writer {
+    parent: fs::File,
+    original: Option<LocalMetadata>,
+    temporary_inode: u64,
     target: PathBuf,
     partial: PathBuf,
     file: Option<BufWriter<tokio::fs::File>>,
@@ -65,7 +133,7 @@ pub struct Writer {
 /// An unfinished download must not leave its partial file behind.
 impl Drop for Writer {
     fn drop(&mut self) {
-        if self.file.is_some() {
+        if fs::symlink_metadata(&self.partial).is_ok_and(|m| m.ino() == self.temporary_inode) {
             let _ = fs::remove_file(&self.partial);
         }
     }
@@ -135,7 +203,8 @@ impl LocalFileSystem for Filesystem {
 
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, PortError> {
         let mut entries = Vec::new();
-        for entry in fs::read_dir(path).map_err(|e| error(path, e))? {
+        let parent = directory(path, false).map_err(|e| error(path, e))?;
+        for entry in fs::read_dir(pinned(&parent)).map_err(|e| error(path, e))? {
             let entry = entry.map_err(|e| error(path, e))?;
             let Ok(name) = entry.file_name().into_string() else {
                 continue; // Not valid UTF-8: Drive names cannot represent it.
@@ -153,36 +222,39 @@ impl LocalFileSystem for Filesystem {
     }
 
     async fn open_read(&self, path: &Path) -> Result<Reader, PortError> {
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| error(path, e))?;
+        let file = tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?);
         Ok(Reader(file))
     }
 
     fn metadata(&self, path: &Path) -> Result<Option<LocalMetadata>, PortError> {
-        if path.ancestors().any(|ancestor| ancestor.is_symlink()) {
-            return Err(PortError::new("local.unsafe_link"));
-        }
-        match fs::metadata(path).and_then(|m| to_metadata(&m)) {
-            Ok(meta) => Ok(Some(meta)),
+        match entry(path) {
+            Ok((_dir, name)) => checked_metadata(&name).map_err(|e| error(path, e)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(error(path, e)),
         }
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<(), PortError> {
-        fs::create_dir_all(path).map_err(|e| error(path, e))
+        directory(path, true)
+            .map(|_| ())
+            .map_err(|e| error(path, e))
     }
 
     async fn begin_write(&self, path: &Path) -> Result<Writer, PortError> {
-        let partial = partial_path(path);
+        let (parent, name) = entry(path).map_err(|e| error(path, e))?;
+        let original = checked_metadata(&name).map_err(|e| error(path, e))?;
+        let partial = partial_path(&name);
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&partial)
             .await
             .map_err(|e| error(&partial, e))?;
+        let temporary_inode = file.metadata().await.map_err(|e| error(path, e))?.ino();
         Ok(Writer {
+            parent,
+            original,
+            temporary_inode,
             target: path.to_owned(),
             partial,
             file: Some(BufWriter::new(file)),
@@ -202,22 +274,30 @@ impl LocalFileSystem for Filesystem {
             let file = file.into_inner();
             // Durable before it replaces anything.
             file.sync_all().await?;
-            file.into_std().await.set_modified(modified)?;
-            fs::rename(&partial, &writer.target)?;
-            to_metadata(&fs::metadata(&writer.target)?)
+            let file = file.into_std().await;
+            file.set_modified(modified)?;
+            let (now, dest) = entry(&writer.target)?;
+            let a = now.metadata()?;
+            let b = writer.parent.metadata()?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino())
+                || checked_metadata(&dest)? != writer.original
+                || fs::symlink_metadata(&partial)?.ino() != writer.temporary_inode
+            {
+                return Err(io::Error::other("local.replaced"));
+            }
+            if writer.original.is_none() {
+                move_unique(&partial, &dest)?;
+            } else {
+                fs::rename(&partial, &dest)?;
+            }
+            to_metadata(&file.metadata()?)
         }
         .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&partial);
-        }
         result.map_err(|e| error(&writer.target, e))
     }
 
     fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {
-        if path.ancestors().any(|ancestor| ancestor.is_symlink()) {
-            return Err(PortError::new("local.unsafe_link"));
-        }
-        let mut file = fs::File::open(path).map_err(|e| error(path, e))?;
+        let mut file = open_input(path).map_err(|e| error(path, e))?;
         let mut digest = Md5::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
@@ -230,9 +310,7 @@ impl LocalFileSystem for Filesystem {
     }
 
     async fn md5_hex(&self, path: &Path) -> Result<String, PortError> {
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| error(path, e))?;
+        let mut file = tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?);
         let mut hasher = Md5::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
@@ -250,24 +328,79 @@ impl LocalFileSystem for Filesystem {
             Some(meta) if !meta.is_dir && meta.size == expected.len() as u64 => {}
             _ => return Ok(false),
         }
-        let content = tokio::fs::read(path).await.map_err(|e| error(path, e))?;
+        let mut content = Vec::new();
+        tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?)
+            .read_to_end(&mut content)
+            .await
+            .map_err(|e| error(path, e))?;
         Ok(content == expected)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), PortError> {
-        // `rename` would silently replace an existing file.
-        if fs::symlink_metadata(to).is_ok() {
-            return Err(error(to, io::Error::from(ErrorKind::AlreadyExists)));
-        }
-        fs::rename(from, to).map_err(|e| error(from, e))
+        let (_source, source) = entry(from).map_err(|e| error(from, e))?;
+        let (_dest, dest) = entry(to).map_err(|e| error(to, e))?;
+        move_unique(&source, &dest).map_err(|e| error(from, e))
     }
 
-    fn remove_file(&self, path: &Path) -> Result<(), PortError> {
-        fs::remove_file(path).map_err(|e| error(path, e))
+    fn remove_verified(
+        &self,
+        path: &Path,
+        expected: &LocalMetadata,
+        digest: Option<&str>,
+    ) -> Result<bool, PortError> {
+        // Claim the entry first. If another process replaced it between checks,
+        // restore it without overwriting a third item. Never recursively clean up.
+        let result = (|| -> io::Result<bool> {
+            let (dir, name) = entry(path)?;
+            if checked_metadata(&name)? != Some(*expected) {
+                return Err(io::Error::other("local.replaced"));
+            }
+            let held = tempfile::Builder::new()
+                .prefix(".cleanup-")
+                .suffix(PARTIAL_SUFFIX)
+                .tempdir_in(pinned(&dir))?
+                .keep();
+            let saved = held.join("entry");
+            let result = (|| -> io::Result<bool> {
+                move_unique(&name, &saved)?;
+                if checked_metadata(&saved)? != Some(*expected) {
+                    return Err(io::Error::other("local.replaced"));
+                }
+                if expected.is_dir {
+                    match fs::remove_dir(&saved) {
+                        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
+                        result => result?,
+                    }
+                } else {
+                    let local = path
+                        .parent()
+                        .ok_or(ErrorKind::InvalidInput)?
+                        .join(held.file_name().ok_or(ErrorKind::InvalidInput)?)
+                        .join("entry");
+                    let actual = self
+                        .cleanup_digest(&local)
+                        .map_err(|_| io::Error::other("local.changed"))?;
+                    if Some(actual.as_str()) != digest
+                        || checked_metadata(&saved)? != Some(*expected)
+                    {
+                        return Err(io::Error::other("local.changed"));
+                    }
+                    fs::remove_file(&saved)?;
+                }
+                Ok(true)
+            })();
+            if !matches!(result, Ok(true)) && fs::symlink_metadata(&saved).is_ok() {
+                move_unique(&saved, &name)?;
+            }
+            fs::remove_dir(held)?;
+            result
+        })();
+        result.map_err(|e| error(path, e))
     }
 
     fn remove_dir_if_empty(&self, path: &Path) -> Result<bool, PortError> {
-        match fs::remove_dir(path) {
+        let (_dir, name) = entry(path).map_err(|e| error(path, e))?;
+        match fs::remove_dir(name) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
             Err(e) => Err(error(path, e)),
@@ -315,6 +448,31 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_parent_cannot_redirect_commit_or_rollback() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("sub");
+        let moved = base.path().join("saved");
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("child");
+        let mut writer = Filesystem.begin_write(&target).await.unwrap();
+        writer.write(b"remote").await.unwrap();
+        fs::rename(&dir, &moved).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        fs::write(&target, b"protected").unwrap();
+        fs::write(partial_path(&target), b"protected partial").unwrap();
+        assert!(Filesystem.commit(writer, SystemTime::now()).await.is_err());
+        assert!(Filesystem.begin_write(&target).await.is_err());
+        assert!(Filesystem.open_read(&target).await.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"protected");
+        assert_eq!(
+            fs::read(partial_path(&target)).unwrap(),
+            b"protected partial"
+        );
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
 
     #[tokio::test]

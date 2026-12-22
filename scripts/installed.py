@@ -6,6 +6,7 @@ import subprocess as sp
 import time
 import pyatspi
 from inputs import LOCALES
+from locale_tests import effective as system_locale
 
 ref = os.environ["ref"]
 app = os.environ["app"]
@@ -57,8 +58,8 @@ def launch(locale, effective, choose=None):
 
 
 for system, effective in [("pl_PL.UTF-8","pl"), ("en_US.UTF-8","en-US"), ("zz_ZZ.UTF-8","en-US")]:
-    launch(system, effective)
+    launch(system, system_locale(system,effective))
 for tag in sorted(p.name for p in LOCALES.iterdir() if p.is_dir()):
-    launch("en_US.UTF-8","en-US",tag)
+    launch("en_US.UTF-8","en-US",message(tag,"gui-language-name"))
     launch("en_US.UTF-8",tag,message(tag,"gui-language-system"))
-    launch("pl_PL.UTF-8","pl")
+    launch("pl_PL.UTF-8",system_locale("pl_PL.UTF-8","pl"))

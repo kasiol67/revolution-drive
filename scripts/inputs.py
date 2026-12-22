@@ -47,14 +47,14 @@ def scan(root):
                 carry = data[-1024:]
 
 
-def metadata(base=Path("data")):
+def metadata(base,catalogs=LOCALES):
     desktop = (base / (APP + ".desktop")).read_text()
     xml = ET.parse(base / (APP + ".metainfo.xml"))
     if xml.findtext("id") != APP or f"Icon={APP}\n" not in desktop or "Exec=revolution-drive-gui\n" not in desktop:
         raise ValueError("identity")
     if xml.find("releases/release").attrib["version"] != tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]:
         raise ValueError("AppStream version")
-    for ftl in LOCALES.glob("*/main.ftl"):
+    for ftl in catalogs.glob("*/main.ftl"):
         locale = ftl.parent.name
         suffix = "" if locale == "en-US" else f"[{locale.replace('-', '_')}]"
         msg = re.search(r"^desktop-comment = (.+)$", ftl.read_text(), re.M)
@@ -93,7 +93,7 @@ def package():
     with tempfile.TemporaryDirectory() as tmp:
         generate(Path(tmp))
         metadata(Path(tmp))
-    metadata()
+    assert "python3 scripts/metadata.py data" in module["build-commands"]
 
 
 def docs():

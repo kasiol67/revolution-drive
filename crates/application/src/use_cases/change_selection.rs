@@ -111,9 +111,15 @@ where
                 let path = dir.join(&item.path);
                 match remove_local_copy(self.fs, &path, &item) {
                     Ok(Removal::Removed) => report.removed += 1,
-                    Ok(Removal::KeptChanged) => report.kept.push(path),
+                    Ok(Removal::KeptChanged) => {
+                        report.kept.push(path);
+                        continue;
+                    }
                     Ok(Removal::KeptNotEmpty | Removal::Absent) => {}
-                    Err(e) => report.failures.push((path, AppError::Storage(e))),
+                    Err(e) => {
+                        report.failures.push((path, AppError::Storage(e)));
+                        continue;
+                    }
                 }
             }
             self.state
@@ -259,7 +265,9 @@ mod tests {
         );
         // a.txt removed; Docs and Sub still hold the edited file.
         assert_eq!(report.removed, 1);
-        assert!(w.state.items(&w.ana.id).unwrap().is_empty());
+        let saved = w.state.items(&w.ana.id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].path.ends_with("Sub/b.txt"));
     }
 
     #[tokio::test]

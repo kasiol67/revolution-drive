@@ -60,7 +60,7 @@ For example, `RevolutionDrive-0.1.0-rc.1-x86_64` contains these three files.
 
 | File | Contents |
 | --- | --- |
-| `RevolutionDrive-0.1.0-rc.1-8a12bc34de56-x86_64.flatpak` | Installable single-file bundle |
+| `RevolutionDrive-0.1.0-rc.1-x86_64.flatpak` | Installable single-file bundle |
 | `SHA256SUMS` | SHA-256 digest of the named bundle |
 | `BUILD-INFO.txt` | Full commit SHA, base version, build label, app ID, Flatpak branch, runtime, architecture and run identity |
 

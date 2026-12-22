@@ -1,59 +1,130 @@
-use fluent_syntax::{ast::Entry, parser};
+use fluent_syntax::{
+    ast::{CallArguments, Entry, Expression, InlineExpression, Pattern, PatternElement},
+    parser,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 type Signature = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)>;
 
-fn inspect(text: &str) -> Result<Signature, String> {
-    let parsed = parser::parse(text)
-        .map_err(|(_, errors)| format!("line {}", text[..errors[0].pos.start].lines().count()))?;
-    let mut ids = Signature::new();
-    for entry in parsed.body {
-        if let Entry::Message(msg) = entry {
-            let id = msg.id.name.to_string();
-            let attrs: BTreeSet<_> = msg
-                .attributes
-                .iter()
-                .map(|a| a.id.name.to_owned())
-                .collect();
-            if ids
-                .insert(id.clone(), (attrs, BTreeSet::new(), BTreeSet::new()))
-                .is_some()
-            {
-                return Err(id);
+#[derive(Default)]
+struct Usage {
+    args: BTreeSet<String>,
+    refs: BTreeSet<String>,
+}
+
+impl Usage {
+    fn pattern(&mut self, pattern: &Pattern<&str>) {
+        for element in &pattern.elements {
+            if let PatternElement::Placeable { expression } = element {
+                self.expression(expression);
             }
         }
     }
-    let mut id = "";
-    for line in text.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(char::is_whitespace)
-            && let Some((name, _)) = line.split_once('=')
-        {
-            id = name.trim();
-        }
-        for text in line.split('$').skip(1) {
-            let arg: String = text
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            if !arg.is_empty() {
-                ids.get_mut(id).ok_or(id)?.1.insert(arg);
+
+    fn expression(&mut self, exp: &Expression<&str>) {
+        match exp {
+            Expression::Inline(value) => self.inline(value),
+            Expression::Select { selector, variants } => {
+                self.inline(selector);
+                for variant in variants {
+                    self.pattern(&variant.value);
+                }
             }
         }
-        for exp in line.split('{').skip(1) {
-            let reference = exp.trim_start().split([' ', '}']).next().unwrap_or("");
-            if reference.starts_with(|c: char| c.is_ascii_lowercase()) {
-                let (name, attr) = reference
-                    .split_once('.')
-                    .map_or((reference, None), |(n, a)| (n, Some(a)));
-                let target = ids.get(name).ok_or(id)?;
-                if attr.is_some_and(|a| !target.0.contains(a)) {
-                    return Err(id.to_owned());
+    }
+
+    fn arguments(&mut self, args: &CallArguments<&str>) {
+        for value in &args.positional {
+            self.inline(value);
+        }
+        for value in &args.named {
+            self.inline(&value.value);
+        }
+    }
+
+    fn inline(&mut self, value: &InlineExpression<&str>) {
+        use InlineExpression::*;
+        match value {
+            VariableReference { id } => {
+                self.args.insert(id.name.to_owned());
+            }
+            MessageReference { id, attribute } => {
+                self.refs.insert(format!(
+                    "{}{}",
+                    id.name,
+                    attribute
+                        .as_ref()
+                        .map(|a| format!(".{}", a.name))
+                        .unwrap_or_default()
+                ));
+            }
+            TermReference {
+                id,
+                attribute,
+                arguments,
+            } => {
+                self.refs.insert(format!(
+                    "-{}{}",
+                    id.name,
+                    attribute
+                        .as_ref()
+                        .map(|a| format!(".{}", a.name))
+                        .unwrap_or_default()
+                ));
+                if let Some(args) = arguments {
+                    self.arguments(args);
                 }
-                ids.get_mut(id).ok_or(id)?.2.insert(reference.to_owned());
+            }
+            Placeable { expression } => self.expression(expression),
+            FunctionReference { arguments, .. } => self.arguments(arguments),
+            StringLiteral { .. } | NumberLiteral { .. } => {}
+        }
+    }
+}
+
+fn inspect(text: &str) -> Result<Signature, String> {
+    let parsed = parser::parse(text).map_err(|(_, errors)| {
+        format!(
+            "line {}",
+            text[..errors[0].pos.start].lines().count().max(1)
+        )
+    })?;
+    let mut ids = Signature::new();
+    for entry in parsed.body {
+        let (id, attrs, value) = match entry {
+            Entry::Message(m) => (m.id.name.to_owned(), m.attributes, m.value),
+            Entry::Term(t) => (format!("-{}", t.id.name), t.attributes, Some(t.value)),
+            _ => continue,
+        };
+        let mut usage = Usage::default();
+        if let Some(value) = value {
+            usage.pattern(&value);
+        }
+        let mut attributes = BTreeSet::new();
+        for attr in attrs {
+            if !attributes.insert(attr.id.name.to_owned()) {
+                return Err(id);
+            }
+            usage.pattern(&attr.value);
+        }
+        if ids
+            .insert(id.clone(), (attributes, usage.args, usage.refs))
+            .is_some()
+        {
+            return Err(id);
+        }
+    }
+    for (id, (_, _, refs)) in &ids {
+        for reference in refs {
+            let (name, attr) = reference
+                .split_once('.')
+                .map_or((reference.as_str(), None), |(n, a)| (n, Some(a)));
+            if !ids
+                .get(name)
+                .is_some_and(|target| attr.is_none_or(|a| target.0.contains(a)))
+            {
+                return Err(id.clone());
             }
         }
     }
@@ -90,6 +161,8 @@ fn lc01_catalog_contract() {
     }
     let good = "item = { $name }\n    .label = Item\nnext = { item }\n";
     let signature = inspect(good).unwrap();
+    assert!(inspect("-brand = Drive\nlabel = { -brand }\n").is_ok());
+    assert!(inspect("label = { -missing-term }\n").is_err());
     for bad in [
         format!("{good}bad = {{"),
         format!("{good}item = Again"),

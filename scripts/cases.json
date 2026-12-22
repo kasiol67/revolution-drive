@@ -48,9 +48,11 @@
   "FS08": {
     "tests": [
       "revolution_drive_adapter_localfs/tests::lists_entries_without_symlinks_and_reads_them",
-      "revolution_drive_adapter_localfs/tests::partial_symlink_cannot_truncate_an_external_file"
+      "revolution_drive_adapter_localfs/tests::partial_symlink_cannot_truncate_an_external_file",
+      "file_operations/fs08_remote_update_never_traverses_a_replaced_parent",
+      "revolution_drive_adapter_localfs/tests::a_replaced_parent_cannot_redirect_commit_or_rollback"
     ],
-    "gap": "User filters and intermediate path attacks"
+    "gap": "User-defined filename and extension filters"
   },
   "FS09": {
     "tests": [
@@ -100,7 +102,8 @@
     "tests": [
       "file_operations/ex01_protect_edits_across_reopen",
       "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only",
-      "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content"
+      "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content",
+      "file_operations/ex01_replaced_entries_survive_cleanup"
     ],
     "gap": "Nested deselection and protected exports"
   },
@@ -117,8 +120,10 @@
     "gap": "Unknown hashes, nested exclusions and type collision"
   },
   "EX04": {
-    "tests": [],
-    "gap": "Remember former IDs through exclusion and raise deletion conflict"
+    "tests": [
+      "file_operations/ex04_remote_removal_preserves_local_edit_and_identity",
+      "revolution_drive_application/use_cases::sync::tests::edited_here_and_deleted_in_drive_waits_for_review"
+    ]
   },
   "EX05": {
     "tests": [
@@ -130,9 +135,10 @@
   "CF01": {
     "tests": [
       "revolution_drive_application/use_cases::sync::tests::changed_on_both_sides_keeps_both_versions",
-      "revolution_drive_composition/host::tests::each_problem_is_notified_once_until_it_recovers"
+      "revolution_drive_composition/host::tests::each_problem_is_notified_once_until_it_recovers",
+      "file_operations/cf01_reselection_never_overwrites_or_uploads_divergent_edits"
     ],
-    "gap": "Defer instead of automatic upload and persist choices"
+    "gap": "User choices, persistent notification and full restart"
   },
   "CF02": {
     "tests": [
@@ -148,7 +154,7 @@
   },
   "GD01": {
     "tests": [
-      "revolution_drive_application/use_cases::sync::tests::edited_shortcut_is_rewritten_and_the_document_untouched"
+      "revolution_drive_application/use_cases::sync::tests::edited_shortcut_and_original_are_preserved"
     ],
     "gap": "Fake browser and regenerated export"
   },
@@ -165,8 +171,10 @@
     "gap": "Unsupported, unauthorized, missing and stale originals"
   },
   "GD05": {
-    "tests": [],
-    "gap": "Opposite account policies and ordinary Office files"
+    "tests": [
+      "file_operations/gd05_ordinary_office_file_does_not_replace_native_document"
+    ],
+    "gap": "Opposite account policies and switching during upload"
   },
   "RC01": {
     "tests": [
@@ -211,8 +219,10 @@
     "gap": "Expiry, revocation and reconnection"
   },
   "AU04": {
-    "tests": [],
-    "gap": "Encrypted profile and locked fake portal"
+    "tests": [
+      "file_operations/au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback"
+    ],
+    "gap": "Encrypted profile, filesystem permissions and portal integration"
   },
   "AU05": {
     "tests": [
@@ -307,8 +317,10 @@
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
   "LC07": {
-    "tests": [],
-    "gap": "Paused language switch and equivalent request histories"
+    "tests": [
+      "file_operations/lc07_replay_actions_under_two_languages"
+    ],
+    "gap": "Saved override, two paused accounts, queue and export policies"
   },
   "LC08": {
     "tests": [

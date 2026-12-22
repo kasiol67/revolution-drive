@@ -64,7 +64,26 @@ def run(work):
         marker.write_text("revolution-drive-tests-v1")
     if marker.is_symlink() or not marker.is_file() or marker.read_text() != "revolution-drive-tests-v1":
         raise ValueError("refusing non-test build directory")
-    args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+    # Hosted Ubuntu restricts network setup in unprivileged user namespaces.
+    # Limit privileged setup to Bubblewrap, never a project script or build tool.
+    hosted = os.environ.get("RD_HOSTED_BOOTSTRAP") == "1"
+    if hosted:
+        if os.environ.get("RD_RUNNER_TYPE") != "github-hosted" or "RD_TARGET" in os.environ:
+            raise ValueError("hosted bootstrap requires disposable GitHub runner storage")
+        # Host user files may be private. Copy the registry under the private
+        # temporary parent, granting read access only inside the snapshot.
+        copy=work/"registry"
+        shutil.copytree(registry,copy,symlinks=True)
+        registry=copy
+        for tree in (registry,snapshot):
+            tree.chmod(0o755)
+            for path in tree.rglob("*"):
+                if not path.is_symlink():
+                    path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
+        args=["sudo","-n","/usr/bin/bwrap","--unshare-all","--uid","1001","--gid","1001","--cap-drop","ALL"]
+    else:
+        args=["bwrap","--unshare-all"]
+    args += ["--die-with-parent", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
@@ -74,7 +93,7 @@ def run(work):
         args += ["--ro-bind-try", path, path]
     for path, dest in [(snapshot, "/src"), (registry, "/cargo/registry")]:
         args += ["--ro-bind", str(path), dest]
-    args += ["--bind", str(target), "/target"]
+    args += ["--tmpfs","/target"] if hosted else ["--bind", str(target), "/target"]
     tools = "/usr/bin:/bin"
     if shutil.which("rustup") and not str(Path(shutil.which("rustc")).resolve()).startswith("/usr/"):
         sysroot = sp.check_output(["rustc", "--print", "sysroot"], text=True).strip()
@@ -88,7 +107,14 @@ def run(work):
                PYTHONDONTWRITEBYTECODE="1")
     for key, value in env.items():
         args += ["--setenv", key, value]
+    if hosted:
+        args += ["--setenv","RD_HOSTED","1"]
     args += ["/bin/bash", "-ec", """
+        if [ "${RD_HOSTED:-}" = 1 ]; then
+            test "$(id -u)" = 1001
+            grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+            grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+        fi
         test "$(awk -F: 'NR>2{print $1}' /proc/net/dev | xargs)" = lo
         chmod 700 /run/test
         mkdir -m700 "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"

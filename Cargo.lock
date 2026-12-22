@@ -2397,6 +2397,7 @@ dependencies = [
  "notify",
  "revolution-drive-application",
  "revolution-drive-domain",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

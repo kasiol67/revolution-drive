@@ -34,7 +34,8 @@ mv "$file" verified/
 cd verified
 sha256sum "$file" > SHA256SUMS
 sha256sum --check SHA256SUMS
-printf '%s\n' "commit=$GITHUB_SHA" "build_label=$LABEL" "app_id=$app" "runtime=org.gnome.Platform//51" "arch=$ARCH" "branch=$BRANCH" \
+base_version=$(python3 -c 'import tomllib; print(tomllib.load(open("../Cargo.toml","rb"))["workspace"]["package"]["version"])')
+printf '%s\n' "base_version=$base_version" "commit=$GITHUB_SHA" "build_label=$LABEL" "app_id=$app" "runtime=org.gnome.Platform//51" "arch=$ARCH" "branch=$BRANCH" \
   "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
   "manifest=$(sha256sum ../flatpak/$app.yml | cut -d' ' -f1)" \
   "lock=$(sha256sum ../Cargo.lock | cut -d' ' -f1)" \

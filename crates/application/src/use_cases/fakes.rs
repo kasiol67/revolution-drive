@@ -1070,11 +1070,22 @@ impl LocalFileSystem for FakeFileSystem {
         Ok(())
     }
 
-    fn remove_file(&self, path: &Path) -> Result<(), PortError> {
-        match self.nodes.lock().unwrap().remove(path) {
-            Some(Node::File { .. }) => Ok(()),
-            _ => Err(PortError::new("not a file")),
+    fn remove_verified(
+        &self,
+        path: &Path,
+        expected: &LocalMetadata,
+        digest: Option<&str>,
+    ) -> Result<bool, PortError> {
+        if self.metadata(path)? != Some(*expected) {
+            return Err(PortError::new("local.replaced"));
         }
+        if expected.is_dir {
+            return self.remove_dir_if_empty(path);
+        }
+        if digest != Some(self.cleanup_digest(path)?.as_str()) {
+            return Err(PortError::new("local.changed"));
+        }
+        Ok(self.nodes.lock().unwrap().remove(path).is_some())
     }
 
     fn remove_dir_if_empty(&self, path: &Path) -> Result<bool, PortError> {
