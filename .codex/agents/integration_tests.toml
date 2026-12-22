@@ -22,4 +22,5 @@ Simulate workflow decisions offline. Never require a new bundle or a local Flatp
 For every actual package report the additional bundle checks separately. A missing required package blocks delivery.
 Never turn an absent or skipped test into PASS by labeling the package optional.
 Always execute LC01 through LC08 as part of the full run, including catalog validation, locale discovery, preference persistence, safety and sync invariance. Report each missing case or variant as BLOCKED. Verify installed languages separately for every actual bundle. Documentation examples cannot stand in for the production loader.
+After a GitHub protection change, repeat the complete local suite. Report settings readback separately. CI simulations and ruleset templates cannot prove server enforcement. Never modify controls, approve deployments or test by pushing to protected branches.
 """

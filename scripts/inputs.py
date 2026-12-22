@@ -30,8 +30,6 @@ PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqli
 
 def scan(root):
     for path in root.rglob("*"):
-        if root == Path(".") and any(p in (".git", "target") for p in path.parts):
-            continue
         if path.name in PROFILE:
             raise ValueError(f"{path}: profile")
         if path.is_symlink():
@@ -90,10 +88,99 @@ def manifest_environment(value):
         raise ValueError("unapproved manifest runtime variable")
 
 
+def workflow_environment(document, source):
+    """Allow only reviewed variables and scope signing material to publication."""
+    approved={
+        "BEFORE":{"github.event.before"},"CHANNEL":{"stable","inputs.channel"},
+        "EXPECTED":{"inputs.expected_sha"},"BRANCH":{"stable","dev","inputs.branch"},
+        "VERSION":{"inputs.version"},"LABEL":{"inputs.label","inputs.version","needs.reserve.outputs.label"},
+        "ARCH":{"inputs.arch"},"RESULT":{"needs.gate.result"},"TESTED":{"needs.gate.outputs.tested"},
+        "RUSTUP_TOOLCHAIN":{"1.93.1"},"RD_HOSTED_BOOTSTRAP":{"1"},"RD_RUNNER_TYPE":{"runner.environment"}
+    }
+    def visit(value,path):
+        if isinstance(value,dict):
+            for key,child in value.items():
+                if key=="env":
+                    if not isinstance(child,dict):
+                        raise ValueError("invalid environment")
+                    allowed=approved.copy()
+                    if source=="flatpak-release.yml" and path[:3]==("jobs","publish","steps") and value.get("run")=="bash scripts/publish.sh":
+                        allowed.update(GH_TOKEN={"github.token"},SIGNING_KEY={"secrets.RELEASE_SIGNING_KEY"},
+                                       FINGERPRINT={"vars.RELEASE_SIGNING_FINGERPRINT"})
+                    if source=="flatpak-preview.yml" and path[:3]==("jobs","reserve","steps") and value.get("id")=="request":
+                        allowed["GH_TOKEN"]={"github.token"}
+                    for name,expression in child.items():
+                        if not isinstance(expression,str) or expression.removeprefix("${{ ").removesuffix(" }}") not in allowed.get(name,set()):
+                            raise ValueError("unapproved workflow environment")
+                else:
+                    visit(child,(*path,key))
+        elif isinstance(value,list):
+            for child in value:
+                visit(child,path)
+        elif isinstance(value,str) and re.search(r"(?i)\bsecrets\s*[.\[]",value):
+            raise ValueError("secret outside protected environment")
+    visit(document,())
+
+
+def check_workflow_files(root):
+    directory = root / WORKFLOWS
+    definitions = {p for p in directory.iterdir() if p.suffix.lower() in {".yaml", ".yml"}}
+    # A local composite action may live anywhere in the repository.
+    # Regression operates on a Git inventory snapshot. Build outputs live
+    # outside it. A directory name like "target" cannot exempt tracked inputs.
+    actions = {p for p in root.rglob("*") if p.name.lower() in {"action.yml", "action.yaml"}}
+    for path in sorted(definitions | actions):
+        workflow_environment(yaml.load(path.read_text(), Loader=yaml.BaseLoader), path.name)
+    if {p.name for p in definitions} != {"tests.yml", "flatpak-preview.yml", "flatpak-release.yml"}:
+        raise ValueError("unexpected workflow inventory")
+
+
+def workflows():
+    check_workflow_files(Path("."))
+    injected={"env":{"GOOGLE_CLIENT_"+"SECRET":"${{ secrets.BUILD_VALUE }}"}}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / WORKFLOWS).mkdir(parents=True)
+        for name in ("tests", "flatpak-preview", "flatpak-release"):
+            (root / WORKFLOWS / f"{name}.yml").write_text("{}")
+        check_workflow_files(root)
+        for suffix in ("yaml", "yml"):
+            for name in (WORKFLOWS / f"extra.{suffix}", Path(f".github/actions/a/b/action.{suffix}"),
+                         Path(f".github/actions/target/action.{suffix}"), Path(f"tools/target/action.{suffix}"),
+                         Path(f"target/action.{suffix}"),
+                         Path(f"tools/a/action.{suffix}")):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(yaml.safe_dump(injected))
+                try:
+                    check_workflow_files(root)
+                except ValueError as error:
+                    assert str(error) == "unapproved workflow environment"
+                else:
+                    raise AssertionError("undetected workflow injection")
+                path.unlink()
+        profile = root / ".github/actions/target/credentials.json"
+        profile.write_text("{}")
+        try:
+            scan(root)
+        except ValueError as error:
+            assert str(error) == f"{profile}: profile"
+        else:
+            raise AssertionError("unscanned nested profile")
+    for document in (injected,{"jobs":{"build":injected}},{"runs":{"steps":[injected]}},
+                     {"env":{"LABEL":"${{ secrets.BUILD_VALUE }}"}}):
+        try:
+            workflow_environment(document,"action.yml")
+        except ValueError:
+            continue
+        raise AssertionError("workflow injection accepted")
+
+
 def package():
+    workflows()
     manifest = yaml.safe_load(MANIFEST.read_text())
     manifest_environment(manifest)
-    invalid={"env":{"GOOGLE_"+"CLIENT_SECRET":"inert"}}
+    invalid={"env":{"GOOGLE_CLIENT_"+"SECRET":"inert"}}
     for fixture in ({"build-options":invalid},{"modules":[{"build-options":invalid}]},
                     {"build-options":{"arch":{"aarch64":invalid}}},{"finish-args":["--env="+"UNAPPROVED=inert"]}):
         try:
@@ -113,7 +200,6 @@ def package():
     assert Path("flatpak/fusermount3-host").stat().st_mode & 0o111
     for component in ("gui/src/main", "adapter-keyring/src/lib", "adapter-dbus/src/lib"):
         assert APP in Path("crates", component + ".rs").read_text()
-    assert {p.stem for p in WORKFLOWS.glob("*.yml")} == {"tests", "flatpak-preview", "flatpak-release"}
     for root in ("crates", "data", "flatpak", "packaging", ".github"):
         for file in Path(root).rglob("*"):
             if file.is_file() and b"NextGDrive" in file.read_bytes():
@@ -184,6 +270,8 @@ def docs():
 
 
 if __name__ == "__main__":
+    if WORKFLOWS.is_dir():
+        workflows()
     if MANIFEST.is_file():
         manifest_environment(yaml.safe_load(MANIFEST.read_text()))
     for directory in sys.argv[1:]:

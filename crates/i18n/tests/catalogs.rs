@@ -5,9 +5,9 @@ use fluent_syntax::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-type Signature = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)>;
+type Signature = BTreeMap<String, BTreeMap<Option<String>, Usage>>;
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct Usage {
     args: BTreeSet<String>,
     refs: BTreeSet<String>,
@@ -114,32 +114,34 @@ fn inspect(text: &str) -> Result<Signature, String> {
             Entry::Term(t) => (format!("-{}", t.id.name), t.attributes, Some(t.value)),
             _ => continue,
         };
-        let mut usage = Usage::default();
+        let mut patterns = BTreeMap::new();
         if let Some(value) = value {
+            let mut usage = Usage::default();
             usage.pattern(&value);
+            patterns.insert(None, usage);
         }
-        let mut attributes = BTreeSet::new();
         for attr in attrs {
-            if !attributes.insert(attr.id.name.to_owned()) {
+            let mut usage = Usage::default();
+            usage.pattern(&attr.value);
+            if patterns
+                .insert(Some(attr.id.name.to_owned()), usage)
+                .is_some()
+            {
                 return Err(id);
             }
-            usage.pattern(&attr.value);
         }
-        if ids
-            .insert(id.clone(), (attributes, usage.args, usage.refs))
-            .is_some()
-        {
+        if ids.insert(id.clone(), patterns).is_some() {
             return Err(id);
         }
     }
-    for (id, (_, _, refs)) in &ids {
-        for reference in refs {
+    for (id, patterns) in &ids {
+        for reference in patterns.values().flat_map(|usage| &usage.refs) {
             let (name, attr) = reference
                 .split_once('.')
-                .map_or((reference.as_str(), None), |(n, a)| (n, Some(a)));
+                .map_or((reference.as_str(), None), |(n, a)| (n, Some(a.to_owned())));
             if !ids
                 .get(name)
-                .is_some_and(|target| attr.is_none_or(|a| target.0.contains(a)))
+                .is_some_and(|target| target.contains_key(&attr))
             {
                 return Err(id.clone());
             }
@@ -214,6 +216,11 @@ fn lc01_catalog_contract() {
         good.replace("{ item }", "{ item.missing }"),
         good.replace("{ item }", "{ item.label }"),
         good.replace("$name", "$other"),
+        good.replace(
+            "{ $name }\n    .label = Item",
+            "Item\n    .label = { $name }",
+        ),
+        good.replace("item = { $name }", "item ="),
         good.replace(".label", ".value"),
     ] {
         let error = check("zz", &bad, &signature).unwrap_err();

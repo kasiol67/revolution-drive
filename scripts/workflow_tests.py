@@ -41,6 +41,18 @@ def ci01():
     assert test["on"]["push"] == {"branches":["dev"]}
     assert test["permissions"] == {"contents":"read"} and "concurrency" not in test
     regression = test["jobs"]["regression"]
+    assert regression["name"] == "Full regression"
+    for branch in ("dev", "main"):
+        spec = json.loads(Path("docs/github", branch + ".json").read_text())
+        assert spec["target"] == "branch" and spec["enforcement"] == "active"
+        assert spec["bypass_actors"] == []
+        assert spec["conditions"] == {"ref_name": {"include": ["refs/heads/" + branch], "exclude": []}}
+        rules = {rule["type"]: rule.get("parameters") for rule in spec["rules"]}
+        assert {"deletion", "non_fast_forward", "pull_request"} <= rules.keys()
+        if branch == "dev":
+            checks = rules["required_status_checks"]
+            assert checks["strict_required_status_checks_policy"] is True
+            assert {"context": regression["name"], "integration_id": 15368} in checks["required_status_checks"]
     assert not {"if","permissions","concurrency","needs"} & regression.keys()
     assert regression["steps"][-1]["uses"] == "./.github/actions/regression"
     body = Path(".github/actions/regression/action.yml").read_text()
@@ -58,7 +70,8 @@ def ci01():
 
 def ci02():
     assert not packaging([])
-    for path in ("crates/adapter-fuse/src/lib.rs","crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py","README.md","docs/examples/locales/pl/main.ftl"):
+    for path in ("crates/adapter-fuse/src/lib.rs","crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py","README.md",
+                 ".github/PULL_REQUEST_TEMPLATE.md",".github/ISSUE_TEMPLATE/bug.md","docs/examples/locales/pl/main.ftl"):
         assert not packaging([path])
     assert load("tests")["jobs"]["preview"]["with"]["channel"] == "dev"
 
@@ -105,7 +118,40 @@ def ci04():
     deny(request,"other/repo","push",DEV,SHA,SHA,"dev",OWNER,VERSION)
 
 
+def regression_gate(job,condition=None):
+    if "continue-on-error" in job:
+        raise ValueError("job failure propagation")
+    calls=[step for step in job["steps"] if step.get("uses")=="./.github/actions/regression"]
+    if len(calls)!=1 or calls[0].get("if")!=condition or "continue-on-error" in calls[0]:
+        raise ValueError("required regression step")
+
+
+def regression_action(action):
+    steps=action["runs"]["steps"]
+    if len(steps)!=3 or any("if" in step or "continue-on-error" in step for step in steps[:2]):
+        raise ValueError("skipped regression")
+    commands=steps[1]["run"].strip().splitlines()
+    if steps[1].get("id")!="result" or steps[1].get("shell")!="bash" or commands!=[
+        "set -euo pipefail", 'bash scripts/test-regression.sh | tee "$RUNNER_TEMP/regression-summary.txt"',
+        'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', 'echo "tested=$GITHUB_SHA" >> "$GITHUB_OUTPUT"']:
+        raise ValueError("unsafe test command")
+    if action["outputs"]["tested"]["value"]!="${{ steps.result.outputs.tested }}":
+        raise ValueError("unbound test result")
+
+
 def ci05():
+    for workflow,job,condition in (("tests","regression",None),("flatpak-release","gate",None),
+                                    ("flatpak-preview","gate","github.event_name == 'workflow_dispatch'")):
+        gate=load(workflow)["jobs"][job]
+        regression_gate(gate,condition)
+        for override in ({"if":"false"},{"continue-on-error":"true"}):
+            renamed=[step|override if step.get("uses")=="./.github/actions/regression" else step for step in gate["steps"]]
+            deny(regression_gate,gate|{"steps":renamed},condition)
+    action=yaml.load(Path(".github/actions/regression/action.yml").read_text(),Loader=yaml.BaseLoader)
+    regression_action(action)
+    steps=action["runs"]["steps"]
+    for override in ({"if":"false"},{"continue-on-error":"true"},{"run":steps[1]["run"].replace("pipefail","errexit")}):
+        deny(regression_action,action|{"runs":{"steps":[steps[0],steps[1]|override,steps[2]]}})
     passed("success",SHA,SHA)
     for result in ("","skipped","failure","cancelled",None):
         deny(passed,result,SHA,SHA)

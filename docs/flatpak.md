@@ -250,6 +250,8 @@ flatpak run --user --branch="$EXPECTED_BRANCH" "$EXPECTED_APP_ID"
 
 Only the repository owner promotes `dev` to `main`, selects the full release SHA and stable version, and authorizes `flatpak-release.yml` for that revision. Pushing a tag or merging to `main` alone never publishes anything. Confirm owner authorization, version, tag availability and the exact source SHA. Reject prerelease labels. Review all differences from the tested RC. Run the full regression suite again and use the [shared build procedure](#shared-build-procedure) with the `stable` branch.
 
+Before any release, verify [repository protection](github.md#repository-protection). Require the branch `main` alone in `production`, with only `kasiol67` as required reviewer and no administrator bypass. Dispatch and environment approval are separate owner actions. Neither Codex nor a workflow may approve.
+
 For the first release, produce `RevolutionDrive-0.1.0-x86_64.flatpak` and its `aarch64` counterpart. Verify both and their checksums before the protected release job signs the release checksums for both architectures, verifies the signatures and publishes the bundles, metadata, checksums and signatures. Keep signing keys and publishing credentials restricted to this job. Block publication on any mismatch, missing check, missing approval or failed signature verification. A separate signed update repository or submission to Flathub requires a separate owner decision.
 
 | Symptom | First check |

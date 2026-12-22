@@ -69,6 +69,7 @@
   "TR02": {
     "tests": [
       "file_operations/tr02_folder_is_one_mutation",
+      "file_operations/tr02_moved_out_child_blocks_parent_trash_and_new_upload",
       "revolution_drive_application/use_cases::sync::tests::deleting_a_folder_trashes_it_as_one_item",
       "file_operations/tr02_moved_in_child_invalidates_folder_confirmation",
       "file_operations/tr02_skipped_shortcut_prevents_trashing_its_parent"
@@ -120,13 +121,16 @@
     "tests": [
       "revolution_drive_application/use_cases::sync::tests::reselecting_adopts_kept_copies_including_shortcuts",
       "file_operations/ex03_matching_metadata_alone_never_rebinds_a_replacement",
-      "file_operations/ex03_remote_rename_does_not_authorize_an_unrelated_local_file"
+      "file_operations/ex03_remote_rename_does_not_authorize_an_unrelated_local_file",
+      "file_operations/ex03_cleanup_error_revokes_write_authority_before_reselection"
     ],
     "gap": "Unknown hashes, nested exclusions and type collision"
   },
   "EX04": {
     "tests": [
       "file_operations/ex04_remote_removal_preserves_local_edit_and_identity",
+      "file_operations/ex04_narrow_selection_preserves_a_renamed_edit",
+      "file_operations/ex04_empty_narrow_scan_does_not_forget_a_moved_edit",
       "revolution_drive_application/use_cases::sync::tests::edited_here_and_deleted_in_drive_waits_for_review",
       "file_operations/ex04_renamed_edit_is_not_a_new_upload",
       "file_operations/ex04_renamed_edit_and_unrelated_replacement_are_both_held"

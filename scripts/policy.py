@@ -25,6 +25,8 @@ def packaging(paths):
     if paths is None:
         return True
     for p in paths:
+        if p.startswith(".github/") and p.lower().endswith(".md"):
+            continue
         if p.startswith(("docs/", ".codex/", "crates/i18n/tests/", "crates/i18n/examples/")) or p in {
             "scripts/rust-baseline.txt", "scripts/test-regression.sh", "scripts/regression.py", "scripts/suite.py",
             "scripts/cases.json", "scripts/workflow_tests.py", "scripts/locale_tests.py", ".github/actions/regression/action.yml"

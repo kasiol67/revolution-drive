@@ -92,8 +92,6 @@ where
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.deselect(&account.id, folder);
-        self.settings.save(&settings).map_err(AppError::Storage)?;
-
         let dir = settings.account_dir(account);
         let mut synced: Vec<_> = self
             .state
@@ -102,34 +100,35 @@ where
             .into_iter()
             .filter(|item| item.selection == *folder)
             .collect();
+        // Invalidate upload and deletion authority first. A failed cleanup,
+        // interrupted selection save or restart must require re-verification.
+        // Keep the original snapshots in memory only for verified removal.
+        if copies == LocalCopies::Remove {
+            for original in &synced {
+                let mut pending = original.clone();
+                pending.local_inode = 0;
+                self.state
+                    .upsert(&account.id, &pending)
+                    .map_err(AppError::Storage)?;
+            }
+        }
+        self.settings.save(&settings).map_err(AppError::Storage)?;
         // Deepest first, so folders are empty by the time they are reached.
         synced.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
 
         let mut report = DeselectReport::default();
-        for mut item in synced {
+        for item in synced {
             if copies == LocalCopies::Remove {
                 let path = dir.join(&item.path);
                 match remove_local_copy(self.fs, &path, &item) {
                     Ok(Removal::Removed) => report.removed += 1,
                     Ok(Removal::KeptChanged) => {
                         report.kept.push(path);
-                        // This path is no longer a confirmed synced identity.
-                        // Use the existing unknown-inode state until reconciliation.
-                        item.local_inode = 0;
-                        self.state
-                            .upsert(&account.id, &item)
-                            .map_err(AppError::Storage)?;
                         continue;
                     }
                     // Absence may be a pending rename. Keep the original identity
                     // so reselection cannot turn an unresolved edit into UploadNew.
-                    Ok(Removal::Absent) => {
-                        item.local_inode = 0;
-                        self.state
-                            .upsert(&account.id, &item)
-                            .map_err(AppError::Storage)?;
-                        continue;
-                    }
+                    Ok(Removal::Absent) => continue,
                     Ok(Removal::KeptNotEmpty) => {}
                     Err(e) => {
                         report.failures.push((path, AppError::Storage(e)));
