@@ -1,0 +1,6 @@
+Revolution Drive is derived from Next GDrive 1.0.3 by the Next GDrive contributors (diegofaraujo/nextgdrive).
+Source: https://github.com/diegofaraujo/nextgdrive/releases/tag/v1.0.3
+Commit: c1c6b08c2224050109f3a7af00e9d1261b04c97a
+License: GPL-3.0-or-later. See LICENSE. The original authors retain their rights.
+The independent project uses its own identity and distribution configuration.
+The initial import removes implicit credentials and unsafe deletion fallbacks.

@@ -1,0 +1,4 @@
+/target
+flatpak/cargo-sources.json
+/dist
+/.playwright-mcp

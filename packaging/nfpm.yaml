@@ -1,0 +1,64 @@
+# Builds the .deb and .rpm packages from binaries already in target/release:
+#   VERSION=0.1.0 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb
+# ARCH is the Go-style name (amd64, arm64); nfpm maps it per format.
+name: revolution-drive
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: Revolution Drive contributors <https://github.com/kasiol67/revolution-drive>
+description: |
+  Google Drive client: sync or stream your Google Drive.
+  Keeps My Drive and shared drives of one or more Google accounts on this
+  computer, mirroring chosen folders both ways or streaming the whole Drive
+  with files downloaded on demand. Includes a tray app and a command line.
+vendor: Revolution Drive
+homepage: https://github.com/kasiol67/revolution-drive
+license: GPL-3.0-or-later
+
+contents:
+  - src: target/release/revolution-drive
+    dst: /usr/bin/revolution-drive
+    file_info: { mode: 0755 }
+  - src: target/release/revolution-drive-gui
+    dst: /usr/bin/revolution-drive-gui
+    file_info: { mode: 0755 }
+  - src: data/io.github.kasiol67.RevolutionDrive.desktop
+    dst: /usr/share/applications/io.github.kasiol67.RevolutionDrive.desktop
+  - src: data/io.github.kasiol67.RevolutionDrive.metainfo.xml
+    dst: /usr/share/metainfo/io.github.kasiol67.RevolutionDrive.metainfo.xml
+  - src: data/icons/hicolor/16x16/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/16x16/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/32x32/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/32x32/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/48x48/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/48x48/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/64x64/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/64x64/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/128x128/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/128x128/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/256x256/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: data/icons/hicolor/512x512/apps/io.github.kasiol67.RevolutionDrive.png
+    dst: /usr/share/icons/hicolor/512x512/apps/io.github.kasiol67.RevolutionDrive.png
+  - src: LICENSE
+    dst: /usr/share/licenses/revolution-drive/LICENSE
+
+# GTK >= 4.14 and libadwaita >= 1.5 (Ubuntu 24.04, Debian 13, Fedora 40 or
+# newer); fusermount3 for Stream mode. Built on Ubuntu 24.04 (glibc 2.39).
+overrides:
+  deb:
+    depends:
+      - libgtk-4-1 (>= 4.14)
+      - libadwaita-1-0 (>= 1.5)
+      - fuse3
+    recommends:
+      - gnome-keyring | org.freedesktop.secrets
+  # Libraries and files rather than package names, which differ between
+  # Fedora and openSUSE.
+  rpm:
+    depends:
+      - libgtk-4.so.1()(64bit)
+      - libadwaita-1.so.0()(64bit)
+      - /usr/bin/fusermount3

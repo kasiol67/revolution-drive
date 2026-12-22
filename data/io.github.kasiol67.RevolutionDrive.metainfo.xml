@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kasiol67.RevolutionDrive</id>
+  <name>Revolution Drive</name>
+  <summary>Sync or stream your Google Drive</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.kasiol67">
+    <name>Revolution Drive contributors</name>
+  </developer>
+  <description>
+    <p>Development build of an independent Linux client for Google Drive. Online access is disabled during safety validation.</p>
+  </description>
+  <launchable type="desktop-id">io.github.kasiol67.RevolutionDrive.desktop</launchable>
+  <url type="homepage">https://github.com/kasiol67/revolution-drive</url>
+  <url type="bugtracker">https://github.com/kasiol67/revolution-drive/issues</url>
+  <url type="vcs-browser">https://github.com/kasiol67/revolution-drive</url>
+  <provides>
+    <binary>revolution-drive</binary>
+    <binary>revolution-drive-gui</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+  <keywords>
+    <keyword>Google Drive</keyword>
+    <keyword>sync</keyword>
+    <keyword>cloud</keyword>
+  </keywords>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <requires>
+    <internet>first-run</internet>
+  </requires>
+  <branding>
+    <color type="primary" scheme_preference="light">#8fd3fe</color>
+    <color type="primary" scheme_preference="dark">#0b3a75</color>
+  </branding>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" type="development" date="2026-12-22"/>
+  </releases>
+</component>

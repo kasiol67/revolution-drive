@@ -1,0 +1,198 @@
+# Revolution Drive · Regression tests
+
+**MANDATORY after every change.** Codex runs the full automated suite against the current working tree, fixes regressions and reports evidence. [AGENTS.md](../AGENTS.md) makes this a condition of completion. The developer alone checks real Google sign-in.
+
+## Run after every change
+
+From the Revolution Drive repository root, run the following command after applying a change.
+
+```bash
+bash scripts/test-regression.sh
+```
+
+1. **Identify the exact input.** Record the branch, base commit and a digest of the actual test inputs, including staged, unstaged and relevant new files. Test the modified tree directly. Exporting `HEAD` alone misses uncommitted changes. Exclude generated outputs and keep reports outside the source tree.
+2. **Prepare an isolated environment.** Use the [isolation rules](#isolation-and-fixtures). Abort before starting the application if containment fails.
+3. **Run every automated group.** Run the workspace, synchronization, recovery, storage, OAuth simulation, UI and packaging checks below. Run the entire suite even for a translation, documentation change, dependency update, test edit, conflict resolution or one-line fix. Include the [localization tests](#localization-tests) and [workflow policy tests](#workflow-policy-tests) on every run. Additional focused runs never substitute for this command.
+4. **Compare results.** Check actual bytes, identities, pending operations, notifications and the request history, including rejected requests. Compare the executed case IDs with the required matrix. Investigate removed, ignored or unexpectedly filtered tests. Compare with the last passing run when available.
+5. **Report and clean up.** Recheck the input digest. A changed input invalidates the run. Preserve only redacted results. Stop workers, close databases, unmount test mounts and remove only disposable resources owned by this run. Clean up after failures too.
+6. **Repeat after any further edit.** Before declaring completion or merging, confirm that the latest result covers the exact current change. Never rely solely on a previous commit, a focused test, successful compilation or a future CI run.
+
+## First setup
+
+This document specifies the runner to implement in the Revolution Drive source repository. The documentation package contains no application, test binaries or runner. Codex owns the implementation.
+
+1. Inspect `Cargo.toml`, `Cargo.lock`, workspace members, active features, tests, CI definitions, database migrations, FUSE adapter and packaging scripts. Identify all paths that can reach a real account, desktop session or home directory. Isolate those paths before executing application tests.
+2. Create `scripts/test-regression.sh` or make it delegate to the existing test system. Use one command locally and in CI. Fail on command errors, failed assertions, unsafe network or filesystem access, missing required cases and unexpected skips. Never turn a failing command into success through a log pipeline.
+3. Reuse existing tests that meet the assertions below. Add the missing tests. Record each case ID against its actual test name, target and location in this document or a checked-in manifest linked here. Parameterized tests must identify each variant. Keep the mapping current. Have the runner compare it to tests that actually ran.
+4. Before the runner is ready, run all available checks safely after each edit, record missing checks as **BLOCKED** and finish the runner. Do not claim a green baseline by suppressing failures. Run the complete suite as soon as the runner exists. Keep the first passing result as the comparison point for later changes.
+
+### Commands the runner must cover
+
+Prepare the repository's Rust toolchain, GTK4, libadwaita, FUSE development libraries and disposable display and session services. Resolve locked dependencies in a preparation stage without any Google credentials. Cache dependencies separately from user data. Then deny external network access for the test process and its children.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline --no-fail-fast
+```
+
+Run these commands within the isolated environment. Cargo offline mode controls dependency resolution only. Enforce test network isolation separately. Include feature-specific targets, integration tests, UI checks, metadata validation and any cases not discovered by the default workspace command. Record exact extra invocations when inspecting the repository. Do not run every ignored test blindly. Classify them first and keep live login out of all automated paths.
+
+## Isolation and fixtures
+
+- Use a fresh temporary home, XDG data, config, cache and runtime directories, private session bus, fake secret store, test database and isolated display. Provide only a prepared toolchain and dependency cache. Do not inherit host OAuth configuration, browser cookies, unlocked keyrings, cloud mounts, personal directories, publication keys or production environment variables.
+- Use real files and the real synchronization engine inside a unique temporary directory for each case. Place separate roots for accounts A and B inside it. Use a disposable database initialized by actual project migrations. Reject unsafe paths, symlink escapes and attempts to open a non-test profile.
+- Simulate Drive with state in memory or a local test service restricted to loopback. Track accounts, stable file IDs, parents, names, contents, checksums, versions, permissions, change events and Trash. Simulate duplicate names, pagination, missing checksums, timeouts before and after a write, permission errors, throttling and outages. Simulate browser callbacks, account selection and token refresh. Generate inert values at runtime. Never contact Google, even with a test account.
+- Run a request recorder at the transport boundary. Capture the method, operation, synthetic account, item ID, parent, revision, safe metadata and result. Exclude credentials and authorization headers. Fail immediately on external network access, permanent deletion, emptying Trash, a wrong-account write or any forbidden operation, even if the fake service would reject it.
+- Use deterministic timestamps, controlled events, bounded waits and a reproducible seed. Advance a test clock for retries. Wait for a known state, then run another scan. Never use an arbitrary delay as proof that synchronization finished. On restart cases, dispose of the worker and reopen the same temporary database and filesystem.
+- For each case, start from a known fixture. Assert preconditions, apply exactly the listed actions, wait for the worker and compare both sides. Repeat the final scan. Unchanged data must produce no additional writes. Preserve the seed and a sanitized operation trace for failures.
+
+## Automated file operation tests
+
+Run every row after every change. Test each listed direction or failure separately. The [sync rules](synchronization.md) define the expected behavior and the [interface guide](interface.md) defines user-visible consequences.
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| FS01 | Create a local file, sync, edit it and sync again. Include empty, binary and Unicode files. | Exactly one new Drive ID. The next write updates that ID. Verify complete bytes and stable mapping. |
+| FS02 | Create and edit a file on fake Drive. Deliver duplicate notifications. | The local copy tracks each revision with no echo upload or duplicate. |
+| FS03 | Rename a file and move a nested folder, first locally and then remotely. | Preserve identity, descendants and contents. No spurious deletion, recreation or duplicate. |
+| FS04 | Apply an atomic save, repeat a content-identical save and change only timestamps. | Publish only genuine edits. No transient empty file, deletion or transfer loop. |
+| FS05 | Pause, edit locally, go offline, restart and reconnect. | Pending work survives and is applied once. A changed remote revision triggers conflict handling. |
+| FS06 | Interrupt a download, deny a write or simulate disk full. Retry after recovery. | Preserve the last complete copy and any user edit. Show the failure and replace safely after success. |
+| FS07 | Simulate a burst of changes across multiple remote listing pages. Repeat a page and interrupt enumeration. | No lost items, duplicate mappings or deletions inferred from an incomplete listing. |
+| FS08 | Apply filename and extension filters. Add a link pointing outside the test root to a sentinel in the disposable parent directory. | Filtered items do not propagate. The sentinel stays unchanged. No read, upload or deletion through the link. |
+| FS09 | Create the same filename under two IDs and a matching path on account B. Remove the first sibling, add another and restart. | Preserve stable names for surviving IDs. No update reaches the wrong file or account. Repeat with duplicate folder names. |
+
+### Worked example for FS09
+
+1. Seed fake account A with two files named `TMP/Scan.pdf`, with distinct IDs `a1` and `a2` and different bytes. Give account B a third file at the same path with ID `b1`. Record the expected bytes and versions.
+2. Run the initial download. Record the local names assigned to `a1` and `a2` from persisted mappings. Confirm the paths are distinct and the contents match the correct IDs. Avoid assuming a particular suffix.
+3. Clear the operation recorder. Remove only the local file mapped to `a1`. Switch the visible account to B before the worker consumes the event. Run the worker to completion.
+4. Assert exactly one cloud mutation, a trash update for account A and `a1`. Check the original names, bytes and versions of `a2` and `b1`. Any permanent deletion attempt fails the case immediately.
+5. Introduce `a3` with the same remote name and new bytes. Restart the worker and replay the last notification twice. Verify that `a2` keeps its path, `a3` has a distinct mapping, `b1` remains unchanged and no file is re-uploaded. Compare both database state and disk contents.
+
+### Trash, exclusions and recovery
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| TR01 | Remove a synchronized file locally, including a permanent local removal. | Exactly one `files.update` setting `trashed=true` on the mapped account and ID. Verify recovery through restore. No permanent deletion. |
+| TR02 | Remove a mapped folder containing files. Separately delete a Drive shortcut. | Trash the folder only, without child deletion calls. A shortcut never deletes its target. |
+| TR03 | Test a shared drive with permission granted and then denied. Simulate an ambiguous ID and an already trashed file. | Use shared-drive support where required. No fallback delete. Report denials or ambiguity. No second mutation for an already trashed ID. |
+| TR04 | Drop the response after the service accepts a trash request. Restart and retry. Repeat with a restore or a conflicting change before retry. | Reconcile by ID before writing. No duplicate trash operation or loss of the restored version. |
+| TR05 | Disconnect storage, lose access, interrupt a scan, lose the mapping database or trigger the mass-removal guard. | No remote removal requests. Pause unsafe work and expose an actionable problem. |
+| EX01 | Exclude a nested folder containing synchronized files, an edited export, an untracked file and a pending upload. | Remove only verified synchronized copies locally. Protect unsent work. Leave siblings intact. Zero Drive mutations from cleanup. |
+| EX02 | Cancel an exclusion. Then apply it and interrupt cleanup. Restart with delayed filesystem events. | Cancel leaves everything intact. Applied exclusion survives restart. Replayed events cannot trash remote files. |
+| EX03 | Reselect with missing, identical and divergent files, unknown checksums and a file versus folder collision. | Download missing remote items, reuse verified matches and preserve uncertain copies. Respect nested exclusions and report conflicts. |
+| EX04 | Preserve a local edit during exclusion. Remove its remote copy while excluded. Reselect twice. | Raise a deletion conflict. Do not silently upload a replacement under a new ID. |
+| EX05 | Pause, unpin, evict cache, unmount or disconnect an account. | Each operation has its own effect. None may enqueue a remote deletion. |
+
+### Conflicts, documents and resilience
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| CF01 | Edit the same file on both sides. Defer the decision and restart. | Preserve both versions, show the consequences and retain the notification. Other files continue synchronizing. |
+| CF02 | Choose to keep both versions. Retry after a simulated timeout. | Preserve the remote version under its name. Create the local revision under one distinct name on both sides. No extra copies. |
+| CF03 | Delete locally while the remote copy changes. Repeat with a new remote revision during conflict review. | Avoid automatic trashing or overwrite. Refresh stale choices. Only the affected item waits. |
+| GD01 | Open and edit a browser shortcut. Refresh a generated export without a user edit. | Capture the browser request without launching it. Never write the shortcut contents back to a native document. No upload caused by regeneration. |
+| GD02 | Choose separate upload during setup, edit a tracked DOCX export and lose the upload response. Restart and retry. | Exactly one independent DOCX appears in the right folder. The original Google document retains its ID, revision and content. |
+| GD03 | Select replacement in account settings. Edit a linked export. Repeat for supported spreadsheet and presentation formats. | Update the native document at its existing ID exactly once. No delete-and-recreate. Show conversion consequences before the preference is saved. |
+| GD04 | Change the source remotely, revoke write access, simulate unsupported conversion or remove the source. | Preserve the edit. Surface a conflict or error. No silent policy change, new file or overwrite. |
+| GD05 | Use opposite policies for A and B. Switch accounts during an upload. Edit an ordinary DOCX, then change the policy without editing. | Keep every operation bound to its original account. Ordinary files remain independent. Changing a setting alone causes zero transfers. |
+| RC01 | Simulate a timeout before a write, a timeout after a write, HTTP 429 and a transient 5xx. | Observe bounded backoff and recovery. Reconcile uncertain outcomes before a retry. No duplicate data or tight retry loop. |
+| RC02 | Terminate the worker between a successful mutation and local acknowledgement. Reopen the database. | Pending changes reconcile against stable IDs. No dropped work or repeated destructive action. |
+| RC03 | Start on an empty database, reopen it and migrate representative older test schemas when available. Inject a migration failure. | Preserve mappings, queue and account isolation. Report migration failure without treating missing state as user deletion. |
+
+### Automated authentication and storage tests
+
+Use a fake authorization service, a fake browser launcher and an isolated keyring or mock portal. No credentials supplied by the developer are needed. Never attempt real sign-in from automation.
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| AU01 | Start with an empty profile. Try runtime JSON import, invalid input and manual entry using generated synthetic values. | No shipped client or existing session. Clear validation errors. The application never asks for a Google password or creates a plaintext copy of the input. |
+| AU02 | Simulate callback success, cancellation, state mismatch, invalid exchange and replay. | Verify state and PKCE handling. Reject invalid or repeated callbacks. No tokens on failure and no change to other accounts. |
+| AU03 | Simulate expiration, refresh, revocation and connection loss. | Recover when possible. Otherwise pause that account and request authorization without retry loops or lost edits. |
+| AU04 | Save synthetic account data and reopen the same test profile. Then lock or disable the secret store. | Only encrypted persistent credentials under the private home directory. Owner-only modes. No plaintext fallback. No key stored next to the data. A locked store yields an actionable error. |
+| AU05 | Add A and B, switch while a request is queued, then disconnect A. | Revoke or clear A's simulated session as applicable, remove only A's stored login data and keep B working. No cloud file deletion. |
+| AU06 | Generate distinctive inert markers in memory. Trigger an error and inspect application-controlled storage, logs, reports, traces and diagnostics. | No marker in plaintext outside the controlled input or fake service. Exclude credential storage from sync, even if a parent is selected. Never print matched values. |
+
+### Interface, Stream and build checks
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| UI01 | With an isolated display, drive the account switcher, add and cancel, pause and resume. Simulate progress and errors. | Correct account, direction, counts, queued work and retry state. Closing a notification does not discard an unresolved conflict. |
+| UI02 | Simulate tray availability and absence. Reopen the main window and settings. | Main functions remain accessible. Account selection and stored preferences stay isolated. |
+| ST01 | Simulate listing a large directory, opening one file twice, pinning and offline access through the Stream adapter. | No bulk content download during listing. Fetch requested data on demand. Pinned data remains available offline. |
+| ST02 | Apply cache pressure, interrupt a pending upload and restart. Simulate unmount and remount. | Keep dirty and pinned data. Retry once safe. No remote deletion due to cache eviction or mount loss. |
+| PK01 | Check manifest, application identity, desktop metadata, translation files, workflows and package inputs. Run the credential checks on source and generated configuration. | Reject obsolete identity, embedded Google login data, credential injection or exporting a local profile. No product credentials in any build variant. |
+| DC01 | Validate repository documentation, local links, test mappings and referenced commands. | All current paths resolve, the required cases are discovered and no test instruction relies on a real login. |
+
+## Localization tests
+
+**Run LC01 through LC08 after every change as part of the full suite.** Include translation-only, documentation-only and TOML changes. Use [the localization rules](localization.md), isolated processes, a private display and simulated services. Exercise the real production loader and catalogs. Create invalid resources and extra languages only in disposable copies. The examples under `docs/` cannot satisfy production coverage. No Google account or local Flatpak build is needed.
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| LC01 | Parse every production catalog with Fluent. Compare IDs, attributes, references and named arguments against `en-US`. Inject syntax errors, duplicate, extra and missing IDs, broken references and a renamed variable in separate fixtures. | Require complete `en-US` and `pl` plus the retained `es` and `pt-BR`. Reject each bad fixture with file, locale and ID or line. Permit different plural branches and word order. Verify all shipped languages and retain the existing parity test. |
+| LC02 | Start fresh processes under `pl_PL.UTF-8`, `pl-PL`, `en-GB`, `es-MX`, `pt-PT`, `C`, an invalid tag and an unsupported test locale. Add an exact regional match. Simulate a missing message, a formatting error and a missing warning in both catalogs. | Match the [selection table](localization.md#selection-and-fallback). Exact tags win. Fall back per message to English while keeping unrelated messages localized. If a necessary warning still fails, show a safe error, disable the action and record zero writes. Fallback never makes LC01 pass for a broken catalog. |
+| LC03 | Before sign-in, choose Polish on an English desktop. Apply, restart, add two fake accounts and switch between them. Cancel an edit, restore system selection and change the system locale. Remove a previously selected fixture language. | System default works on first launch. A saved override survives restart across accounts and applies to GUI, CLI and notifications. Cancel preserves it. Automatic mode follows the system again. A missing selected catalog restores automatic mode. No account data changes. |
+| LC04 | Format `gui-files-left` for 0, 1, 2, 5, 12, 21, 22 and 112. Render a synthetic name with quotes, non-ASCII characters, ampersands and markup. Substitute DOCX, XLSX and PPTX. Check a fixed date and byte count. | English uses singular only for 1. Polish uses `one` for 1, `few` for 2 and 22, and `many` for all other listed integers. Verify complete rendered strings, not just branch names. Display values literally, without markup execution or unresolved variables. Use expected locale formats. |
+| LC05 | Copy the production catalog tree to an isolated build fixture, add a complete new test language, edit a message, then remove the catalog. Rebuild incrementally after each step without editing Rust. Also try duplicate normalized tags and invalid directory names. | Compare the production directory set with the loader and selector. The new language appears once, the changed value is visible and removal leaves no stale entry. Reject invalid or duplicate tags. Never discover documentation samples. |
+| LC06 | Exercise first-run OAuth setup, keyring failure, tray and main window, progress, conflict dialogs, folder exclusion, document conversion and CLI output in English and Polish. Use a private GTK display with long strings, keyboard navigation and accessibility inspection. | Verify translated labels, tooltips, names, errors and notifications. Keep warning text and actions readable. Check complete consequences, no obsolete keep-copy prompt and no built-in credentials. Human-readable CLI help follows the locale while flags, codes and structured output stay stable. |
+| LC07 | Snapshot two synthetic accounts with duplicate filenames, an unresolved conflict, a pending write and different export policies. Switch languages while sync is paused, restart and compare state. Then replay identical choices under both languages. | Only the language preference may change on selection. Preserve original names, mappings, account IDs, queue, conflict state and policies. No file or Drive operation due to language alone. Replayed actions produce identical outcomes and request traces, including zero remote changes for exclusion and Trash-only deletion. |
+| LC08 | Exercise catalog and metadata checks with a hardcoded UI label, a missing localized launcher value and a stale AppStream description. Simulate a production catalog addition, edit, rename and removal, plus a documentation sample edit, on both PR and trusted `dev` events. | Detect broken bindings and generated metadata. Every event requires full regression. Only changes affecting packaging inputs trigger automatic previews after a passing trusted `dev` push. A documentation sample alone cannot trigger a build. No preview on a PR or after failure. |
+
+Use independent expected values for rendered text and effects. Deriving expected output from the formatter under test can hide a regression. Record each parameter and language exercised. Validate the negative fixtures by asserting that the check rejected them. Keep language review of English code, documentation and translation quality in the PR review alongside these executable checks.
+
+## Workflow policy tests
+
+Run every case below in the full suite after every edit, including changes to documentation, TOML or the workflow files themselves. Exercise the actual workflow definitions and packaging selection logic with local fixtures. Stub the GitHub event, job results, version record and signing or publishing actions. Never contact an external service or launch a real release. These checks require no local Flatpak Builder. Follow [workflow selection](github.md#workflow-selection) and [versioning](flatpak.md#versioning).
+
+| ID | Simulated input | Required result |
+| --- | --- | --- |
+| CI01 | A docs-only edit, a test fix and a PR update, including an untrusted PR that changes the manifest. | Full regression is mandatory in each case. PR jobs run without secrets, privileged packaging or publication. |
+| CI02 | Several ordinary pushes to `dev` containing application code or prose. | The full suite runs on each exact commit. No automatic bundle and no preview number consumed. |
+| CI03 | A multi-commit push to `dev` changes, removes or renames a manifest, lockfile, FUSE helper or packaging script. Also simulate an unknown diff. | Detect the complete range. Require a passing run for this SHA before one automatic `dev` preview. An uncertain diff triggers a preview after tests. |
+| CI04 | A completed feature or manual request. Try channels `dev`, `beta` and `rc` on the correct SHA, then a different ref, mismatched SHA or invalid channel. | Use the matching verified preview where applicable. A fresh dispatch requires full tests and two verified artifacts. Bad inputs are rejected. No public release. |
+| CI05 | Missing, stale, failed or skipped required check for an otherwise eligible build. | No delivery, signing or publication. Report the exact failed gate. A missing test run cannot count as success. |
+| CI06 | An ordinary merge to `main`, an RC relabeled as stable, an unauthorized request, and the owner's approved `main` SHA and stable version. | Only the last case can proceed in simulation. Require fresh tests, a stable build, both verified outputs, protected signing, signature verification and approval before simulated publication. |
+| CI07 | One preview with two architectures, a retry, a second preview and a separate RC. | Both architectures and retries share the build label. The next new preview advances its counter once. RC numbering is independent. Local diagnostics never advance either counter. |
+| CI08 | A missing architecture, stale commit, wrong branch, invalid checksum, credential marker or failed clean startup. | Reject the affected output and block delivery of the set. Redact findings. A passing regression run cannot override failed bundle verification. |
+
+## Additional checks for built packages
+
+Keep `PK01`, `LC01` through `LC08` and all workflow policy cases mandatory even when no package is due. Apply this additional section whenever an actual bundle exists. For every preview, beta, RC and stable bundle, run the [Flatpak checks](flatpak.md#credential-checks-before-distribution) against the actual exported contents before publishing or sharing it. Check the commit, architecture, digest, manifest, executable, resources and build report. Verify launch from an empty disposable profile and run the [installed language checks](flatpak.md#language-checks-for-installed-bundles) on both architectures. A credential finding or an unverified package blocks distribution. Inspect any local diagnostic output in isolation and keep it private.
+
+Run a real mount test with a fake Drive on an isolated FUSE-capable system using a test harness separate from the distributable binary. Record mounting, read on demand, pinning and clean unmount separately. If the device or session is unavailable, mark the hardware check pending and state why. The mandatory simulated Stream tests still run after every change.
+
+## Developer-only manual Google sign-in
+
+Only a human developer performs this check, outside CI and Codex. Use the actual build, a fresh OS test profile and a dedicated account. Do not select any personal sync folders.
+
+1. Check that the application starts without an account or embedded OAuth configuration. Enter the desktop client details locally or choose the local JSON file. Do not send this file to Codex or CI.
+2. Start sign-in in the system browser. Cancel once and verify that no session is created. Repeat and grant consent manually. Check the account shown in the application.
+3. Restart the application and verify that the protected session is usable. Check behavior with a locked keyring. Unlock it and retry. Disconnect the account and confirm that the local session is removed.
+4. Record only the build ID, platform, date, result and a sanitized description of any issue. Do not include an email address, callback URL, token, credential file or screenshot containing secrets.
+
+Until the developer reports a result for the specified build, record **MANUAL — PENDING**. It is separate from the automated verdict. A successful simulation is never proof of live sign-in.
+
+## Failure handling and evidence
+
+- **PASS** requires the full automated suite on the exact current tree, every required case executed, zero failures and no forbidden calls. The runner must exit successfully only in this state.
+- **FAIL** means a regression, failed assertion, forbidden operation, credential leak or other failed required check. Stop any unsafe action, preserve sanitized evidence, reproduce the smallest case, add a regression test for the defect and fix it. Run the entire suite again after each change. A successful retry alone does not explain an intermittent failure.
+- **BLOCKED** means the suite is incomplete, a required fixture or tool is missing, a required case was skipped or the tested tree has changed. Report what is missing and resolve the blocker. Never replace a missing simulation with a real account.
+- Only a current automated **PASS** permits Codex to mark the change tested and merge a passing PR into `dev`. Never weaken a test to make the build pass. The owner alone decides promotion to `main`. Keep package, hardware and human checks visible as separate results.
+
+Use the following fields in the PR and completion report. Keep generated output outside tracked application files so that writing a report does not change the tested source tree.
+
+| Report field | Record |
+| --- | --- |
+| Input | Branch, SHA, working-tree digest, operating system, architecture and toolchain |
+| Execution | Exact command, start time, duration, seed and CI run URL when available |
+| Automation | PASS, FAIL or BLOCKED. Include actual counts for passed, failed, ignored, skipped and missing cases. Identify the first failing case and expected versus observed behavior. |
+| Localization | Tested locales, coverage of `LC01` through `LC08`, failing IDs or variants, fallback behavior and installed language checks for each actual bundle. |
+| Safety | Count of unexpected external requests, permanent deletion attempts, cross-account mutations and plaintext credential findings |
+| Package and FUSE | If no package was due, record `NOT REQUESTED` for the package only. Otherwise record channel, label, SHA, both artifacts, checksums, verification and the FUSE result or pending reason. A required package that failed or is missing blocks delivery. |
+| Manual Google login | PENDING, or the developer's sanitized result tied to this build |
+| Correction | Cause, fix, added regression case and the final full-suite result |
+
+[Cargo test reference](https://doc.rust-lang.org/cargo/commands/cargo-test.html) · [Project rules](../AGENTS.md) · [CI workflow](github.md) · [Release requirements](requirements.md)

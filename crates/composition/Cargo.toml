@@ -1,0 +1,26 @@
+[package]
+name = "revolution-drive-composition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff = "1.1.1"
+revolution-drive-adapter-cache = { path = "../adapter-cache" }
+revolution-drive-adapter-config = { path = "../adapter-config" }
+revolution-drive-adapter-dbus = { path = "../adapter-dbus" }
+revolution-drive-adapter-fuse = { path = "../adapter-fuse" }
+revolution-drive-adapter-google = { path = "../adapter-google" }
+revolution-drive-adapter-keyring = { path = "../adapter-keyring" }
+revolution-drive-adapter-localfs = { path = "../adapter-localfs" }
+revolution-drive-adapter-sqlite = { path = "../adapter-sqlite" }
+revolution-drive-application = { path = "../application" }
+revolution-drive-domain = { path = "../domain" }
+revolution-drive-i18n = { path = "../i18n" }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
