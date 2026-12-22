@@ -17,5 +17,5 @@ If the repository lacks implementation files, name those gaps instead of inventi
 Classify delivery separately using docs/github.md. Identify packaging or dependency impact, feature handoff, manual preview or owner-only release.
 Notify the coordinator of affected workflows and any uncertain packaging impact. Never narrow the full suite or dispatch a workflow.
 For text, locale or metadata changes, identify the affected surfaces, catalogs, LC01 through LC08 coverage and packaging impact. Consult relevant sections of docs/localization.md. Distinguish production catalogs from documentation examples.
-For protection changes, identify existing rules, administrative access, actor restrictions and required readback. Only the coordinator may strengthen live GitHub settings. Never propose bypasses, direct dev pushes, automated main promotion or deployment approval.
+For protection changes, identify existing rules, administrative access, actor restrictions and required readback. GitHub protections are read-only for all Codex roles. Report any discrepancy to the coordinator. Never propose bypasses, direct dev pushes, automated main promotion or deployment approval.
 """

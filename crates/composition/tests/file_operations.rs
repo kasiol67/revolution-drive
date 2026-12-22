@@ -1081,3 +1081,76 @@ async fn ex04_recreated_path_cannot_authorize_another_id() {
         }
     }
 }
+
+#[tokio::test]
+async fn fs03_occupied_move_is_neither_a_deletion_nor_an_update() {
+    for replace in [false, true] {
+        for recreate in [false, true] {
+            let f = Fixture::new();
+            f.pass().await;
+            let source = f.mapped("child");
+            let destination = f.mapped("sample");
+            let child = f.evidence("child");
+            let sample = f.evidence("sample");
+            if replace {
+                // Save through a new inode before replacing the destination.
+                let swap = f.root.join("incoming");
+                fs::write(&swap, b"edited").unwrap();
+                fs::rename(swap, &source).unwrap();
+            }
+            fs::rename(&source, &destination).unwrap();
+            if recreate {
+                fs::write(&source, b"different item").unwrap();
+            }
+            for confirmations in [&[][..], std::slice::from_ref(&child)] {
+                let report = f.run(confirmations).await;
+                for location in [&source, &destination] {
+                    assert!(report.conflicts.iter().any(|c| &c.path == location));
+                }
+                assert!(f.drive.requests().is_empty());
+                assert_eq!(f.evidence("child"), child);
+                assert_eq!(f.evidence("sample"), sample);
+                assert_eq!(f.drive.raw("child"), b"nested");
+                assert_eq!(f.drive.raw("sample"), b"first");
+                assert_eq!(
+                    fs::read(&destination).unwrap(),
+                    if replace { b"edited" } else { b"nested" }
+                );
+                if recreate {
+                    assert_eq!(fs::read(&source).unwrap(), b"different item");
+                } else {
+                    assert!(!source.exists());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_atomic_save_then_unmapped_move_keeps_the_source() {
+    for confirmed in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        let evidence = f.evidence("child");
+        let source = f.mapped("child");
+        let destination = f.root.join("new");
+        let tmp = f.root.join("swap");
+        fs::write(&tmp, b"edited").unwrap();
+        fs::rename(tmp, &source).unwrap();
+        fs::rename(&source, &destination).unwrap();
+        let proofs = if confirmed {
+            std::slice::from_ref(&evidence)
+        } else {
+            &[]
+        };
+        for _ in 0..2 {
+            let report = f.run(proofs).await;
+            assert!(report.conflicts.iter().any(|c| c.path == destination));
+            assert_eq!(f.evidence("child"), evidence);
+            assert_eq!(f.drive.raw("child"), b"nested");
+            assert_eq!(fs::read(&destination).unwrap(), b"edited");
+            assert!(!source.exists());
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}

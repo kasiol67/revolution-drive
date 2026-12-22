@@ -1,32 +1,18 @@
 {
-  "name": "Revolution Drive main",
-  "target": "branch",
-  "enforcement": "active",
-  "bypass_actors": [],
-  "conditions": {
-    "ref_name": {
-      "include": [
-        "refs/heads/main"
-      ],
-      "exclude": []
-    }
+  "fixture": "Expected branch safeguards for offline regression",
+  "branch": "main",
+  "protected": true,
+  "public_bypass_actor_visibility": "unknown",
+  "automation_may_bypass": false,
+  "require_pull_request": true,
+  "require_resolved_conversations": true,
+  "restrict_deletions": true,
+  "block_force_pushes": true,
+  "require_up_to_date": true,
+  "required_check": {
+    "context": "Full regression",
+    "integration_id": 15368
   },
-  "rules": [
-    {
-      "type": "deletion"
-    },
-    {
-      "type": "non_fast_forward"
-    },
-    {
-      "type": "pull_request",
-      "parameters": {
-        "dismiss_stale_reviews_on_push": true,
-        "require_code_owner_review": false,
-        "require_last_push_approval": false,
-        "required_approving_review_count": 0,
-        "required_review_thread_resolution": false
-      }
-    }
-  ]
+  "restrict_updates": true,
+  "promotion_owner": "kasiol67"
 }

@@ -155,9 +155,31 @@ pub(super) fn plan(
                         .is_some_and(|meta| uncertain_destination(b, meta))
             }));
 
+    let ambiguous = occupied_moves(&base, &local);
     let handled = trash_deleted_folders(&mut planner, &base, &remote, &local, missing);
+    // A save-by-replacement can destroy the last inode before the rename.
+    // Consider every scanned root. Even a confirmed old path cannot justify
+    // publishing the edit as new and trashing the original in the same scan.
+    let unmatched = |b: &SyncedItem| {
+        b.kind != SyncedKind::Folder
+            && !handled.contains(&b.id)
+            && !local.contains_key(&b.path)
+            && !by_inode.contains_key(&b.local_inode)
+    };
+    let uncertain_rename = !unassigned.is_empty() && base.values().any(unmatched);
     for b in base.values().filter(|b| !handled.contains(&b.id)) {
         let r = remote.get(&b.id);
+        if ambiguous.contains(&b.id) {
+            planner.keep(
+                &b.path,
+                if r.is_none() {
+                    ConflictReason::RemoteDeletion
+                } else {
+                    ConflictReason::LocalVersion
+                },
+            );
+            continue;
+        }
         if b.kind == SyncedKind::Folder {
             planner.tracked_folder(b, r, local.get(&b.path));
         } else {
@@ -183,23 +205,19 @@ pub(super) fn plan(
                 }
                 continue;
             }
-            if current.is_none() && alternatives.is_empty() && (r.is_none() || b.local_inode == 0) {
-                // The old path and one or both identities are missing. A save by
-                // replacement followed by a rename leaves no inode to match.
-                // Do not publish unassigned files from the same selection as new.
+            if uncertain_rename && unmatched(b) {
+                let reason = if r.is_none() {
+                    ConflictReason::RemoteDeletion
+                } else {
+                    ConflictReason::LocalVersion
+                };
+                planner.keep(&b.path, reason);
                 if let Some(paths) = unassigned.get_mut(scope) {
                     for path in paths.drain(..) {
-                        planner.keep(
-                            path,
-                            if r.is_none() {
-                                ConflictReason::RemoteDeletion
-                            } else {
-                                ConflictReason::LocalVersion
-                            },
-                        );
+                        planner.keep(path, reason);
                     }
-                    continue;
                 }
+                continue;
             }
             if b.local_inode == 0
                 && (has_candidates
@@ -266,7 +284,7 @@ pub(super) fn plan(
         let Some(root) = root_of(roots, path) else {
             continue;
         };
-        if unresolved_identity {
+        if unresolved_identity || uncertain_rename || !ambiguous.is_empty() {
             planner.keep(path, ConflictReason::LocalVersion);
             continue;
         }
@@ -765,6 +783,48 @@ fn on_cycle(
         }
         None
     })
+}
+
+/// An occupied path is not a new file. Check both ends of a move before
+/// the planner can interpret them as an independent deletion and update.
+/// Keep a lone atomic save eligible for normal content verification.
+fn occupied_moves(
+    base: &BTreeMap<DriveItemId, SyncedItem>,
+    local: &BTreeMap<PathBuf, LocalMetadata>,
+) -> HashSet<DriveItemId> {
+    let files = || {
+        base.values()
+            .filter(|b| b.kind != SyncedKind::Folder && b.local_inode != 0)
+    };
+    let mut missing = Vec::new();
+    let mut replaced = Vec::new();
+    let mut incoming = HashSet::new();
+    for b in files() {
+        match local.get(&b.path) {
+            None => missing.push(&b.id),
+            Some(meta) if meta.is_dir || meta.inode != b.local_inode => {
+                replaced.push(&b.id);
+                if !meta.is_dir && meta.inode != 0 {
+                    incoming.insert(meta.inode);
+                }
+            }
+            _ => {}
+        }
+    }
+    if replaced.is_empty() {
+        return HashSet::new();
+    }
+    // A cross-item rename or hard link can leave the old name in place.
+    let mut held: HashSet<_> = files()
+        .filter(|b| incoming.contains(&b.local_inode))
+        .map(|b| b.id.clone())
+        .collect();
+    if !held.is_empty() || !missing.is_empty() || replaced.len() > 1 {
+        // With a save-by-replacement the source inode may already be gone.
+        // Preserve both records until the destination can be identified.
+        held.extend(missing.into_iter().chain(replaced).cloned());
+    }
+    held
 }
 
 /// Quarantine a missing subtree when a descendant still has a possible

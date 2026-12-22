@@ -1,44 +1,16 @@
 {
-  "name": "Revolution Drive dev",
-  "target": "branch",
-  "enforcement": "active",
-  "bypass_actors": [],
-  "conditions": {
-    "ref_name": {
-      "include": [
-        "refs/heads/dev"
-      ],
-      "exclude": []
-    }
-  },
-  "rules": [
-    {
-      "type": "deletion"
-    },
-    {
-      "type": "non_fast_forward"
-    },
-    {
-      "type": "pull_request",
-      "parameters": {
-        "dismiss_stale_reviews_on_push": true,
-        "require_code_owner_review": false,
-        "require_last_push_approval": false,
-        "required_approving_review_count": 0,
-        "required_review_thread_resolution": false
-      }
-    },
-    {
-      "type": "required_status_checks",
-      "parameters": {
-        "required_status_checks": [
-          {
-            "context": "Full regression",
-            "integration_id": 15368
-          }
-        ],
-        "strict_required_status_checks_policy": true
-      }
-    }
-  ]
+  "fixture": "Expected branch safeguards for offline regression",
+  "branch": "dev",
+  "protected": true,
+  "public_bypass_actor_visibility": "unknown",
+  "automation_may_bypass": false,
+  "require_pull_request": true,
+  "require_resolved_conversations": true,
+  "restrict_deletions": true,
+  "block_force_pushes": true,
+  "require_up_to_date": true,
+  "required_check": {
+    "context": "Full regression",
+    "integration_id": 15368
+  }
 }

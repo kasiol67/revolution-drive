@@ -44,15 +44,15 @@ def ci01():
     assert regression["name"] == "Full regression"
     for branch in ("dev", "main"):
         spec = json.loads(Path("docs/github", branch + ".json").read_text())
-        assert spec["target"] == "branch" and spec["enforcement"] == "active"
-        assert spec["bypass_actors"] == []
-        assert spec["conditions"] == {"ref_name": {"include": ["refs/heads/" + branch], "exclude": []}}
-        rules = {rule["type"]: rule.get("parameters") for rule in spec["rules"]}
-        assert {"deletion", "non_fast_forward", "pull_request"} <= rules.keys()
-        if branch == "dev":
-            checks = rules["required_status_checks"]
-            assert checks["strict_required_status_checks_policy"] is True
-            assert {"context": regression["name"], "integration_id": 15368} in checks["required_status_checks"]
+        assert spec["branch"] == branch and spec["protected"] is True
+        assert spec["automation_may_bypass"] is False
+        assert spec["public_bypass_actor_visibility"] == "unknown"
+        for safeguard in ("require_pull_request", "require_resolved_conversations",
+                          "restrict_deletions", "block_force_pushes", "require_up_to_date"):
+            assert spec[safeguard] is True
+        assert spec["required_check"] == {"context": regression["name"], "integration_id": 15368}
+        if branch == "main":
+            assert spec["restrict_updates"] is True and spec["promotion_owner"] == OWNER
     assert not {"if","permissions","concurrency","needs"} & regression.keys()
     assert regression["steps"][-1]["uses"] == "./.github/actions/regression"
     body = Path(".github/actions/regression/action.yml").read_text()
@@ -170,7 +170,15 @@ def ci06():
     jobs = workflow["jobs"]
     assert jobs["build"]["needs"] == "gate"
     assert any(step.get("uses") == "./.github/actions/regression" for step in jobs["gate"]["steps"])
-    assert jobs["publish"]["environment"] == "production"
+    production = json.loads(Path("docs/github/production.json").read_text())
+    assert jobs["publish"]["environment"] == production["environment"] == "production"
+    assert production["reviewers"] == [OWNER] and production["can_admins_bypass"] is False
+    assert production["prevent_self_review"] is False
+    assert production["deployment_policies"] == [{"type": "branch", "name": "main"}]
+    for phase in ("gate", "publish"):
+        condition = jobs[phase]["if"]
+        assert f"github.ref == '{MAIN}'" in condition
+        assert all(f"github.{key} == '{OWNER}'" in condition for key in ("actor", "triggering_actor"))
     assert set(jobs["publish"]["needs"]) == {"gate","build","verify"}
     assert jobs["publish"]["permissions"]["contents"] == "write"
     assert jobs["build"]["steps"][-1]["with"]["branch"] == "stable"

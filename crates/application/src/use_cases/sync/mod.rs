@@ -1,11 +1,10 @@
 //! Two-way sync of an account's selected folders.
 //!
 //! Safety rules, in order of importance:
-//! 1. Nothing is ever deleted permanently in Drive: local deletions move
-//!    items to the Drive trash.
-//! 2. A change is never lost: when a file changed on both sides, Drive's
-//!    version keeps the name and the local one is kept (and uploaded) as a
-//!    conflict copy next to it.
+//! 1. Only a confirmed account and mapping can authorize remote Trash.
+//!    A missing local path alone never authorizes removal.
+//! 2. A conflicting local edit remains on disk while the remote version
+//!    stays in Drive. Await a decision before publishing either version.
 //! 3. The whole remote tree is listed and the local one scanned before
 //!    anything changes, so a failing API call cannot look like deletions.
 //! 4. If a synced folder vanished entirely (e.g. an unmounted disk), or many
@@ -105,11 +104,11 @@ pub struct SyncProgress {
 /// What to do with files deleted on this computer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Deletions {
-    /// Trash them in Drive, unless they are many: then stop with
-    /// [`AppError::MassDeletion`] and let the user decide.
+    /// Require item evidence and stop with [`AppError::MassDeletion`]
+    /// when a large deletion needs an additional decision.
     #[default]
     Ask,
-    /// Trash them in Drive however many they are (the user confirmed).
+    /// The batch size was confirmed. Each item still needs its own evidence.
     Trash,
     /// Download them again.
     Restore,
