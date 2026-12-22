@@ -1,4 +1,6 @@
 app-name = Revolution Drive
+desktop-comment = Cliente do Google Drive em desenvolvimento com acesso on-line desativado
+desktop-description = Versão de desenvolvimento de um cliente independente do Google Drive para Linux. O acesso on-line fica desativado durante os testes de segurança.
 
 ## Shared
 
@@ -43,6 +45,7 @@ sync-part-nothing = nada mudou
 sync-conflict-copy = Alterado aqui e no Google Drive; a sua versão foi mantida como { $path }
 conflict-type-clash = Mantido como está: um arquivo e uma pasta têm o mesmo nome
 conflict-read-only = As suas alterações ficam neste computador: você não pode editar este arquivo no Google Drive
+conflict-deletion-unconfirmed = O item local não foi encontrado. Confira o local original antes de movê-lo para a lixeira do Google Drive.
 conflict-cannot-delete = Restaurado: você não pode apagar este item no Google Drive
 sync-started = { $email }: sincronizando…
 # Inserted in file names, e.g. "report (conflict copy 2026-10-23 14-30).pdf".
@@ -101,7 +104,7 @@ cache-cleared = { $freed } liberados. Os arquivos são baixados novamente ao ser
 
 ## CLI
 
-cli-about = Sincronize suas contas do Google Drive com pastas locais.
+cli-about = Cliente do Google Drive em desenvolvimento. O acesso on-line está desativado nesta versão.
 cli-heading-usage = Uso:
 cli-heading-commands = Comandos
 cli-heading-arguments = Argumentos
@@ -112,7 +115,7 @@ cli-account-about = Gerenciar contas Google vinculadas
 cli-account-list-about = Listar contas vinculadas
 cli-account-remove-about = Desvincular uma conta (os arquivos locais são mantidos)
 cli-account-remove-email = E-mail da conta a desvincular
-cli-account-add-about = Vincular uma conta Google (abre o navegador para fazer login)
+cli-account-add-about = Vincular uma conta do Google (login desativado nesta versão)
 cli-account-status-about = Mostrar o uso de armazenamento das contas vinculadas
 cli-account-status-email = Apenas esta conta (padrão: todas)
 cli-account-add-waiting = Aguardando o login…
@@ -126,7 +129,7 @@ cli-sync-about = Escolher o que sincronizar
 cli-sync-folders-about = Listar os drives, ou as subpastas de uma pasta, marcando as selecionadas com [x]
 cli-sync-folders-folder = Id da pasta (padrão: listar os drives da conta)
 cli-sync-select-about = Sincronizar uma pasta e tudo o que há dentro dela
-cli-sync-deselect-about = Parar de sincronizar uma pasta
+cli-sync-deselect-about = Excluir uma pasta da sincronização (indisponível nesta versão)
 cli-sync-folder-id = Id da pasta ou do drive, como mostrado por "sync folders"
 cli-account-email = E-mail da conta
 cli-settings-sync-root = Pasta de sincronização: { $path }
@@ -142,8 +145,8 @@ cli-no-folders = Nenhuma subpasta.
 cli-sync-run-about = Baixar as pastas selecionadas de uma ou de todas as contas
 cli-sync-run-email = Apenas esta conta (padrão: todas)
 cli-sync-nothing-selected = { $email }: nada selecionado. Escolha pastas com "revolution-drive sync select".
-cli-sync-keep-local = Manter os arquivos baixados como arquivos comuns, sem atualizações
-cli-sync-remove-local = Remover os arquivos baixados deste computador (eles continuam no Google Drive)
+cli-sync-keep-local = Opção antiga indisponível nesta versão
+cli-sync-remove-local = A remoção de cópias locais está indisponível nesta versão
 cli-folder-deselected-removed = Pasta desmarcada. { $removed ->
     [one] 1 item removido deste computador.
    *[other] { $removed } itens removidos deste computador.
@@ -192,6 +195,11 @@ cli-cache-limit-set = O cache agora pode usar até { $limit }.
 
 ## GUI
 
+gui-files-left = { $count ->
+    [one] Falta { $count } arquivo
+   *[other] Faltam { $count } arquivos
+}
+gui-export-replace-body = O aplicativo converterá o arquivo { $format } de volta e substituirá todo o conteúdo do documento original do Google. Quem tiver acesso ao documento também verá a alteração. Parte da formatação ou alguns recursos podem ser perdidos.
 gui-accounts-title = Contas
 gui-no-accounts-title = Nenhuma conta
 gui-no-accounts-description = As contas Google vinculadas aparecerão aqui.
@@ -211,7 +219,7 @@ gui-main-menu = Menu principal
 gui-preferences = Preferências
 gui-about = Sobre o Revolution Drive
 gui-quit = Sair
-gui-about-comments = Seu Google Drive no Linux: sincronize pastas nos dois sentidos, ou transmita o Drive inteiro e baixe os arquivos só quando abri-los.
+gui-about-comments = Cliente do Google Drive em desenvolvimento. O acesso on-line está desativado nesta versão.
 gui-about-contributors = Contribuidores do Revolution Drive
 gui-storage = Armazenamento
 gui-sync-group = Sincronização
@@ -249,10 +257,10 @@ gui-open-folder = Abrir pasta
 gui-sync-root = Pasta de sincronização
 gui-sync-root-change = Alterar…
 gui-sync-root-note = Cada conta ganha a sua própria pasta dentro dela. Ao alterá-la, os arquivos sincronizados são movidos.
-gui-deselect-title = Parar de sincronizar “{ $name }”?
-gui-deselect-body = Os arquivos baixados podem ser removidos deste computador, continuando disponíveis no Google Drive, ou mantidos como arquivos comuns que não serão mais atualizados. Arquivos que você alterou neste computador são sempre mantidos.
-gui-deselect-keep = Manter arquivos
-gui-deselect-remove = Remover arquivos
+gui-deselect-title = Excluir a pasta “{ $name }” da sincronização
+gui-deselect-body = A exclusão de pastas da sincronização está desativada nesta versão. Os arquivos neste computador e no Google Drive permanecerão inalterados.
+gui-deselect-keep = Opção indisponível
+gui-deselect-remove = Remoção indisponível
 gui-deselect-removed = { $removed ->
     [one] 1 item removido deste computador
    *[other] { $removed } itens removidos deste computador
@@ -344,3 +352,9 @@ error-pending-uploads = { $count ->
    *[other] { $count } arquivos gravados na pasta transmitida ainda não estão no Google Drive. Tente de novo depois que forem enviados.
 }
 error-mount-not-empty = A pasta { $path } não está vazia, então o Google Drive transmitido não pode ser mostrado nela. Mova o conteúdo dela para outro lugar.
+
+# First-run accessibility labels for installed application checks.
+gui-oauth-setup-title = Configurar o login do Google
+gui-language-label = Idioma
+gui-language-system = Idioma do sistema
+gui-apply = Aplicar

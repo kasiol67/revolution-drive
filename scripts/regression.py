@@ -1,0 +1,115 @@
+"""Freeze the work tree and run the complete suite in a disposable Linux namespace."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path.cwd()
+SEED = 673103
+
+
+def git(*args):
+    return sp.check_output(["git", *args])
+
+
+def fingerprint(snapshot=None):
+    digest = hashlib.sha256()
+    # Index and current files are distinct inputs. Include deletions and file modes.
+    digest.update(git("ls-files", "-s", "-z"))
+    for name in sorted(set(git("ls-files", "-co", "--exclude-standard", "-z").split(b"\0")) - {b""}):
+        path = ROOT / os.fsdecode(name)
+        digest.update(name + b"\0")
+        if path.resolve() != path:
+            raise ValueError("symlink in test inputs")
+        if not path.exists():
+            digest.update(b"deleted")
+            continue
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("non-regular input")
+        data = path.read_bytes()
+        digest.update(str(mode & 0o111).encode() + hashlib.sha256(data).digest())
+        if snapshot:
+            dest = snapshot / path.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            dest.chmod(0o755 if mode & 0o111 else 0o644)
+    return digest.hexdigest()
+
+
+def run(work):
+    snapshot = work / "src"
+    head = git("rev-parse", "HEAD").decode().strip()
+    digest = fingerprint(snapshot)
+    print(f"branch={git('branch','--show-current').decode().strip()} base={head} digest={digest} seed={SEED}", flush=True)
+    cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+    registry = cargo / "registry"
+    if not registry.is_dir() or registry.is_symlink() or not (registry/"index").is_dir():
+        raise ValueError("prepare cargo fetch --locked first")
+    target = Path(os.environ.get("RD_TARGET", work / "target")).absolute()
+    if target.resolve() != target or Path("/tmp") not in target.parents:
+        raise ValueError("use a private non-symlink cache under /tmp")
+    if target == ROOT or ROOT in target.parents or target in ROOT.parents or target == Path.home():
+        raise ValueError("use a dedicated external build directory")
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.stat().st_uid != os.getuid() or target.stat().st_mode & 0o022:
+        raise ValueError("untrusted build directory")
+    marker = target / ".rd-test-cache"
+    if not any(target.iterdir()):
+        marker.write_text("revolution-drive-tests-v1")
+    if marker.is_symlink() or not marker.is_file() or marker.read_text() != "revolution-drive-tests-v1":
+        raise ValueError("refusing non-test build directory")
+    args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+            "--dir", "/home/test", "--dir", "/run/test", "--chdir", "/src"]
+    for entry in ("ld.so.cache", "fonts", "dbus-1", "hosts", "passwd", "group", "alternatives", "xdg", "machine-id"):
+        path = "/etc/" + entry
+        args += ["--ro-bind-try", path, path]
+    for path, dest in [(snapshot, "/src"), (registry, "/cargo/registry")]:
+        args += ["--ro-bind", str(path), dest]
+    args += ["--bind", str(target), "/target"]
+    tools = "/usr/bin:/bin"
+    if shutil.which("rustup") and not str(Path(shutil.which("rustc")).resolve()).startswith("/usr/"):
+        sysroot = sp.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        args += ["--ro-bind", sysroot, "/rust"]
+        tools = "/rust/bin:" + tools
+    env = dict(PATH=tools, HOME="/home/test", CARGO_HOME="/cargo", CARGO_TARGET_DIR="/target",
+               CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="3", CARGO_PROFILE_DEV_DEBUG="0",
+               CARGO_INCREMENTAL="0", XDG_RUNTIME_DIR="/run/test", XDG_DATA_HOME="/home/test/data",
+               XDG_CACHE_HOME="/home/test/cache", XDG_CONFIG_HOME="/home/test/config",
+               LANG="C.UTF-8", GTK_A11Y="none", GSK_RENDERER="cairo", RD_SEED=str(SEED),
+               PYTHONDONTWRITEBYTECODE="1")
+    for key, value in env.items():
+        args += ["--setenv", key, value]
+    args += ["/bin/bash", "-ec", """
+        test "$(awk -F: 'NR>2{print $1}' /proc/net/dev | xargs)" = lo
+        chmod 700 /run/test
+        mkdir -m700 "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+        exec dbus-run-session -- xvfb-run -a python3 -B scripts/suite.py
+    """]
+    result = sp.run(args, timeout=3600)
+    if fingerprint() != digest or git("rev-parse", "HEAD").decode().strip() != head:
+        raise ValueError("source changed during run")
+    return result.returncode
+
+
+if __name__ == "__main__":
+    start = time.time()
+    print("start", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), os.uname().machine, flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="rd-tests-", dir="/tmp") as tmp:
+            rc = run(Path(tmp))
+    except (OSError, ValueError, sp.SubprocessError) as error:
+        print("BLOCKED", type(error).__name__, str(error) if isinstance(error, ValueError) else "check prerequisites")
+        rc = 2
+    if rc not in (0,1,2):
+        print("BLOCKED namespace or process failure")
+    print("duration", round(time.time() - start, 1), "seconds", "status", rc)
+    sys.exit(rc)

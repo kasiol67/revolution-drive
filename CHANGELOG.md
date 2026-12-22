@@ -2,4 +2,12 @@
 
 ## [Unreleased]
 
-Initial source from Next GDrive 1.0.3. See [NOTICE](NOTICE).
+- Establish the independent development identity and separate local state. Online access remains disabled pending secure setup and data safety validation.
+- Remove credential embedding and parent detachment on Trash denial. Check the returned item ID and Trash state. Refuse existing partial files during downloads.
+- Require original account and item evidence for Mirror Trash. Keep child mappings after denied folder operations, verify local bytes before cleanup and avoid uploading timestamp-only changes.
+- Add the Polish catalog, automatic embedded locale discovery, localized launcher metadata and language checks.
+- Add the isolated regression entry point, initial case inventory and separate regression, preview and owner-gated publication workflows. Integration and distribution remain blocked by missing acceptance coverage.
+
+## Provenance
+
+Derived once from Next GDrive 1.0.3. See [NOTICE](NOTICE), [LICENSE](LICENSE) and [import evidence](docs/architecture.md). Revolution Drive 0.1.0 is a development target.

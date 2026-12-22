@@ -1,0 +1,46 @@
+name: Regression
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  regression:
+    name: Full regression
+    runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.run.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: run
+        uses: ./.github/actions/regression
+  impact:
+    needs: regression
+    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/policy.py impact
+  preview:
+    needs: [regression, impact]
+    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha && needs.impact.outputs.build == 'true'
+    permissions:
+      contents: read
+      actions: read
+      deployments: write
+    uses: ./.github/workflows/flatpak-preview.yml
+    with:
+      channel: dev
+      expected_sha: ${{ needs.regression.outputs.tested }}

@@ -1,4 +1,6 @@
 app-name = Revolution Drive
+desktop-comment = Development build of a Google Drive client with online access disabled
+desktop-description = Development build of an independent Linux client for Google Drive. Online access is disabled during safety validation.
 
 ## Shared
 
@@ -43,6 +45,7 @@ sync-part-nothing = nothing changed
 sync-conflict-copy = Changed here and in Google Drive; your version was kept as { $path }
 conflict-type-clash = Left as is: a file and a folder have the same name
 conflict-read-only = Your changes stay on this computer: you cannot edit this file in Google Drive
+conflict-deletion-unconfirmed = The local item is missing. Review its original location before moving it to Google Drive Trash.
 conflict-cannot-delete = Restored: you cannot delete this item in Google Drive
 sync-started = { $email }: syncing…
 # Inserted in file names, e.g. "report (conflict copy 2026-10-23 14-30).pdf".
@@ -101,7 +104,7 @@ cache-cleared = Freed { $freed }. Files are downloaded again when opened.
 
 ## CLI
 
-cli-about = Sync your Google Drive accounts with local folders.
+cli-about = Google Drive client in development. Online access is disabled in this build.
 cli-heading-usage = Usage:
 cli-heading-commands = Commands
 cli-heading-arguments = Arguments
@@ -112,7 +115,7 @@ cli-account-about = Manage linked Google accounts
 cli-account-list-about = List linked accounts
 cli-account-remove-about = Unlink an account (local files are kept)
 cli-account-remove-email = Email of the account to unlink
-cli-account-add-about = Link a Google account (opens your browser to sign in)
+cli-account-add-about = Link a Google account (sign-in disabled in this build)
 cli-account-status-about = Show storage usage of linked accounts
 cli-account-status-email = Only this account (default: all)
 cli-account-add-waiting = Waiting for you to sign in…
@@ -126,7 +129,7 @@ cli-sync-about = Choose what to sync
 cli-sync-folders-about = List drives, or subfolders of a folder, marking selected ones with [x]
 cli-sync-folders-folder = Folder id (default: list the account's drives)
 cli-sync-select-about = Sync a folder and everything inside it
-cli-sync-deselect-about = Stop syncing a folder
+cli-sync-deselect-about = Exclude a folder from sync (unavailable in this build)
 cli-sync-folder-id = Folder or drive id, as shown by "sync folders"
 cli-account-email = Account email
 cli-settings-sync-root = Sync folder: { $path }
@@ -142,8 +145,8 @@ cli-no-folders = No subfolders.
 cli-sync-run-about = Download the selected folders of one or all accounts
 cli-sync-run-email = Only this account (default: all)
 cli-sync-nothing-selected = { $email }: nothing selected. Choose folders with "revolution-drive sync select".
-cli-sync-keep-local = Keep downloaded files as regular files, no longer updated
-cli-sync-remove-local = Remove downloaded files from this computer (they stay in Google Drive)
+cli-sync-keep-local = Legacy option unavailable in this build
+cli-sync-remove-local = Local copy removal is unavailable in this build
 cli-folder-deselected-removed = Folder deselected. { $removed ->
     [one] 1 item removed from this computer.
    *[other] { $removed } items removed from this computer.
@@ -192,6 +195,11 @@ cli-cache-limit-set = The cache may now use up to { $limit }.
 
 ## GUI
 
+gui-files-left = { $count ->
+    [one] { $count } file remaining
+   *[other] { $count } files remaining
+}
+gui-export-replace-body = The app will convert the { $format } file back and replace the entire contents of the original Google document. People who have access to the document will see this change too. Some formatting or features may be lost.
 gui-accounts-title = Accounts
 gui-no-accounts-title = No Accounts
 gui-no-accounts-description = Linked Google accounts will appear here.
@@ -211,7 +219,7 @@ gui-main-menu = Main Menu
 gui-preferences = Preferences
 gui-about = About Revolution Drive
 gui-quit = Quit
-gui-about-comments = Your Google Drive on Linux: sync folders both ways, or stream the whole Drive and download files only when you open them.
+gui-about-comments = Google Drive client in development. Online access is disabled in this build.
 gui-about-contributors = Revolution Drive contributors
 gui-storage = Storage
 gui-sync-group = Sync
@@ -249,10 +257,10 @@ gui-open-folder = Open Folder
 gui-sync-root = Sync Folder
 gui-sync-root-change = Change…
 gui-sync-root-note = Each account gets its own folder inside it. Changing it moves the synced files.
-gui-deselect-title = Stop Syncing “{ $name }”?
-gui-deselect-body = Downloaded files can be removed from this computer, where they stay available in Google Drive, or kept as regular files that are no longer updated. Files you changed on this computer are always kept.
-gui-deselect-keep = Keep Files
-gui-deselect-remove = Remove Files
+gui-deselect-title = Exclude folder “{ $name }”
+gui-deselect-body = Folder exclusion is disabled in this build. Files on this computer and in Google Drive will stay unchanged.
+gui-deselect-keep = Option unavailable
+gui-deselect-remove = Removal unavailable
 gui-deselect-removed = { $removed ->
     [one] 1 item removed from this computer
    *[other] { $removed } items removed from this computer
@@ -344,3 +352,9 @@ error-pending-uploads = { $count ->
    *[other] { $count } files written in the streamed folder are not in Google Drive yet. Try again once they are uploaded.
 }
 error-mount-not-empty = The folder { $path } is not empty, so the streamed Google Drive cannot be shown there. Move its content elsewhere.
+
+# First-run accessibility labels for installed application checks.
+gui-oauth-setup-title = Set up Google sign-in
+gui-language-label = Language
+gui-language-system = System language
+gui-apply = Apply

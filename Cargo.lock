@@ -2368,9 +2368,9 @@ name = "revolution-drive-adapter-google"
 version = "0.1.0"
 dependencies = [
  "humantime",
+ "oauth2",
  "revolution-drive-application",
  "revolution-drive-domain",
- "oauth2",
  "serde",
  "serde_json",
  "tempfile",
@@ -2383,9 +2383,9 @@ dependencies = [
 name = "revolution-drive-adapter-keyring"
 version = "0.1.0"
 dependencies = [
+ "oo7",
  "revolution-drive-application",
  "revolution-drive-domain",
- "oo7",
  "tokio",
 ]
 
@@ -2394,9 +2394,9 @@ name = "revolution-drive-adapter-localfs"
 version = "0.1.0"
 dependencies = [
  "md-5 0.11.0",
+ "notify",
  "revolution-drive-application",
  "revolution-drive-domain",
- "notify",
  "serde",
  "serde_json",
  "tempfile",
@@ -2441,6 +2441,7 @@ name = "revolution-drive-composition"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "md-5 0.11.0",
  "revolution-drive-adapter-cache",
  "revolution-drive-adapter-config",
  "revolution-drive-adapter-dbus",
@@ -2452,6 +2453,7 @@ dependencies = [
  "revolution-drive-application",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "tempfile",
  "tokio",
  "zbus",
 ]
@@ -2484,6 +2486,7 @@ dependencies = [
 name = "revolution-drive-i18n"
 version = "0.1.0"
 dependencies = [
+ "fluent-syntax",
  "fluent-templates",
  "jiff",
  "revolution-drive-application",

@@ -160,6 +160,9 @@ impl LocalFileSystem for Filesystem {
     }
 
     fn metadata(&self, path: &Path) -> Result<Option<LocalMetadata>, PortError> {
+        if path.ancestors().any(|ancestor| ancestor.is_symlink()) {
+            return Err(PortError::new("local.unsafe_link"));
+        }
         match fs::metadata(path).and_then(|m| to_metadata(&m)) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -208,6 +211,22 @@ impl LocalFileSystem for Filesystem {
             let _ = fs::remove_file(&partial);
         }
         result.map_err(|e| error(&writer.target, e))
+    }
+
+    fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {
+        if path.ancestors().any(|ancestor| ancestor.is_symlink()) {
+            return Err(PortError::new("local.unsafe_link"));
+        }
+        let mut file = fs::File::open(path).map_err(|e| error(path, e))?;
+        let mut digest = Md5::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let count = std::io::Read::read(&mut file, &mut buffer).map_err(|e| error(path, e))?;
+            if count == 0 {
+                return Ok(hex(&digest.finalize()));
+            }
+            digest.update(&buffer[..count]);
+        }
     }
 
     async fn md5_hex(&self, path: &Path) -> Result<String, PortError> {

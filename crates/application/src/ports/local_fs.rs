@@ -67,6 +67,9 @@ pub trait LocalFileSystem: Sync {
         modified: SystemTime,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send;
 
+    /// Verify a local copy just before synchronous cleanup.
+    fn cleanup_digest(&self, path: &Path) -> Result<String, PortError>;
+
     /// MD5 of an existing file, in lowercase hex.
     fn md5_hex(&self, path: &Path) -> impl Future<Output = Result<String, PortError>> + Send;
 

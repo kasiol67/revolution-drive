@@ -32,7 +32,7 @@ Allocate the next positive number per base version and channel only when a new p
 
 For manual runs use **Actions → Flatpak Preview → Run workflow**, select `dev`, choose `dev`, `beta` or `rc` and provide the full expected commit SHA. Wait for the tests and both verified artifacts. If the branch moves, do not silently build a different commit. Verify that the checked-out SHA matches the request. The workflow must exist on the default branch before manual dispatch.
 
-Once the workflows have been implemented, the coordinator can use an authenticated GitHub CLI. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
+The coordinator can use an authenticated GitHub CLI. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
 
 ```bash
 gh run list --workflow tests.yml --branch dev --limit 10 \
@@ -56,7 +56,7 @@ gh run download "${RUN_ID:?set the Actions run ID}" \
   --name "${ARTIFACT:?set the exact artifact name}" --dir "target/artifacts/$RUN_ID/$ARTIFACT"
 ```
 
-For example, `flatpak-0.1.0-rc.1-x86_64-8a12bc34de56` contains these three files.
+For example, `RevolutionDrive-0.1.0-rc.1-x86_64` contains these three files.
 
 | File | Contents |
 | --- | --- |

@@ -29,6 +29,16 @@ pub(crate) fn remove_local_copy<F: LocalFileSystem>(
             }
         }
         (_, Some(meta)) if unchanged(synced, &meta) => {
+            let Some(expected) = synced.remote_md5.as_ref() else {
+                return Ok(Removal::KeptChanged);
+            };
+            if fs.cleanup_digest(path)? != *expected
+                || !fs
+                    .metadata(path)?
+                    .is_some_and(|latest| unchanged(synced, &latest) && latest.inode == meta.inode)
+            {
+                return Ok(Removal::KeptChanged);
+            }
             fs.remove_file(path)?;
             Removal::Removed
         }

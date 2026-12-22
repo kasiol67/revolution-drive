@@ -1,4 +1,6 @@
 app-name = Revolution Drive
+desktop-comment = Cliente de Google Drive en desarrollo con acceso en línea desactivado
+desktop-description = Versión de desarrollo de un cliente independiente de Google Drive para Linux. El acceso en línea está desactivado durante las pruebas de seguridad.
 
 ## Shared
 
@@ -43,6 +45,7 @@ sync-part-nothing = nada cambió
 sync-conflict-copy = Cambió aquí y en Google Drive; tu versión se conservó como { $path }
 conflict-type-clash = Se dejó como está: un archivo y una carpeta tienen el mismo nombre
 conflict-read-only = Tus cambios se quedan en este equipo: no puedes editar este archivo en Google Drive
+conflict-deletion-unconfirmed = Falta el elemento local. Revisa su ubicación original antes de moverlo a la papelera de Google Drive.
 conflict-cannot-delete = Restaurado: no puedes eliminar este elemento en Google Drive
 sync-started = { $email }: sincronizando…
 # Inserted in file names, e.g. "report (conflict copy 2026-10-23 14-30).pdf".
@@ -101,7 +104,7 @@ cache-cleared = Se liberaron { $freed }. Los archivos se descargan de nuevo al a
 
 ## CLI
 
-cli-about = Sincroniza tus cuentas de Google Drive con carpetas locales.
+cli-about = Cliente de Google Drive en desarrollo. El acceso en línea está desactivado en esta versión.
 cli-heading-usage = Uso:
 cli-heading-commands = Comandos
 cli-heading-arguments = Argumentos
@@ -112,7 +115,7 @@ cli-account-about = Administrar cuentas de Google vinculadas
 cli-account-list-about = Listar cuentas vinculadas
 cli-account-remove-about = Desvincular una cuenta (los archivos locales se conservan)
 cli-account-remove-email = Correo de la cuenta a desvincular
-cli-account-add-about = Vincular una cuenta de Google (abre el navegador para iniciar sesión)
+cli-account-add-about = Vincular una cuenta de Google (inicio de sesión desactivado en esta versión)
 cli-account-status-about = Mostrar el uso de almacenamiento de las cuentas vinculadas
 cli-account-status-email = Solo esta cuenta (predeterminado: todas)
 cli-account-add-waiting = Esperando a que inicies sesión…
@@ -126,7 +129,7 @@ cli-sync-about = Elegir qué sincronizar
 cli-sync-folders-about = Listar las unidades, o las subcarpetas de una carpeta, marcando las seleccionadas con [x]
 cli-sync-folders-folder = Id de la carpeta (predeterminado: listar las unidades de la cuenta)
 cli-sync-select-about = Sincronizar una carpeta y todo su contenido
-cli-sync-deselect-about = Dejar de sincronizar una carpeta
+cli-sync-deselect-about = Excluir una carpeta de la sincronización (no disponible en esta versión)
 cli-sync-folder-id = Id de la carpeta o unidad, como lo muestra "sync folders"
 cli-account-email = Correo de la cuenta
 cli-settings-sync-root = Carpeta de sincronización: { $path }
@@ -142,8 +145,8 @@ cli-no-folders = No hay subcarpetas.
 cli-sync-run-about = Descargar las carpetas seleccionadas de una o de todas las cuentas
 cli-sync-run-email = Solo esta cuenta (predeterminado: todas)
 cli-sync-nothing-selected = { $email }: nada seleccionado. Elige carpetas con "revolution-drive sync select".
-cli-sync-keep-local = Conservar los archivos descargados como archivos normales, sin actualizaciones
-cli-sync-remove-local = Eliminar los archivos descargados de este equipo (siguen en Google Drive)
+cli-sync-keep-local = Opción antigua no disponible en esta versión
+cli-sync-remove-local = La eliminación de copias locales no está disponible en esta versión
 cli-folder-deselected-removed = Carpeta deseleccionada. { $removed ->
     [one] 1 elemento eliminado de este equipo.
    *[other] { $removed } elementos eliminados de este equipo.
@@ -192,6 +195,11 @@ cli-cache-limit-set = La caché ahora puede usar hasta { $limit }.
 
 ## GUI
 
+gui-files-left = { $count ->
+    [one] Queda { $count } archivo
+   *[other] Quedan { $count } archivos
+}
+gui-export-replace-body = La aplicación volverá a convertir el archivo { $format } y sustituirá todo el contenido del documento original de Google. Las personas que tengan acceso al documento también verán el cambio. Es posible que se pierdan parte del formato o algunas funciones.
 gui-accounts-title = Cuentas
 gui-no-accounts-title = No hay cuentas
 gui-no-accounts-description = Las cuentas de Google vinculadas aparecerán aquí.
@@ -211,7 +219,7 @@ gui-main-menu = Menú principal
 gui-preferences = Preferencias
 gui-about = Acerca de Revolution Drive
 gui-quit = Salir
-gui-about-comments = Tu Google Drive en Linux: sincroniza carpetas en ambos sentidos, o transmite todo el Drive y descarga los archivos solo al abrirlos.
+gui-about-comments = Cliente de Google Drive en desarrollo. El acceso en línea está desactivado en esta versión.
 gui-about-contributors = Colaboradores de Revolution Drive
 gui-storage = Almacenamiento
 gui-sync-group = Sincronización
@@ -249,10 +257,10 @@ gui-open-folder = Abrir carpeta
 gui-sync-root = Carpeta de sincronización
 gui-sync-root-change = Cambiar…
 gui-sync-root-note = Cada cuenta tiene su propia carpeta dentro de ella. Al cambiarla, los archivos sincronizados se mueven.
-gui-deselect-title = ¿Dejar de sincronizar «{ $name }»?
-gui-deselect-body = Los archivos descargados pueden eliminarse de este equipo, y seguirán disponibles en Google Drive, o conservarse como archivos normales que ya no se actualizarán. Los archivos que cambiaste en este equipo siempre se conservan.
-gui-deselect-keep = Conservar archivos
-gui-deselect-remove = Eliminar archivos
+gui-deselect-title = Excluir la carpeta «{ $name }» de la sincronización
+gui-deselect-body = La exclusión de carpetas de la sincronización está desactivada en esta versión. Los archivos de este equipo y de Google Drive no cambiarán.
+gui-deselect-keep = Opción no disponible
+gui-deselect-remove = Eliminación no disponible
 gui-deselect-removed = { $removed ->
     [one] 1 elemento eliminado de este equipo
    *[other] { $removed } elementos eliminados de este equipo
@@ -344,3 +352,9 @@ error-pending-uploads = { $count ->
    *[other] { $count } archivos guardados en la carpeta transmitida aún no están en Google Drive. Vuelve a intentarlo cuando se hayan subido.
 }
 error-mount-not-empty = La carpeta { $path } no está vacía, así que el Google Drive transmitido no se puede mostrar allí. Mueve su contenido a otro lugar.
+
+# First-run accessibility labels for installed application checks.
+gui-oauth-setup-title = Configurar el inicio de sesión de Google
+gui-language-label = Idioma
+gui-language-system = Idioma del sistema
+gui-apply = Aplicar

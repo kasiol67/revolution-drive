@@ -1,0 +1,385 @@
+app-name = Revolution Drive
+desktop-comment = Klient Dysku Google w wersji rozwojowej bez dostępu do sieci
+desktop-description = Wersja rozwojowa niezależnego klienta Dysku Google dla Linuksa. Dostęp do sieci jest wyłączony na czas testów bezpieczeństwa.
+
+## Shared
+
+# Used to format sizes such as "1.5 GB".
+decimal-separator = ,
+account-removed = Odłączono konto { $email }. Pliki lokalne pozostały na komputerze.
+account-added = Połączono konto { $email }.
+quota-used = Zajęte miejsce: { $used } z { $total } (wolne: { $free })
+quota-used-unlimited = Zajęte miejsce: { $used }
+auth-callback-success = Logowanie powiodło się. Możesz zamknąć tę kartę i wrócić do aplikacji Revolution Drive.
+auth-callback-failure = Nie ukończono logowania. Wróć do aplikacji Revolution Drive i spróbuj ponownie.
+
+# Folders created inside each account folder. Chosen once, on first use.
+folder-my-drive = Mój dysk
+folder-shared-drives = Dyski współdzielone
+sync-progress = Pliki: { $done } z { $total }, dane: { $bytes_done } z { $bytes_total }
+sync-part-downloaded = { $count ->
+    [one] pobrano 1 plik ({ $bytes })
+    [few] pobrano { $count } pliki ({ $bytes })
+   *[many] pobrano { $count } plików ({ $bytes })
+}
+sync-part-uploaded = { $count ->
+    [one] przesłano 1 plik ({ $bytes })
+    [few] przesłano { $count } pliki ({ $bytes })
+   *[many] przesłano { $count } plików ({ $bytes })
+}
+sync-part-moved = { $count ->
+    [one] przeniesiono 1 element
+    [few] przeniesiono { $count } elementy
+   *[many] przeniesiono { $count } elementów
+}
+sync-part-removed = { $count ->
+    [one] usunięto z komputera 1 element
+    [few] usunięto z komputera { $count } elementy
+   *[many] usunięto z komputera { $count } elementów
+}
+sync-part-trashed = { $count ->
+    [one] przeniesiono do kosza na Dysku Google 1 element
+    [few] przeniesiono do kosza na Dysku Google { $count } elementy
+   *[many] przeniesiono do kosza na Dysku Google { $count } elementów
+}
+sync-part-copies = { $count ->
+    [one] 1 kopia z powodu konfliktu
+    [few] { $count } kopie z powodu konfliktu
+   *[many] { $count } kopii z powodu konfliktu
+}
+sync-part-nothing = bez zmian
+sync-conflict-copy = Zmieniono plik na komputerze i na Dysku Google. Twoją wersję zapisano jako { $path }
+conflict-type-clash = Pozostawiono bez zmian, bo plik i folder mają tę samą nazwę
+conflict-read-only = Zmiany pozostaną na komputerze, bo nie masz uprawnień do edycji tego pliku na Dysku Google
+conflict-deletion-unconfirmed = Brakuje lokalnego elementu. Sprawdź jego pierwotne położenie przed przeniesieniem go do Kosza na Dysku Google.
+conflict-cannot-delete = Przywrócono element, bo nie masz uprawnień do usunięcia go z Dysku Google
+sync-started = { $email }: synchronizowanie…
+# Inserted in file names, e.g. "report (conflict copy 2026-10-23 14-30).pdf".
+conflict-copy-label = kopia z powodu konfliktu { $date }
+sync-conflict = Zachowano wersję zmienioną na tym komputerze: { $path }
+sync-skipped-shortcut = Pominięto skrót na Dysku Google: { $path }
+sync-skipped-locked = Pominięto, bo właściciel nie zezwala na pobieranie: { $path }
+sync-failed = Niepowodzenie: { $path }: { $error }
+
+status-up-to-date = Wszystko aktualne
+status-checked-ago = { $minutes ->
+    [0] sprawdzono przed chwilą
+    [one] sprawdzono minutę temu
+    [few] sprawdzono { $minutes } minuty temu
+   *[many] sprawdzono { $minutes } minut temu
+}
+status-starting = Uruchamianie…
+status-checking = Sprawdzanie konta { $email }…
+status-syncing = Synchronizowanie konta { $email }. Pliki: { $done } z { $total }
+status-paused = Synchronizacja wstrzymana
+status-problem = Problem z kontem { $email }: { $message }
+
+notify-conflict-title = { $count ->
+    [one] Zmieniono plik w dwóch miejscach
+    [few] Zmieniono { $count } pliki w dwóch miejscach
+   *[many] Zmieniono { $count } plików w dwóch miejscach
+}
+notify-attention-title = { $count ->
+    [one] 1 element wymaga uwagi
+    [few] { $count } elementy wymagają uwagi
+   *[many] { $count } elementów wymaga uwagi
+}
+notify-problem-title = Nie udało się zsynchronizować konta { $email }
+notify-mount-failed-title = Nie udało się otworzyć folderu Dysku Google dla konta { $email }
+notify-upload-failed-title = Nie udało się jeszcze przesłać pliku „{ $name }”
+notify-and-more = { $list } i jeszcze { $count }
+notify-open = Otwórz
+notify-background-title = Revolution Drive nadal synchronizuje pliki
+notify-background-body = Otwórz Revolution Drive ponownie z listy aplikacji. Aby zatrzymać synchronizację, wybierz „Zakończ” w menu.
+
+# strftime syntax: https://docs.rs/jiff/latest/jiff/fmt/strtime/
+date-format = %d.%m.%Y %H:%M
+trash-restored = Przywrócono „{ $name }” do lokalizacji { $location }.
+trash-restored-unknown = Przywrócono „{ $name }”.
+trash-location-unknown = folder, do którego nie masz już dostępu
+
+stream-pending = { $count ->
+    [one] Na Dysku Google brakuje 1 zapisanego wcześniej pliku. Trwa jego przesyłanie.
+    [few] Na Dysku Google brakuje { $count } zapisanych wcześniej plików. Trwa ich przesyłanie.
+   *[many] Na Dysku Google brakuje { $count } zapisanych wcześniej plików. Trwa ich przesyłanie.
+}
+
+kept-files-label = zachowane pliki
+mode-kept-files = Pliki dostępne tylko na tym komputerze przeniesiono do folderu { $path }.
+
+offline-complete = Na tym komputerze: { $total }
+offline-progress = Pobrano { $cached } z { $total }
+cache-usage = Zajęte miejsce: { $used }, w tym offline: { $offline }. Limit: { $limit } (bez plików offline).
+cache-cleared = Zwolniono { $freed }. Pliki zostaną ponownie pobrane przy otwarciu.
+
+## CLI
+
+cli-about = Klient Dysku Google w wersji rozwojowej. Dostęp do Dysku Google jest wyłączony.
+cli-heading-usage = Użycie:
+cli-heading-commands = Polecenia
+cli-heading-arguments = Argumenty
+cli-heading-options = Opcje
+cli-help = Wyświetl pomoc
+cli-version = Wyświetl wersję
+cli-account-about = Zarządzaj połączonymi kontami Google
+cli-account-list-about = Wyświetl połączone konta
+cli-account-remove-about = Odłącz konto (pliki lokalne pozostaną na komputerze)
+cli-account-remove-email = Adres e-mail konta do odłączenia
+cli-account-add-about = Połącz konto Google (logowanie jest wyłączone w tej wersji)
+cli-account-status-about = Pokaż wykorzystanie miejsca na połączonych kontach
+cli-account-status-email = Tylko to konto (domyślnie wszystkie)
+cli-account-add-waiting = Oczekiwanie na zalogowanie…
+cli-account-add-stream = Gdy działa aplikacja Revolution Drive lub polecenie „revolution-drive daemon”, w folderze { $path } widać całą zawartość Dysku Google. Pliki są pobierane przy otwarciu. Aby skopiować wybrane foldery na komputer, uruchom „revolution-drive config mode { $email } mirror”.
+cli-account-list-empty = Brak połączonych kont.
+cli-config-about = Wyświetl lub zmień ustawienia
+cli-config-show-about = Wyświetl bieżące ustawienia
+cli-config-sync-root-about = Zmień folder z synchronizowanymi kontami
+cli-config-sync-root-path = Nowy folder synchronizacji
+cli-sync-about = Wybierz, co synchronizować
+cli-sync-folders-about = Wyświetl dyski lub podfoldery folderu. Znak [x] wskazuje wybrane elementy
+cli-sync-folders-folder = Identyfikator folderu (domyślnie wyświetlane są dyski konta)
+cli-sync-select-about = Synchronizuj folder wraz z całą zawartością
+cli-sync-deselect-about = Wyklucz folder z synchronizacji (niedostępne w tej wersji)
+cli-sync-folder-id = Identyfikator folderu lub dysku z polecenia „sync folders”
+cli-account-email = Adres e-mail konta
+cli-settings-sync-root = Folder synchronizacji: { $path }
+cli-settings-selection = { $email }: { $count ->
+    [0] nie wybrano żadnego folderu
+    [one] wybrano 1 folder
+    [few] wybrano { $count } foldery
+   *[many] wybrano { $count } folderów
+}
+cli-sync-root-changed = Zmieniono folder synchronizacji na { $path }. Przeniesiono tam synchronizowane pliki.
+cli-folder-selected = Wybrano folder. Zostanie pobrany przy następnej synchronizacji.
+cli-folder-deselected = Wykluczono folder. Zachowane kopie lokalne nie będą już aktualizowane.
+cli-no-folders = Brak podfolderów.
+cli-sync-run-about = Pobierz wybrane foldery jednego konta lub wszystkich kont
+cli-sync-run-email = Tylko to konto (domyślnie wszystkie)
+cli-sync-nothing-selected = { $email }: nie wybrano folderów. Wybierz je poleceniem „revolution-drive sync select”.
+cli-sync-keep-local = Opcja archiwalna, niedostępna w tej wersji
+cli-sync-remove-local = Usuwanie kopii lokalnych jest niedostępne w tej wersji
+cli-folder-deselected-removed = Wykluczono folder. { $removed ->
+    [one] Usunięto z komputera 1 element.
+    [few] Usunięto z komputera { $removed } elementy.
+   *[many] Usunięto z komputera { $removed } elementów.
+}
+cli-daemon-about = Synchronizuj konta na pierwszym planie bez interfejsu graficznego
+cli-daemon-started = Revolution Drive działa i sprawdza Dysk Google co { $secs } s. Aby zatrzymać program, naciśnij Ctrl+C.
+cli-daemon-stopped = Zatrzymano Revolution Drive.
+cli-status-about = Pokaż, co Revolution Drive robi w tle
+cli-status-not-running = Revolution Drive nie działa w tle. Otwórz aplikację lub uruchom „revolution-drive daemon”.
+cli-sync-requested = Wysłano do działającej w tle aplikacji Revolution Drive żądanie natychmiastowej synchronizacji.
+cli-daemon-already-running = Revolution Drive już działa w tle jako aplikacja w zasobniku systemowym lub inny proces „revolution-drive daemon”.
+cli-sync-confirm-deletions = Przenieś do kosza na Dysku Google pliki usunięte z komputera, nawet jeśli jest ich wiele
+cli-sync-restore-deletions = Pobierz ponownie pliki usunięte z komputera, pozostawiając je na Dysku Google
+cli-trash-about = Przeglądaj kosz na Dysku Google i przywracaj z niego elementy
+cli-trash-list-about = Wyświetl zawartość kosza (elementy są przechowywane przez 30 dni)
+cli-trash-restore-about = Przywróć element do pierwotnej lokalizacji
+cli-trash-item-id = Identyfikator elementu z polecenia „trash list”
+cli-trash-empty = Kosz jest pusty.
+cli-trash-entry = { $name }  (lokalizacja: { $location })  [{ $id }]
+cli-stream-about = Pokaż całą zawartość Dysku Google w folderze i pobieraj pliki dopiero przy otwarciu
+cli-stream-mountpoint = Folder, w którym pojawi się zawartość dysku (musi być pusty, a jeśli nie istnieje, zostanie utworzony)
+cli-stream-mounted = Dysk Google jest dostępny w folderze { $path }. Aby zakończyć, naciśnij Ctrl+C.
+cli-stream-unmounted = Zamknięto folder Dysku Google.
+cli-config-mode-about = Twórz kopie lustrzane wybranych folderów lub pobieraj pliki z całego dysku na żądanie
+cli-config-mode-value = „mirror” lub „stream”
+cli-mode-stream = { $email }: w folderze konta widać cały Dysk Google, a pliki są pobierane na żądanie.
+cli-mode-mirror = { $email }: włączono kopie lustrzane wybranych folderów. Wybierz je poleceniem „revolution-drive sync select”.
+cli-stream-already-mounted = Działająca w tle aplikacja Revolution Drive już udostępnia pliki na żądanie w folderze konta { $email }.
+cli-offline-about = Zachowaj na komputerze pliki i foldery pobierane na żądanie, aby korzystać z nich bez internetu
+cli-offline-add-about = Udostępnij plik lub folder offline
+cli-offline-remove-about = Wyłącz dostęp do pliku lub folderu offline (pozostanie na Dysku Google)
+cli-offline-list-about = Wyświetl elementy dostępne offline
+cli-offline-path = Ścieżka w folderze konta z plikami na żądanie, np. ~/RevolutionDrive/ty@example.com/Mój dysk/Dokumenty
+cli-offline-added = „{ $name }” będzie dostępny na tym komputerze. Trwa pobieranie w tle.
+cli-offline-removed = Wyłączono dostęp offline do elementu „{ $name }”.
+cli-offline-empty = Brak elementów dostępnych offline.
+cli-offline-outside = Ścieżka { $path } jest poza folderem połączonego konta.
+cli-offline-not-streamed = Na koncie { $email } są kopie lustrzane folderów, które zawsze są dostępne lokalnie. Opcja offline dotyczy kont z plikami na żądanie.
+cli-cache-about = Zarządzaj pamięcią podręczną plików na żądanie
+cli-cache-show-about = Pokaż, ile miejsca zajmuje pamięć podręczna
+cli-cache-clear-about = Usuń pobraną zawartość z wyjątkiem plików dostępnych offline (bez zmian na Dysku Google)
+cli-cache-limit-about = Ustaw limit pamięci podręcznej (bez plików dostępnych offline)
+cli-cache-size = Rozmiar, np. 5G lub 500M
+cli-cache-invalid-size = nieprawidłowy rozmiar, podaj np. 5G, 500M lub 1.5G
+cli-cache-limit-set = Nowy limit pamięci podręcznej: { $limit }.
+
+## GUI
+
+gui-files-left = { $count ->
+    [one] Pozostał { $count } plik
+    [few] Pozostały { $count } pliki
+    [many] Pozostało { $count } plików
+   *[other] Pozostało { $count } pliku
+}
+gui-export-replace-body = Aplikacja przekonwertuje { $format } z powrotem i zastąpi całą treść oryginalnego dokumentu Google. Zmianę zobaczą także osoby, którym go udostępniono. Część formatowania lub funkcji może zostać utracona.
+gui-accounts-title = Konta
+gui-no-accounts-title = Brak kont
+gui-no-accounts-description = Tutaj pojawią się połączone konta Google.
+gui-load-error-title = Nie udało się wczytać kont
+gui-remove-account = Odłącz konto
+gui-remove-confirm-title = Odłączyć konto { $email }?
+gui-remove-confirm-body = Synchronizacja konta zostanie zatrzymana. Pliki zapisane na tym komputerze pozostaną na nim.
+gui-cancel = Anuluj
+gui-remove = Odłącz
+gui-add-account = Dodaj konto
+gui-add-waiting-title = Zaloguj się przez Google
+gui-add-waiting-body = Kontynuuj w przeglądarce. Jeśli się nie otworzyła, skorzystaj z poniższego odnośnika.
+gui-open-browser = Otwórz stronę logowania
+gui-quota-loading = Sprawdzanie miejsca…
+gui-quota-error = Nie udało się sprawdzić miejsca
+gui-main-menu = Menu główne
+gui-preferences = Preferencje
+gui-about = O aplikacji Revolution Drive
+gui-quit = Zakończ
+gui-about-comments = Klient Dysku Google w wersji rozwojowej. Dostęp do Dysku Google jest wyłączony.
+gui-about-contributors = Współtwórcy Revolution Drive
+gui-storage = Miejsce na dysku
+gui-sync-group = Synchronizacja
+gui-folders = Foldery do synchronizacji
+gui-folders-count = { $count ->
+    [0] Nie wybrano żadnego folderu
+    [one] Wybrano 1 folder
+    [few] Wybrano { $count } foldery
+   *[many] Wybrano { $count } folderów
+}
+gui-folders-description = Cała zawartość wybranego folderu zostanie pobrana na ten komputer.
+gui-folders-inherited = Folder jest synchronizowany, ponieważ wybrano folder nadrzędny.
+gui-no-subfolders = Brak podfolderów
+gui-sync-now = Synchronizuj teraz
+gui-sync-never = W tej sesji nie było jeszcze synchronizacji
+gui-syncing = Synchronizowanie…
+gui-report-conflicts = { $count ->
+    [one] 1 element wymaga uwagi
+    [few] { $count } elementy wymagają uwagi
+   *[many] { $count } elementów wymaga uwagi
+}
+gui-report-copies = { $count ->
+    [one] Zmieniono 1 plik po obu stronach. Zachowano kopię z powodu konfliktu
+    [few] Zmieniono { $count } pliki po obu stronach. Zachowano kopie z powodu konfliktu
+   *[many] Zmieniono { $count } plików po obu stronach. Zachowano kopie z powodu konfliktu
+}
+gui-report-failures = { $count ->
+    [one] Nie udało się zsynchronizować 1 elementu
+   *[other] Nie udało się zsynchronizować { $count } elementów
+}
+gui-report-skipped = { $count ->
+    [one] Pominięto 1 element
+    [few] Pominięto { $count } elementy
+   *[many] Pominięto { $count } elementów
+}
+gui-skipped-shortcut = Skrót na Dysku Google
+gui-skipped-locked = Właściciel nie zezwala na pobieranie
+gui-open-folder = Otwórz folder
+gui-sync-root = Folder synchronizacji
+gui-sync-root-change = Zmień…
+gui-sync-root-note = Każde konto ma w nim osobny folder. Zmiana lokalizacji spowoduje przeniesienie synchronizowanych plików.
+gui-deselect-title = Wykluczenie folderu „{ $name }”
+gui-deselect-body = Wykluczanie folderów jest wyłączone w tej wersji. Pliki na komputerze i na Dysku Google pozostaną bez zmian.
+gui-deselect-keep = Opcja niedostępna
+gui-deselect-remove = Usuwanie niedostępne
+gui-deselect-removed = { $removed ->
+    [one] Usunięto z komputera 1 element
+    [few] Usunięto z komputera { $removed } elementy
+   *[many] Usunięto z komputera { $removed } elementów
+}
+gui-deselect-kept = { $count ->
+    [one] Zachowano 1 plik zmieniony na tym komputerze
+    [few] Zachowano { $count } pliki zmienione na tym komputerze
+   *[many] Zachowano { $count } plików zmienionych na tym komputerze
+}
+gui-deselect-kept-files = Wykluczono folder. Zachowane pliki nie będą już aktualizowane.
+gui-background-group = Działanie w tle
+gui-autostart = Uruchamiaj po zalogowaniu
+gui-autostart-subtitle = Synchronizuj pliki w zasobniku systemowym bez otwierania okna
+gui-autostart-reason = Rozpocznij synchronizację Dysku Google zaraz po zalogowaniu
+gui-autostart-failed = Nie udało się zmienić ustawienia uruchamiania po zalogowaniu: { $details }
+gui-host-elsewhere = Inny proces Revolution Drive (np. „revolution-drive daemon”) już synchronizuje pliki w tle.
+tray-open = Otwórz Revolution Drive
+tray-sync-now = Synchronizuj teraz
+tray-pause = Wstrzymaj synchronizację
+tray-resume = Wznów synchronizację
+tray-quit = Zakończ
+gui-deletions-title = { $count ->
+    [one] Usunięto 1 plik z tego komputera
+    [few] Usunięto { $count } pliki z tego komputera
+   *[many] Usunięto { $count } plików z tego komputera
+}
+gui-deletions-body = Przenieść usunięte pliki do kosza na Dysku Google, skąd można je przywrócić przez 30 dni, czy pobrać je ponownie?
+gui-deletions-restore = Przywróć pliki
+gui-deletions-trash = Przenieś do kosza
+gui-sync-title = Synchronizacja
+gui-shared-drives = Dyski współdzielone
+gui-shared-drives-description = Dyski udostępnione Ci przez zespół lub organizację.
+gui-notifications = Powiadomienia
+gui-notifications-subtitle = Powiadamiaj o konfliktach i problemach z synchronizacją
+gui-trash = Kosz na Dysku Google
+gui-trash-subtitle = Przywróć elementy usunięte w ciągu ostatnich 30 dni
+gui-trash-empty-title = Kosz jest pusty
+gui-trash-empty-description = Elementy usunięte z Dysku Google pozostają tutaj przez 30 dni.
+gui-trash-restore = Przywróć
+gui-trash-entry = Lokalizacja: { $location }
+gui-trash-entry-dated = Lokalizacja: { $location } · usunięto { $date }
+gui-mode = Tryb
+gui-mode-mirror = Kopie lustrzane wybranych folderów
+gui-mode-stream = Pliki na żądanie z całego dysku
+gui-mode-mirror-subtitle = Wybrane foldery są kopiowane na komputer i dostępne offline
+gui-mode-stream-subtitle = Widać wszystkie pliki. Pobieranie rozpoczyna się przy otwarciu
+gui-mode-stream-title = Włączyć pliki na żądanie dla całego dysku?
+gui-mode-stream-body = W folderze konta zobaczysz całą zawartość Dysku Google. Pliki będą pobierane przy otwieraniu. Pobrane kopie zostaną usunięte z komputera, ale pozostaną na Dysku Google i znów pojawią się w folderze. Pliki dostępne tylko na tym komputerze zostaną przeniesione do osobnego folderu.
+gui-mode-stream-action = Włącz pliki na żądanie
+gui-mode-mirror-title = Tworzyć kopie lustrzane wybranych folderów?
+gui-mode-mirror-body = W folderze konta znajdą się kopie wybranych folderów. Będą synchronizowane i dostępne offline. Wybierz je w sekcji „Foldery do synchronizacji”.
+gui-mode-mirror-action = Włącz kopie lustrzane
+gui-mode-switched = Zmieniono tryb.
+gui-offline = Dostępne offline
+gui-offline-subtitle = Pliki i foldery przechowywane na komputerze do użytku bez internetu
+gui-offline-description = Wybrane elementy są pobierane w całości i na bieżąco aktualizowane. Pozostałe są pobierane dopiero przy otwarciu.
+gui-offline-empty = Lista jest pusta. Dodaj pliki lub foldery za pomocą powyższych przycisków.
+gui-offline-add-file = Dodaj plik
+gui-offline-add-folder = Dodaj folder
+gui-offline-remove = Wyłącz dostęp offline
+gui-cache-group = Pliki na żądanie
+gui-cache-description = W trybie plików na żądanie otwarte pliki trafiają do pamięci podręcznej, aby następnym razem otwierały się szybciej.
+gui-cache-usage = Zajęte miejsce
+gui-cache-calculating = Obliczanie…
+gui-cache-limit = Limit pamięci podręcznej
+gui-cache-limit-subtitle = Po przekroczeniu limitu starsze dane są usuwane. Pliki offline nie wliczają się do limitu
+gui-cache-clear = Wyczyść pamięć podręczną
+gui-cache-clear-subtitle = Zwalnia miejsce i zachowuje pliki offline
+gui-cache-clear-action = Wyczyść
+gui-cache-clear-title = Wyczyścić pamięć podręczną?
+gui-cache-clear-body = Pobrane dane zostaną usunięte z komputera z wyjątkiem plików dostępnych offline. Na Dysku Google nic się nie zmieni. Przy otwarciu pliki zostaną pobrane ponownie.
+
+## Errors
+
+error-account-not-found = Nie znaleziono konta o adresie e-mail { $email }.
+error-invalid-email = Nieprawidłowy adres e-mail: { $email }
+error-storage = Nie udało się uzyskać dostępu do zapisanych danych: { $details }
+error-no-config-dir = Nie udało się ustalić katalogu konfiguracji. Czy ustawiono zmienną $HOME?
+error-missing-credentials = Brak zapisanych danych logowania do konta { $email }. Dodaj konto ponownie.
+error-auth = Logowanie nie powiodło się: { $details }
+error-credentials = Nie udało się uzyskać dostępu do systemowego magazynu kluczy: { $details }
+error-drive = Żądanie do Dysku Google nie powiodło się: { $details }
+error-oauth-client-missing = Logowanie przez Google jest wyłączone w tej wersji rozwojowej do czasu udostępnienia bezpiecznej konfiguracji lokalnej.
+error-invalid-sync-root = Ścieżka do folderu synchronizacji musi być bezwzględna: { $path }
+error-not-a-folder = Ten element nie jest folderem: { $id }
+error-sync-in-progress = To konto jest już synchronizowane przez ten lub inny proces Revolution Drive.
+error-dbus = Nie udało się skorzystać z magistrali sesji (D-Bus): { $details }
+error-local-folder-missing = Brakuje synchronizowanego folderu { $path }. Sprawdź, czy dysk jest zamontowany. Na Dysku Google nic się nie zmieniło. Synchronizacja zostanie wznowiona, gdy folder znów będzie dostępny.
+error-mass-deletion = Liczba plików usuniętych z komputera: { $count }. Potwierdź przeniesienie ich do kosza na Dysku Google lub przywróć je na komputerze.
+error-folder-exists = Folder { $path } już istnieje. Wybierz inną lokalizację albo najpierw przenieś lub usuń ten folder.
+error-mount = Nie udało się wyświetlić Dysku Google w folderze { $path }: { $details }
+error-pending-uploads = { $count ->
+    [one] Na Dysku Google brakuje jeszcze 1 pliku zapisanego w folderze z plikami na żądanie. Spróbuj ponownie po jego przesłaniu.
+    [few] Na Dysku Google brakuje jeszcze { $count } plików zapisanych w folderze z plikami na żądanie. Spróbuj ponownie po ich przesłaniu.
+   *[many] Na Dysku Google brakuje jeszcze { $count } plików zapisanych w folderze z plikami na żądanie. Spróbuj ponownie po ich przesłaniu.
+}
+error-mount-not-empty = Folder { $path } nie jest pusty, więc nie można w nim wyświetlić Dysku Google. Przenieś jego zawartość w inne miejsce.
+
+# First-run accessibility labels for installed application checks.
+gui-oauth-setup-title = Skonfiguruj logowanie przez Google
+gui-language-label = Język
+gui-language-system = Język systemu
+gui-apply = Zastosuj

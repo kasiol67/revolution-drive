@@ -34,7 +34,7 @@ use crate::ports::{
 };
 use crate::{AppError, TokenProvider};
 
-/// Below this many local deletions, no confirmation is ever asked.
+/// Above this threshold a separate mass-change confirmation may also be required.
 pub const MASS_DELETION_MIN: usize = 20;
 
 #[derive(Debug, Default)]
@@ -83,6 +83,7 @@ pub enum ConflictReason {
     ReadOnly,
     /// Deleted locally, but the user may not delete it in Drive; restored.
     CannotDelete,
+    DeletionUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,19 @@ where
         options: &SyncOptions,
         on_progress: &(dyn Fn(&SyncProgress) + Sync),
     ) -> Result<SyncReport, AppError> {
+        self.execute_confirmed(account, options, &[], on_progress)
+            .await
+    }
+
+    /// Only a reviewed snapshot of the original account and mapping can authorize Trash.
+    /// A scan, CLI force switch or mass-change acknowledgement alone never suffices.
+    pub async fn execute_confirmed(
+        &self,
+        account: &Account,
+        options: &SyncOptions,
+        confirmed: &[(revolution_drive_domain::AccountId, SyncedItem)],
+        on_progress: &(dyn Fn(&SyncProgress) + Sync),
+    ) -> Result<SyncReport, AppError> {
         let _lock = self
             .state
             .try_lock(&account.id)
@@ -193,7 +207,7 @@ where
         // far more likely an unmounted disk than a wish to delete everything.
         for root in &roots {
             let synced_before = state.values().any(|s| s.selection == root.selection);
-            if synced_before && !local.contains_key(&root.path) {
+            if synced_before && !local.get(&root.path).is_some_and(|meta| meta.is_dir) {
                 return Err(AppError::LocalFolderMissing(dir.join(&root.path)));
             }
         }
@@ -220,6 +234,7 @@ where
             .map(|w| (w.path.clone(), w.item.id.clone()))
             .collect();
         let mut executor = apply::Executor {
+            confirmed,
             tokens: self.tokens,
             drive: self.drive,
             fs: self.fs,

@@ -36,6 +36,43 @@ impl GoogleDrive {
         Self { http }
     }
 
+    async fn trash_at(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        url: Url,
+    ) -> Result<(), PortError> {
+        if id.as_str().is_empty() {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        let query = [("fields", "id,trashed"), ("supportsAllDrives", "true")];
+        let before: TrashState = self.get(token, url.clone(), &query).await?;
+        if before.id != id.as_str() {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        if before.trashed {
+            return Ok(());
+        }
+        let result = self
+            .send::<TrashState>(
+                token,
+                Method::PATCH,
+                url.clone(),
+                &query,
+                &serde_json::json!({"trashed":true}),
+            )
+            .await;
+        // An interrupted response may hide a successful mutation. Never replay here.
+        let after = match result {
+            Ok(state) => state,
+            Err(_) => self.get(token, url, &query).await?,
+        };
+        if !after.confirmed(id) {
+            return Err(PortError::new("drive.trash_unconfirmed"));
+        }
+        Ok(())
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         token: &AccessToken,
@@ -599,33 +636,8 @@ impl DriveService for GoogleDrive {
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        let url = endpoint(&["files", id.as_str()]);
-        let query = [("fields", "id,trashed"), ("supportsAllDrives", "true")];
-        let before: TrashState = self.get(token, url.clone(), &query).await?;
-        if before.id != id.as_str() || id.as_str().is_empty() {
-            return Err(PortError::new("drive.identity_mismatch"));
-        }
-        if before.trashed {
-            return Ok(());
-        }
-        let result = self
-            .send::<TrashState>(
-                token,
-                Method::PATCH,
-                url.clone(),
-                &query,
-                &serde_json::json!({"trashed":true}),
-            )
-            .await;
-        // An interrupted response may hide a successful mutation. Never replay here.
-        let after = match result {
-            Ok(state) => state,
-            Err(_) => self.get(token, url, &query).await?,
-        };
-        if !after.confirmed(id) {
-            return Err(PortError::new("drive.trash_unconfirmed"));
-        }
-        Ok(())
+        self.trash_at(token, id, endpoint(&["files", id.as_str()]))
+            .await
     }
 
     async fn download_range(
@@ -1026,5 +1038,106 @@ fn trash_confirmation_requires_both_identity_and_flag() {
             .confirmed(&id),
             expected
         );
+    }
+}
+
+#[cfg(test)]
+mod transport {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn trash_http_contract() {
+        for (scenario, sequence, success) in [
+            ("allowed", "GP", true),
+            ("already", "G", true),
+            ("ambiguous", "G", false),
+            ("denied", "GPG", false),
+            ("lost", "GPG", true),
+            ("unconfirmed", "GP", false),
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/drive/v3/files/target",
+                socket.local_addr().unwrap()
+            ))
+            .unwrap();
+            let marker = format!("synthetic-{}", std::process::id());
+            let token = AccessToken::new(marker.clone());
+            let server = async move {
+                for (i, expected) in sequence.chars().enumerate() {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let method = if expected == 'G' { "GET" } else { "PATCH" };
+                    assert!(line.starts_with(&format!("{method} /drive/v3/files/target?")));
+                    assert!(line.contains("supportsAllDrives=true"));
+                    let mut length = 0;
+                    let mut authorized = false;
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                            if key.eq_ignore_ascii_case("authorization") {
+                                authorized = value.trim() == format!("Bearer {marker}");
+                            }
+                        }
+                    }
+                    assert!(authorized);
+                    let mut data = vec![0; length];
+                    stream.read_exact(&mut data).await.unwrap();
+                    if expected == 'P' {
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+                            serde_json::json!({"trashed":true})
+                        );
+                        if scenario == "lost" {
+                            continue;
+                        }
+                    } else {
+                        assert!(data.is_empty());
+                    }
+                    let status = if scenario == "denied" && expected == 'P' {
+                        "403 Forbidden"
+                    } else {
+                        "200 OK"
+                    };
+                    let id = if scenario == "ambiguous" {
+                        "other"
+                    } else {
+                        "target"
+                    };
+                    let trashed =
+                        scenario == "already" || i > 0 && matches!(scenario, "allowed" | "lost");
+                    let body = serde_json::json!({"id":id,"trashed":trashed}).to_string();
+                    let message = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(message.as_bytes()).await.unwrap();
+                }
+            };
+            let drive = GoogleDrive::new(crate::http_client());
+            let id = DriveItemId::new("target");
+            let client = drive.trash_at(&token, &id, url);
+            let (_, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), success, "{scenario}");
+        }
     }
 }

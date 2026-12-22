@@ -413,5 +413,8 @@ fn fusermount() -> std::ffi::OsString {
 
 /// Whether a folder is empty (or missing), so a Drive can be mounted on it.
 pub fn is_empty_dir(path: &Path) -> bool {
-    std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }

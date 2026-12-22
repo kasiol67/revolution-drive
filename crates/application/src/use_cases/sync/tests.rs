@@ -17,6 +17,7 @@ struct World {
     fs: FakeFileSystem,
     settings: InMemorySettings,
     state: InMemorySyncState,
+    confirmed: Mutex<Vec<(revolution_drive_domain::AccountId, SyncedItem)>>,
 }
 
 /// My Drive:
@@ -29,6 +30,7 @@ struct World {
 fn world() -> World {
     let account = account("1", "ana@x.com");
     let drive = FakeDrive::new(account.clone())
+        .with_account_guard()
         .with_folder("root", "docs", "Docs")
         .with_content("docs", "a", "a.txt", "alpha")
         .with_folder("docs", "sub", "Sub")
@@ -48,7 +50,7 @@ fn world() -> World {
     settings.update(|s| s.select(&account.id, DriveItemId::new("docs")));
     World {
         tokens: TokenProvider::new(
-            FakeAuth::default(),
+            FakeAuth::scoped("1"),
             InMemoryCredentials::with_token("1", FakeAuth::REFRESH_TOKEN),
         ),
         account,
@@ -56,11 +58,28 @@ fn world() -> World {
         fs: FakeFileSystem::default(),
         settings,
         state: InMemorySyncState::default(),
+        confirmed: Mutex::default(),
     }
 }
 
 impl World {
+    fn delete_confirmed(&self, name: &str) {
+        let saved = self
+            .state
+            .items(&self.account.id)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.path == PathBuf::from("My Drive").join(name))
+            .unwrap();
+        self.confirmed
+            .lock()
+            .unwrap()
+            .push((self.account.id.clone(), saved));
+        self.fs.delete_local(&self.path(name));
+    }
+
     async fn try_sync(&self, deletions: Deletions) -> Result<SyncReport, AppError> {
+        let confirmed = self.confirmed.lock().unwrap().clone();
         let options = SyncOptions {
             conflict_label: "conflict".into(),
             deletions,
@@ -72,7 +91,7 @@ impl World {
             &self.settings,
             &self.state,
         )
-        .execute(&self.account, &options, &|_| {})
+        .execute_confirmed(&self.account, &options, &confirmed, &|_| {})
         .await
     }
 
@@ -284,7 +303,7 @@ async fn rejects_downloads_with_wrong_checksum() {
 async fn listing_error_aborts_before_touching_anything() {
     let w = world();
     w.sync().await;
-    w.fs.delete_local(&w.path("Docs/a.txt"));
+    w.delete_confirmed("Docs/a.txt");
     w.drive.fail_listing("sub");
 
     let result = w.try_sync(Deletions::Ask).await;
@@ -419,8 +438,8 @@ async fn renaming_a_shortcut_renames_the_document() {
 async fn local_deletions_go_to_the_drive_trash() {
     let w = world();
     w.sync().await;
-    w.fs.delete_local(&w.path("Docs/a.txt"));
-    w.fs.delete_local(&w.path("Docs/Budget.html"));
+    w.delete_confirmed("Docs/a.txt");
+    w.delete_confirmed("Docs/Budget.html");
 
     let report = w.sync().await;
 
@@ -433,7 +452,7 @@ async fn local_deletions_go_to_the_drive_trash() {
 async fn deleting_a_folder_trashes_it_as_one_item() {
     let w = world();
     w.sync().await;
-    w.fs.delete_local(&w.path("Docs/Sub"));
+    w.delete_confirmed("Docs/Sub");
 
     let report = w.sync().await;
 
@@ -446,7 +465,7 @@ async fn deleting_a_folder_trashes_it_as_one_item() {
 async fn deleted_folder_is_kept_if_something_in_it_changed_in_drive() {
     let w = world();
     w.sync().await;
-    w.fs.delete_local(&w.path("Docs/Sub"));
+    w.delete_confirmed("Docs/Sub");
     w.drive.set_content("b", "beta edited by someone");
 
     w.sync().await;
@@ -462,7 +481,7 @@ async fn deleted_folder_is_kept_if_something_in_it_changed_in_drive() {
 async fn deleted_file_comes_back_if_it_changed_in_drive() {
     let w = world();
     w.sync().await;
-    w.fs.delete_local(&w.path("Docs/a.txt"));
+    w.delete_confirmed("Docs/a.txt");
     w.drive.set_content("a", "alpha edited by someone");
 
     w.sync().await;
@@ -484,7 +503,7 @@ async fn trash_denial_never_detaches_a_parent() {
         remove_from_my_drive: true,
     };
     w.drive.set_capabilities("a", others);
-    w.fs.delete_local(&w.path("Docs/a.txt"));
+    w.delete_confirmed("Docs/a.txt");
 
     w.sync().await;
 
@@ -503,7 +522,7 @@ async fn files_that_cannot_be_deleted_are_restored() {
         remove_from_my_drive: false,
     };
     w.drive.set_capabilities("a", locked);
-    w.fs.delete_local(&w.path("Docs/a.txt"));
+    w.delete_confirmed("Docs/a.txt");
 
     let report = w.sync().await;
 
@@ -639,7 +658,7 @@ async fn big_world(n: usize) -> World {
 async fn many_deletions_wait_for_confirmation() {
     let w = big_world(30).await;
     for i in 0..30 {
-        w.fs.delete_local(&w.path(&format!("Docs/f{i}.txt")));
+        w.delete_confirmed(&format!("Docs/f{i}.txt"));
     }
 
     let result = w.try_sync(Deletions::Ask).await;
@@ -654,7 +673,7 @@ async fn many_deletions_wait_for_confirmation() {
 async fn many_deletions_can_be_undone() {
     let w = big_world(30).await;
     for i in 0..30 {
-        w.fs.delete_local(&w.path(&format!("Docs/f{i}.txt")));
+        w.delete_confirmed(&format!("Docs/f{i}.txt"));
     }
 
     let report = w.try_sync(Deletions::Restore).await.unwrap();
@@ -664,10 +683,10 @@ async fn many_deletions_can_be_undone() {
 }
 
 #[tokio::test]
-async fn a_few_deletions_need_no_confirmation() {
+async fn confirmed_items_below_mass_threshold_need_no_second_confirmation() {
     let w = big_world(30).await;
     for i in 0..MASS_DELETION_MIN {
-        w.fs.delete_local(&w.path(&format!("Docs/f{i}.txt")));
+        w.delete_confirmed(&format!("Docs/f{i}.txt"));
     }
 
     let report = w.try_sync(Deletions::Ask).await.unwrap();
@@ -1095,4 +1114,45 @@ async fn a_same_name_shared_drive_changes_no_path() {
         w.fs.read(&shared("Team (2)/Proj/p.txt")).as_deref(),
         Some("papa")
     );
+}
+
+#[tokio::test]
+async fn missing_path_without_evidence_never_trashes() {
+    let w = world();
+    w.sync().await;
+    w.fs.delete_local(&w.path("Docs/Sub"));
+    let before = w.state.items(&w.account.id).unwrap().len();
+    for mode in [Deletions::Ask, Deletions::Trash] {
+        let report = w.try_sync(mode).await.unwrap();
+        assert_eq!(
+            report.conflicts,
+            [conflict("Docs/Sub", ConflictReason::DeletionUnconfirmed)]
+        );
+        assert_eq!(w.state.items(&w.account.id).unwrap().len(), before);
+        assert!(w.drive.requests().is_empty());
+        assert_eq!(w.drive.raw("b"), b"beta");
+    }
+}
+
+#[tokio::test]
+async fn denied_folder_retains_child_identity() {
+    let w = world();
+    w.sync().await;
+    w.drive.set_capabilities(
+        "sub",
+        Capabilities {
+            trash: false,
+            ..Capabilities::default()
+        },
+    );
+    w.delete_confirmed("Docs/Sub");
+    assert_eq!(
+        w.sync().await.conflicts,
+        [conflict("Docs/Sub", ConflictReason::CannotDelete)]
+    );
+    let items = w.state.items(&w.account.id).unwrap();
+    for id in ["sub", "b"] {
+        assert!(items.iter().any(|i| i.id.as_str() == id));
+    }
+    assert!(w.drive.requests().is_empty());
 }

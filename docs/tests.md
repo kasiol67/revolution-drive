@@ -19,7 +19,30 @@ bash scripts/test-regression.sh
 
 ## First setup
 
-This document specifies the runner to implement in the Revolution Drive source repository. The documentation package contains no application, test binaries or runner. Codex owns the implementation.
+The bootstrap procedure applies whenever the runner is incomplete. The [runner](../scripts/test-regression.sh) and [case map](../scripts/cases.json) now exist. No complete passing baseline has been established.
+
+### Reproduce the foundation checks
+
+On Ubuntu with Rust 1.93.1 and Python 3.11 or newer, install the following prerequisites. The workspace declares Rust 1.92 as its minimum. The initial local build used Ubuntu 26.04, GTK 4.22 and libadwaita 1.9. GTK 4.14 and libadwaita 1.5 are the feature floors.
+
+```bash
+sudo apt-get install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libfuse3-dev libsecret-1-dev libssl-dev libsqlite3-dev libdbus-1-dev librsvg2-common dbus-daemon xvfb xauth appstream desktop-file-utils bubblewrap python3-yaml
+rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
+export RUSTUP_TOOLCHAIN=1.93.1
+export CARGO_HOME="$(mktemp -d)"
+cargo fetch --locked
+bash scripts/test-regression.sh
+```
+
+Distribution Rust, Cargo, Clippy and rustfmt packages of the same version also work. Run in an environment permitting Bubblewrap network and process namespaces. Never disable isolation to work around a kernel restriction. Use an empty, private external `RD_TARGET` under `/tmp` for repeated local builds of the same trusted project. Do not share that directory across trust boundaries. Dependency preparation needs only registry access. No Google account, desktop session, Flatpak Builder or signing material is required.
+
+[regression.py](../scripts/regression.py) fingerprints the index and actual files, rejects symlinks, copies the nonignored tree without Git metadata and checks the original again. It starts an isolated home, private X server and bus with loopback only. [suite.py](../scripts/suite.py) runs the commands below, a workspace build, an isolated D-Bus rerun, CLI locale probes, GUI process and private D-Bus startup checks, metadata, input, documentation and policy checks. Preserve the sanitized stdout outside the repository. Exit 0 requires all cases. Exit 1 indicates failure and exit 2 indicates incomplete coverage or setup. Any nonzero exit blocks merging.
+
+The [machine-readable map](../scripts/cases.json) uses Cargo test executable names followed by a slash and the full libtest name, or Python module and function under `scripts/`. Rust executable names map to the crate of that name with hyphens normalized to underscores. Binary `revolution_drive` is the CLI. The integration targets are [file_operations](../crates/composition/tests/file_operations.rs) and [catalogs](../crates/i18n/tests/catalogs.rs). The runner compares actual results and [the retained initial inventory](../scripts/rust-baseline.txt). The old test named `a_few_deletions_need_no_confirmation` now checks that confirmed individual deletions below the bulk threshold do not require a second confirmation. Additional tests reject missing or foreign evidence. A gap describes missing assertions even when all referenced tests pass. An empty list means no equivalent executable coverage. Add tests and close a gap in the same reviewed change. An inherited characterization of different behavior cannot satisfy an acceptance case.
+
+The default command reports three ignored integrations. Run `cargo test --locked --offline -p revolution-drive-adapter-dbus -- --ignored client_controls_the_served_host` inside the private session. The hardware FUSE test and desktop Secret Service probe remain separate. The fake credential store cannot establish encrypted portal behavior. [Locale probes](../scripts/locale_tests.py) compile the catalog example in isolated copies and test changes to discovery. They never use documentation samples. [Workflow simulations](../scripts/workflow_tests.py) use disposable Git and artifact fixtures. The publication script runs only in an isolated fixture with synthetic command doubles for Git, GitHub and signing. No real approval, signature, tag or release is created.
+
+### Bootstrap steps
 
 1. Inspect `Cargo.toml`, `Cargo.lock`, workspace members, active features, tests, CI definitions, database migrations, FUSE adapter and packaging scripts. Identify all paths that can reach a real account, desktop session or home directory. Isolate those paths before executing application tests.
 2. Create `scripts/test-regression.sh` or make it delegate to the existing test system. Use one command locally and in CI. Fail on command errors, failed assertions, unsafe network or filesystem access, missing required cases and unexpected skips. Never turn a failing command into success through a log pipeline.

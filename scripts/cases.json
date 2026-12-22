@@ -1,0 +1,359 @@
+{
+  "FS01": {
+    "tests": [
+      "file_operations/fs01_real_bytes_and_mappings"
+    ]
+  },
+  "FS02": {
+    "tests": [
+      "file_operations/fs02_remote_replay",
+      "revolution_drive_application/use_cases::sync::tests::updates_files_changed_in_drive"
+    ],
+    "gap": "Duplicate event delivery to the worker"
+  },
+  "FS03": {
+    "tests": [
+      "file_operations/fs03_nested_moves",
+      "revolution_drive_application/use_cases::sync::tests::local_renames_and_moves_happen_in_drive",
+      "revolution_drive_application/use_cases::sync::tests::follows_renames_and_moves_in_drive_without_downloading"
+    ],
+    "gap": "Move nested folders between parents in both directions"
+  },
+  "FS04": {
+    "tests": [
+      "file_operations/fs04_atomic_save",
+      "revolution_drive_application/streaming::tests::saving_through_a_temporary_file_keeps_the_files_identity"
+    ]
+  },
+  "FS05": {
+    "tests": [
+      "revolution_drive_application/background::tests::failed_sync_keeps_the_cursor_so_it_retries"
+    ],
+    "gap": "Durable offline Mirror edits and conflict after pause"
+  },
+  "FS06": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::rejects_downloads_with_wrong_checksum",
+      "revolution_drive_adapter_localfs/tests::dropped_writer_leaves_nothing_behind"
+    ],
+    "gap": "Disk full, denied writes and user edits during recovery"
+  },
+  "FS07": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::listing_error_aborts_before_touching_anything",
+      "revolution_drive_adapter_google/drive::tests::reads_the_change_feed_item_by_item"
+    ],
+    "gap": "Multi-page burst, repeats and interruptions"
+  },
+  "FS08": {
+    "tests": [
+      "revolution_drive_adapter_localfs/tests::lists_entries_without_symlinks_and_reads_them",
+      "revolution_drive_adapter_localfs/tests::partial_symlink_cannot_truncate_an_external_file"
+    ],
+    "gap": "User filters and intermediate path attacks"
+  },
+  "FS09": {
+    "tests": [
+      "file_operations/fs09_duplicate_survivors_and_other_account"
+    ],
+    "gap": "Repeat deletion and replacement for duplicate folders and queued view changes"
+  },
+  "TR01": {
+    "tests": [
+      "file_operations/tr01_trash_then_restore",
+      "revolution_drive_adapter_google/drive::transport::trash_http_contract"
+    ]
+  },
+  "TR02": {
+    "tests": [
+      "file_operations/tr02_folder_is_one_mutation",
+      "revolution_drive_application/use_cases::sync::tests::deleting_a_folder_trashes_it_as_one_item"
+    ],
+    "gap": "Drive shortcut deletion must preserve its target"
+  },
+  "TR03": {
+    "tests": [
+      "revolution_drive_adapter_google/drive::transport::trash_http_contract",
+      "revolution_drive_application/streaming::tests::trash_denial_never_detaches_a_parent",
+      "revolution_drive_application/use_cases::sync::tests::trash_denial_never_detaches_a_parent",
+      "revolution_drive_application/use_cases::sync::tests::denied_folder_retains_child_identity"
+    ],
+    "gap": "Persistent account-specific problem for denial and ambiguity"
+  },
+  "TR04": {
+    "tests": [
+      "revolution_drive_adapter_google/drive::transport::trash_http_contract"
+    ],
+    "gap": "Restart, restore and new edits during ambiguity"
+  },
+  "TR05": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::vanished_folder_stops_the_sync",
+      "revolution_drive_application/use_cases::sync::tests::many_deletions_wait_for_confirmation",
+      "revolution_drive_application/use_cases::sync::tests::listing_error_aborts_before_touching_anything",
+      "file_operations/tr05_foreign_confirmation_and_symlink_are_not_deletions",
+      "revolution_drive_application/use_cases::sync::tests::missing_path_without_evidence_never_trashes"
+    ],
+    "gap": "Missing DB, disconnection and access loss"
+  },
+  "EX01": {
+    "tests": [
+      "file_operations/ex01_protect_edits_across_reopen",
+      "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only",
+      "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content"
+    ],
+    "gap": "Nested deselection and protected exports"
+  },
+  "EX02": {
+    "tests": [
+      "file_operations/ex01_protect_edits_across_reopen"
+    ],
+    "gap": "Cancellation, interrupted cleanup and delayed events"
+  },
+  "EX03": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::reselecting_adopts_kept_copies_including_shortcuts"
+    ],
+    "gap": "Unknown hashes, nested exclusions and type collision"
+  },
+  "EX04": {
+    "tests": [],
+    "gap": "Remember former IDs through exclusion and raise deletion conflict"
+  },
+  "EX05": {
+    "tests": [
+      "revolution_drive_application/use_cases::offline::tests::clearing_the_cache_keeps_offline_items",
+      "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index"
+    ],
+    "gap": "Trace pause, unpin, eviction and unmount"
+  },
+  "CF01": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::changed_on_both_sides_keeps_both_versions",
+      "revolution_drive_composition/host::tests::each_problem_is_notified_once_until_it_recovers"
+    ],
+    "gap": "Defer instead of automatic upload and persist choices"
+  },
+  "CF02": {
+    "tests": [
+      "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension"
+    ],
+    "gap": "User selection and timeout after creating copy"
+  },
+  "CF03": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::deleted_file_comes_back_if_it_changed_in_drive"
+    ],
+    "gap": "Persistent conflict and stale-choice prevention"
+  },
+  "GD01": {
+    "tests": [
+      "revolution_drive_application/use_cases::sync::tests::edited_shortcut_is_rewritten_and_the_document_untouched"
+    ],
+    "gap": "Fake browser and regenerated export"
+  },
+  "GD02": {
+    "tests": [],
+    "gap": "Separate DOCX with unknown outcome and restart"
+  },
+  "GD03": {
+    "tests": [],
+    "gap": "Checked native replacement for three formats"
+  },
+  "GD04": {
+    "tests": [],
+    "gap": "Unsupported, unauthorized, missing and stale originals"
+  },
+  "GD05": {
+    "tests": [],
+    "gap": "Opposite account policies and ordinary Office files"
+  },
+  "RC01": {
+    "tests": [
+      "revolution_drive_application/streaming::tests::failed_background_listings_wait_before_retrying"
+    ],
+    "gap": "Clock-controlled throttling, outage and write recovery"
+  },
+  "RC02": {
+    "tests": [
+      "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart"
+    ],
+    "gap": "Crash after server acceptance before acknowledgement"
+  },
+  "RC03": {
+    "tests": [
+      "revolution_drive_adapter_sqlite/tests::upgrades_databases_without_inodes",
+      "revolution_drive_adapter_sqlite/tests::state_survives_reopening",
+      "revolution_drive_adapter_sqlite/tests::stores_items_per_account_with_exact_times"
+    ],
+    "gap": "Migration fault, rollback and pending uploads"
+  },
+  "AU01": {
+    "tests": [
+      "revolution_drive_adapter_google/client_config::tests::no_implicit_client",
+      "revolution_drive_adapter_google/client_config::tests::parses_google_desktop_client_file",
+      "revolution_drive_adapter_google/client_config::tests::rejects_web_client_file"
+    ],
+    "gap": "Manual entry and protected import flow"
+  },
+  "AU02": {
+    "tests": [
+      "revolution_drive_adapter_google/auth::tests::loopback_receives_code_and_ignores_other_requests",
+      "revolution_drive_adapter_google/auth::tests::rejects_wrong_state_and_errors"
+    ],
+    "gap": "Fake token exchange, cancellation and replay"
+  },
+  "AU03": {
+    "tests": [
+      "revolution_drive_application/tokens::tests::caches_token_until_expiry",
+      "revolution_drive_application/tokens::tests::fails_without_credentials"
+    ],
+    "gap": "Expiry, revocation and reconnection"
+  },
+  "AU04": {
+    "tests": [],
+    "gap": "Encrypted profile and locked fake portal"
+  },
+  "AU05": {
+    "tests": [
+      "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index",
+      "revolution_drive_adapter_config/accounts::tests::remove_deletes_only_matching_account"
+    ],
+    "gap": "Cross-account disconnect with queued operation"
+  },
+  "AU06": {
+    "tests": [
+      "revolution_drive_application/ports::auth::tests::tokens_are_redacted_in_debug_output"
+    ],
+    "gap": "Scan controlled marker across storage, logs and sync parent"
+  },
+  "UI01": {
+    "tests": [
+      "revolution_drive_adapter_dbus/tests::client_controls_the_served_host",
+      "revolution_drive_application/use_cases::sync::tests::reports_progress"
+    ],
+    "gap": "Switcher, cancellation and persistent problems in GTK"
+  },
+  "UI02": {
+    "tests": [
+      "revolution_drive_gui/tray::tests::the_icon_is_drawn_in_each_color",
+      "locale_tests.startup"
+    ],
+    "gap": "Tray absence and settings reopening"
+  },
+  "ST01": {
+    "tests": [
+      "revolution_drive_application/streaming::tests::shows_the_drive_without_downloading_anything",
+      "revolution_drive_application/streaming::tests::reads_fetch_only_the_blocks_needed_and_only_once",
+      "revolution_drive_application/use_cases::offline::tests::the_streamed_folder_reads_offline_files_without_the_network"
+    ],
+    "gap": "Large listing and combined pin smoke"
+  },
+  "ST02": {
+    "tests": [
+      "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
+      "revolution_drive_adapter_cache/tests::pinned_files_are_never_evicted_and_do_not_count",
+      "revolution_drive_adapter_localfs/staging::tests::keeps_content_and_details_across_reopening"
+    ],
+    "gap": "Remount under pressure with dirty content"
+  },
+  "PK01": {
+    "tests": [
+      "inputs.package"
+    ]
+  },
+  "DC01": {
+    "tests": [
+      "inputs.docs"
+    ]
+  },
+  "LC01": {
+    "tests": [
+      "catalogs/lc01_catalog_contract",
+      "revolution_drive_i18n/tests::all_locales_define_the_same_messages"
+    ]
+  },
+  "LC02": {
+    "tests": [
+      "locale_tests.lc02",
+      "revolution_drive_i18n/tests::negotiates_supported_locale"
+    ],
+    "gap": "Per-ID formatting fallback and fail-closed warnings"
+  },
+  "LC03": {
+    "tests": [],
+    "gap": "Persistent pre-login selector and removed locale"
+  },
+  "LC04": {
+    "tests": [
+      "revolution_drive_i18n/tests::formats_files_left",
+      "revolution_drive_i18n/tests::renders_names_and_formats_literally",
+      "revolution_drive_i18n/tests::formats_dates_per_locale",
+      "revolution_drive_i18n/tests::formats_sizes_per_locale"
+    ],
+    "gap": "GTK markup and accessible rendering"
+  },
+  "LC05": {
+    "tests": [
+      "locale_tests.lc05",
+      "revolution_drive_i18n/tests::embedded_locales_match_production_tree"
+    ],
+    "gap": "Compare against the pre-login selector"
+  },
+  "LC06": {
+    "tests": [
+      "locale_tests.startup"
+    ],
+    "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
+  },
+  "LC07": {
+    "tests": [],
+    "gap": "Paused language switch and equivalent request histories"
+  },
+  "LC08": {
+    "tests": [
+      "workflow_tests.lc08"
+    ],
+    "gap": "Hardcoded GTK binding and stale description detection"
+  },
+  "CI01": {
+    "tests": [
+      "workflow_tests.ci01"
+    ]
+  },
+  "CI02": {
+    "tests": [
+      "workflow_tests.ci02"
+    ]
+  },
+  "CI03": {
+    "tests": [
+      "workflow_tests.ci03"
+    ]
+  },
+  "CI04": {
+    "tests": [
+      "workflow_tests.ci04"
+    ]
+  },
+  "CI05": {
+    "tests": [
+      "workflow_tests.ci05"
+    ]
+  },
+  "CI06": {
+    "tests": [
+      "workflow_tests.ci06"
+    ]
+  },
+  "CI07": {
+    "tests": [
+      "workflow_tests.ci07"
+    ]
+  },
+  "CI08": {
+    "tests": [
+      "workflow_tests.ci08"
+    ]
+  }
+}

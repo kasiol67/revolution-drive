@@ -1,0 +1,114 @@
+"""Non-networking checks shared by regression and packaging."""
+from pathlib import Path
+import re
+import sys
+import tomllib
+import xml.etree.ElementTree as ET
+import yaml
+import tempfile
+from metadata import generate
+
+APP = "io.github.kasiol67.RevolutionDrive"
+MANIFEST = Path(f"flatpak/{APP}.yml")
+LOCALES = Path("crates/i18n/locales")
+WORKFLOWS = Path(".github/workflows")
+RULES = {
+    "client": rb"[0-9]{6,}-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com",
+    "secret": rb"GOCSPX-[a-zA-Z0-9_-]{10,}",
+    "token": rb"\b(?:ya29\.|1//|AIza)[a-zA-Z0-9._-]{20,}",
+    "key": rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+    "injection": rb"(?:env!|option_env!|env::var)\s*\(\s*\"[A-Z_]*(?:CLIENT_ID|CLIENT_SECRET|ACCESS_TOKEN|REFRESH_TOKEN|API_KEY)",
+    "build-variable": rb"(?i)(?:secrets\.|--build-arg\s+|--env=|\bexport\s+)[\w]*(?:oauth|google|client_secret|client_id|refresh_token|access_token)",
+    "credential-json": rb'(?i)"(?:client_id|client_secret|api_key|refresh_token|access_token|password|private_key)"\s*:\s*"[^"]{8,}"',
+}
+PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqlite3",
+           "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials"}
+
+
+def scan(root):
+    for path in root.rglob("*"):
+        if root == Path(".") and any(p in (".git", "target") for p in path.parts):
+            continue
+        if path.name in PROFILE:
+            raise ValueError(f"{path}: profile")
+        if path.is_symlink():
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"{path}: link outside installation")
+            continue
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            carry = b""
+            while chunk := stream.read(1024 * 1024):
+                data = carry + chunk
+                for rule, pattern in RULES.items():
+                    if re.search(pattern, data):
+                        raise ValueError(f"{path}: {rule}")
+                carry = data[-1024:]
+
+
+def metadata(base=Path("data")):
+    desktop = (base / (APP + ".desktop")).read_text()
+    xml = ET.parse(base / (APP + ".metainfo.xml"))
+    if xml.findtext("id") != APP or f"Icon={APP}\n" not in desktop or "Exec=revolution-drive-gui\n" not in desktop:
+        raise ValueError("identity")
+    if xml.find("releases/release").attrib["version"] != tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]:
+        raise ValueError("AppStream version")
+    for ftl in LOCALES.glob("*/main.ftl"):
+        locale = ftl.parent.name
+        suffix = "" if locale == "en-US" else f"[{locale.replace('-', '_')}]"
+        msg = re.search(r"^desktop-comment = (.+)$", ftl.read_text(), re.M)
+        if not msg or f"Comment{suffix}={msg[1]}\n" not in desktop:
+            raise ValueError("launcher " + locale)
+        expected = None if locale == "en-US" else locale.replace("-", "_")
+        texts = {node.get("{http://www.w3.org/XML/1998/namespace}lang"): node.text for node in xml.findall("summary")}
+        paragraph = re.search(r"^desktop-description = (.+)$", ftl.read_text(), re.M)
+        body = {node.get("{http://www.w3.org/XML/1998/namespace}lang"): node.text for node in xml.findall("description/p")}
+        if not paragraph or body.get(expected) != paragraph[1]:
+            raise ValueError("AppStream description " + locale)
+        if texts.get(expected) != msg[1]:
+            raise ValueError("AppStream " + locale)
+
+
+def package():
+    manifest = yaml.safe_load(MANIFEST.read_text())
+    assert manifest["id"] == APP and manifest["command"] == "revolution-drive-gui"
+    assert "branch" not in manifest and "finish-args" in manifest
+    assert "--filesystem=home" not in manifest["finish-args"]
+    assert manifest["runtime-version"] == "51"
+    module, = manifest["modules"]
+    assert manifest["build-options"]["env"]["CARGO_HOME"] == "/run/build/" + module["name"] + "/cargo"
+    assert "cargo build --release --locked --offline" in module["build-commands"]
+    assert module["sources"][0]["path"] == ".." and "docs" in module["sources"][0]["skip"]
+    assert "cargo-sources.json" in module["sources"]
+    assert Path("flatpak/fusermount3-host").stat().st_mode & 0o111
+    for component in ("gui/src/main", "adapter-keyring/src/lib", "adapter-dbus/src/lib"):
+        assert APP in Path("crates", component + ".rs").read_text()
+    assert {p.stem for p in WORKFLOWS.glob("*.yml")} == {"tests", "flatpak-preview", "flatpak-release"}
+    for root in ("crates", "data", "flatpak", "packaging", ".github"):
+        for file in Path(root).rglob("*"):
+            if file.is_file() and b"NextGDrive" in file.read_bytes():
+                raise ValueError(f"{file}: obsolete identity")
+    scan(Path("."))
+    with tempfile.TemporaryDirectory() as tmp:
+        generate(Path(tmp))
+        metadata(Path(tmp))
+    metadata()
+
+
+def docs():
+    for path in [*Path(".").glob("*.md"), *Path("docs").rglob("*.md")]:
+        for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
+            target = link.split("#")[0]
+            if target and "://" not in target and not (path.parent / target).is_file():
+                raise ValueError(f"{path}: broken link")
+    for name in ("tests", "flatpak-preview", "flatpak-release"):
+        assert (WORKFLOWS / f"{name}.yml").is_file()
+    for path in ("CHANGELOG.md", "docs/architecture.md", "docs/database.md", "scripts/test-regression.sh"):
+        assert Path(path).stat().st_size
+
+
+if __name__ == "__main__":
+    for directory in sys.argv[1:]:
+        assert Path(directory).is_dir()
+        scan(Path(directory))

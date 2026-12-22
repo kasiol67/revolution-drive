@@ -136,6 +136,7 @@ impl CredentialStore for InMemoryCredentials {
 #[derive(Default)]
 pub struct FakeAuth {
     refreshes: AtomicUsize,
+    grant: Option<String>,
 }
 
 pub struct FakePending;
@@ -145,6 +146,12 @@ impl FakeAuth {
     pub const REFRESH_TOKEN: &str = "refresh";
     pub const ACCESS_TOKEN: &str = "access";
 
+    pub fn scoped(id: &str) -> Self {
+        Self {
+            grant: Some(format!("fixture-{id}")),
+            ..Self::default()
+        }
+    }
     pub fn refresh_count(&self) -> usize {
         self.refreshes.load(Ordering::Relaxed)
     }
@@ -174,7 +181,7 @@ impl Authenticator for FakeAuth {
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         if token.secret() == Self::REFRESH_TOKEN {
             Ok(AccessGrant {
-                token: AccessToken::new(Self::ACCESS_TOKEN),
+                token: AccessToken::new(self.grant.as_deref().unwrap_or(Self::ACCESS_TOKEN)),
                 expires_in: Duration::from_secs(3600),
             })
         } else {
@@ -188,6 +195,7 @@ impl Authenticator for FakeAuth {
 pub struct FakeDrive {
     account: Account,
     inner: Mutex<DriveState>,
+    scoped: bool,
     pub changes_calls: AtomicUsize,
     /// Calls to `children`, to check which listings ask Drive.
     pub children_calls: AtomicUsize,
@@ -207,6 +215,7 @@ pub struct FakeDrive {
 
 #[derive(Default)]
 struct DriveState {
+    mutations: Vec<(String, &'static str, String)>,
     items: BTreeMap<DriveItemId, DriveItem>,
     contents: BTreeMap<DriveItemId, Vec<u8>>,
     /// Folders whose listing fails, to simulate API errors.
@@ -302,6 +311,7 @@ impl FakeDrive {
         Self {
             account,
             inner: Mutex::new(state),
+            scoped: false,
             changes_calls: AtomicUsize::new(0),
             children_calls: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
@@ -416,6 +426,17 @@ impl FakeDrive {
         self.state().items.contains_key(&DriveItemId::new(id))
     }
 
+    pub fn requests(&self) -> Vec<(String, &'static str, String)> {
+        self.state().mutations.clone()
+    }
+    pub fn raw(&self, id: &str) -> Vec<u8> {
+        self.state().contents[&DriveItemId::new(id)].clone()
+    }
+    fn record(&self, op: &'static str, id: &DriveItemId) {
+        self.state()
+            .mutations
+            .push((self.account.id.as_str().to_owned(), op, id.to_string()));
+    }
     pub fn trashed(&self) -> Vec<String> {
         self.state()
             .trashed
@@ -424,7 +445,18 @@ impl FakeDrive {
             .collect()
     }
 
-    fn check(token: &AccessToken) -> Result<(), PortError> {
+    pub fn with_account_guard(mut self) -> Self {
+        self.scoped = true;
+        self
+    }
+    fn check(&self, token: &AccessToken) -> Result<(), PortError> {
+        if self.scoped {
+            assert!(
+                token.secret() == format!("fixture-{}", self.account.id.as_str()),
+                "foreign account grant"
+            );
+            return Ok(());
+        }
         if token.secret() == FakeAuth::ACCESS_TOKEN {
             Ok(())
         } else {
@@ -443,7 +475,7 @@ impl FakeDrive {
 
 impl DriveService for FakeDrive {
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         Ok(DriveAccountInfo {
             account: self.account.clone(),
             quota: Self::QUOTA,
@@ -451,7 +483,7 @@ impl DriveService for FakeDrive {
     }
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         let mut drives = vec![Drive {
             root: DriveItemId::new("root"),
             kind: DriveKind::MyDrive,
@@ -468,7 +500,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.children_calls.fetch_add(1, Ordering::Relaxed);
         let children = {
             let state = self.state();
@@ -488,7 +520,7 @@ impl DriveService for FakeDrive {
     }
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.get(id)
     }
 
@@ -497,7 +529,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         cursor: Option<&str>,
     ) -> Result<Changes, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let current = self.state().version.to_string();
         Ok(Changes {
@@ -514,7 +546,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         cursor: &str,
     ) -> Result<ChangedItems, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         let current = state.version.to_string();
@@ -550,7 +582,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         let state = self.state();
         if state.failing.contains(&drive.root) {
             return Err(PortError::new("listing failed"));
@@ -569,7 +601,7 @@ impl DriveService for FakeDrive {
         id: &DriveItemId,
         out: &mut W,
     ) -> Result<(), PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         let content = {
             let state = self.state();
             if state.corrupt.as_ref() == Some(id) {
@@ -595,7 +627,8 @@ impl DriveService for FakeDrive {
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.record("mkdir", parent);
+        self.check(token)?;
         let mut state = self.state();
         let modified = state.tick();
         let item = DriveItem {
@@ -618,7 +651,11 @@ impl DriveService for FakeDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        match target {
+            UploadTarget::New { parent, .. } => self.record("create", parent),
+            UploadTarget::Existing(id) => self.record("update", id),
+        }
+        self.check(token)?;
         if self.fail_uploads.load(Ordering::Relaxed) {
             return Err(PortError::new("offline"));
         }
@@ -682,7 +719,8 @@ impl DriveService for FakeDrive {
         to: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.record("move", id);
+        self.check(token)?;
         let mut state = self.state();
         state.version += 1;
         let item = state
@@ -698,7 +736,8 @@ impl DriveService for FakeDrive {
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        Self::check(token)?;
+        self.record("trash", id);
+        self.check(token)?;
         let mut state = self.state();
         if !self.get_unlocked(&state, id)?.capabilities.trash {
             return Err(PortError::new("not allowed"));
@@ -716,7 +755,7 @@ impl DriveService for FakeDrive {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.range_calls.fetch_add(1, Ordering::Relaxed);
         let state = self.state();
         let content = state
@@ -733,7 +772,7 @@ impl DriveService for FakeDrive {
     }
 
     async fn trashed_items(&self, token: &AccessToken) -> Result<Vec<TrashedItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         let state = self.state();
         Ok(state
             .bin
@@ -749,7 +788,8 @@ impl DriveService for FakeDrive {
     }
 
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.record("restore", id);
+        self.check(token)?;
         let mut state = self.state();
         let (_, hidden) = state
             .bin
@@ -994,6 +1034,9 @@ impl LocalFileSystem for FakeFileSystem {
     }
 
     async fn md5_hex(&self, path: &Path) -> Result<String, PortError> {
+        self.cleanup_digest(path)
+    }
+    fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {
         match self.nodes.lock().unwrap().get(path) {
             Some(Node::File { content, .. }) => Ok(md5_hex(content)),
             _ => Err(PortError::new("not a file")),

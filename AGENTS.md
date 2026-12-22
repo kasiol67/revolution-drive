@@ -127,12 +127,12 @@ Apply the [conflict resolution rules](#resolving-conflicts-between-sources) when
 
 | Path from repository root | Required content |
 | --- | --- |
-| `.github/workflows/tests.yml` | Run the complete regression suite on every PR revision and every push to `dev` without path filters. Only a passing, trusted `dev` push may trigger an automatic preview when packaging inputs warrant it. |
-| `.github/workflows/flatpak-preview.yml` | Accept the conditional call from `tests.yml` and validated manual requests for `dev`, `beta` or `rc` on the exact tested `dev` revision. Deliver verified Actions artifacts only. |
-| `.github/workflows/flatpak-release.yml` | Require the owner's manual authorization for an exact `main` SHA and stable version. Repeat regression, build and verify before protected signing and publication. Codex must never trigger a public release. |
-| `docs/architecture.md` | Map actual Rust crates and entry points to their responsibilities. Trace one sync operation through the GUI or CLI, worker, storage and Drive API. Describe account isolation and the Mirror and Stream paths. |
-| `docs/database.md` | Document the storage engine, schema and migration locations, tables, keys, relationships and indexes. Explain account and Drive ID mappings, duplicate names, pending work, upgrades and recovery. Flag any gaps between the schema and intended behavior. |
-| `CHANGELOG.md` | Keep this file at the repository root. Start a Revolution Drive `Unreleased` section for changes made since the initial import. Record the source version as provenance. Do not list features as delivered before implementation or mark `0.1.0` as released in advance. |
+| [`.github/workflows/tests.yml`](.github/workflows/tests.yml) | Run the complete regression suite on every PR revision and every push to `dev` without path filters. Only a passing, trusted `dev` push may trigger an automatic preview when packaging inputs warrant it. |
+| [`.github/workflows/flatpak-preview.yml`](.github/workflows/flatpak-preview.yml) | Accept the conditional call from `tests.yml` and validated manual requests for `dev`, `beta` or `rc` on the exact tested `dev` revision. Deliver verified Actions artifacts only. |
+| [`.github/workflows/flatpak-release.yml`](.github/workflows/flatpak-release.yml) | Require the owner's manual authorization for an exact `main` SHA and stable version. Repeat regression, build and verify before protected signing and publication. Codex must never trigger a public release. |
+| [`docs/architecture.md`](docs/architecture.md) | Map actual Rust crates and entry points to their responsibilities. Trace one sync operation through the GUI or CLI, worker, storage and Drive API. Describe account isolation and the Mirror and Stream paths. |
+| [`docs/database.md`](docs/database.md) | Document the storage engine, schema and migration locations, tables, keys, relationships and indexes. Explain account and Drive ID mappings, duplicate names, pending work, upgrades and recovery. Flag any gaps between the schema and intended behavior. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Keep this file at the repository root. Start a Revolution Drive `Unreleased` section for changes made since the initial import. Record the source version as provenance. Do not list features as delivered before implementation or mark `0.1.0` as released in advance. |
 
 In the same PR, implement `bash scripts/test-regression.sh` and complete the case-to-test map in the existing [docs/tests.md](docs/tests.md). Verify the documents against the imported code, schema, build definitions and tests. Link all six files here once they exist.
 

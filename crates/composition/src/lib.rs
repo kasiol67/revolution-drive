@@ -304,20 +304,20 @@ impl Services {
 
 /// Label for conflict copies, with the local date and time:
 /// `report (conflicted copy 2026-10-23 14-30).pdf`.
-pub fn conflict_label(i18n: &Localizer) -> String {
+pub fn conflict_label(_i18n: &Localizer) -> String {
     let now = jiff::ZonedDateTime::now()
         .strftime("%Y-%m-%d %H-%M")
         .to_string();
-    i18n.tr_args("conflict-copy-label", [("date", now.into())])
+    format!("conflict-{now}")
 }
 
-/// `~/RevolutionDrive`, with folder names in the current language.
+/// `~/RevolutionDrive`, with stable first-run folder names.
 fn default_settings(i18n: &Localizer) -> Result<Settings, String> {
     let home = std::env::home_dir().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
     Ok(Settings {
         sync_root: home.join(DEFAULT_SYNC_DIR),
-        my_drive_folder: i18n.tr("folder-my-drive"),
-        shared_drives_folder: i18n.tr("folder-shared-drives"),
+        my_drive_folder: "My Drive".into(),
+        shared_drives_folder: "Shared drives".into(),
         poll_interval_secs: Settings::DEFAULT_POLL_INTERVAL_SECS,
         notifications: true,
         streamed: std::collections::BTreeSet::new(),

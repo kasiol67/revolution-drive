@@ -28,6 +28,7 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     pub fs: &'a F,
     pub store: &'a T,
     pub account: &'a Account,
+    pub confirmed: &'a [(revolution_drive_domain::AccountId, SyncedItem)],
     /// Absolute account folder; every other path is relative to it.
     pub dir: PathBuf,
     pub conflict_label: String,
@@ -83,6 +84,7 @@ where
             let held = op_item(&op).is_some_and(|id| self.held.contains(id));
             let failed_move = match &op {
                 Op::MoveLocal { id, from, .. } => Some((id.clone(), from.clone())),
+                Op::Trash(id) => self.state.get(id).map(|s| (id.clone(), s.path.clone())),
                 _ => None,
             };
             let result = if held { Ok(()) } else { self.apply(op).await };
@@ -122,7 +124,33 @@ where
             Op::Download(id) => self.download(&id).await,
             Op::DownloadOrAdopt(id) => self.download_or_adopt(&id).await,
             Op::UploadUpdate { id, path } => {
-                let selection = self.wanted(&id)?.selection.clone();
+                let w = self.wanted(&id)?.clone();
+                let selection = w.selection.clone();
+                // Editor replace and timestamp changes can leave every byte intact.
+                if let ItemKind::File {
+                    md5: Some(expected),
+                    ..
+                } = &w.item.kind
+                {
+                    let before = self.local_meta(&path)?;
+                    let actual = self
+                        .fs
+                        .md5_hex(&self.dir.join(&path))
+                        .await
+                        .map_err(AppError::Storage)?;
+                    if &actual == expected {
+                        let after = self.local_meta(&path)?;
+                        if before.modified != after.modified
+                            || before.inode != after.inode
+                            || before.size != after.size
+                        {
+                            return Err(AppError::Storage(PortError::new(
+                                "local.changed_while_reading",
+                            )));
+                        }
+                        return self.record(&w.item, &selection, &path, &after);
+                    }
+                }
                 self.upload(UploadKind::Update(&id), &path, &selection)
                     .await
             }
@@ -191,6 +219,12 @@ where
             remote_modified: item.modified,
             remote_md5: match &item.kind {
                 ItemKind::File { md5, .. } => md5.clone(),
+                // A native document has no media checksum. Record only the generated local representation.
+                ItemKind::GoogleDoc { .. } => Some(
+                    self.fs
+                        .cleanup_digest(&self.dir.join(path))
+                        .map_err(AppError::Storage)?,
+                ),
                 _ => None,
             },
             local_size: if local.is_dir { 0 } else { local.size },
@@ -233,6 +267,33 @@ where
 
     async fn trash(&mut self, id: &DriveItemId) -> Result<(), AppError> {
         let w = self.wanted(id)?.clone();
+        // A denied, failed or unconfirmed folder operation must also retain its children.
+        let verified = self.state.get(id).is_some_and(|saved| {
+            saved.path == w.path
+                && saved.selection == w.selection
+                && self
+                    .confirmed
+                    .iter()
+                    .any(|(account, record)| account == &self.account.id && saved == record)
+                && self
+                    .state
+                    .values()
+                    .filter(|other| other.path == saved.path)
+                    .count()
+                    == 1
+        });
+        if !verified
+            || self
+                .fs
+                .metadata(&self.dir.join(&w.path))
+                .map_err(AppError::Storage)?
+                .is_some()
+        {
+            self.hold(id, &w.path);
+            self.report
+                .conflict(self.dir.join(&w.path), ConflictReason::DeletionUnconfirmed);
+            return Ok(());
+        }
         let token = self.tokens.access_token(self.account).await?;
         let caps = w.item.capabilities;
         let result = if caps.trash {
@@ -241,7 +302,7 @@ where
             // Not ours to delete: put the local copy back.
             self.report
                 .conflict(self.dir.join(&w.path), ConflictReason::CannotDelete);
-            self.forget(id)?;
+            self.hold(id, &w.path);
             return if w.item.kind == ItemKind::Folder {
                 self.make_local_dir(id)
             } else {

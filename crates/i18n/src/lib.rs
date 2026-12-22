@@ -21,9 +21,31 @@ fluent_templates::static_loader! {
 
 const FALLBACK: LanguageIdentifier = langid!("en-US");
 
-/// Supported locales. Any other variant of a supported language (e.g. `pt-PT`,
-/// `es-MX`) is served by the entry with the same language.
-static SUPPORTED: [LanguageIdentifier; 3] = [langid!("en-US"), langid!("pt-BR"), langid!("es")];
+include!(concat!(env!("OUT_DIR"), "/check_tags.rs"));
+
+/// Production catalogs only, in stable language tag order.
+pub fn available_languages() -> Vec<LanguageIdentifier> {
+    let mut tags: Vec<_> = LOCALES.locales().cloned().collect();
+    tags.sort_by_key(ToString::to_string);
+    tags
+}
+
+fn negotiate(requested: &LanguageIdentifier) -> LanguageIdentifier {
+    let tags = available_languages();
+    let base = LanguageIdentifier::from_parts(requested.language, None, None, &[]);
+    let preferred = match requested.language.as_str() {
+        "en" => FALLBACK,
+        "pt" => langid!("pt-BR"),
+        _ => base.clone(),
+    };
+    tags.iter()
+        .find(|tag| *tag == requested)
+        .or_else(|| tags.iter().find(|tag| **tag == base))
+        .or_else(|| tags.iter().find(|tag| **tag == preferred))
+        .or_else(|| tags.iter().find(|tag| tag.language == requested.language))
+        .cloned()
+        .unwrap_or(FALLBACK)
+}
 
 #[derive(Clone)]
 pub struct Localizer {
@@ -47,13 +69,8 @@ impl Localizer {
         let lang = tag
             .parse::<LanguageIdentifier>()
             .ok()
-            .and_then(|requested| {
-                SUPPORTED
-                    .iter()
-                    .find(|s| **s == requested)
-                    .or_else(|| SUPPORTED.iter().find(|s| s.language == requested.language))
-                    .cloned()
-            })
+            .as_ref()
+            .map(negotiate)
             .unwrap_or(FALLBACK);
         Self { lang }
     }
@@ -217,6 +234,7 @@ impl Localizer {
         self.tr(match reason {
             ConflictReason::TypeClash => "conflict-type-clash",
             ConflictReason::ReadOnly => "conflict-read-only",
+            ConflictReason::DeletionUnconfirmed => "conflict-deletion-unconfirmed",
             ConflictReason::CannotDelete => "conflict-cannot-delete",
         })
     }
@@ -250,15 +268,32 @@ mod tests {
     #[test]
     fn negotiates_supported_locale() {
         for (tag, expected) in [
+            ("pl_PL.UTF-8", "pl"),
+            ("pl-PL", "pl"),
+            ("pl", "pl"),
+            ("invalid!", "en-US"),
             ("pt-BR", "pt-BR"),
             ("pt_BR.UTF-8", "pt-BR"),
             ("pt-PT", "pt-BR"),
             ("es-MX", "es"),
             ("en-GB", "en-US"),
-            ("de-DE", "en-US"),
+            (
+                "de-DE",
+                if LOCALES.locales().any(|id| id == &langid!("de")) {
+                    "de"
+                } else {
+                    "en-US"
+                },
+            ),
+            ("qzz-ZZ", "en-US"),
             ("C", "en-US"),
             ("", "en-US"),
         ] {
+            // An added regional catalog takes precedence over the initial
+            // four catalogs' fallback, including in incremental build tests.
+            let normalized = tag.split('.').next().unwrap().replace('_', "-");
+            let exact = LOCALES.locales().find(|id| id.to_string() == normalized);
+            let expected = exact.map_or_else(|| expected.to_owned(), ToString::to_string);
             assert_eq!(
                 Localizer::new(tag).language().to_string(),
                 expected,
@@ -285,11 +320,19 @@ mod tests {
         assert_eq!(pt.len(), "20/10/2025 19:40".len(), "{pt}");
         assert!(pt.contains("/2025"), "{pt}");
         assert!(en.starts_with("2025-10-"), "{en}");
+        let local = jiff::Timestamp::try_from(time)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(
+            Localizer::new("pl").date_time(time),
+            local.strftime("%d.%m.%Y %H:%M").to_string()
+        );
     }
 
     #[test]
     fn formats_sizes_per_locale() {
         let (en, pt) = (Localizer::new("en-US"), Localizer::new("pt-BR"));
+        assert_eq!(Localizer::new("pl").bytes(1536), "1,5 KB");
         assert_eq!(en.bytes(0), "0 B");
         assert_eq!(en.bytes(1536), "1.5 KB");
         assert_eq!(pt.bytes(1536), "1,5 KB");
@@ -311,6 +354,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn embedded_locales_match_production_tree() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/locales");
+        let mut disk: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        disk.sort();
+        let languages = available_languages();
+        let embedded: Vec<_> = languages.iter().map(ToString::to_string).collect();
+        assert_eq!(embedded, disk);
+        for tag in languages {
+            assert_eq!(Localizer::new(&tag.to_string()).language(), &tag);
+        }
+    }
+
+    #[test]
+    fn formats_files_left() {
+        let en = Localizer::new("en-US");
+        let pl = Localizer::new("pl");
+        for (count, english, polish) in [
+            (0, "0 files remaining", "Pozostało 0 plików"),
+            (1, "1 file remaining", "Pozostał 1 plik"),
+            (2, "2 files remaining", "Pozostały 2 pliki"),
+            (5, "5 files remaining", "Pozostało 5 plików"),
+            (12, "12 files remaining", "Pozostało 12 plików"),
+            (21, "21 files remaining", "Pozostało 21 plików"),
+            (22, "22 files remaining", "Pozostały 22 pliki"),
+            (112, "112 files remaining", "Pozostało 112 plików"),
+        ] {
+            for (localizer, expected) in [(&pl, polish), (&en, english)] {
+                assert_eq!(
+                    localizer.tr_args("gui-files-left", [("count", FluentValue::from(count))]),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renders_names_and_formats_literally() {
+        let name = r#"Łódź "A" & <b>B</b>"#;
+        for (tag, title, prefix, suffix) in [
+            (
+                "pl",
+                format!("Wykluczenie folderu „{name}”"),
+                "Aplikacja przekonwertuje ",
+                " z powrotem i zastąpi całą treść oryginalnego dokumentu Google. Zmianę zobaczą także osoby, którym go udostępniono. Część formatowania lub funkcji może zostać utracona.",
+            ),
+            (
+                "en-US",
+                format!("Exclude folder “{name}”"),
+                "The app will convert the ",
+                " file back and replace the entire contents of the original Google document. People who have access to the document will see this change too. Some formatting or features may be lost.",
+            ),
+        ] {
+            let localizer = Localizer::new(tag);
+            assert_eq!(
+                localizer.tr_args("gui-deselect-title", [("name", name.into())]),
+                title
+            );
+            for format in ["DOCX", "XLSX", "PPTX"] {
+                assert_eq!(
+                    localizer.tr_args("gui-export-replace-body", [("format", format.into())]),
+                    format!("{prefix}{format}{suffix}")
+                );
+            }
+        }
+    }
+
     fn message_ids(locale: &str) -> BTreeSet<String> {
         let path = format!("{}/locales/{locale}/main.ftl", env!("CARGO_MANIFEST_DIR"));
         fs::read_to_string(path)
@@ -325,7 +438,7 @@ mod tests {
     #[test]
     fn all_locales_define_the_same_messages() {
         let reference = message_ids("en-US");
-        for locale in SUPPORTED.iter().map(ToString::to_string) {
+        for locale in available_languages().iter().map(ToString::to_string) {
             assert_eq!(
                 message_ids(&locale),
                 reference,
