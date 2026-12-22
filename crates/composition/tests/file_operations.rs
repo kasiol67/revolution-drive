@@ -1039,3 +1039,45 @@ async fn ex04_empty_narrow_scan_does_not_forget_a_moved_edit() {
         }
     }
 }
+
+#[tokio::test]
+async fn ex04_recreated_path_cannot_authorize_another_id() {
+    for removed in [true, false] {
+        let f = Fixture::new();
+        f.pass().await;
+        let old = f.mapped("child");
+        fs::write(&old, b"unsent change").unwrap();
+        let docs = DriveItemId::new("docs");
+        let cleanup =
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap();
+        assert!(cleanup.kept.contains(&old));
+        let retained = f.evidence("child");
+        if removed {
+            f.drive.remove("child");
+        }
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &docs)
+            .await
+            .unwrap();
+        f.pass().await;
+        let sample = f.evidence("sample");
+        let occupied = f.mapped("sample");
+        fs::rename(&old, &occupied).unwrap();
+        fs::write(&old, b"unrelated").unwrap();
+        for _ in 0..2 {
+            let report = f.pass().await;
+            for path in [&old, &occupied] {
+                assert!(report.conflicts.iter().any(|c| &c.path == path));
+            }
+            assert_eq!(f.evidence("child"), retained);
+            assert_eq!(f.evidence("sample"), sample);
+            assert_eq!(fs::read(&old).unwrap(), b"unrelated");
+            assert_eq!(fs::read(&occupied).unwrap(), b"unsent change");
+            assert_eq!(f.drive.raw("sample"), b"first");
+            assert_eq!(f.drive.has("child"), !removed);
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}

@@ -136,26 +136,23 @@ pub(super) fn plan(
     // A file can be renamed across selection boundaries while excluded.
     // If its old path is outside this scan we cannot prove a deletion or a
     // new upload. Only the original account's retained records apply here.
-    let outside = state.values().any(|b| {
-        b.local_inode == 0
-            && b.kind != SyncedKind::Folder
-            && !base.contains_key(&b.id)
-            && root_of(roots, &b.path).is_none()
-    });
-    let missing_identity = state.values().any(|b| {
-        b.local_inode == 0 && b.kind != SyncedKind::Folder && !local.contains_key(&b.path)
-    });
+    // Recreating the old path is not a resolution. The edit can now be at
+    // another tracked path, even if the original path is occupied again.
+    let unresolved_identity = state
+        .values()
+        .any(|b| b.local_inode == 0 && b.kind != SyncedKind::Folder);
     let uncertain_destination = |item: &SyncedItem, meta: &LocalMetadata| {
         item.kind != SyncedKind::Folder
             && !meta.is_dir
             && (item.local_inode == 0 || meta.inode != item.local_inode || !unchanged(item, meta))
     };
     let has_candidates = local.keys().any(|path| !known.contains(path))
-        || (missing_identity
+        || (unresolved_identity
             && base.values().any(|b| {
-                local
-                    .get(&b.path)
-                    .is_some_and(|meta| uncertain_destination(b, meta))
+                b.local_inode != 0
+                    && local
+                        .get(&b.path)
+                        .is_some_and(|meta| uncertain_destination(b, meta))
             }));
 
     let handled = trash_deleted_folders(&mut planner, &base, &remote, &local, missing);
@@ -204,9 +201,9 @@ pub(super) fn plan(
                     continue;
                 }
             }
-            if current.is_none()
-                && b.local_inode == 0
-                && (r.is_none() || has_candidates || !is_selected(&b.selection))
+            if b.local_inode == 0
+                && (has_candidates
+                    || (current.is_none() && (r.is_none() || !is_selected(&b.selection))))
             {
                 // An empty scan cannot disprove a rename out of a narrower
                 // selection. Never forget a retained row on absence alone.
@@ -220,7 +217,7 @@ pub(super) fn plan(
                 );
                 continue;
             }
-            if missing_identity
+            if unresolved_identity
                 && b.local_inode != 0
                 && current.is_some_and(|meta| uncertain_destination(b, meta))
             {
@@ -269,7 +266,7 @@ pub(super) fn plan(
         let Some(root) = root_of(roots, path) else {
             continue;
         };
-        if outside || missing_identity {
+        if unresolved_identity {
             planner.keep(path, ConflictReason::LocalVersion);
             continue;
         }

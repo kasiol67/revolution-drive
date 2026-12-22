@@ -130,6 +130,7 @@
     "tests": [
       "file_operations/ex04_remote_removal_preserves_local_edit_and_identity",
       "file_operations/ex04_narrow_selection_preserves_a_renamed_edit",
+      "file_operations/ex04_recreated_path_cannot_authorize_another_id",
       "file_operations/ex04_empty_narrow_scan_does_not_forget_a_moved_edit",
       "revolution_drive_application/use_cases::sync::tests::edited_here_and_deleted_in_drive_waits_for_review",
       "file_operations/ex04_renamed_edit_is_not_a_new_upload",
