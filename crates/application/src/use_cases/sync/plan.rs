@@ -141,13 +141,38 @@ pub(super) fn plan(
             planner.tracked_folder(b, r, local.get(&b.path));
         } else {
             let alternatives = by_inode.get(&b.local_inode).map_or(&[][..], Vec::as_slice);
-            if r.is_none() && !local.contains_key(&b.path) && alternatives.is_empty() {
-                // Both the ID and the last local path disappeared. A save by
+            let current = local.get(&b.path);
+            if let Some(meta) = current
+                && (!alternatives.is_empty() || meta.inode != b.local_inode || b.local_inode == 0)
+                && let Some(paths) = unassigned.get_mut(&b.selection)
+            {
+                // A replacement may occupy the old path while the original is
+                // now at an unknown name. Neither path proves upload authority.
+                let reason = if r.is_none() {
+                    ConflictReason::RemoteDeletion
+                } else {
+                    ConflictReason::LocalVersion
+                };
+                planner.keep(&b.path, reason);
+                for path in paths.drain(..) {
+                    planner.keep(path, reason);
+                }
+                continue;
+            }
+            if current.is_none() && alternatives.is_empty() && (r.is_none() || b.local_inode == 0) {
+                // The old path and one or both identities are missing. A save by
                 // replacement followed by a rename leaves no inode to match.
                 // Do not publish unassigned files from the same selection as new.
                 if let Some(paths) = unassigned.get_mut(&b.selection) {
                     for path in paths.drain(..) {
-                        planner.keep(path, ConflictReason::RemoteDeletion);
+                        planner.keep(
+                            path,
+                            if r.is_none() {
+                                ConflictReason::RemoteDeletion
+                            } else {
+                                ConflictReason::LocalVersion
+                            },
+                        );
                     }
                     continue;
                 }
@@ -374,6 +399,16 @@ impl Planner {
                 if moved {
                     self.claimed.insert(w.path.clone());
                 }
+                if b.local_inode == 0 {
+                    // After exclusion or migration, a path and timestamp cannot
+                    // re-establish identity. Adopt only byte-verified matches.
+                    if moved {
+                        self.keep(&b.path, ConflictReason::LocalVersion);
+                    } else {
+                        self.files.push(Op::DownloadOrAdopt(id()));
+                    }
+                    return;
+                }
                 if doc {
                     // Editing a generated shortcut never authorizes an overwrite.
                     if changed_locally {
@@ -410,8 +445,7 @@ impl Planner {
                         });
                     } else if changed_locally {
                         self.keep(&w.path, ConflictReason::ReadOnly);
-                    } else if !moved && (w.selection != b.selection || b.local_inode == 0) {
-                        // Also fills in inodes unknown to older versions.
+                    } else if !moved && w.selection != b.selection {
                         self.files.push(Op::Record(id()));
                     }
                 }

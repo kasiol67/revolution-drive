@@ -73,8 +73,34 @@ def metadata(base,catalogs=LOCALES):
             raise ValueError("AppStream " + locale)
 
 
+def manifest_environment(value):
+    """Check all build scopes including module and per-architecture overrides."""
+    if isinstance(value,dict):
+        for key,child in value.items():
+            if key=="env":
+                if not isinstance(child,dict) or not set(child)<= {"CARGO_HOME","CARGO_NET_OFFLINE"}:
+                    raise ValueError("unapproved manifest environment key")
+                if child.get("CARGO_HOME","/run/build/revolution-drive/cargo")!="/run/build/revolution-drive/cargo" or child.get("CARGO_NET_OFFLINE","true")!="true":
+                    raise ValueError("unapproved manifest environment value")
+            manifest_environment(child)
+    elif isinstance(value,list):
+        for child in value:
+            manifest_environment(child)
+    elif isinstance(value,str) and value.startswith("--env=") and value!="--env=FUSERMOUNT_PATH=/app/bin/fusermount3-host":
+        raise ValueError("unapproved manifest runtime variable")
+
+
 def package():
     manifest = yaml.safe_load(MANIFEST.read_text())
+    manifest_environment(manifest)
+    invalid={"env":{"GOOGLE_"+"CLIENT_SECRET":"inert"}}
+    for fixture in ({"build-options":invalid},{"modules":[{"build-options":invalid}]},
+                    {"build-options":{"arch":{"aarch64":invalid}}},{"finish-args":["--env="+"UNAPPROVED=inert"]}):
+        try:
+            manifest_environment(fixture)
+        except ValueError:
+            continue
+        raise AssertionError("unapproved environment accepted")
     assert manifest["id"] == APP and manifest["command"] == "revolution-drive-gui"
     assert "branch" not in manifest and "finish-args" in manifest
     assert "--filesystem=home" not in manifest["finish-args"]
@@ -158,6 +184,8 @@ def docs():
 
 
 if __name__ == "__main__":
+    if MANIFEST.is_file():
+        manifest_environment(yaml.safe_load(MANIFEST.read_text()))
     for directory in sys.argv[1:]:
         assert Path(directory).is_dir()
         scan(Path(directory))

@@ -34,7 +34,19 @@ impl Usage {
         }
     }
 
-    fn arguments(&mut self, args: &CallArguments<&str>) {
+    fn arguments(&mut self, call: &str, args: &CallArguments<&str>) {
+        let mut keys = args
+            .named
+            .iter()
+            .map(|value| value.name.name)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        self.args.insert(format!(
+            "@{}({},{})",
+            call,
+            args.positional.len(),
+            keys.join(",")
+        ));
         for value in &args.positional {
             self.inline(value);
         }
@@ -73,11 +85,16 @@ impl Usage {
                         .unwrap_or_default()
                 ));
                 if let Some(args) = arguments {
-                    self.arguments(args);
+                    self.arguments(&format!("-{}", id.name), args);
                 }
             }
             Placeable { expression } => self.expression(expression),
-            FunctionReference { arguments, .. } => self.arguments(arguments),
+            FunctionReference { id, arguments } => {
+                self.arguments(id.name, arguments);
+                if !matches!(id.name, "NUMBER" | "DATETIME") {
+                    self.refs.insert("@invalid-function".into());
+                }
+            }
             StringLiteral { .. } | NumberLiteral { .. } => {}
         }
     }
@@ -143,7 +160,8 @@ fn check(lang: &str, text: &str, reference: &Signature) -> Result<(), String> {
 
 #[test]
 fn lc01_catalog_contract() {
-    let reference = inspect(include_str!("../locales/en-US/main.ftl")).unwrap();
+    let reference = inspect(include_str!("../locales/en-US/main.ftl"))
+        .unwrap_or_else(|error| panic!("LC01 en-US/main.ftl {error}"));
     let mut tags = BTreeSet::new();
     for entry in fs::read_dir("locales").unwrap() {
         let path = entry.unwrap().path();
@@ -153,16 +171,40 @@ fn lc01_catalog_contract() {
             &fs::read_to_string(path.join("main.ftl")).unwrap(),
             &reference,
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("LC01 {error}"));
         tags.insert(tag.to_string());
     }
     for tag in ["en-US", "pl", "es", "pt-BR"] {
         assert!(tags.contains(tag))
     }
+    assert!(inspect("item = { UNKNOWN($name) }\n").is_err());
+    let function = "item = { NUMBER($count, minimumFractionDigits: 2) }\n";
+    let signature = inspect(function).unwrap();
+    let changed = function.replace("minimumFractionDigits", "wrongArgument");
+    assert_eq!(
+        check("pl", &changed, &signature).unwrap_err(),
+        "pl/main.ftl item"
+    );
     let good = "item = { $name }\n    .label = Item\nnext = { item }\n";
     let signature = inspect(good).unwrap();
     assert!(inspect("-brand = Drive\nlabel = { -brand }\n").is_ok());
     assert!(inspect("label = { -missing-term }\n").is_err());
+    let polish = include_str!("../locales/pl/main.ftl");
+    let broken = polish
+        .lines()
+        .map(|line| {
+            if line.starts_with("gui-deselect-title =") {
+                line.replace("$name", "$renamed")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        check("pl", &broken, &reference).unwrap_err(),
+        "pl/main.ftl gui-deselect-title"
+    );
     for bad in [
         format!("{good}bad = {{"),
         format!("{good}item = Again"),

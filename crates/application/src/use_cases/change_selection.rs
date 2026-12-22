@@ -106,18 +106,30 @@ where
         synced.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
 
         let mut report = DeselectReport::default();
-        for item in synced {
+        for mut item in synced {
             if copies == LocalCopies::Remove {
                 let path = dir.join(&item.path);
                 match remove_local_copy(self.fs, &path, &item) {
                     Ok(Removal::Removed) => report.removed += 1,
                     Ok(Removal::KeptChanged) => {
                         report.kept.push(path);
+                        // This path is no longer a confirmed synced identity.
+                        // Use the existing unknown-inode state until reconciliation.
+                        item.local_inode = 0;
+                        self.state
+                            .upsert(&account.id, &item)
+                            .map_err(AppError::Storage)?;
                         continue;
                     }
                     // Absence may be a pending rename. Keep the original identity
                     // so reselection cannot turn an unresolved edit into UploadNew.
-                    Ok(Removal::Absent) => continue,
+                    Ok(Removal::Absent) => {
+                        item.local_inode = 0;
+                        self.state
+                            .upsert(&account.id, &item)
+                            .map_err(AppError::Storage)?;
+                        continue;
+                    }
                     Ok(Removal::KeptNotEmpty) => {}
                     Err(e) => {
                         report.failures.push((path, AppError::Storage(e)));

@@ -745,7 +745,137 @@ async fn ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline() {
         .unwrap();
     assert!(report.failures.is_empty());
     assert_eq!(fs::read(&path).unwrap(), edit);
-    assert_eq!(f.evidence("native"), prior);
+    let mut unresolved = prior;
+    unresolved.1.local_inode = 0;
+    assert_eq!(f.evidence("native"), unresolved);
     f.idle().await;
     assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn ex04_renamed_edit_and_unrelated_replacement_are_both_held() {
+    for remote_removed in [true, false] {
+        for atomic in [true, false] {
+            let f = Fixture::new();
+            f.pass().await;
+            let path = f.mapped("sample");
+            let renamed = f.root.join("renamed edit.txt");
+            if atomic {
+                let tmp = f.root.join("atomic");
+                fs::write(&tmp, b"new user data").unwrap();
+                fs::rename(tmp, &path).unwrap();
+            } else {
+                fs::write(&path, b"new user data").unwrap();
+            }
+            let docs = DriveItemId::new("docs");
+            let report =
+                ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                    .deselect(&f.owner, &docs, LocalCopies::Remove)
+                    .unwrap();
+            assert!(report.kept.contains(&path));
+            fs::rename(&path, &renamed).unwrap();
+            fs::write(&path, b"unrelated").unwrap();
+            if remote_removed {
+                f.drive.remove("sample");
+            }
+            f.idle().await;
+            for _ in 0..2 {
+                ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                    .select(&f.owner, &docs)
+                    .await
+                    .unwrap();
+                let report = f.pass().await;
+                for location in [&path, &renamed] {
+                    assert!(report.conflicts.iter().any(|c| &c.path == location));
+                }
+                assert_eq!(f.mapped("sample"), path);
+                assert_eq!(fs::read(&renamed).unwrap(), b"new user data");
+                assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+                assert_eq!(f.drive.has("sample"), !remote_removed);
+                if !remote_removed {
+                    assert_eq!(f.drive.raw("sample"), b"first");
+                }
+                assert!(f.drive.requests().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ex03_matching_metadata_alone_never_rebinds_a_replacement() {
+    for identical in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let timestamp = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, b"pending local bytes").unwrap();
+        let docs = DriveItemId::new("docs");
+        let report =
+            ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap();
+        assert!(report.kept.contains(&path));
+        let outside = f.tmp.path().join("not selected");
+        fs::rename(&path, &outside).unwrap();
+        fs::write(&path, if identical { b"first" } else { b"other" }).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &docs)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert_eq!(report.conflicts.iter().any(|c| c.path == path), !identical);
+            assert_eq!(f.evidence("sample").1.local_inode == 0, !identical);
+            assert!(f.drive.requests().is_empty());
+        }
+        fs::write(&path, b"subsequent edit").unwrap();
+        f.pass().await;
+        if identical {
+            assert_eq!(
+                f.drive.requests(),
+                [("A".into(), "update", "sample".into())]
+            );
+            assert_eq!(f.drive.raw("sample"), b"subsequent edit");
+        } else {
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.drive.raw("sample"), b"first");
+        }
+        f.idle().await;
+        assert_eq!(fs::read(&outside).unwrap(), b"pending local bytes");
+        assert_eq!(fs::read(&path).unwrap(), b"subsequent edit");
+    }
+}
+
+#[tokio::test]
+async fn ex03_remote_rename_does_not_authorize_an_unrelated_local_file() {
+    let f = Fixture::new();
+    f.pass().await;
+    let path = f.mapped("sample");
+    fs::write(&path, b"pending local bytes").unwrap();
+    let docs = DriveItemId::new("docs");
+    ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .deselect(&f.owner, &docs, LocalCopies::Remove)
+        .unwrap();
+    let outside = f.tmp.path().join("not selected");
+    fs::rename(&path, &outside).unwrap();
+    fs::write(&path, b"unrelated").unwrap();
+    f.drive.rename("sample", "cloud rename.txt");
+    for _ in 0..2 {
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &docs)
+            .await
+            .unwrap();
+        let report = f.pass().await;
+        assert!(report.conflicts.iter().any(|c| c.path == path));
+        assert_eq!(f.mapped("sample"), path);
+        assert_eq!(f.evidence("sample").1.local_inode, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&outside).unwrap(), b"pending local bytes");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(f.drive.requests().is_empty());
+    }
 }

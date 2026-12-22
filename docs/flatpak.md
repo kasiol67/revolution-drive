@@ -91,6 +91,8 @@ Use the [GitHub guide](github.md) for branch ownership and the first development
 
 ### Credential checks before distribution
 
+The input scanner restricts manifest environment maps at every level to the committed offline Cargo paths and settings. The only approved runtime variable in this manifest is the packaged FUSE helper path. Review any new key before adding it to the policy and its fixtures.
+
 1. **Check build inputs.** Inspect source, fixtures, manifest, generated files and build scripts for embedded client values or credential injection. Run the build in a clean environment with no account files, Google credentials, host keyring or browser profile. Fail before compilation if credential inputs are required.
 2. **Inspect the actual result.** Scan the staged installation, then import the final bundle into an isolated test installation and inspect the deployed files, executable, resources, metadata and attached reports. Include generated files and cached build outputs. Checking the compressed bundle as raw bytes is insufficient. Report the file and rule only. Never print a matched value.
 3. **Check clean startup.** With external networking blocked, launch in a fresh disposable profile. Assert zero configured accounts, no OAuth profile and no automatic sign-in or live calls. Verify that local configuration is offered. Test the detection rules with generated inert markers in a separate disposable fixture. Never put a marker in a distributable package.

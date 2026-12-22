@@ -10,6 +10,29 @@ from metadata import effective
 PROBE = Path("/target/debug/examples/catalog_probe")
 
 
+def diagnostic(line):
+    match=re.fullmatch(r"LC01 ([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,3})/main\.ftl (line [1-9][0-9]{0,6}|-?[A-Za-z][A-Za-z0-9_-]{0,100})",line)
+    if not match:
+        return None
+    tag,location=match.groups()
+    path=LOCALES/tag/"main.ftl"
+    if not path.is_file():
+        return None
+    if not location.startswith("line "):
+        # Reject arbitrary test output. Only expose a known ID from these catalogs.
+        entries=path.read_text()+"\n"+(LOCALES/"en-US/main.ftl").read_text()
+        if not re.search("^"+re.escape(location)+r"\s*=",entries,re.M):
+            return None
+    return f"LC01 {path} {location}"
+
+
+def lc01_report():
+    assert diagnostic("LC01 pl/main.ftl gui-deselect-title")=="LC01 crates/i18n/locales/pl/main.ftl gui-deselect-title"
+    assert diagnostic("LC01 pl/main.ftl line 8")=="LC01 crates/i18n/locales/pl/main.ftl line 8"
+    for line in ("LC01 ../main.ftl sample","LC01 pl/main.ftl unknown-data","LC01 pl/main.ftl gui-deselect-title user data"):
+        assert diagnostic(line) is None
+
+
 def build(cwd, valid=True):
     result = sp.run(["cargo","build","--offline","--locked","-p","revolution-drive-i18n","--example","catalog_probe"],
                     cwd=cwd,capture_output=True,env={**os.environ,'CARGO_TARGET_DIR':str(Path(cwd)/'target') if cwd!='.' else '/target'})

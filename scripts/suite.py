@@ -29,6 +29,8 @@ def execute():
             failures.append(cmd)
             # Do not expose provider output, test messages, values or diff contents.
             for line in result.stdout.splitlines():
+                if detail := locale_tests.diagnostic(line):
+                    print(detail,flush=True)
                 if re.match(r"^\s*--> crates/[\w./-]+\.rs:\d+:\d+$", line):
                     print(line.strip())
                 if re.match(r"^error\[E\d+\]", line):
@@ -93,6 +95,7 @@ def execute():
         failures.extend(sorted(failed_tests))
     rust = sum("/" in name for name in executed)
     print(f"Rust passed={rust} failed={len(failed_tests)} ignored={len(ignored)} missing={len(baseline-executed-failed_tests)}")
+    check("locale_tests.lc01_report",locale_tests.lc01_report)
     check("locale_tests.startup",locale_tests.startup)
     check("locale_tests.lc02",locale_tests.lc02)
     check("locale_tests.lc05",locale_tests.lc05)

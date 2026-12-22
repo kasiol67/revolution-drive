@@ -118,7 +118,9 @@
   },
   "EX03": {
     "tests": [
-      "revolution_drive_application/use_cases::sync::tests::reselecting_adopts_kept_copies_including_shortcuts"
+      "revolution_drive_application/use_cases::sync::tests::reselecting_adopts_kept_copies_including_shortcuts",
+      "file_operations/ex03_matching_metadata_alone_never_rebinds_a_replacement",
+      "file_operations/ex03_remote_rename_does_not_authorize_an_unrelated_local_file"
     ],
     "gap": "Unknown hashes, nested exclusions and type collision"
   },
@@ -126,7 +128,8 @@
     "tests": [
       "file_operations/ex04_remote_removal_preserves_local_edit_and_identity",
       "revolution_drive_application/use_cases::sync::tests::edited_here_and_deleted_in_drive_waits_for_review",
-      "file_operations/ex04_renamed_edit_is_not_a_new_upload"
+      "file_operations/ex04_renamed_edit_is_not_a_new_upload",
+      "file_operations/ex04_renamed_edit_and_unrelated_replacement_are_both_held"
     ]
   },
   "EX05": {
@@ -285,7 +288,8 @@
   "LC01": {
     "tests": [
       "catalogs/lc01_catalog_contract",
-      "revolution_drive_i18n/tests::all_locales_define_the_same_messages"
+      "revolution_drive_i18n/tests::all_locales_define_the_same_messages",
+      "locale_tests.lc01_report"
     ]
   },
   "LC02": {

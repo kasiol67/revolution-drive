@@ -156,6 +156,15 @@ where
                         return self.record(&w.item, &selection, &path, &after);
                     }
                 }
+                if self
+                    .state
+                    .get(&id)
+                    .is_some_and(|prior| prior.local_inode == 0)
+                {
+                    self.report
+                        .conflict(self.dir.join(&path), ConflictReason::LocalVersion);
+                    return Ok(());
+                }
                 self.upload(UploadKind::Update(&id), &path, &selection)
                     .await
             }
@@ -286,7 +295,8 @@ where
         let w = self.wanted(id)?.clone();
         // A denied, failed or unconfirmed folder operation must also retain its children.
         let verified = self.state.get(id).is_some_and(|saved| {
-            saved.path == w.path
+            saved.local_inode != 0
+                && saved.path == w.path
                 && saved.selection == w.selection
                 && self
                     .confirmed
@@ -385,9 +395,8 @@ where
         for moved in ids {
             if let Some(mut synced) = self.state.get(&moved).cloned() {
                 synced.path = replace_prefix(&synced.path, from, to);
-                if let Ok(Some(meta)) = self.fs.metadata(&self.dir.join(&synced.path)) {
-                    synced.local_inode = meta.inode;
-                }
+                // Reparenting alone cannot authenticate a replacement or restore
+                // an identity invalidated during an earlier exclusion.
                 self.store
                     .upsert(&self.account.id, &synced)
                     .map_err(AppError::Storage)?;
@@ -604,6 +613,7 @@ where
     async fn download_or_adopt(&mut self, id: &DriveItemId) -> Result<(), AppError> {
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
+        let before = self.local_meta(&w.path)?;
         let identical = match &w.item.kind {
             ItemKind::File { md5: Some(md5), .. } => {
                 self.fs.md5_hex(&path).await.map_err(AppError::Storage)? == *md5
@@ -618,9 +628,8 @@ where
             }
             _ => false,
         };
-        if identical {
-            let meta = self.local_meta(&w.path)?;
-            return self.record(&w.item, &w.selection, &w.path, &meta);
+        if identical && self.local_meta(&w.path)? == before {
+            return self.record(&w.item, &w.selection, &w.path, &before);
         }
         self.report.conflict(path, ConflictReason::LocalVersion);
         Ok(())
