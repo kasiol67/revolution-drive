@@ -115,7 +115,10 @@ where
                         report.kept.push(path);
                         continue;
                     }
-                    Ok(Removal::KeptNotEmpty | Removal::Absent) => {}
+                    // Absence may be a pending rename. Keep the original identity
+                    // so reselection cannot turn an unresolved edit into UploadNew.
+                    Ok(Removal::Absent) => continue,
+                    Ok(Removal::KeptNotEmpty) => {}
                     Err(e) => {
                         report.failures.push((path, AppError::Storage(e)));
                         continue;

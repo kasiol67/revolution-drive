@@ -5,7 +5,7 @@
 - Establish the independent development identity and separate local state. Online access remains disabled pending secure setup and data safety validation.
 - Remove credential embedding and parent detachment on Trash denial. Check the returned item ID and Trash state. Refuse existing partial files during downloads.
 - Require original account and item evidence for Mirror Trash. Keep child mappings after denied folder operations, verify local bytes before cleanup and avoid uploading timestamp-only changes. Reject stale folder confirmations when a tracked item moves into the folder.
-- Protect Mirror downloads against redirected parents. Recheck local identity on cleanup and retain edits and their mappings after a remote deletion, including on reselection. Hold divergent Mirror files and edited shortcuts for review without automatically overwriting or publishing a copy.
+- Protect Mirror downloads against redirected parents. Recheck local identity on cleanup and retain edits and their mappings after a remote deletion, including on reselection. Hold divergent Mirror files and edited shortcuts for review without automatically overwriting or publishing a copy. Derive shortcut fingerprints from generated HTML and preserve identities of already renamed copies during exclusion.
 - Add the Polish catalog, automatic embedded locale discovery, localized launcher metadata and language checks.
 - Add the isolated regression entry point, initial case inventory and separate regression, preview and owner-gated publication workflows. Integration and distribution remain blocked by missing acceptance coverage.
 

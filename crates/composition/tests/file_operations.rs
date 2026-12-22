@@ -639,7 +639,7 @@ async fn tr02_moved_in_child_invalidates_folder_confirmation() {
 
 #[tokio::test]
 async fn ex04_renamed_edit_is_not_a_new_upload() {
-    for atomic in [false, true] {
+    for (atomic, before) in [(false, false), (true, false), (false, true), (true, true)] {
         let f = Fixture::new();
         f.pass().await;
         let path = f.mapped("sample");
@@ -651,13 +651,20 @@ async fn ex04_renamed_edit_is_not_a_new_upload() {
             fs::write(&path, b"longer local edit").unwrap();
         }
         let docs = DriveItemId::new("docs");
+        let renamed = f.root.join("changed name.txt");
+        if before {
+            fs::rename(&path, &renamed).unwrap();
+        }
         let report =
             ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
                 .deselect(&f.owner, &docs, LocalCopies::Remove)
                 .unwrap();
-        assert!(report.kept.contains(&path));
-        let renamed = f.root.join("changed name.txt");
-        fs::rename(&path, &renamed).unwrap();
+        assert!(report.failures.is_empty());
+        if !before {
+            assert!(report.kept.contains(&path));
+            fs::rename(&path, &renamed).unwrap();
+        }
+        assert_eq!(f.mapped("sample"), path);
         f.drive.remove("sample");
         f.idle().await;
         for _ in 0..2 {
@@ -701,4 +708,44 @@ async fn tr02_skipped_shortcut_prevents_trashing_its_parent() {
         assert_eq!(f.mapped("child"), f.root.join("Sub/inner"));
         assert!(f.drive.requests().is_empty());
     }
+}
+
+#[tokio::test]
+async fn ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline() {
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item(
+        "docs",
+        "native",
+        "Report",
+        revolution_drive_domain::ItemKind::GoogleDoc {
+            url: "https://example.invalid/mock/doc".into(),
+        },
+    );
+    f.pass().await;
+    let original = f.mapped("native");
+    let prior = f.evidence("native");
+    let time = fs::metadata(&original).unwrap().modified().unwrap();
+    let mut edit = fs::read(&original).unwrap();
+    edit[0] = b'!';
+    fs::write(&original, &edit).unwrap();
+    fs::File::open(&original)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let path = f.root.join("Renamed.html");
+    fs::rename(original, &path).unwrap();
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(report.conflicts.iter().any(|c| c.path == path));
+        assert_eq!(f.evidence("native"), prior);
+        assert!(f.drive.requests().is_empty());
+    }
+    let report = ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .deselect(&f.owner, &DriveItemId::new("docs"), LocalCopies::Remove)
+        .unwrap();
+    assert!(report.failures.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), edit);
+    assert_eq!(f.evidence("native"), prior);
+    f.idle().await;
+    assert!(f.drive.requests().is_empty());
 }

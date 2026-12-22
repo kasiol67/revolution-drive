@@ -223,12 +223,17 @@ where
             remote_modified: item.modified,
             remote_md5: match &item.kind {
                 ItemKind::File { md5, .. } => md5.clone(),
-                // A native document has no media checksum. Record only the generated local representation.
-                ItemKind::GoogleDoc { .. } => Some(
-                    self.fs
-                        .cleanup_digest(&self.dir.join(path))
-                        .map_err(AppError::Storage)?,
-                ),
+                // Derive the baseline from the generator, never from an editable path.
+                ItemKind::GoogleDoc { url } => {
+                    use md5::{Digest, Md5};
+                    let bytes = google_doc_shortcut(&item.name, url);
+                    Some(
+                        Md5::digest(bytes.as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect(),
+                    )
+                }
                 _ => None,
             },
             local_size: if local.is_dir { 0 } else { local.size },
@@ -408,6 +413,15 @@ where
 
     async fn move_remote(&mut self, id: &DriveItemId, to: &Path) -> Result<(), AppError> {
         let w = self.wanted(id)?.clone();
+        if w.item.kind != ItemKind::Folder {
+            let dest = self.dir.join(to);
+            let current = self.local_meta(to)?;
+            if !self.safe_to_replace(id, &dest, Some(current))? {
+                self.hold(id, &w.path);
+                self.report.conflict(dest, ConflictReason::LocalVersion);
+                return Ok(());
+            }
+        }
         let from_path = self
             .state
             .get(id)
@@ -439,6 +453,11 @@ where
         }
         if item.kind == ItemKind::Folder {
             self.folders.insert(to.to_owned(), id.clone());
+        }
+        if matches!(item.kind, ItemKind::GoogleDoc { .. }) {
+            // A confirmed rename updates the generated title. Revalidate
+            // against the old baseline even after the remote move.
+            return self.download(id).await;
         }
         let meta = self.local_meta(to)?;
         let selection = self.wanted(id)?.selection.clone();

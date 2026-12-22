@@ -105,7 +105,8 @@
       "file_operations/ex01_protect_edits_across_reopen",
       "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only",
       "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content",
-      "file_operations/ex01_replaced_entries_survive_cleanup"
+      "file_operations/ex01_replaced_entries_survive_cleanup",
+      "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline"
     ],
     "gap": "Nested deselection and protected exports"
   },
@@ -157,7 +158,8 @@
   },
   "GD01": {
     "tests": [
-      "revolution_drive_application/use_cases::sync::tests::edited_shortcut_and_original_are_preserved"
+      "revolution_drive_application/use_cases::sync::tests::edited_shortcut_and_original_are_preserved",
+      "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline"
     ],
     "gap": "Fake browser and regenerated export"
   },

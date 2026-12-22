@@ -1,5 +1,8 @@
 """Non-networking checks shared by regression and packaging."""
 from pathlib import Path
+import ast
+import json
+import shlex
 import re
 import sys
 import tomllib
@@ -96,12 +99,58 @@ def package():
     assert "python3 scripts/metadata.py data" in module["build-commands"]
 
 
+def test_instructions(text):
+    """Compare the documented command lines to the actual runner without executing Markdown."""
+    blocks=re.findall(r"^`{3}(?:sh|bash|shell)\n(.*?)^`{3}$",text,re.M|re.S)
+    if len(blocks)!=3:
+        raise ValueError("unexpected command blocks")
+    action=Path(".github/actions/regression/action.yml").read_text()
+    runner=ast.parse(Path("scripts/suite.py").read_text())
+    commands={call.args[0].value for call in ast.walk(runner)
+              if isinstance(call,ast.Call) and isinstance(call.func,ast.Name)
+              and call.func.id=="command" and call.args and isinstance(call.args[0],ast.Constant)}
+    entry="bash scripts/test-regression.sh"
+    script=Path("scripts/test-regression.sh")
+    if not script.is_file() or entry not in action or blocks[0].strip()!=entry:
+        raise ValueError("entry point")
+    setup=blocks[1].strip().splitlines()
+    install=shlex.split(setup[0])
+    apt=shlex.split(next(line for line in action.splitlines() if "apt-get install" in line))
+    if install[:3]!=["sudo","apt-get","install"] or set(install[3:])!=set(apt[5:])|{"build-essential"}:
+        raise ValueError("prerequisites")
+    if len(setup)!=6 or setup[1] not in action or not setup[1].startswith("rustup toolchain install "):
+        raise ValueError("toolchain")
+    version=shlex.split(setup[1])[3]
+    if setup[2:]!=[f"export RUSTUP_TOOLCHAIN={version}",'export CARGO_HOME="$(mktemp -d)"',
+                   "cargo fetch --locked",entry] or f"RUSTUP_TOOLCHAIN={version} cargo fetch --locked" not in action:
+        raise ValueError("preparation")
+    offline=blocks[2].strip().splitlines()
+    inline=re.findall(r"`([^`\n]+)`",text)
+    inline=[line for line in inline if " " in line and line!="NOT REQUESTED"]
+    if len(offline)!=3 or len(inline)!=1 or not set(offline+inline)<=commands:
+        raise ValueError("regression command")
+    if not all("--offline" in cmd for cmd in offline+inline if not cmd.startswith("cargo fmt ")):
+        raise ValueError("online command")
+    ids=re.findall(r"^\| ([A-Z]{2}\d{2}) \|",text,re.M)
+    cases=json.loads(Path("scripts/cases.json").read_text())
+    if sorted(ids)!=sorted(cases) or any(not row.get("tests") and not row.get("gap") for row in cases.values()):
+        raise ValueError("test map")
+
+
 def docs():
     for path in [*Path(".").glob("*.md"), *Path("docs").rglob("*.md")]:
         for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
             target = link.split("#")[0]
             if target and "://" not in target and not (path.parent / target).is_file():
                 raise ValueError(f"{path}: broken link")
+    manual=Path("docs/tests.md").read_text()
+    test_instructions(manual)
+    for command in ("cargo fmt --all -- --check","cargo fetch --locked","bash scripts/test-regression.sh"):
+        try:
+            test_instructions(manual.replace(command,"missing-command --bogus"))
+        except ValueError:
+            continue
+        raise AssertionError("invalid test instruction accepted")
     for name in ("tests", "flatpak-preview", "flatpak-release"):
         assert (WORKFLOWS / f"{name}.yml").is_file()
     for path in ("CHANGELOG.md", "docs/architecture.md", "docs/database.md", "scripts/test-regression.sh"):
