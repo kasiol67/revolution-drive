@@ -11,6 +11,10 @@ on:
         type: choice
         required: true
         options: [dev, beta, rc]
+# Cover both automatic and manual previews through final pair verification.
+concurrency:
+  group: flatpak-preview-${{ github.sha }}-${{ inputs.channel }}
+  queue: max
 permissions:
   contents: read
 env:

@@ -14,6 +14,7 @@
   "FS03": {
     "tests": [
       "file_operations/fs03_nested_moves",
+      "file_operations/fs03_cross_root_move_and_replacement_preserve_the_original_id",
       "file_operations/fs03_atomic_save_then_unmapped_move_keeps_the_source",
       "file_operations/fs03_occupied_move_is_neither_a_deletion_nor_an_update",
       "revolution_drive_application/use_cases::sync::tests::local_renames_and_moves_happen_in_drive",

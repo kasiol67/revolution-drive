@@ -110,26 +110,23 @@ pub(super) fn plan(
     }
     follow_folder_moves(&mut planner, &mut base, &mut remote, &mut local);
 
-    // Local paths no tracked or Drive item accounts for: moved or new items.
-    let known: HashSet<PathBuf> = base
-        .values()
-        .map(|b| b.path.clone())
+    // A brand-new Drive item at a local destination cannot prove that the
+    // file already there belongs to it. Keep such paths in the collision
+    // check, but never plan a remote move onto an occupied destination.
+    let tracked: HashSet<_> = base.values().map(|b| &b.path).collect();
+    let known: HashSet<PathBuf> = tracked
+        .iter()
+        .map(|path| (*path).clone())
         .chain(remote.values().map(|w| w.path.clone()))
         .collect();
     let mut by_inode: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    let mut unassigned: HashMap<DriveItemId, Vec<&PathBuf>> = HashMap::new();
+    let mut unassigned = Vec::new();
     for (path, meta) in &local {
-        if !meta.is_dir
-            && !known.contains(path)
-            && let Some(root) = root_of(roots, path)
-        {
-            unassigned
-                .entry(root.selection.clone())
-                .or_default()
-                .push(path);
-        }
-        if !meta.is_dir && meta.inode != 0 && !known.contains(path) {
-            by_inode.entry(meta.inode).or_default().push(path.clone());
+        if !meta.is_dir && !tracked.contains(path) && root_of(roots, path).is_some() {
+            unassigned.push(path);
+            if meta.inode != 0 && !known.contains(path) {
+                by_inode.entry(meta.inode).or_default().push(path.clone());
+            }
         }
     }
 
@@ -146,7 +143,9 @@ pub(super) fn plan(
             && !meta.is_dir
             && (item.local_inode == 0 || meta.inode != item.local_inode || !unchanged(item, meta))
     };
-    let has_candidates = local.keys().any(|path| !known.contains(path))
+    // A selected root may need a new folder record after cleanup. The
+    // folder itself cannot be the destination of a moved regular file.
+    let has_candidates = !unassigned.is_empty()
         || (unresolved_identity
             && base.values().any(|b| {
                 b.local_inode != 0
@@ -166,7 +165,8 @@ pub(super) fn plan(
             && !local.contains_key(&b.path)
             && !by_inode.contains_key(&b.local_inode)
     };
-    let uncertain_rename = !unassigned.is_empty() && base.values().any(unmatched);
+    let has_unassigned = !unassigned.is_empty();
+    let uncertain_rename = has_unassigned && base.values().any(unmatched);
     for b in base.values().filter(|b| !handled.contains(&b.id)) {
         let r = remote.get(&b.id);
         if ambiguous.contains(&b.id) {
@@ -185,37 +185,25 @@ pub(super) fn plan(
         } else {
             let alternatives = by_inode.get(&b.local_inode).map_or(&[][..], Vec::as_slice);
             let current = local.get(&b.path);
-            // Group unidentified renames by the root that supplied this scan.
-            // Never rewrite the stored selection before content verification.
-            let scope = root_of(roots, &b.path).map_or(&b.selection, |root| &root.selection);
-            if let Some(meta) = current
-                && (!alternatives.is_empty() || meta.inode != b.local_inode || b.local_inode == 0)
-                && let Some(paths) = unassigned.get_mut(scope)
-            {
-                // A replacement may occupy the old path while the original is
-                // now at an unknown name. Neither path proves upload authority.
+            // The original file can be anywhere in this account's scan.
+            // A new name under another selected root is still a candidate.
+            // An inode can be reused after a save by replacement. A
+            // different size or modification time also invalidates identity.
+            let replaced = current.is_some_and(|meta| {
+                !alternatives.is_empty()
+                    || !unchanged(b, meta)
+                    || meta.inode != b.local_inode
+                    || b.local_inode == 0
+            });
+            if has_unassigned && (replaced || unmatched(b)) {
                 let reason = if r.is_none() {
                     ConflictReason::RemoteDeletion
                 } else {
                     ConflictReason::LocalVersion
                 };
                 planner.keep(&b.path, reason);
-                for path in paths.drain(..) {
+                for path in unassigned.drain(..) {
                     planner.keep(path, reason);
-                }
-                continue;
-            }
-            if uncertain_rename && unmatched(b) {
-                let reason = if r.is_none() {
-                    ConflictReason::RemoteDeletion
-                } else {
-                    ConflictReason::LocalVersion
-                };
-                planner.keep(&b.path, reason);
-                if let Some(paths) = unassigned.get_mut(scope) {
-                    for path in paths.drain(..) {
-                        planner.keep(path, reason);
-                    }
                 }
                 continue;
             }
@@ -798,6 +786,7 @@ fn occupied_moves(
     };
     let mut missing = Vec::new();
     let mut replaced = Vec::new();
+    let mut changed = Vec::new();
     let mut incoming = HashSet::new();
     for b in files() {
         match local.get(&b.path) {
@@ -808,10 +797,12 @@ fn occupied_moves(
                     incoming.insert(meta.inode);
                 }
             }
+            // A recreated source may reuse the inode after the edit moved.
+            Some(meta) if !unchanged(b, meta) => changed.push(&b.id),
             _ => {}
         }
     }
-    if replaced.is_empty() {
+    if replaced.is_empty() && (missing.is_empty() || changed.is_empty()) {
         return HashSet::new();
     }
     // A cross-item rename or hard link can leave the old name in place.
@@ -819,10 +810,10 @@ fn occupied_moves(
         .filter(|b| incoming.contains(&b.local_inode))
         .map(|b| b.id.clone())
         .collect();
-    if !held.is_empty() || !missing.is_empty() || replaced.len() > 1 {
+    if !held.is_empty() || !missing.is_empty() || replaced.len() + changed.len() > 1 {
         // With a save-by-replacement the source inode may already be gone.
         // Preserve both records until the destination can be identified.
-        held.extend(missing.into_iter().chain(replaced).cloned());
+        held.extend(missing.into_iter().chain(replaced).chain(changed).cloned());
     }
     held
 }

@@ -26,7 +26,7 @@ Read the base version from `workspace.package.version` in `Cargo.toml`. The firs
 | Release candidate | `0.1.0-rc.1`, then `0.1.0-rc.2` | `dev` | `dev` |
 | Owner-approved public release | `0.1.0` | `main` | `stable` |
 
-Allocate the next positive number per base version and channel only when a new preview build starts after passing regression. Reserve it once in a persistent, concurrency-safe record before splitting into architectures. Key retries by the original build request so both architectures and retries share the same label. Record the full SHA and run identity. Never reassign a label to different inputs. Test-only runs, edits, merges without packaging and local diagnostics consume no number. Using a generic test run count would produce incorrect numbers.
+Allocate the next positive number per base version and channel only when a new preview build starts after passing regression. Reserve it once in a persistent, concurrency-safe record before splitting into architectures. Key retries by the original build request so both architectures and retries share the same label. Record the full SHA and run identity. Serialize the entire preview for a SHA and channel, with a separate lock for numbering. When another run already holds a reservation, verify its origin and completion before a retry. The same run ID can retry under its existing label. Never reassign a label to different inputs. Test-only runs, edits, merges without packaging and local diagnostics consume no number. Using a generic test run count would produce incorrect numbers.
 
 ### Dispatch and download
 

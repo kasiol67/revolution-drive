@@ -832,6 +832,16 @@ async fn ex03_matching_metadata_alone_never_rebinds_a_replacement() {
                 .deselect(&f.owner, &docs, LocalCopies::Remove)
                 .unwrap();
         assert!(report.kept.contains(&path));
+        // The retained file keeps its directory alive, but the folder
+        // mapping must be rebuilt. A directory cannot be a competing file.
+        assert!(f.root.is_dir());
+        assert!(
+            !f.state()
+                .items(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == docs)
+        );
         let outside = f.tmp.path().join("not selected");
         fs::rename(&path, &outside).unwrap();
         fs::write(&path, if identical { b"first" } else { b"other" }).unwrap();
@@ -1084,43 +1094,56 @@ async fn ex04_recreated_path_cannot_authorize_another_id() {
 
 #[tokio::test]
 async fn fs03_occupied_move_is_neither_a_deletion_nor_an_update() {
-    for replace in [false, true] {
-        for recreate in [false, true] {
-            let f = Fixture::new();
-            f.pass().await;
-            let source = f.mapped("child");
-            let destination = f.mapped("sample");
-            let child = f.evidence("child");
-            let sample = f.evidence("sample");
-            if replace {
-                // Save through a new inode before replacing the destination.
-                let swap = f.root.join("incoming");
-                fs::write(&swap, b"edited").unwrap();
-                fs::rename(swap, &source).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    for (replace, recreate, reuse) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let f = Fixture::new();
+        f.pass().await;
+        let source = f.mapped("child");
+        let destination = f.mapped("sample");
+        let child = f.evidence("child");
+        let sample = f.evidence("sample");
+        let original = f.tmp.path().join("original");
+        if reuse {
+            fs::hard_link(&source, &original).unwrap();
+        }
+        if replace {
+            // Save through a new inode before replacing the destination.
+            let swap = f.root.join("incoming");
+            fs::write(&swap, b"edited").unwrap();
+            fs::rename(swap, &source).unwrap();
+        }
+        fs::rename(&source, &destination).unwrap();
+        if reuse {
+            fs::rename(original, &source).unwrap();
+            assert_eq!(fs::metadata(&source).unwrap().ino(), child.1.local_inode);
+        }
+        if recreate {
+            fs::write(&source, b"different item").unwrap();
+        }
+        for confirmations in [&[][..], std::slice::from_ref(&child)] {
+            let report = f.run(confirmations).await;
+            for location in [&source, &destination] {
+                assert!(report.conflicts.iter().any(|c| &c.path == location));
             }
-            fs::rename(&source, &destination).unwrap();
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.evidence("child"), child);
+            assert_eq!(f.evidence("sample"), sample);
+            assert_eq!(f.drive.raw("child"), b"nested");
+            assert_eq!(f.drive.raw("sample"), b"first");
+            assert_eq!(
+                fs::read(&destination).unwrap(),
+                if replace { b"edited" } else { b"nested" }
+            );
             if recreate {
-                fs::write(&source, b"different item").unwrap();
-            }
-            for confirmations in [&[][..], std::slice::from_ref(&child)] {
-                let report = f.run(confirmations).await;
-                for location in [&source, &destination] {
-                    assert!(report.conflicts.iter().any(|c| &c.path == location));
-                }
-                assert!(f.drive.requests().is_empty());
-                assert_eq!(f.evidence("child"), child);
-                assert_eq!(f.evidence("sample"), sample);
-                assert_eq!(f.drive.raw("child"), b"nested");
-                assert_eq!(f.drive.raw("sample"), b"first");
-                assert_eq!(
-                    fs::read(&destination).unwrap(),
-                    if replace { b"edited" } else { b"nested" }
-                );
-                if recreate {
-                    assert_eq!(fs::read(&source).unwrap(), b"different item");
-                } else {
-                    assert!(!source.exists());
-                }
+                assert_eq!(fs::read(&source).unwrap(), b"different item");
+            } else {
+                assert!(!source.exists());
             }
         }
     }
@@ -1151,6 +1174,81 @@ async fn fs03_atomic_save_then_unmapped_move_keeps_the_source() {
             assert_eq!(fs::read(&destination).unwrap(), b"edited");
             assert!(!source.exists());
             assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_cross_root_move_and_replacement_preserve_the_original_id() {
+    use std::os::unix::fs::MetadataExt;
+    for (atomic, reuse, collision, recreate) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (true, true, false, true),
+        (true, true, true, true),
+        (false, false, true, true),
+        (false, false, true, false),
+        (true, false, true, false),
+    ] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("root", "other", "Other");
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &DriveItemId::new("other"))
+            .await
+            .unwrap();
+        f.pass().await;
+        let evidence = f.evidence("sample");
+        let source = f.mapped("sample");
+        let destination = f.mapped("other").join("moved");
+        // Retain a link outside the scan so the old inode can be restored
+        // deterministically without relying on the filesystem's allocator.
+        let original = f.tmp.path().join("original");
+        if reuse {
+            fs::hard_link(&source, &original).unwrap();
+        }
+        if atomic {
+            let swap = f.root.join("incoming");
+            fs::write(&swap, b"saved").unwrap();
+            fs::rename(swap, &source).unwrap();
+        }
+        fs::rename(&source, &destination).unwrap();
+        if reuse {
+            fs::rename(original, &source).unwrap();
+            assert_eq!(fs::metadata(&source).unwrap().ino(), evidence.1.local_inode);
+        }
+        if recreate {
+            fs::write(&source, b"different item").unwrap();
+        }
+        if collision {
+            f.drive = f.drive.with_content("other", "incoming", "moved", "remote");
+        }
+        for proofs in [&[][..], std::slice::from_ref(&evidence)] {
+            let report = f.run(proofs).await;
+            for location in [&source, &destination] {
+                assert!(report.conflicts.iter().any(|c| &c.path == location));
+            }
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.evidence("sample"), evidence);
+            assert_eq!(f.drive.raw("sample"), b"first");
+            if recreate {
+                assert_eq!(fs::read(&source).unwrap(), b"different item");
+            } else {
+                assert!(!source.exists());
+            }
+            if collision {
+                assert_eq!(f.drive.raw("incoming"), b"remote");
+                assert!(
+                    !f.state()
+                        .items(&f.owner.id)
+                        .unwrap()
+                        .iter()
+                        .any(|row| row.id.as_str() == "incoming")
+                );
+            }
+            assert_eq!(
+                fs::read(&destination).unwrap(),
+                if atomic { b"saved" } else { b"first" }
+            );
         }
     }
 }

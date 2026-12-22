@@ -133,12 +133,15 @@ def download_archive(artifact, dest):
         sp.run(["gh","api",f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"], stdout=stream,check=True)
 
 
-def verified_reuse(run, name, sha):
+def preview_source(run, sha):
     events = {(".github/workflows/tests.yml","push"),
               (".github/workflows/flatpak-preview.yml","workflow_dispatch")}
-    if ((run["path"],run["event"]) not in events or run["head_sha"] != sha
-            or run["head_branch"] != "dev" or run["conclusion"] != "success"
-            or run["head_repository"]["full_name"] != REPO):
+    return ((run.get("path"), run.get("event")) in events and run.get("head_sha") == sha
+            and run.get("head_branch") == "dev" and (run.get("head_repository") or {}).get("full_name") == REPO)
+
+
+def verified_reuse(run, name, sha):
+    if not preview_source(run, sha) or run.get("conclusion") != "success":
         return False
     artifacts = gh(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +183,19 @@ def reserve(channel, sha):
             auto_merge=False, required_contexts=[], environment=environment, production_environment=False, payload=record))
         require(result.get("sha") == sha and result.get("payload") == record, "reservation")
     else:
+        entry, = [r for r in records if r["version"] == VERSION and r["channel"] == channel and r["sha"] == sha]
+        owner = str(entry.get("run"))
+        require(re.fullmatch(r"[1-9][0-9]*", owner), "invalid preview reservation owner")
+        # A GitHub rerun keeps its run ID. For a different request verify
+        # the previous owner directly even if the successful-run list lags.
+        if owner != os.environ["GITHUB_RUN_ID"]:
+            previous = gh("actions/runs/" + owner)
+            require(isinstance(previous, dict) and str(previous.get("id")) == owner
+                    and previous.get("status") == "completed" and preview_source(previous, sha),
+                    "preview owner is active or unverified")
+            if verified_reuse(previous, name, sha):
+                print("Verified pair already available", previous["html_url"])
+                return output(label=name, reuse="true")
         pages = gh(f"actions/runs?branch=dev&head_sha={sha}&status=success&per_page=100","--paginate","--slurp")
         for run in (run for page in pages for run in page["workflow_runs"]):
             if verified_reuse(run,name,sha):

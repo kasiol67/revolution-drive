@@ -201,7 +201,9 @@ def fixture_origin():
 
 
 def ci07():
-    assert load("flatpak-preview")["jobs"]["reserve"]["concurrency"]["group"] == "preview-build-ledger"
+    workflow = load("flatpak-preview")
+    assert workflow["concurrency"] == {"group": "flatpak-preview-${{ github.sha }}-${{ inputs.channel }}", "queue": "max"}
+    assert workflow["jobs"]["reserve"]["concurrency"] == {"group": "preview-build-ledger", "queue": "max"}
     records=[]
     for channel,sha,expected in [("dev",SHA,1),("dev",SHA,1),("rc",SHA,1),("dev","b"*64,2)]:
         number, reused = label(records,VERSION,channel,sha)
@@ -232,6 +234,23 @@ def ci07():
         run=dict(id=1,path=".github/workflows/tests.yml",event="push",head_sha=SHA,
                  head_branch="dev",head_repository=dict(full_name=REPO),conclusion="success")
         name=VERSION+"-dev.1"
+        prior = run | {"conclusion": "failure", "status": "completed"}
+        def retry(route, *args, body=None):
+            if route == "actions/runs/1":
+                return previous
+            return fixture(route, *args, body=body)
+        before = output.read_text()
+        with patch("policy.gh",retry),patch.dict(os.environ,GITHUB_OUTPUT=str(output),GITHUB_RUN_ID="2"):
+            for previous in ({}, None, prior | {"id": 3}, prior | {"status": "queued"},
+                             prior | {"status": "in_progress"}, prior | {"event": "pull_request"},
+                             prior | {"head_branch": "main"}, prior | {"head_sha": "b"*64},
+                             prior | {"head_repository": {"full_name":"another/repository"}}):
+                deny(policy.reserve, "dev", SHA)
+            assert output.read_text() == before and len(ledger) == 3
+            previous = prior
+            policy.reserve("dev", SHA)
+            assert output.read_text() == before + f"label={name}\nreuse=false\n"
+            assert len(ledger) == 3
         assert not policy.verified_reuse(run|{"event":"pull_request"},name,SHA)
         assert not policy.verified_reuse(run|{"head_sha":"c"*64},name,SHA)
         for status in ("passed","failed"):
