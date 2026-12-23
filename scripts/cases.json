@@ -272,7 +272,8 @@
       "revolution_drive_application/tokens::tests::storage_lock_does_not_reset_network_backoff",
       "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply",
       "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant",
-      "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline"
+      "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline",
+      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement"
     ]
   },
   "AU04": {
@@ -328,7 +329,8 @@
       "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_pending_sign_in",
       "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in",
       "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins",
-      "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant"
+      "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant",
+      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement"
     ]
   },
   "AU06": {

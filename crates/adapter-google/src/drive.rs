@@ -249,6 +249,7 @@ async fn check_status(
         return Err(PortError::revoked());
     }
     if status.is_success() {
+        token.accepted();
         return Ok(response);
     }
     Err(PortError::new(format!("HTTP {status}")))

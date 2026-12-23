@@ -43,17 +43,32 @@ pub trait Session: Send + Sync {
     fn check(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<(), PortError>> + Send + '_>>;
 }
 
+/// Shared only by access tokens from one account grant. A delayed 401
+/// must still reach a newer token issued while the request was in flight.
+#[derive(Clone, Default)]
+pub(crate) struct Rejections(Arc<std::sync::Mutex<u8>>);
+
+impl Rejections {
+    pub(crate) fn blocked(&self) -> bool {
+        *self.0.lock().unwrap() >= 2
+    }
+}
+
 #[derive(Clone)]
 pub struct AccessToken {
     secret: Arc<Zeroizing<String>>,
+    invalidated: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,
+    history: Rejections,
     session: Option<Arc<dyn Session>>,
 }
 impl AccessToken {
     pub fn new(token: impl Into<String>) -> Self {
         Self {
             secret: Arc::new(Zeroizing::new(token.into())),
+            invalidated: Arc::default(),
             rejected: Arc::default(),
+            history: Rejections::default(),
             session: None,
         }
     }
@@ -63,11 +78,35 @@ impl AccessToken {
     pub fn bind_session(&mut self, session: Arc<dyn Session>) {
         self.session = Some(session);
     }
+    pub(crate) fn track(&mut self, history: Rejections) {
+        self.history = history;
+    }
+    /// Stop local dispatch without manufacturing a provider rejection.
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+    /// Count a rejected token once even if multiple requests used its clones.
     pub fn reject(&self) {
-        self.rejected.store(true, Ordering::Release);
+        let mut count = self.history.0.lock().unwrap();
+        if !self.rejected.swap(true, Ordering::AcqRel) {
+            *count = count.saturating_add(1);
+        }
+    }
+    /// A successful call with a live token ends a single rejection streak.
+    /// A late success must never resume a revoked grant.
+    pub fn accepted(&self) {
+        let mut count = self.history.0.lock().unwrap();
+        if *count == 1
+            && !self.invalidated.load(Ordering::Acquire)
+            && !self.rejected.load(Ordering::Acquire)
+        {
+            *count = 0;
+        }
     }
     pub fn rejected(&self) -> bool {
-        self.rejected.load(Ordering::Acquire)
+        self.invalidated.load(Ordering::Acquire)
+            || self.rejected.load(Ordering::Acquire)
+            || self.history.blocked()
     }
     pub async fn check(&self) -> Result<(), PortError> {
         if let Some(session) = &self.session {

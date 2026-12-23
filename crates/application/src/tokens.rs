@@ -1,6 +1,6 @@
 use crate::{
     AppError,
-    ports::{AccessToken, Authenticator, CredentialStore, PortError, RefreshToken},
+    ports::{AccessToken, Authenticator, CredentialStore, PortError, RefreshToken, Rejections},
 };
 use revolution_drive_domain::{Account, AccountId};
 use std::{
@@ -12,20 +12,18 @@ use std::{
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 struct Cached {
     source: RefreshToken,
+    history: Rejections,
     state: State,
 }
 enum State {
-    Valid(AccessToken, Instant, bool),
-    Offline(Instant, bool),
-    AfterRejection,
+    Valid(AccessToken, Instant),
+    Offline(Instant),
+    NeedsRefresh,
     Revoked,
 }
-
-impl State {
+impl Cached {
     fn revoked(&self) -> bool {
-        // The early refresh deadline controls reuse, not a confirmed 401.
-        matches!(self, Self::Revoked)
-            || matches!(self, Self::Valid(token, _, true) if token.rejected())
+        matches!(self.state, State::Revoked) || self.history.blocked()
     }
 }
 #[derive(Default)]
@@ -34,23 +32,15 @@ struct Session {
     cached: Mutex<Option<Cached>>,
 }
 impl Session {
-    /// A failed read invalidates warm access, not the grant's rejection
-    /// history or retry deadline. Never count the lock as an HTTP 401.
+    /// Discard warm access while retaining the rejection history and
+    /// any existing network retry deadline for the same grant.
     fn suspend_access(&self) {
         let mut cached = self.cached.lock().unwrap();
         if let Some(record) = cached.as_mut()
-            && let State::Valid(token, _, prior) = &record.state
+            && let State::Valid(token, _) = &record.state
         {
-            let revoked = record.state.revoked();
-            let retry = *prior || token.rejected();
-            token.reject();
-            if revoked {
-                record.state = State::Revoked;
-            } else if retry {
-                record.state = State::AfterRejection;
-            } else {
-                *cached = None;
-            }
+            token.invalidate();
+            record.state = State::NeedsRefresh;
         }
     }
 }
@@ -113,7 +103,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         let mut state = session.cached.lock().unwrap();
         if let Some(cache) = state.as_mut()
             && cache.source == source
-            && cache.state.revoked()
+            && cache.revoked()
         {
             cache.state = State::Revoked;
             return Err(AppError::MissingCredentials(account.email.clone()));
@@ -130,38 +120,33 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         if !Arc::ptr_eq(&session, &self.session(&account.id)) {
             return Err(missing());
         }
-        let mut after_rejection = false;
-        {
+        let history = {
             let mut cached = session.cached.lock().unwrap();
             if let Some(record) = cached.as_mut()
                 && record.source == source
             {
+                if record.revoked() {
+                    return Err(missing());
+                }
                 match &record.state {
-                    State::Revoked => return Err(missing()),
-                    State::AfterRejection => after_rejection = true,
-                    State::Offline(until, _) if Instant::now() < *until => {
+                    State::Offline(until) if Instant::now() < *until => {
                         return Err(AppError::Auth(PortError::new("auth.offline")));
                     }
-                    State::Valid(token, _, had_rejection) if token.rejected() => {
-                        if *had_rejection {
-                            record.state = State::Revoked;
-                            return Err(missing());
-                        }
-                        after_rejection = true;
-                    }
-                    State::Valid(token, until, _) if Instant::now() < *until => {
+                    State::Valid(token, until) if Instant::now() < *until && !token.rejected() => {
                         return Ok(token.clone());
                     }
-                    State::Valid(token, ..) => {
-                        // Invalidate queued clones before the refresh can block,
-                        // fail or learn that the grant was revoked.
-                        token.reject();
-                        *cached = None;
+                    State::Valid(token, _) => {
+                        // An outstanding request may still report a real 401.
+                        token.invalidate();
+                        record.state = State::NeedsRefresh;
                     }
-                    State::Offline(_, prior) => after_rejection = *prior,
+                    _ => {}
                 }
+                record.history.clone()
+            } else {
+                Rejections::default()
             }
-        }
+        };
         let result = self.auth.refresh(&source).await;
         // Remember the response for this grant even when the keyring locks
         // during the request. A different grant will not match this record.
@@ -172,10 +157,11 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                 let state = if e.is_revoked() {
                     State::Revoked
                 } else {
-                    State::Offline(Instant::now() + Duration::from_secs(30), after_rejection)
+                    State::Offline(Instant::now() + Duration::from_secs(30))
                 };
                 *session.cached.lock().unwrap() = Some(Cached {
                     source: source.clone(),
+                    history: history.clone(),
                     state,
                 });
             }
@@ -202,7 +188,8 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         else {
             *session.cached.lock().unwrap() = Some(Cached {
                 source,
-                state: State::Offline(Instant::now() + Duration::from_secs(30), after_rejection),
+                history,
+                state: State::Offline(Instant::now() + Duration::from_secs(30)),
             });
             return Err(AppError::Auth(PortError::new("auth.invalid_response")));
         };
@@ -215,12 +202,18 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
             source = new;
         }
 
+        grant.token.track(history.clone());
         self.credentials
             .bind(&account.id, &source, &mut grant.token);
         *session.cached.lock().unwrap() = Some(Cached {
             source,
-            state: State::Valid(grant.token.clone(), until, after_rejection),
+            history,
+            state: State::Valid(grant.token.clone(), until),
         });
+        if grant.token.rejected() || !Arc::ptr_eq(&session, &self.session(&account.id)) {
+            grant.token.invalidate();
+            return Err(missing());
+        }
         Ok(grant.token)
     }
     pub fn forget(&self, account: &Account) {
@@ -230,7 +223,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                 ..
             }) = s.cached.lock().unwrap().take()
         {
-            t.reject();
+            t.invalidate();
         }
     }
 }
@@ -308,8 +301,7 @@ mod tests {
         assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 2);
         assert!(first.check().await.is_err());
         let session = tokens.session(&a.id);
-        session.cached.lock().unwrap().as_mut().unwrap().state =
-            State::Offline(Instant::now(), false);
+        session.cached.lock().unwrap().as_mut().unwrap().state = State::Offline(Instant::now());
         let recovered = tokens.access_token(&a).await.unwrap();
         assert_ne!(first, recovered);
         recovered.reject();
@@ -359,32 +351,92 @@ mod tests {
         }
     }
 
+    use crate::ports::{AccessGrant, AuthorizedTokens};
+    use crate::use_cases::fakes::FakePending;
+    use std::sync::atomic::AtomicUsize;
+    struct Short(AtomicUsize, u64, bool);
+    impl Authenticator for Short {
+        type Pending = FakePending;
+        async fn start(&self) -> Result<FakePending, PortError> {
+            unreachable!()
+        }
+        async fn finish(&self, _: FakePending) -> Result<AuthorizedTokens, PortError> {
+            unreachable!()
+        }
+        async fn refresh(&self, _: &RefreshToken) -> Result<AccessGrant, PortError> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            if self.2 && n == 1 {
+                return Err(PortError::new("network"));
+            }
+            Ok(AccessGrant {
+                token: AccessToken::new(format!("synthetic-{n}")),
+                expires_in: Duration::from_secs(self.1),
+                rotated: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_rejections_follow_the_grant_even_after_token_replacement() {
+        let a = account("a", "a@example.invalid");
+        let b = account("b", "b@example.invalid");
+        let tokens = TokenProvider::new(
+            Short(AtomicUsize::new(0), 60, false),
+            InMemoryCredentials::with_token("a", "same"),
+        );
+        let first = tokens.access_token(&a).await.unwrap();
+        first.check().await.unwrap();
+        first.reject();
+        first.clone().reject();
+        let second = tokens.access_token(&a).await.unwrap();
+        second.check().await.unwrap();
+        let third = tokens.access_token(&a).await.unwrap();
+        third.check().await.unwrap();
+        // The second reply arrives after the third request has left.
+        second.reject();
+        third.accepted();
+        assert!(third.check().await.is_err());
+        assert!(tokens.check_local_session(&a).await.is_err());
+        for _ in 0..4 {
+            assert!(matches!(
+                tokens.access_token(&a).await,
+                Err(AppError::MissingCredentials(_))
+            ));
+        }
+        assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 3);
+        tokens
+            .credentials()
+            .store(&b.id, &RefreshToken::new("same"))
+            .await
+            .unwrap();
+        let other = tokens.access_token(&b).await.unwrap();
+        tokens
+            .credentials()
+            .store(
+                &a.id,
+                &RefreshToken::new("same").with_session(Some([4; 16])),
+            )
+            .await
+            .unwrap();
+        let fresh = tokens.access_token(&a).await.unwrap();
+        third.reject();
+        fresh.check().await.unwrap();
+        other.check().await.unwrap();
+        fresh.reject();
+        let replacement = tokens.access_token(&a).await.unwrap();
+        replacement.accepted();
+        replacement.reject();
+        tokens
+            .access_token(&a)
+            .await
+            .unwrap()
+            .check()
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline() {
-        use crate::ports::{AccessGrant, AuthorizedTokens};
-        use crate::use_cases::fakes::FakePending;
-        use std::sync::atomic::AtomicUsize;
-        struct Short(AtomicUsize, u64, bool);
-        impl Authenticator for Short {
-            type Pending = FakePending;
-            async fn start(&self) -> Result<FakePending, PortError> {
-                unreachable!()
-            }
-            async fn finish(&self, _: FakePending) -> Result<AuthorizedTokens, PortError> {
-                unreachable!()
-            }
-            async fn refresh(&self, _: &RefreshToken) -> Result<AccessGrant, PortError> {
-                let n = self.0.fetch_add(1, Ordering::Relaxed);
-                if self.2 && n == 1 {
-                    return Err(PortError::new("network"));
-                }
-                Ok(AccessGrant {
-                    token: AccessToken::new(format!("synthetic-{n}")),
-                    expires_in: Duration::from_secs(self.1),
-                    rotated: None,
-                })
-            }
-        }
         let a = account("a", "a@example.invalid");
         for (seconds, local_first, outage) in
             [(1, true, false), (60, false, false), (1, false, true)]
