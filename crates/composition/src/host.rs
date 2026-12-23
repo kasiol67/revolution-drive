@@ -426,17 +426,22 @@ impl Mounts {
                     }
                 }
             }
-            // Failed or changing listings cannot release any previous pin.
-            if complete
-                && services
-                    .local
-                    .get_settings()
-                    .execute()
-                    .is_ok_and(|s| s.offline == initial.offline)
+            // The cache is shared by independent CLI and background handles.
+            // Trim only under the settings lock with current, complete pins.
             {
-                revolution_drive_application::ports::BlockCache::pin(&*cache, &pinned);
-            } else {
-                cache.protect_until_refresh();
+                use revolution_drive_application::ports::SettingsRepository;
+                if complete
+                    && let Ok(_guard) = services.local.settings.begin_change()
+                    && services
+                        .local
+                        .get_settings()
+                        .execute()
+                        .is_ok_and(|s| s.offline == initial.offline)
+                {
+                    cache.trim_with_pins(&pinned);
+                } else {
+                    cache.protect_until_refresh();
+                }
             }
             for (account, files) in wanted {
                 if let Err(e) = offline.download(&account, &files).await {

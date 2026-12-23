@@ -10,6 +10,8 @@ From the CLI, run `revolution-drive account import` for two hidden prompts on a 
 
 Unlock the desktop keyring and retry if secure storage is unavailable. Reauthorize a revoked account with the same Google identity. `revolution-drive account remove EMAIL` disconnects locally and preserves local files and pending bytes. If Mirror is busy, pause it and retry disconnect after the current operation stops. Other Google grants remain active. Folder exclusion remains unavailable in this build. Remove an unused saved client with `revolution-drive account forget-profile ID`. A client still linked to any account cannot be removed.
 
+Standalone Stream can exceed its cache budget until the background host obtains a complete list of offline pins and trims the cache.
+
 The [storage notes](docs/database.md) explain the new account directories, old staging records and recovery limits. Do not move files into a different account's directory or remove the old cache to repair an interrupted upload.
 
 Start with [architecture and provenance](docs/architecture.md), [storage](docs/database.md), [requirements](docs/requirements.md) and [test setup](docs/tests.md#reproduce-the-foundation-checks). After preparing locked dependencies run `bash scripts/test-regression.sh` after every change. Incomplete cases block integration. See the [development workflow](docs/github.md) and [changelog](CHANGELOG.md).

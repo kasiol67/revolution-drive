@@ -479,6 +479,10 @@ impl FakeDrive {
 impl DriveService for FakeDrive {
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
         self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         Ok(DriveAccountInfo {
             account: self.account.clone(),
             quota: Self::QUOTA,

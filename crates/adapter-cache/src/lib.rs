@@ -94,9 +94,9 @@ impl DiskBlockCache {
             pinned: Mutex::new(None),
             pinned_bytes: AtomicU64::new(0),
         };
-        if cache.usage() == 0 {
-            cache.pin(&[]);
-        }
+        // An empty directory says nothing about pins another process may
+        // populate later. Only a complete pin discovery authorizes eviction.
+        cache.usage();
         Ok(cache)
     }
 
@@ -111,6 +111,13 @@ impl DiskBlockCache {
 
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// The caller holds the settings lock for this one complete snapshot.
+    /// No later put or limit change may reuse stale pin information.
+    pub fn trim_with_pins(&self, files: &[Pin]) {
+        self.pin(files);
+        self.protect_until_refresh();
     }
 
     pub fn protect_until_refresh(&self) {
@@ -344,6 +351,7 @@ mod tests {
     fn evicts_least_recently_used_blocks_past_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path(), 100).unwrap();
+        cache.pin(&[]); // Complete discovery with no offline selections.
         cache.put(&key("old", 0), &[0; 40]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         cache.put(&key("used", 0), &[0; 40]).unwrap();
@@ -390,6 +398,7 @@ mod tests {
     fn clears_all_but_the_kept_files_and_follows_a_new_limit() {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path(), 1000).unwrap();
+        cache.pin(&[]); // Complete discovery with no offline selections.
         cache.put(&key("keep", 0), &[0; 10]).unwrap();
         cache.put(&key("drop", 0), &[0; 20]).unwrap();
         cache.put(&key("drop", 1), &[0; 30]).unwrap();
@@ -431,6 +440,35 @@ mod tests {
         );
         assert_eq!(cache.get(&evil).unwrap().unwrap(), b"x");
         assert!(!dir.path().join("etc").exists());
+    }
+
+    #[test]
+    fn concurrent_empty_handles_cannot_evict_another_accounts_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let standalone = DiskBlockCache::open(dir.path(), 0).unwrap();
+        let host = DiskBlockCache::open(dir.path(), 0).unwrap();
+        let a = key("same", 0);
+        let b = BlockKey {
+            account: AccountId::new("other"),
+            ..a.clone()
+        };
+        let pin = (b.account.clone(), b.file.clone(), b.version.clone());
+        host.pin(std::slice::from_ref(&pin));
+        host.put(&b, b"offline").unwrap();
+        standalone.put(&a, b"transient").unwrap();
+        standalone.set_limit(0);
+        assert_eq!(host.get(&b).unwrap().unwrap(), b"offline");
+        host.trim_with_pins(std::slice::from_ref(&pin));
+        assert!(host.contains(&b));
+        assert!(!host.contains(&a));
+        // A later pin can be made from a different process.
+        standalone.put(&a, b"new pin").unwrap();
+        host.set_limit(0);
+        assert!(host.contains(&a) && host.contains(&b));
+        let next = (a.account.clone(), a.file.clone(), a.version.clone());
+        host.trim_with_pins(&[next]);
+        assert_eq!(standalone.get(&a).unwrap().unwrap(), b"new pin");
+        assert!(!standalone.contains(&b));
     }
 
     #[test]

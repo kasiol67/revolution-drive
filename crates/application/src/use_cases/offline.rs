@@ -36,6 +36,9 @@ pub struct CacheUsage {
 /// An item marked available offline, and how much of it is on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineItem {
+    // Bind a UI action to the original row, even across a relink of the same ID.
+    account: AccountId,
+    issuing_token: AccessToken,
     pub item: DriveItem,
     pub files: usize,
     pub bytes_total: u64,
@@ -108,13 +111,27 @@ where
     pub async fn remove_path(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
         let token = self.tokens.access_token(account).await?;
         let item = self.resolve(&token, account, path).await?;
-        self.remove(account, &item.id)?;
+        self.unpin(account, &item.id, &token).await?;
         Ok(item)
     }
 
     /// Its blocks become ordinary cache entries again.
-    pub fn remove(&self, account: &Account, id: &DriveItemId) -> Result<(), AppError> {
+    pub async fn remove(&self, account: &Account, item: &OfflineItem) -> Result<(), AppError> {
+        if item.account != account.id {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        self.unpin(account, &item.item.id, &item.issuing_token)
+            .await
+    }
+
+    async fn unpin(
+        &self,
+        account: &Account,
+        id: &DriveItemId,
+        token: &AccessToken,
+    ) -> Result<(), AppError> {
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if let Some(items) = settings.offline.get_mut(&account.id) {
             items.remove(id);
@@ -277,6 +294,8 @@ where
             }
             let files = self.files_under(&token, &account.id, &item).await?;
             items.push(OfflineItem {
+                account: account.id.clone(),
+                issuing_token: token.clone(),
                 files: files.len(),
                 bytes_total: files.iter().map(|f| f.size).sum(),
                 bytes_cached: files.iter().map(|f| self.cached_bytes(f)).sum(),
@@ -694,6 +713,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_unpin_cannot_change_a_new_session() {
+        use crate::ports::{AccountRepository, RefreshToken};
+        use crate::use_cases::RemoveAccount;
+        use crate::use_cases::fakes::{InMemoryAccounts, InMemorySyncState};
+        let mut w = world();
+        let path = Path::new("My Drive");
+        let accounts = InMemoryAccounts::with([w.ana.clone()]);
+        w.offline().add(&w.ana, path).await.unwrap();
+        let row = w.offline().status(&w.ana).await.unwrap().pop().unwrap();
+        let before = w.settings.load().unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        w.drive.metadata_barrier = Some(barrier.clone());
+        let offline = w.offline();
+        let relink = async {
+            barrier.wait().await;
+            RemoveAccount::new(
+                &w.tokens,
+                &accounts,
+                &w.settings,
+                &w.index,
+                &InMemorySyncState::default(),
+            )
+            .disconnect(&w.ana)
+            .await
+            .unwrap();
+            accounts.save(&w.ana).unwrap();
+            w.tokens
+                .credentials()
+                .store(&w.ana.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+                .await
+                .unwrap();
+            w.settings.save(&before).unwrap();
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(offline.remove_path(&w.ana, path), relink)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(AppError::Auth(e)) if e.is_revoked()));
+        assert!(offline.remove(&w.ana, &row).await.is_err());
+        assert!(
+            offline
+                .remove(&account("2", "b@example.invalid"), &row)
+                .await
+                .is_err()
+        );
+        assert_eq!(before, w.settings.load().unwrap());
+        assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn foreign_offline_batch_is_rejected_before_fetching_any_block() {
         let w = world();
         let offline = w.offline();
@@ -741,7 +812,9 @@ mod tests {
             .add(&w.ana, Path::new("My Drive/c.txt"))
             .await
             .unwrap();
-        w.offline().remove(&w.ana, &c.id).unwrap();
+        let row = w.offline().status(&w.ana).await.unwrap().pop().unwrap();
+        assert_eq!(row.item.id, c.id);
+        w.offline().remove(&w.ana, &row).await.unwrap();
         assert!(w.offline().files(&w.ana).await.unwrap().is_empty());
     }
 }

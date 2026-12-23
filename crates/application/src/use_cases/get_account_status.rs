@@ -37,13 +37,14 @@ where
             .map_err(AppError::Drive)?;
 
         let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        access.check().await.map_err(AppError::Auth)?;
         if info.account.id != account.id
             || !self
                 .accounts
                 .list()
                 .map_err(AppError::Storage)?
                 .iter()
-                .any(|a| a.id == account.id)
+                .any(|a| a.id == account.id && a.email == account.email)
         {
             access.reject();
             return Err(AppError::MissingCredentials(account.email.clone()));
@@ -86,6 +87,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(info.quota, FakeDrive::QUOTA);
+        assert_eq!(repo.list().unwrap(), [current]);
+    }
+
+    #[tokio::test]
+    async fn old_quota_reply_cannot_overwrite_relinked_account() {
+        use crate::ports::RefreshToken;
+        let a = account("a", "a@example.invalid");
+        let current = account("a", "new@example.invalid");
+        let repo = InMemoryAccounts::with([a.clone()]);
+        let tokens = TokenProvider::new(
+            FakeAuth::default(),
+            InMemoryCredentials::with_token("a", FakeAuth::REFRESH_TOKEN),
+        );
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut drive = FakeDrive::new(account("a", "old@example.invalid"));
+        drive.metadata_barrier = Some(barrier.clone());
+        let status = GetAccountStatus::new(&tokens, &drive, &repo);
+        let relink = async {
+            barrier.wait().await;
+            tokens.credentials().delete(&a.id).await.unwrap();
+            tokens.forget(&a);
+            repo.remove(&a.id).unwrap();
+            repo.save(&current).unwrap();
+            tokens
+                .credentials()
+                .store(&a.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+                .await
+                .unwrap();
+            barrier.wait().await;
+        };
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(status.execute(&a), relink)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(reply, Err(AppError::Auth(e)) if e.is_revoked()));
         assert_eq!(repo.list().unwrap(), [current]);
     }
 
