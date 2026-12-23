@@ -21,4 +21,5 @@ For each build verify source SHA, build label, app ID, permissions, credential-f
 Use disposable installations only. Report installation, startup, FUSE and manual evidence separately.
 Keep all previews in Actions artifacts. Never dispatch a release, sign, publish, replace an existing user installation or use live credentials.
 Follow the language checks in docs/flatpak.md. Embed all production catalogs, exclude samples, invalidate stale outputs and verify localized desktop metadata. Check actual bundles in en-US and pl, the retained languages, English fallback and saved language selection on both architectures before delivery.
+Require successful Full regression on the same trusted dev push before automatic preview. Require fresh Regression Tests and Release Readiness PASS on the exact requested SHA for every manual channel including RC and stable. Reject stale or incomplete evidence before reservation, build or reuse.
 """

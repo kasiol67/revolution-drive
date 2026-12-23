@@ -14,6 +14,6 @@ For offline commands use a path inside the streamed account, without `..` compon
 
 The [storage notes](docs/database.md) explain the new account directories, old staging records and recovery limits. Do not move files into a different account's directory or remove the old cache to repair an interrupted upload.
 
-Start with [architecture and provenance](docs/architecture.md), [storage](docs/database.md), [requirements](docs/requirements.md) and [test setup](docs/tests.md#reproduce-the-foundation-checks). After preparing locked dependencies run `bash scripts/test-regression.sh` after every change. Incomplete cases block integration. See the [development workflow](docs/github.md) and [changelog](CHANGELOG.md).
+Start with [architecture and provenance](docs/architecture.md), [storage](docs/database.md), [requirements](docs/requirements.md) and [test setup](docs/tests.md#reproduce-the-foundation-checks). After preparing locked dependencies run `bash scripts/test-regression.sh` after every change. **Regression Tests** checks implemented coverage. **Release Readiness** lists remaining functional gaps. Both must pass on the same revision for **Full regression** to allow integration or packaging. See the [development workflow](docs/github.md) and [changelog](CHANGELOG.md).
 
 Licensed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

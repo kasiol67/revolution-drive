@@ -24,7 +24,7 @@ The first public release includes the full agreed functionality. Internal builds
 
 ## When to deliver a test build
 
-Use the [workflow selection table](github.md#workflow-selection). Every change receives the full regression suite. A routine merge into `dev` requires tests. Build a preview automatically when packaging inputs change, or request one for a test-ready feature, an explicit request, a beta or an RC. Several ordinary changes can share one preview. Only the owner approves the stable release. The [build numbers](flatpak.md#versioning) advance once per new preview build in each channel, regardless of commit count.
+Use the [workflow selection table](github.md#workflow-selection). Every change receives the full regression suite. A routine merge into `dev` requires tests. Require both regression and release readiness to pass on the exact revision before any build. Build a preview automatically when packaging inputs change, or request one for a test-ready feature, an explicit request, a beta or an RC. Several ordinary changes can share one preview. Only the owner approves the stable release. The [build numbers](flatpak.md#versioning) advance once per new preview build in each channel, regardless of commit count.
 
 ## Regression coverage
 

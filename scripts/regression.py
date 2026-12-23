@@ -1,5 +1,6 @@
 """Freeze the work tree and run the complete suite in a disposable Linux namespace."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,9 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import evidence
 
 ROOT = Path.cwd()
 SEED = 673103
@@ -42,10 +46,39 @@ def fingerprint(snapshot=None):
     return digest.hexdigest()
 
 
+def identity(sha, digest):
+    result = dict(sha=sha, head=sha, digest=digest, seed=SEED)
+    env = os.environ
+    if env.get("GITHUB_ACTIONS") != "true":
+        return result
+    require = evidence.require
+    require(sha == env["GITHUB_SHA"] and not git("status", "--porcelain", "-uall"),
+            "dirty or different Actions checkout")
+    event = env["GITHUB_EVENT_NAME"]
+    ref = env["GITHUB_REF"]
+    payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+    if event == "pull_request":
+        pr = payload["pull_request"]
+        headers = git("cat-file", "-p", "HEAD").split(b"\n\n", 1)[0]
+        parents = [line.split()[1].decode() for line in headers.splitlines() if line.startswith(b"parent ")]
+        require(ref == f"refs/pull/{pr['number']}/merge" and parents == [pr["base"]["sha"], pr["head"]["sha"]],
+                "wrong PR merge parents")
+        result["head"] = pr["head"]["sha"]
+    elif event == "push":
+        require(ref == "refs/heads/dev" and sha == payload["after"], "wrong push revision")
+    else:
+        require(event == "workflow_dispatch" and ref in ("refs/heads/dev", "refs/heads/main")
+                and sha == payload["inputs"]["expected_sha"], "wrong manual revision")
+    return dict(result, event=event, ref=ref, repository=env["GITHUB_REPOSITORY"],
+                run=env["GITHUB_RUN_ID"], attempt=env["GITHUB_RUN_ATTEMPT"],
+                workflow=env["GITHUB_WORKFLOW_REF"])
+
+
 def run(work):
     snapshot = work / "src"
     head = git("rev-parse", "HEAD").decode().strip()
     digest = fingerprint(snapshot)
+    source = identity(head, digest)
     print(f"branch={git('branch','--show-current').decode().strip()} base={head} digest={digest} seed={SEED}", flush=True)
     cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
     registry = cargo / "registry"
@@ -90,10 +123,10 @@ def run(work):
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
             "--dir", "/home/test", "--dir", "/run/test", "--chdir", "/src"]
     uid,gid = (1001,1001) if hosted else (os.getuid(),os.getgid())
-    identity={"passwd":f"test:x:{uid}:{gid}:Isolated test:/home/test:/bin/bash\n",
+    system_files={"passwd":f"test:x:{uid}:{gid}:Isolated test:/home/test:/bin/bash\n",
               "group":f"test:x:{gid}:\n", "hosts":"127.0.0.1 localhost\n::1 localhost\n",
               "machine-id":"1234567890abcdef1234567890abcdef\n"}
-    for entry,contents in identity.items():
+    for entry,contents in system_files.items():
         path=work/entry
         path.write_text(contents)
         path.chmod(0o644)
@@ -138,22 +171,75 @@ def run(work):
         mkdir -m700 "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
         exec dbus-run-session -- xvfb-run -a python3 -B scripts/suite.py
     """]
-    result = sp.run(args, timeout=3600)
-    if fingerprint() != digest or git("rev-parse", "HEAD").decode().strip() != head:
-        raise ValueError("source changed during run")
-    return result.returncode
+    result = sp.run(args, timeout=3600, stdout=sp.PIPE)
+    evidence.require(result.returncode == 0, "namespace or process failure")
+    return source, evidence.parse(result.stdout)
+
+
+def collect():
+    # A setup or cleanup error and a coverage gap can both return 2. Never
+    # expose usable evidence until the namespace and its storage are gone.
+    with tempfile.TemporaryDirectory(prefix="rd-tests-", dir="/tmp") as tmp:
+        source, observed = run(Path(tmp))
+    floor = evidence.baseline(git)
+    evidence.require(identity(git("rev-parse", "HEAD").decode().strip(), fingerprint()) == source,
+                     "source changed during run")
+    document = evidence.report(source, observed, floor)
+    data = json.dumps(document, sort_keys=True, indent=2).encode()
+    code = document["verdict"]["code"]
+    verified = evidence.verify(data, source, floor, code)
+    destination = os.environ.get("RD_REPORT")
+    if destination:
+        path = Path(destination).absolute()
+        evidence.require(path == path.resolve() and not path.is_relative_to(ROOT),
+                         "keep reports outside the checkout without symlinks")
+        # Reserve a fresh name. A failed write or close leaves no valid report.
+        path.touch(mode=0o600, exist_ok=False)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            stream.write(data)
+    print(evidence.summary(verified), flush=True)
+    if destination:
+        Path(stream.name).replace(path)
+    return code
+
+
+def check(mode, code=None):
+    """Reconstruct the verdict from this checkout, never from a console summary."""
+    env = os.environ
+    sha = git("rev-parse", "HEAD").decode().strip()
+    source = identity(sha, fingerprint())
+    evidence.require("run" in source and mode in ("regression", "release", "readiness"), "invalid gate")
+    data = (Path(env["RUNNER_TEMP"]) / "regression.json").read_bytes()
+    if mode == "readiness":
+        code = int(env["RECEIPT"].split(".")[-1])
+    document = evidence.verify(data, source, evidence.baseline(git), code)
+    receipt = f"{source['run']}.{source['attempt']}.{hashlib.sha256(data).hexdigest()}.{code}"
+    if mode == "readiness":
+        evidence.require(receipt == env["RECEIPT"], "wrong regression report")
+    summary = evidence.summary(document)
+    if mode == "readiness":
+        print(summary)
+    with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
+        print(summary, file=out)
+    verdict = document["verdict"]
+    if verdict["regression" if mode == "regression" else "release"] != "PASS":
+        return 1
+    with open(env["GITHUB_OUTPUT"], "a") as out:
+        print(f"tested={sha}\nreceipt={receipt}", file=out)
+    return 0
 
 
 if __name__ == "__main__":
     start = time.time()
     print("start", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), os.uname().machine, flush=True)
     try:
-        with tempfile.TemporaryDirectory(prefix="rd-tests-", dir="/tmp") as tmp:
-            rc = run(Path(tmp))
-    except (OSError, ValueError, sp.SubprocessError) as error:
-        print("BLOCKED", type(error).__name__, str(error) if isinstance(error, ValueError) else "check prerequisites")
+        if len(sys.argv) > 1:
+            rc = check(sys.argv[1], int(sys.argv[2]) if len(sys.argv) == 3 else None)
+        else:
+            rc = collect()
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as error:
+        detail = str(error) if type(error) is ValueError else type(error).__name__
+        print("Regression Tests BLOCKED · Release Readiness BLOCKED · setup or evidence error", detail)
         rc = 2
-    if rc not in (0,1,2):
-        print("BLOCKED namespace or process failure")
     print("duration", round(time.time() - start, 1), "seconds", "status", rc)
     sys.exit(rc)

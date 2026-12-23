@@ -29,6 +29,7 @@ def packaging(paths):
             continue
         if p.startswith(("docs/", ".codex/", "crates/i18n/tests/", "crates/i18n/examples/")) or p in {
             "scripts/rust-baseline.txt", "scripts/test-regression.sh", "scripts/regression.py", "scripts/suite.py",
+            "scripts/evidence.py", "scripts/evidence_tests.py",
             "scripts/cases.json", "scripts/workflow_tests.py", "scripts/locale_tests.py", ".github/actions/regression/action.yml"
         }:
             continue

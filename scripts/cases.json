@@ -485,7 +485,8 @@
   },
   "CI05": {
     "tests": [
-      "workflow_tests.ci05"
+      "workflow_tests.ci05",
+      "evidence_tests.verdicts"
     ]
   },
   "CI06": {

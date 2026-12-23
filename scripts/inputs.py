@@ -104,6 +104,22 @@ def workflow_environment(document, source):
                     if not isinstance(child,dict):
                         raise ValueError("invalid environment")
                     allowed=approved.copy()
+                    if source=="action.yml" and path==("runs","steps") and value.get("id")=="result":
+                        allowed["GATE"]={"inputs.gate"}
+                    if source=="tests.yml" and path==("jobs","readiness","steps"):
+                        allowed["RECEIPT"]={"needs.tests.outputs.receipt"}
+                    if source=="tests.yml" and path==("jobs","regression","steps"):
+                        allowed.update(TEST_RESULT={"needs.tests.result"}, RELEASE_RESULT={"needs.readiness.result"},
+                                       TEST_SHA={"needs.tests.outputs.tested"}, RELEASE_SHA={"needs.readiness.outputs.tested"},
+                                       RECEIPT={"needs.tests.outputs.receipt"}, RELEASE_RECEIPT={"needs.readiness.outputs.receipt"})
+                    if source=="flatpak-preview.yml" and path==("jobs","gate","steps"):
+                        if value.get("id")=="automatic":
+                            allowed["RECEIPT"]={"inputs.receipt"}
+                        if value.get("id")=="confirm":
+                            allowed.update(TESTED={"steps.manual.outputs.tested || steps.automatic.outputs.tested"},
+                                           RECEIPT={"steps.manual.outputs.receipt || steps.automatic.outputs.receipt"})
+                    if source=="flatpak-release.yml" and path==("jobs","gate","steps"):
+                        allowed.update(TESTED={"steps.suite.outputs.tested"}, RECEIPT={"steps.suite.outputs.receipt"})
                     if source=="flatpak-release.yml" and path[:3]==("jobs","publish","steps") and value.get("run")=="bash scripts/publish.sh":
                         allowed.update(GH_TOKEN={"github.token"},SIGNING_KEY={"secrets.RELEASE_SIGNING_KEY"},
                                        FINGERPRINT={"vars.RELEASE_SIGNING_FINGERPRINT"})

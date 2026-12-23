@@ -16,12 +16,24 @@ jobs:
   gate:
     if: github.repository == 'kasiol67/revolution-drive' && github.ref == 'refs/heads/main' && github.actor == 'kasiol67' && github.triggering_actor == 'kasiol67' && inputs.expected_sha == github.sha
     runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.suite.outputs.tested }}
+      receipt: ${{ steps.suite.outputs.receipt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: python3 scripts/policy.py validate
-      - uses: ./.github/actions/regression
+      - id: suite
+        uses: ./.github/actions/regression
+      - name: Require a fresh full pass before preparing sources
+        env:
+          TESTED: ${{ steps.suite.outputs.tested }}
+          RECEIPT: ${{ steps.suite.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          [[ "$TESTED" == "$GITHUB_SHA" && "$RECEIPT" =~ ^${GITHUB_RUN_ID}\.${GITHUB_RUN_ATTEMPT}\.[0-9a-f]{64}\.0$ ]]
       - run: bash scripts/cargo-sources.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -33,6 +45,7 @@ jobs:
           overwrite: true
   build:
     needs: gate
+    if: needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
     strategy:
       fail-fast: false
       matrix:
@@ -70,7 +83,7 @@ jobs:
       - run: python3 scripts/policy.py pair
   publish:
     needs: [gate, build, verify]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'kasiol67' && github.triggering_actor == 'kasiol67' && github.sha == inputs.expected_sha && needs.verify.result == 'success'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'kasiol67' && github.triggering_actor == 'kasiol67' && github.sha == inputs.expected_sha && needs.verify.result == 'success' && needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
     environment: production
     permissions:
       contents: write

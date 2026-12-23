@@ -34,7 +34,7 @@ For every PR, update all affected documentation in the same PR. Verify paths and
 ### Translation contributions
 
 - Use English for source code, documentation, commit messages and PR descriptions, regardless of the chat language. Translated values belong in [Fluent catalogs](localization.md#add-a-language). Accept a new language through a catalog-only PR to `dev`. Maintainers own common loader and metadata tooling.
-- Apply the same review and full regression requirements to every revision, including single-message fixes. Run [LC01 through LC08](tests.md#localization-tests) within the required regression job. Report malformed files, missing IDs and variable mismatches with the affected locale. Review meaning, especially warnings, independently of automated checks.
+- Apply the same review and full regression requirements to every revision, including single-message fixes. Run [LC01 through LC08](tests.md#localization-tests) within Regression Tests. Report malformed files, missing IDs and variable mismatches with the affected locale. Review meaning, especially warnings, independently of automated checks.
 - Review changes to protected actions against [the interface requirements](interface.md). A translation may explain an operation but cannot change its effect. Preserve credentials and publishing restrictions on contributor PRs.
 
 ## Configure the development environment
@@ -51,6 +51,16 @@ For every PR, update all affected documentation in the same PR. Verify paths and
 - Isolate dependency preparation from test execution. Deny external network access to the tests. Upload redacted test summaries, never user profiles or raw authentication traces. Check the [package contents](flatpak.md#credential-checks-before-distribution) before artifact upload. No Google credentials in repository variables, GitHub Secrets, workflow inputs, caches or artifacts.
 - The [real sign-in test](tests.md#developer-only-manual-google-sign-in) belongs to a human developer outside Actions. Record its status separately for the tested build. No workflow, including a manual dispatch, authorizes a live account test.
 
+### One suite and three checks
+
+| GitHub Actions job | Evidence required for success |
+| --- | --- |
+| **Regression Tests** | Run the isolated suite once, including on Draft PRs. Verify the [JSON report](tests.md#two-verdicts-from-one-run) and upload it for this run and attempt. Every implemented check must pass. Only documented gaps are allowed. |
+| **Release Readiness** | Require successful regression for the current SHA. Download that attempt's report, recompute its hash, checkout fingerprint and verdicts, and require every automated case to pass. Documented gaps yield BLOCKED in the summary and a failed Actions job. |
+| **Full regression** | Keep the exact required name. Depend on both jobs with `needs` and evaluate with `if: always()`. Compare both job results, both tested SHAs and both report receipts against the current event. Fail on missing outputs, failure, cancellation, skip or disagreement. Never run the suite here. |
+
+On a PR, record the contributor head and verify the parents of the tested merge commit. The tested SHA is the checkout at `github.sha`. A push must match the event's new SHA. A dispatch must match the requested SHA. The report binds these identities to the repository, workflow, event, ref, input digest, run ID and attempt. The receipt contains the run ID, attempt, SHA-256 of the JSON bytes and the verified process code. Rerun **all jobs** for new evidence. A partial retry cannot borrow a previous attempt's successful checks.
+
 ## Workflow selection
 
 Implement all three workflows under `.github/workflows/` in the [first development PR](../AGENTS.md#first-development-pr). This table governs trigger selection. The [Flatpak guide](flatpak.md) governs packaging, naming and verification. Every row that builds a package requires a full automated pass on the same revision.
@@ -58,7 +68,7 @@ Implement all three workflows under `.github/workflows/` in the [first developme
 | Event | Tests | Packaging and delivery |
 | --- | --- | --- |
 | Any local edit, including docs, CI, translations or a fix | Full local suite immediately | None required. Check packaging inputs in the suite. |
-| PR opened, reopened or updated | `tests.yml` on each revision | Checks only, including packaging inputs. No distributable artifact. |
+| PR opened, reopened or updated, including Draft | `tests.yml` on each revision | Checks only, including packaging inputs. No distributable artifact. |
 | Ordinary push or merge into `dev` | `tests.yml` on every push | No preview by default. Several changes can share one later build. |
 | Packaging inputs change on `dev` | `tests.yml` on the integrated commit | Automatically call `flatpak-preview.yml` once after a pass, channel `dev`. |
 | Feature ready for user testing or explicit request | Full suite on the selected `dev` SHA | Coordinator or owner dispatches `flatpak-preview.yml` on demand. |
@@ -68,14 +78,14 @@ Implement all three workflows under `.github/workflows/` in the [first developme
 
 ### Tests and automatic previews
 
-1. Run `tests.yml` for `pull_request` and every `push` to `dev`. Give the required regression job a stable name. Run formatting, Clippy, workspace tests, all [automated cases](tests.md), translations, metadata, documentation and workflow checks. Do not filter the test trigger or test steps by path, package decision or PR label. Keep PR runs unprivileged with read-only access. Never execute contributed code with release secrets or elevated permissions.
+1. Run `tests.yml` for `pull_request` and every `push` to `dev`. Preserve the three checks above. Run formatting, Clippy, workspace tests, all [automated cases](tests.md), translations, metadata, documentation and workflow checks. Do not filter the test trigger or test steps by path, package decision or PR label. Keep PR runs unprivileged with read-only access. Never execute contributed code with release secrets or elevated permissions.
 2. On trusted `dev` pushes, compare the complete range from the event's previous SHA to its new SHA, including additions, removals and renames across all commits. Evaluate packaging separately from the required tests. Include `flatpak/**`, Cargo manifests and lockfiles, Rust toolchain files, runtime, SDK, bundled dependencies, FUSE helper, packaged desktop files, icons, AppStream metadata, production catalogs (`crates/i18n/locales/**`), catalog embedding and metadata generation tools, shared build scripts and packaging workflows. Documentation examples under `docs/examples/locales/` are excluded from the build. An edit confined to those examples still requires every test and does not by itself request a preview. Keep this list aligned with the actual manifest. Application source or prose changes alone need no automatic bundle. If the base is unavailable or the impact is uncertain, request a preview after tests and report why.
-3. Only for a qualifying `dev` push with a successful regression job, call `./.github/workflows/flatpak-preview.yml` using `workflow_call` with the exact tested SHA and `channel=dev`. Keep this condition on the packaging job alone. A packaging failure must remain visible and block delivery. Reuse an already verified artifact for the same SHA, channel and inputs instead of issuing a duplicate for the same request.
+3. Only for a qualifying `dev` push with successful **Full regression**, call `./.github/workflows/flatpak-preview.yml` using `workflow_call` with the exact tested SHA, receipt and `channel=dev`. The reusable workflow verifies the calling workflow path and reads the same report before the preview ledger can be used. Keep this condition on the packaging job alone. A packaging failure must remain visible and block delivery. Reuse an already verified artifact for the same SHA, channel and inputs instead of issuing a duplicate for the same request.
 4. For a test-ready feature, the coordinator must arrange a preview even if only application code changed. Check for an existing matching automatic run, otherwise dispatch the preview on `dev`. A request for a beta or RC selects its own channel. Return the run URL, SHA, version, architecture-specific download links and verification status. Report missing results accurately.
 
 ### Manual previews and production
 
-- Enable `workflow_dispatch` for both package workflows. Manual dispatch requires the workflow on the default branch. The owner handles any required promotion. For previews validate `refs/heads/dev`, `expected_sha` and the allowed channel. A manual run executes the full suite again. For an automatic call accept only the tested, trusted `dev` push through the required job dependency. Reject a mismatched ref or SHA before building.
+- Enable `workflow_dispatch` for both package workflows. Manual dispatch requires the workflow on the default branch. The owner handles any required promotion. For previews validate `refs/heads/dev`, `expected_sha` and the allowed channel. A manual run executes the full suite again. The shared action defaults to requiring full PASS, including for RC and release. A PR artifact cannot authorize a build. For an automatic call accept only the tested, trusted `dev` push through the required job dependency. Reject a mismatched ref or SHA before building.
 - Restrict `flatpak-release.yml` to owner-authorized manual runs on `refs/heads/main`. Require the exact full SHA and stable version, verify tag availability, then run all tests on that checkout. Do not accept PR outputs or rename an RC as stable. Use the same reviewed build and verification scripts as previews. Limit signing keys and publication rights to a protected job after build verification and the owner's approval for that exact revision. Preserve branch protections. Never allow the automation identity to approve its own release.
 - Both packaging workflows use [one shared procedure](flatpak.md#shared-build-procedure). A changed source, manifest or lockfile invalidates the previous result. If the revision changes after RC testing, report the difference, repeat the full suite and required package checks, and obtain owner approval for the new release revision.
 
@@ -97,7 +107,7 @@ Manual dispatch depends on the workflow existing on the default branch. The firs
 
 ### Expected controls and evidence
 
-The owner reported verification through GitHub's API. A separate public read on 2026-12-22 observed the following controls for [kasiol67/revolution-drive](https://github.com/kasiol67/revolution-drive).
+The owner reported verification through GitHub's API. A separate public read on 2026-12-23 observed the following controls for [kasiol67/revolution-drive](https://github.com/kasiol67/revolution-drive).
 
 | Scope | Effective controls observed | Read-only check |
 | --- | --- | --- |
@@ -105,7 +115,7 @@ The owner reported verification through GitHub's API. A separate public read on 
 | `main` | Main branch ownership (30264967) additionally restricts updates. | [Ownership rule](https://api.github.com/repos/kasiol67/revolution-drive/rulesets/30264967) |
 | `production` | Only `kasiol67` may review. Administrator bypass is disabled. The owner can dispatch and separately approve. One custom deployment policy admits only the branch `main`, with no tags. | [Environment](https://api.github.com/repos/kasiol67/revolution-drive/environments/production) and [branch policies](https://api.github.com/repos/kasiol67/revolution-drive/environments/production/deployment-branch-policies) |
 
-Public ruleset responses did not expose bypass actors. The additional update restriction was visible. The exact actors who can update `main` could not be independently confirmed. Only the owner may promote a tested `dev` revision to `main`. An authenticated tool using the owner's account never grants Codex this authority. Never rely on a skipped or neutral check. Verify a successful run of the full suite on the current candidate before integration.
+The authenticated ruleset read showed no bypass on shared branch protection. The main update rule allows a pull-request-only exception for repository role 5. The exact actors who can update `main` could not be independently confirmed. Only the owner may promote a tested `dev` revision to `main`. An authenticated tool using the owner's account never grants Codex this authority. Never rely on a skipped or neutral check. Verify a successful run of the full suite on the current candidate before integration.
 
 ### Repeat verification
 

@@ -7,20 +7,77 @@ on:
 permissions:
   contents: read
 jobs:
-  regression:
-    name: Full regression
+  tests:
+    name: Regression Tests
     runs-on: ubuntu-24.04
     outputs:
       tested: ${{ steps.run.outputs.tested }}
+      receipt: ${{ steps.run.outputs.receipt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - id: run
         uses: ./.github/actions/regression
+        with:
+          gate: regression
+  readiness:
+    name: Release Readiness
+    needs: tests
+    if: always()
+    runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.verify.outputs.tested }}
+      receipt: ${{ steps.verify.outputs.receipt }}
+    steps:
+      - name: Require completed regression on this revision
+        run: |
+          if [[ '${{ needs.tests.result == 'success' && needs.tests.outputs.tested == github.sha }}' != true ]]; then
+            echo "Release Readiness failed. Regression Tests did not pass on this checkout." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - id: verify
+        env:
+          RECEIPT: ${{ needs.tests.outputs.receipt }}
+        run: python3 -IB scripts/regression.py readiness
+  regression:
+    name: Full regression
+    needs: [tests, readiness]
+    if: always()
+    runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.aggregate.outputs.tested }}
+      receipt: ${{ steps.aggregate.outputs.receipt }}
+    steps:
+      - id: aggregate
+        shell: bash
+        env:
+          TEST_RESULT: ${{ needs.tests.result }}
+          RELEASE_RESULT: ${{ needs.readiness.result }}
+          TEST_SHA: ${{ needs.tests.outputs.tested }}
+          RELEASE_SHA: ${{ needs.readiness.outputs.tested }}
+          RECEIPT: ${{ needs.tests.outputs.receipt }}
+          RELEASE_RECEIPT: ${{ needs.readiness.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          echo "Regression Tests $TEST_RESULT · Release Readiness $RELEASE_RESULT · $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$TEST_RESULT" == success && "$RELEASE_RESULT" == success ]]
+          [[ "$TEST_SHA" == "$GITHUB_SHA" && "$RELEASE_SHA" == "$GITHUB_SHA" ]]
+          [[ "$RECEIPT" == "$RELEASE_RECEIPT" && "$RECEIPT" =~ ^${GITHUB_RUN_ID}\.${GITHUB_RUN_ATTEMPT}\.[0-9a-f]{64}\.0$ ]]
+          echo "tested=$TEST_SHA" >> "$GITHUB_OUTPUT"
+          echo "receipt=$RECEIPT" >> "$GITHUB_OUTPUT"
   impact:
     needs: regression
-    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha
+    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha && startsWith(needs.regression.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt))
     runs-on: ubuntu-24.04
     outputs:
       build: ${{ steps.diff.outputs.build }}
@@ -35,7 +92,7 @@ jobs:
         run: python3 scripts/policy.py impact
   preview:
     needs: [regression, impact]
-    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha && needs.impact.outputs.build == 'true'
+    if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha && startsWith(needs.regression.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && needs.impact.outputs.build == 'true'
     permissions:
       contents: read
       actions: read
@@ -44,3 +101,4 @@ jobs:
     with:
       channel: dev
       expected_sha: ${{ needs.regression.outputs.tested }}
+      receipt: ${{ needs.regression.outputs.receipt }}

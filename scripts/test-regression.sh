@@ -3,4 +3,8 @@
 set -euo pipefail
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
-exec python3 -I scripts/regression.py
+if ! command -v python3 >/dev/null; then
+    echo "Regression Tests BLOCKED · Release Readiness BLOCKED · missing Python"
+    exit 2
+fi
+exec python3 -IB scripts/regression.py

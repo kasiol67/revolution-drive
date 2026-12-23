@@ -53,8 +53,27 @@ def ci01():
         assert spec["required_check"] == {"context": regression["name"], "integration_id": 15368}
         if branch == "main":
             assert spec["restrict_updates"] is True and spec["promotion_owner"] == OWNER
-    assert not {"if","permissions","concurrency","needs"} & regression.keys()
-    assert regression["steps"][-1]["uses"] == "./.github/actions/regression"
+    jobs = test["jobs"]
+    tests, readiness = jobs["tests"], jobs["readiness"]
+    assert tests["name"] == "Regression Tests" and readiness["name"] == "Release Readiness"
+    assert not {"if","permissions","concurrency","needs"} & tests.keys()
+    assert readiness["needs"] == "tests" and set(regression["needs"]) == {"tests", "readiness"}
+    for job in (readiness, regression):
+        assert job["if"] == "always()" and not {"permissions", "concurrency"} & job.keys()
+    for job, step in ((tests, "run"), (readiness, "verify"), (regression, "aggregate")):
+        assert job["outputs"] == {k: "${{ steps." + step + ".outputs." + k + " }}" for k in ("tested", "receipt")}
+        assert "continue-on-error" not in job
+        assert all(not {"if", "continue-on-error"} & item.keys() for item in job["steps"])
+    assert "needs.tests.result == 'success'" in readiness["steps"][0]["run"]
+    assert readiness["steps"][-1]["run"] == "python3 -IB scripts/regression.py readiness"
+    assert readiness["steps"][-1]["env"]["RECEIPT"] == "${{ needs.tests.outputs.receipt }}"
+    assert jobs["impact"]["needs"] == "regression"
+    assert set(jobs["preview"]["needs"]) == {"regression", "impact"}
+    assert jobs["preview"]["with"] == dict(channel="dev", expected_sha="${{ needs.regression.outputs.tested }}",
+                                            receipt="${{ needs.regression.outputs.receipt }}")
+    assert sum(step.get("uses") == "./.github/actions/regression"
+               for job in jobs.values() for step in job.get("steps", [])) == 1
+    assert "continue-on-error" not in (WORKFLOWS/"tests.yml").read_text()
     body = Path(".github/actions/regression/action.yml").read_text()
     assert "bash scripts/test-regression.sh" in body and "secrets." not in body
     for name in ("impact","preview"):
@@ -70,7 +89,8 @@ def ci01():
 
 def ci02():
     assert not packaging([])
-    for path in ("crates/adapter-fuse/src/lib.rs","crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py","README.md",
+    for path in ("crates/adapter-fuse/src/lib.rs","crates/gui/src/main.rs","scripts/rust-baseline.txt","scripts/suite.py",
+                 "scripts/evidence.py","scripts/evidence_tests.py","README.md",
                  ".github/PULL_REQUEST_TEMPLATE.md",".github/ISSUE_TEMPLATE/bug.md","docs/examples/locales/pl/main.ftl"):
         assert not packaging([path])
     assert load("tests")["jobs"]["preview"]["with"]["channel"] == "dev"
@@ -110,6 +130,18 @@ def ci04():
     assert workflow["jobs"]["reserve"]["needs"] == "gate"
     assert any(step.get("uses") == "./.github/actions/regression" and "workflow_dispatch" in step["if"]
                for step in workflow["jobs"]["gate"]["steps"])
+    assert workflow["on"]["workflow_call"]["inputs"]["receipt"]["required"] == "true"
+    gate = workflow["jobs"]["gate"]
+    assert "github.event.after == github.sha" in gate["if"] and "github.workflow == 'Regression'" in gate["if"]
+    by_id = {s["id"]: s for s in gate["steps"] if "id" in s}
+    auto = by_id["automatic"]
+    assert auto["if"] == "github.event_name == 'push'"
+    assert auto["env"] == {"RECEIPT": "${{ inputs.receipt }}"}
+    assert ".github/workflows/tests.yml@refs/heads/dev" in auto["run"]
+    assert auto["run"].strip().endswith("python3 -IB scripts/regression.py readiness")
+    assert by_id["confirm"] == gate["steps"][-1]
+    assert set(workflow["jobs"]["sources"]["needs"]) == {"gate", "reserve"}
+    assert set(workflow["jobs"]["build"]["needs"]) == {"gate", "reserve", "sources"}
     for channel in ("dev","rc","beta"):
         request(REPO, "workflow_dispatch", DEV,SHA,SHA,channel,OWNER,VERSION)
         for ref,expected,bad in [(MAIN,SHA,channel),(DEV,SHA[:40],channel),(DEV,SHA,"test")]:
@@ -132,25 +164,87 @@ def regression_action(action):
         raise ValueError("skipped regression")
     commands=steps[1]["run"].strip().splitlines()
     if steps[1].get("id")!="result" or steps[1].get("shell")!="bash" or commands!=[
-        "set -euo pipefail", 'bash scripts/test-regression.sh | tee "$RUNNER_TEMP/regression-summary.txt"',
-        'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', 'echo "tested=$GITHUB_SHA" >> "$GITHUB_OUTPUT"']:
+        "set -euo pipefail", 'export RD_REPORT="$RUNNER_TEMP/regression.json"', 'test ! -e "$RD_REPORT"',
+        "if bash scripts/test-regression.sh; then", "  code=0", "else", "  code=$?", "fi",
+        'python3 -IB scripts/regression.py "$GATE" "$code"']:
         raise ValueError("unsafe test command")
-    if action["outputs"]["tested"]["value"]!="${{ steps.result.outputs.tested }}":
-        raise ValueError("unbound test result")
+    if action["inputs"]["gate"]["default"] != "release" or steps[1]["env"]["GATE"] != "${{ inputs.gate }}":
+        raise ValueError("unsafe default")
+    if steps[2].get("if") != "always()" or steps[2]["with"].get("if-no-files-found") != "error":
+        raise ValueError("missing report upload")
+    for key in ("tested", "receipt"):
+        if action["outputs"][key]["value"] != "${{ steps.result.outputs." + key + " }}":
+            raise ValueError("unbound test result")
+
+
+def simulate_gates():
+    # Run the actual shell assertions in the isolated suite with synthetic job outputs.
+    jobs = load("tests")["jobs"]
+    aggregate, = jobs["regression"]["steps"]
+    assert set(aggregate) == {"id", "shell", "env", "run"}
+    assert aggregate["id"] == "aggregate" and aggregate["shell"] == "bash"
+    assert set(aggregate["env"]) == {"TEST_RESULT", "RELEASE_RESULT", "TEST_SHA", "RELEASE_SHA",
+                                      "RECEIPT", "RELEASE_RECEIPT"}
+    preview = load("flatpak-preview")["jobs"]["gate"]["steps"][-1]
+    release = load("flatpak-release")["jobs"]["gate"]["steps"]
+    index = next(i for i, step in enumerate(release) if step.get("id") == "suite")
+    assert release[index+2]["run"] == "bash scripts/cargo-sources.sh"
+    receipt = "42.3." + "a"*64 + ".0"
+    good = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="3", GITHUB_SHA=SHA, RECEIPT=receipt,
+                RELEASE_RECEIPT=receipt, TEST_RESULT="success", RELEASE_RESULT="success",
+                TEST_SHA=SHA, RELEASE_SHA=SHA, TESTED=SHA)
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp)/"outputs"
+        def simulate(step, **changes):
+            output.write_text("")
+            env = dict(good, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=tmp+"/summary") | changes
+            result = sp.run(["bash", "-ec", step["run"]], env=env, capture_output=True, timeout=5)
+            if changes:
+                assert result.returncode != 0 and not output.read_text()
+            else:
+                assert result.returncode == 0
+                if step != release[index+1]:
+                    assert output.read_text() == f"tested={SHA}\nreceipt={receipt}\n"
+
+        for step in (aggregate, preview, release[index+1]):
+            assert "if" not in step and "continue-on-error" not in step
+            simulate(step)
+            for stale in ("", "42.3.x.0", receipt[:-1]+"2", "41"+receipt[2:], receipt.replace(".3.", ".2.")):
+                simulate(step, RECEIPT=stale, RELEASE_RECEIPT=stale)
+            for key in (("TEST_SHA", "RELEASE_SHA") if step == aggregate else ("TESTED",)):
+                simulate(step, **{key: "b"*64})
+        for key in ("TEST_RESULT", "RELEASE_RESULT"):
+            for status in ("failure", "cancelled", "skipped", ""):
+                simulate(aggregate, **{key: status})
+        simulate(aggregate, RELEASE_RECEIPT=receipt.replace("a", "b"))
 
 
 def ci05():
-    for workflow,job,condition in (("tests","regression",None),("flatpak-release","gate",None),
+    simulate_gates()
+    artifact = "regression-${{ github.run_id }}-${{ github.run_attempt }}"
+    for workflow,job,condition in (("tests","tests",None),("flatpak-release","gate",None),
                                     ("flatpak-preview","gate","github.event_name == 'workflow_dispatch'")):
         gate=load(workflow)["jobs"][job]
         regression_gate(gate,condition)
+        assert gate["steps"][0]["with"] == {"persist-credentials": "false", "fetch-depth": "0"}
+        for step in gate["steps"]:
+            assert "continue-on-error" not in step
+            if step.get("uses") == "./.github/actions/regression":
+                assert step.get("with", {}) == ({"gate":"regression"} if workflow == "tests" else {})
         for override in ({"if":"false"},{"continue-on-error":"true"}):
             renamed=[step|override if step.get("uses")=="./.github/actions/regression" else step for step in gate["steps"]]
             deny(regression_gate,gate|{"steps":renamed},condition)
     action=yaml.load(Path(".github/actions/regression/action.yml").read_text(),Loader=yaml.BaseLoader)
     regression_action(action)
     steps=action["runs"]["steps"]
-    for override in ({"if":"false"},{"continue-on-error":"true"},{"run":steps[1]["run"].replace("pipefail","errexit")}):
+    assert steps[2]["with"]["name"] == artifact and steps[2]["with"]["path"] == "${{ runner.temp }}/regression.json"
+    assert steps[2]["uses"].startswith("actions/upload-artifact@") and "continue-on-error" not in steps[2]
+    for workflow, job in (("tests", "readiness"), ("flatpak-preview", "gate")):
+        download, = [s for s in load(workflow)["jobs"][job]["steps"]
+                     if s.get("uses", "").startswith("actions/download-artifact@")]
+        assert download["with"] == {"name": artifact, "path": "${{ runner.temp }}"}
+    for override in ({"if":"false"},{"continue-on-error":"true"},{"run":steps[1]["run"].replace("pipefail","errexit")},
+                     {"run":steps[1]["run"].replace("code=$?", "code=0")}):
         deny(regression_action,action|{"runs":{"steps":[steps[0],steps[1]|override,steps[2]]}})
     passed("success",SHA,SHA)
     for result in ("","skipped","failure","cancelled",None):
@@ -158,6 +252,13 @@ def ci05():
     deny(passed,"success",SHA[:-1]+"b",SHA)
     for name in ("flatpak-preview","flatpak-release"):
         jobs=load(name)["jobs"]
+        protected = ("reserve", "sources", "build") if name == "flatpak-preview" else ("build", "publish")
+        for key in protected:
+            assert "gate" in jobs[key]["needs"]
+            for part in ("needs.gate.result == 'success'", "needs.gate.outputs.tested == github.sha",
+                         "startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt))",
+                         "endsWith(needs.gate.outputs.receipt, '.0')"):
+                assert part in jobs[key]["if"]
         assert "build" in jobs["verify"]["needs"]
         assert jobs["build"]["steps"][-1]["uses"] == "./.github/actions/package"
         assert {m["arch"] for m in jobs["build"]["strategy"]["matrix"]["include"]} == set(ARCHES)

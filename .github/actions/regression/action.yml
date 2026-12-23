@@ -1,6 +1,13 @@
 name: Run offline regression
 description: Prepare locked dependencies, then run all groups in an isolated namespace
+inputs:
+  gate:
+    description: Require release by default. Only tests.yml may select regression.
+    default: release
 outputs:
+  receipt:
+    description: Run, attempt, report SHA-256 and verified suite status
+    value: ${{ steps.result.outputs.receipt }}
   tested:
     description: Exact tested checkout
     value: ${{ steps.result.outputs.tested }}
@@ -18,17 +25,23 @@ runs:
     - id: result
       shell: bash
       env:
+        GATE: ${{ inputs.gate }}
         RUSTUP_TOOLCHAIN: 1.93.1
         RD_RUNNER_TYPE: ${{ runner.environment }}
         RD_HOSTED_BOOTSTRAP: "1"
       run: |
         set -euo pipefail
-        bash scripts/test-regression.sh | tee "$RUNNER_TEMP/regression-summary.txt"
-        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-        echo "tested=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+        export RD_REPORT="$RUNNER_TEMP/regression.json"
+        test ! -e "$RD_REPORT"
+        if bash scripts/test-regression.sh; then
+          code=0
+        else
+          code=$?
+        fi
+        python3 -IB scripts/regression.py "$GATE" "$code"
     - if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: regression-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/regression-summary.txt
+        path: ${{ runner.temp }}/regression.json
         if-no-files-found: error
