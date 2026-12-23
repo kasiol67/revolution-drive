@@ -94,8 +94,7 @@ where
     /// Marks the item at `path` (relative to the account folder, e.g.
     /// `My Drive/Docs/report.pdf`) available offline.
     pub async fn add(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
-        let token = self.tokens.access_token(account).await?;
-        let item = self.resolve(&token, account, path).await?;
+        let (token, item) = self.resolve(account, path).await?;
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         // The metadata request may have outlived a disconnect or a relink.
         token.check().await.map_err(AppError::Auth)?;
@@ -114,8 +113,7 @@ where
 
     /// Unmarks the item at `path` (relative to the account folder).
     pub async fn remove_path(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
-        let token = self.tokens.access_token(account).await?;
-        let item = self.resolve(&token, account, path).await?;
+        let (token, item) = self.resolve(account, path).await?;
         self.unpin(account, &item.id, &token).await?;
         Ok(item)
     }
@@ -362,23 +360,34 @@ where
     /// same naming as the streamed tree, with the names its mount recorded.
     async fn resolve(
         &self,
-        token: &AccessToken,
         account: &Account,
         path: &Path,
-    ) -> Result<DriveItem, AppError> {
+    ) -> Result<(AccessToken, DriveItem), AppError> {
         let not_found = || {
             AppError::Drive(PortError::new(format!(
                 "not in this Google Drive: {}",
                 path.display()
             )))
         };
+        // A lexical prefix identifies the account, so never discard a
+        // parent step or an unrepresentable name from the remainder.
+        // Validate the entire path before asking for a credential.
+        let invalid = || AppError::Storage(PortError::isolation());
+        let parts = path
+            .components()
+            .map(|component| match component {
+                Component::Normal(name) => name
+                    .to_str()
+                    .filter(|s| !s.contains('\0'))
+                    .ok_or_else(invalid),
+                _ => Err(invalid()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut parts = parts.into_iter();
+        let top = parts.next().ok_or_else(invalid)?;
         let settings = self.settings.load().map_err(AppError::Storage)?;
-        let mut parts = path.components().filter_map(|c| match c {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        });
-        let drives = self.drive.drives(token).await.map_err(AppError::Drive)?;
-        let top = parts.next().ok_or_else(not_found)?;
+        let token = self.tokens.access_token(account).await?;
+        let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
         let root = if top == settings.my_drive_folder {
             drives
                 .iter()
@@ -408,13 +417,13 @@ where
         };
         let mut current = self
             .drive
-            .item(token, &root.ok_or_else(not_found)?)
+            .item(&token, &root.ok_or_else(not_found)?)
             .await
             .map_err(AppError::Drive)?;
         for name in parts {
             let children = self
                 .drive
-                .children(token, &current.id)
+                .children(&token, &current.id)
                 .await
                 .map_err(AppError::Drive)?;
             let shown: Vec<&DriveItem> = children
@@ -444,7 +453,7 @@ where
                 .find(|i| i.id == id)
                 .ok_or_else(not_found)?;
         }
-        Ok(current)
+        Ok((token, current))
     }
 }
 
@@ -510,6 +519,50 @@ mod tests {
                 8,
             )
         }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_offline_paths_never_select_an_account_or_change_pins() {
+        use crate::ports::RefreshToken;
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let w = world();
+        let other = account("2", "other@example.invalid");
+        w.tokens
+            .credentials()
+            .store(&other.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        w.settings.update(|s| {
+            for a in [&w.ana, &other] {
+                s.set_mode(&a.id, revolution_drive_domain::SyncMode::Stream);
+                s.offline
+                    .insert(a.id.clone(), [DriveItemId::new("docs")].into());
+            }
+        });
+        let before = w.settings.load().unwrap();
+        let offline = w.offline();
+        for a in [&w.ana, &other] {
+            for path in [
+                Path::new("My Drive/Docs/.."),
+                Path::new("My Drive/Docs/../../../account-32/My Drive/Docs"),
+                Path::new("../account-31/My Drive/Docs"),
+                Path::new("My Drive/Docs/../Sub/b.txt"),
+                Path::new("/My Drive/Docs"),
+                Path::new(OsStr::from_bytes(b"My Drive/Docs/\xff")),
+                Path::new(""),
+            ] {
+                for result in [
+                    offline.remove_path(a, path).await,
+                    offline.add(a, path).await,
+                ] {
+                    assert!(matches!(result,Err(AppError::Storage(e)) if e.is_isolation()));
+                    assert_eq!(w.settings.load().unwrap(), before);
+                }
+            }
+        }
+        assert_eq!(w.tokens.auth().refresh_count(), 0);
+        assert_eq!(w.drive.children_calls.load(Ordering::Relaxed), 0);
+        assert!(w.drive.requests().is_empty());
     }
 
     #[tokio::test]

@@ -315,7 +315,8 @@
       "revolution_drive_application/use_cases::offline::tests::responses_for_the_previous_mode_cannot_restore_selections_or_pins",
       "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant",
       "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_pending_sign_in",
-      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in"
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in",
+      "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins"
     ]
   },
   "AU06": {
@@ -373,7 +374,8 @@
       "revolution_drive_application/use_cases::offline::tests::stale_unpin_cannot_change_a_new_session",
       "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline",
       "revolution_drive_adapter_google/drive::transport::incomplete_or_repeating_pages_never_publish_a_partial_folder",
-      "revolution_drive_application/use_cases::offline::tests::incomplete_pinned_subfolder_preserves_all_cached_descendants"
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pinned_subfolder_preserves_all_cached_descendants",
+      "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins"
     ],
     "gap": "Remount under pressure with dirty content"
   },
