@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use gtk::gio;
 use revolution_drive_application::ports::PendingAuthorization;
-use revolution_drive_composition::PendingSignIn;
+use revolution_drive_composition::{ClientConfig, PendingSignIn};
 use revolution_drive_domain::Account;
 
 use crate::ctx::{Ctx, keep_alive, navigation_page, spawn};
@@ -112,8 +112,8 @@ impl AccountsPage {
             ),
             Ok(list) if list.is_empty() => self.show_status(
                 crate::APP_ID,
-                &i18n.tr("gui-no-accounts-title"),
-                &i18n.tr("gui-no-accounts-description"),
+                &i18n.tr("gui-oauth-setup-title"),
+                &i18n.tr("gui-oauth-setup-body"),
             ),
             Ok(list) => {
                 let group = adw::PreferencesGroup::builder()
@@ -201,20 +201,152 @@ impl AccountsPage {
         );
     }
 
-    /// Starts sign-in, opens the browser, and waits in a dialog that lets the user cancel.
     fn add_account(self: &Rc<Self>, button: &gtk::Button) {
         button.set_sensitive(false);
         let services = self.ctx.services.clone();
-        let (button, weak) = (button.clone(), Rc::downgrade(self));
+        let (weak, button) = (Rc::downgrade(self), button.clone());
         spawn(
-            async move { services.add_account().start().await },
+            async move { services.tokens.credentials().profiles().await },
+            move |result| {
+                button.set_sensitive(true);
+                let Some(page) = weak.upgrade() else { return };
+                match result {
+                    Ok(names) => page.setup(&button, names),
+                    Err(_) => page.retry(&button),
+                }
+            },
+        );
+    }
+
+    fn retry(self: &Rc<Self>, button: &gtk::Button) {
+        let t = &self.ctx.i18n;
+        let dialog = adw::AlertDialog::new(
+            Some(&t.tr("gui-keyring-title")),
+            Some(&t.tr("gui-keyring-body")),
+        );
+        dialog.add_response("retry", &t.tr("gui-retry"));
+        dialog.add_response("cancel", &t.tr("gui-cancel"));
+        dialog.set_close_response("cancel");
+        let (weak, button) = (Rc::downgrade(self), button.clone());
+        dialog.connect_response(Some("retry"), move |_, _| {
+            if let Some(page) = weak.upgrade() {
+                page.add_account(&button);
+            }
+        });
+        dialog.present(self.ctx.window().as_ref());
+    }
+
+    fn setup(self: &Rc<Self>, button: &gtk::Button, names: Vec<String>) {
+        let t = &self.ctx.i18n;
+        let dialog = adw::AlertDialog::new(
+            Some(&t.tr("gui-oauth-setup-title")),
+            Some(&t.tr("gui-oauth-setup-body")),
+        );
+        let list = gtk::ListBox::builder()
+            .css_classes(["boxed-list"])
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        let profiles = adw::ComboRow::builder()
+            .title(t.tr("gui-oauth-saved"))
+            .build();
+        if !names.is_empty() {
+            let labels = gtk::StringList::new(&[]);
+            for name in &names {
+                labels.append(name);
+            }
+            profiles.set_model(Some(&labels));
+            list.append(&profiles);
+            dialog.add_response("saved", &t.tr("gui-oauth-saved"));
+        }
+        let id = adw::PasswordEntryRow::builder()
+            .title(t.tr("gui-oauth-client-id"))
+            .build();
+        let secret = adw::PasswordEntryRow::builder()
+            .title(t.tr("gui-oauth-client-secret"))
+            .build();
+        list.append(&id);
+        list.append(&secret);
+        dialog.set_extra_child(Some(&list));
+        dialog.add_response("manual", &t.tr("gui-oauth-custom"));
+        dialog.add_response("import", &t.tr("gui-oauth-import"));
+        dialog.add_response("cancel", &t.tr("gui-cancel"));
+        dialog.set_close_response("cancel");
+        let (weak, button) = (Rc::downgrade(self), button.clone());
+        dialog.connect_response(None, move |_, response| {
+            let manual = (response == "manual")
+                .then(|| ClientConfig::manual(id.text().to_string(), secret.text().to_string()));
+            id.set_text("");
+            secret.set_text("");
+            let Some(page) = weak.upgrade() else { return };
+            match response {
+                "saved" => {
+                    if let Some(name) = names.get(profiles.selected() as usize) {
+                        page.authorize(&button, Ok(name.clone()));
+                    }
+                }
+                "manual" => page.authorize(&button, Err(manual.flatten())),
+                "import" => {
+                    let (weak, button) = (weak.clone(), button.clone());
+                    gtk::FileDialog::new().open(
+                        page.ctx.window().as_ref(),
+                        gio::Cancellable::NONE,
+                        move |result| {
+                            if let (Ok(file), Some(page)) = (result, weak.upgrade()) {
+                                let Some(path) = file.path() else {
+                                    page.authorize(&button, Err(None));
+                                    return;
+                                };
+                                button.set_sensitive(false);
+                                spawn(async move { ClientConfig::import(&path) }, move |config| {
+                                    button.set_sensitive(true);
+                                    if let Some(page) = weak.upgrade() {
+                                        page.authorize(&button, Err(config));
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+                _ => {}
+            }
+        });
+        dialog.present(self.ctx.window().as_ref());
+    }
+
+    fn authorize(
+        self: &Rc<Self>,
+        button: &gtk::Button,
+        selection: Result<String, Option<ClientConfig>>,
+    ) {
+        if matches!(selection, Err(None)) {
+            self.ctx.toast(&self.ctx.i18n.tr("error-oauth-input"));
+            return;
+        }
+        button.set_sensitive(false);
+        let services = self.ctx.services.clone();
+        let (weak, button) = (Rc::downgrade(self), button.clone());
+        spawn(
+            async move {
+                let profile = match selection {
+                    Ok(name) => name,
+                    Err(Some(config)) => {
+                        services
+                            .tokens
+                            .credentials()
+                            .add_profile(config.client_id, config.client_secret)
+                            .await?
+                    }
+                    Err(None) => unreachable!(),
+                };
+                services.tokens.auth().start_profile(profile).await
+            },
             move |result| {
                 let Some(page) = weak.upgrade() else { return };
                 match result {
                     Ok(pending) => page.wait_for_sign_in(&button, pending),
-                    Err(e) => {
+                    Err(_) => {
                         button.set_sensitive(true);
-                        page.ctx.toast(&page.ctx.i18n.app_error(&e));
+                        page.retry(&button);
                     }
                 }
             },
@@ -234,10 +366,14 @@ impl AccountsPage {
             Some(&i18n.tr("gui-add-waiting-title")),
             Some(&i18n.tr("gui-add-waiting-body")),
         );
-        dialog.set_extra_child(Some(&gtk::LinkButton::with_label(
-            &url,
-            &i18n.tr("gui-open-browser"),
-        )));
+
+        let reopen = gtk::Button::with_label(&i18n.tr("gui-open-browser"));
+        let parent = self.ctx.window().map(|w| w.downgrade());
+        reopen.connect_clicked(move |_| {
+            let window = parent.as_ref().and_then(|w| w.upgrade());
+            gtk::UriLauncher::new(&url).launch(window.as_ref(), gio::Cancellable::NONE, |_| {});
+        });
+        dialog.set_extra_child(Some(&reopen));
         dialog.add_response("cancel", &i18n.tr("gui-cancel"));
         dialog.set_close_response("cancel");
 
@@ -296,14 +432,18 @@ impl AccountsPage {
         dialog.set_close_response("cancel");
 
         let weak: Weak<Self> = Rc::downgrade(self);
-        let email = account.email.clone();
+        let expected = account.clone();
         dialog.connect_response(Some("remove"), move |_, _| {
             let Some(page) = weak.upgrade() else { return };
             let services = page.ctx.services.clone();
-            let email = email.clone();
+            let expected = expected.clone();
             let weak = Rc::downgrade(&page);
             spawn(
-                async move { services.remove_account().execute(&email).await },
+                async move {
+                    let result = services.remove_account().disconnect(&expected).await;
+                    crate::ctx::wake_host().await;
+                    result
+                },
                 move |result| {
                     let Some(page) = weak.upgrade() else { return };
                     let i18n = &page.ctx.i18n;

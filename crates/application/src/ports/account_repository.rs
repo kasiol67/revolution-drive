@@ -4,6 +4,10 @@ use super::PortError;
 
 /// Persists the accounts linked to Revolution Drive.
 pub trait AccountRepository: Sync {
+    /// Serialize link, account metadata refresh and disconnect across front-ends.
+    fn begin_change(&self) -> Result<Option<std::fs::File>, PortError> {
+        Ok(None)
+    }
     fn list(&self) -> Result<Vec<Account>, PortError>;
 
     fn find_by_email(&self, email: &Email) -> Result<Option<Account>, PortError>;

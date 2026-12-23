@@ -35,6 +35,19 @@ where
             .account_info(&access)
             .await
             .map_err(AppError::Drive)?;
+
+        let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        if info.account.id != account.id
+            || !self
+                .accounts
+                .list()
+                .map_err(AppError::Storage)?
+                .iter()
+                .any(|a| a.id == account.id)
+        {
+            access.reject();
+            return Err(AppError::MissingCredentials(account.email.clone()));
+        }
         if info.account != *account {
             self.accounts
                 .save(&info.account)

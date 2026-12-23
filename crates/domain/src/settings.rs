@@ -90,8 +90,8 @@ impl Settings {
         }
     }
 
-    /// Local folder of an account: `<sync root>/<email>`.
+    /// Local folder of an account: `<sync root>/account-<encoded id>`.
     pub fn account_dir(&self, account: &crate::Account) -> PathBuf {
-        self.sync_root.join(account.folder_name())
+        self.sync_root.join(account.storage_name())
     }
 }

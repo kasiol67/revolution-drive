@@ -8,9 +8,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use revolution_drive_adapter_config::{TomlAccountRepository, TomlSettingsRepository};
-use revolution_drive_adapter_google::{
-    CallbackPage, ClientConfig, GoogleAuthenticator, GoogleDrive, http_client,
-};
+
+pub use revolution_drive_adapter_google::ClientConfig;
+use revolution_drive_adapter_google::{CallbackPage, GoogleDrive, http_client};
+mod profiles;
+pub use profiles::{GoogleAuthenticator, PendingSignIn};
 use revolution_drive_adapter_keyring::KeyringCredentialStore;
 use revolution_drive_adapter_localfs::Filesystem;
 use revolution_drive_adapter_sqlite::{SqliteDriveIndex, SqliteSyncState};
@@ -23,9 +25,6 @@ use revolution_drive_application::use_cases::{
 };
 use revolution_drive_domain::Settings;
 use revolution_drive_i18n::Localizer;
-
-/// A sign-in started by [`Services::add_account`], waiting for the user.
-pub type PendingSignIn = revolution_drive_adapter_google::GooglePendingAuthorization;
 
 pub type Tokens = TokenProvider<GoogleAuthenticator, KeyringCredentialStore>;
 
@@ -111,8 +110,11 @@ pub struct Services {
 impl Services {
     pub async fn new(i18n: &Localizer) -> Result<Self, String> {
         let local = LocalServices::new(i18n)?;
-        let config = ClientConfig::protected_profile()
-            .ok_or_else(|| i18n.tr("error-oauth-client-missing"))?;
+
+        local
+            .get_settings()
+            .execute()
+            .map_err(|e| i18n.app_error(&e))?;
         let page = CallbackPage {
             success: i18n.tr("auth-callback-success"),
             failure: i18n.tr("auth-callback-failure"),
@@ -121,12 +123,12 @@ impl Services {
             revolution_drive_adapter_config::credentials_dir()
                 .ok_or_else(|| i18n.tr("error-no-config-dir"))?,
         )
-        .map_err(|e| i18n.tr_args("error-credentials", [("details", e.to_string().into())]))?;
+        .map_err(|_| i18n.tr("gui-keyring-body"))?;
         let http = http_client();
         Ok(Self {
             local,
             tokens: TokenProvider::new(
-                GoogleAuthenticator::new(config, http.clone(), page),
+                GoogleAuthenticator::new(credentials.clone(), page),
                 credentials,
             ),
             drive: GoogleDrive::new(http),

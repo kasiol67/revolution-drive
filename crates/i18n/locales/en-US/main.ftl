@@ -1,6 +1,6 @@
 app-name = Revolution Drive
-desktop-comment = Development build of a Google Drive client with online access disabled
-desktop-description = Development build of an independent Linux client for Google Drive. Online access is disabled during safety validation.
+desktop-comment = Google Drive client in development
+desktop-description = Independent Google Drive client for Linux with local OAuth setup. Use only with disposable test data.
 
 ## Shared
 
@@ -10,7 +10,7 @@ account-removed = Account { $email } unlinked. Its local files were kept.
 account-added = Account { $email } linked.
 quota-used = { $used } of { $total } used ({ $free } free)
 quota-used-unlimited = { $used } used
-auth-callback-success = You are signed in. You can close this tab and return to Revolution Drive.
+auth-callback-success = Return to Revolution Drive to check the sign-in result. You can close this tab.
 auth-callback-failure = Sign-in was not completed. Return to Revolution Drive and try again.
 
 # Folders created inside each account folder. Chosen once, on first use.
@@ -106,7 +106,7 @@ cache-cleared = Freed { $freed }. Files are downloaded again when opened.
 
 ## CLI
 
-cli-about = Google Drive client in development. Online access is disabled in this build.
+cli-about = Independent Google Drive client for Linux with local OAuth setup. Use only with disposable test data.
 cli-heading-usage = Usage:
 cli-heading-commands = Commands
 cli-heading-arguments = Arguments
@@ -117,7 +117,7 @@ cli-account-about = Manage linked Google accounts
 cli-account-list-about = List linked accounts
 cli-account-remove-about = Unlink an account (local files are kept)
 cli-account-remove-email = Email of the account to unlink
-cli-account-add-about = Link a Google account (sign-in disabled in this build)
+cli-account-add-about = Link a Google account in the browser
 cli-account-status-about = Show storage usage of linked accounts
 cli-account-status-email = Only this account (default: all)
 cli-account-add-waiting = Waiting for you to sign in…
@@ -221,7 +221,7 @@ gui-main-menu = Main Menu
 gui-preferences = Preferences
 gui-about = About Revolution Drive
 gui-quit = Quit
-gui-about-comments = Google Drive client in development. Online access is disabled in this build.
+gui-about-comments = Independent Google Drive client for Linux with local OAuth setup. Use only with disposable test data.
 gui-about-contributors = Revolution Drive contributors
 gui-storage = Storage
 gui-sync-group = Sync
@@ -337,10 +337,10 @@ error-invalid-email = Invalid email address: { $email }
 error-storage = Could not access stored data: { $details }
 error-no-config-dir = Could not determine the configuration directory (is $HOME set?).
 error-missing-credentials = No stored credentials for { $email }. Add the account again.
-error-auth = Sign-in failed: { $details }
+error-auth = Authorization failed. Check your connection and try again. If access was revoked, link the account again.
 error-credentials = Could not access the system keyring: { $details }
 error-drive = Google Drive request failed: { $details }
-error-oauth-client-missing = Google sign-in is disabled in this development build until secure local setup is available.
+error-oauth-client-missing = Import a desktop client with account import or choose a saved profile with account add --profile.
 error-invalid-sync-root = The sync folder must be an absolute path: { $path }
 error-not-a-folder = Not a folder: { $id }
 error-sync-in-progress = This account is already being synced, by this or another Revolution Drive process.
@@ -361,3 +361,16 @@ gui-language-label = Language
 gui-language-system = System language
 gui-language-name = English (United States)
 gui-apply = Apply
+gui-oauth-setup-body = Choose + to import a desktop OAuth JSON file or enter your client details. Enter your Google password only on Google’s website in your browser.
+gui-oauth-saved = Use saved profile
+gui-oauth-custom = Save client and continue
+gui-oauth-import = Import JSON
+gui-oauth-client-id = OAuth client ID
+gui-oauth-client-secret = OAuth client secret
+gui-keyring-title = Secure storage unavailable
+gui-keyring-body = Unlock the system keyring and try again. Access is paused until secure storage is available.
+gui-retry = Retry
+cli-oauth-import = Save an OAuth desktop client from a JSON file or enter both values at a private terminal
+cli-oauth-forget = Remove an unused local OAuth client profile
+error-oauth-remove = Cannot remove this profile. Check the keyring and disconnect any linked accounts first.
+error-oauth-input = Invalid desktop client. Check the JSON file or enter both client values in a terminal or the app.

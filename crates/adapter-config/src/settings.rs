@@ -74,7 +74,7 @@ impl SettingsRepository for TomlSettingsRepository {
             Err(e) => return Err(self.error(e)),
         };
         let defaults = self.defaults.clone();
-        Ok(Settings {
+        let settings = Settings {
             sync_root: file.sync_root.unwrap_or(defaults.sync_root),
             my_drive_folder: file.my_drive_folder.unwrap_or(defaults.my_drive_folder),
             shared_drives_folder: file
@@ -105,12 +105,27 @@ impl SettingsRepository for TomlSettingsRepository {
                 .filter(|(_, a)| !a.offline.is_empty())
                 .map(|(id, a)| (AccountId::new(id.clone()), ids(&a.offline)))
                 .collect(),
-        })
+        };
+        self.validate(&settings)?;
+        Ok(settings)
+    }
+
+    fn valid_root(&self, root: &std::path::Path) -> bool {
+        let private = [
+            crate::credentials_dir(),
+            crate::data_dir(),
+            crate::config_dir(),
+            crate::cache_dir(),
+        ];
+        private
+            .into_iter()
+            .all(|p| p.is_some_and(|p| disjoint(root, &p)))
     }
 
     /// Writes every value, defaults included, so the folder names chosen
     /// (translated) on first save do not change with the language later.
     fn save(&self, settings: &Settings) -> Result<(), PortError> {
+        self.validate(settings)?;
         let file = SettingsFile {
             sync_root: Some(settings.sync_root.clone()),
             my_drive_folder: Some(settings.my_drive_folder.clone()),
@@ -194,4 +209,59 @@ mod tests {
             settings
         );
     }
+}
+
+fn disjoint(root: &Path, private: &Path) -> bool {
+    fn clean(path: &Path) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        path.ancestors()
+            .all(|parent| match fs::symlink_metadata(parent) {
+                Ok(m) => m.is_dir(),
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            })
+    }
+    clean(root) && clean(private) && !root.starts_with(private) && !private.starts_with(root)
+}
+impl TomlSettingsRepository {
+    fn validate(&self, s: &Settings) -> Result<(), PortError> {
+        let single = |value: &str| Path::new(value).file_name().is_some_and(|n| n == value);
+        if !self.valid_root(&s.sync_root)
+            || !single(&s.my_drive_folder)
+            || !single(&s.shared_drives_folder)
+            || s.my_drive_folder == s.shared_drives_folder
+            || s.streamed
+                .iter()
+                .chain(s.selections.keys())
+                .chain(s.offline.keys())
+                .any(|id| !id.valid())
+        {
+            return Err(PortError::new("storage.unsafe_root"));
+        }
+        Ok(())
+    }
+}
+#[test]
+fn rejects_parent_descendant_and_redirected_storage() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let vault = t.path().join("data/credentials");
+    fs::create_dir_all(&vault).unwrap();
+    let link = t.path().join("mirror");
+    symlink(&vault, &link).unwrap();
+    for path in [
+        t.path().to_owned(),
+        vault.clone(),
+        vault.join("child"),
+        link,
+        t.path().join("other/../data"),
+    ] {
+        assert!(!disjoint(&path, &vault));
+    }
+    assert!(disjoint(&t.path().join("independent"), &vault));
 }

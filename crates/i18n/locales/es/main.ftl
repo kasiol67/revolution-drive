@@ -1,6 +1,6 @@
 app-name = Revolution Drive
-desktop-comment = Cliente de Google Drive en desarrollo con acceso en línea desactivado
-desktop-description = Versión de desarrollo de un cliente independiente de Google Drive para Linux. El acceso en línea está desactivado durante las pruebas de seguridad.
+desktop-comment = Cliente de Google Drive en desarrollo
+desktop-description = Cliente independiente de Google Drive para Linux con configuración local de OAuth. Usa solo datos de prueba desechables.
 
 ## Shared
 
@@ -10,7 +10,7 @@ account-removed = Cuenta { $email } desvinculada. Sus archivos locales se conser
 account-added = Cuenta { $email } vinculada.
 quota-used = { $used } de { $total } usados ({ $free } libres)
 quota-used-unlimited = { $used } usados
-auth-callback-success = Has iniciado sesión. Puedes cerrar esta pestaña y volver a Revolution Drive.
+auth-callback-success = Vuelve a Revolution Drive para comprobar el resultado del inicio de sesión. Puedes cerrar esta pestaña.
 auth-callback-failure = No se completó el inicio de sesión. Vuelve a Revolution Drive e inténtalo de nuevo.
 
 # Folders created inside each account folder. Chosen once, on first use.
@@ -106,7 +106,7 @@ cache-cleared = Se liberaron { $freed }. Los archivos se descargan de nuevo al a
 
 ## CLI
 
-cli-about = Cliente de Google Drive en desarrollo. El acceso en línea está desactivado en esta versión.
+cli-about = Cliente independiente de Google Drive para Linux con configuración local de OAuth. Usa solo datos de prueba desechables.
 cli-heading-usage = Uso:
 cli-heading-commands = Comandos
 cli-heading-arguments = Argumentos
@@ -117,7 +117,7 @@ cli-account-about = Administrar cuentas de Google vinculadas
 cli-account-list-about = Listar cuentas vinculadas
 cli-account-remove-about = Desvincular una cuenta (los archivos locales se conservan)
 cli-account-remove-email = Correo de la cuenta a desvincular
-cli-account-add-about = Vincular una cuenta de Google (inicio de sesión desactivado en esta versión)
+cli-account-add-about = Vincular una cuenta de Google en el navegador
 cli-account-status-about = Mostrar el uso de almacenamiento de las cuentas vinculadas
 cli-account-status-email = Solo esta cuenta (predeterminado: todas)
 cli-account-add-waiting = Esperando a que inicies sesión…
@@ -221,7 +221,7 @@ gui-main-menu = Menú principal
 gui-preferences = Preferencias
 gui-about = Acerca de Revolution Drive
 gui-quit = Salir
-gui-about-comments = Cliente de Google Drive en desarrollo. El acceso en línea está desactivado en esta versión.
+gui-about-comments = Cliente independiente de Google Drive para Linux con configuración local de OAuth. Usa solo datos de prueba desechables.
 gui-about-contributors = Colaboradores de Revolution Drive
 gui-storage = Almacenamiento
 gui-sync-group = Sincronización
@@ -337,10 +337,10 @@ error-invalid-email = Dirección de correo no válida: { $email }
 error-storage = No se pudo acceder a los datos almacenados: { $details }
 error-no-config-dir = No se pudo determinar el directorio de configuración (¿está definido $HOME?).
 error-missing-credentials = No hay credenciales guardadas para { $email }. Vuelve a añadir la cuenta.
-error-auth = Error al iniciar sesión: { $details }
+error-auth = Error de autorización. Comprueba la conexión e inténtalo de nuevo. Si se revocó el acceso, vuelve a vincular la cuenta.
 error-credentials = No se pudo acceder al llavero del sistema: { $details }
 error-drive = Falló la solicitud a Google Drive: { $details }
-error-oauth-client-missing = El inicio de sesión de Google está desactivado en esta versión de desarrollo hasta que se admita la configuración local segura.
+error-oauth-client-missing = Importa un cliente de escritorio con account import o selecciona un perfil con account add --profile.
 error-invalid-sync-root = La carpeta de sincronización debe ser una ruta absoluta: { $path }
 error-not-a-folder = No es una carpeta: { $id }
 error-sync-in-progress = Esta cuenta ya se está sincronizando, en este u otro proceso de Revolution Drive.
@@ -361,3 +361,16 @@ gui-language-label = Idioma
 gui-language-system = Idioma del sistema
 gui-language-name = Español
 gui-apply = Aplicar
+gui-oauth-setup-body = Pulsa + para importar el archivo JSON de un cliente OAuth de escritorio o introducir sus datos. Escribe la contraseña de Google solo en el sitio web de Google en el navegador.
+gui-oauth-saved = Usar perfil guardado
+gui-oauth-custom = Guardar cliente y continuar
+gui-oauth-import = Importar JSON
+gui-oauth-client-id = ID de cliente OAuth
+gui-oauth-client-secret = Secreto del cliente OAuth
+gui-keyring-title = Almacenamiento seguro no disponible
+gui-keyring-body = Desbloquea el llavero del sistema e inténtalo de nuevo. El acceso está en pausa hasta que esté disponible.
+gui-retry = Reintentar
+cli-oauth-import = Guardar un cliente OAuth de escritorio desde JSON o introducir los dos valores en un terminal privado
+cli-oauth-forget = Eliminar un perfil local de cliente OAuth sin usar
+error-oauth-remove = No se pudo eliminar el perfil. Comprueba el llavero y desconecta primero las cuentas vinculadas.
+error-oauth-input = Cliente de escritorio no válido. Comprueba el JSON o introduce ambos valores en un terminal o en la aplicación.

@@ -38,7 +38,10 @@ pub enum TrashCommand {
 
 pub enum AccountCommand {
     List,
-    Add,
+    Profiles,
+    Import(Option<PathBuf>),
+    ForgetProfile(String),
+    Add(Option<String>),
     Status { email: Option<String> },
     Remove { email: String },
 }
@@ -122,7 +125,26 @@ fn command(i18n: &Localizer) -> clap::Command {
         .subcommand(
             group("account", "cli-account-about")
                 .subcommand(clap::Command::new("list").about(i18n.tr("cli-account-list-about")))
-                .subcommand(clap::Command::new("add").about(i18n.tr("cli-account-add-about")))
+                .subcommand(clap::Command::new("profiles").about(i18n.tr("gui-oauth-saved")))
+                .subcommand(
+                    clap::Command::new("import")
+                        .about(i18n.tr("cli-oauth-import"))
+                        .arg(clap::Arg::new("json").value_parser(clap::value_parser!(PathBuf))),
+                )
+                .subcommand(
+                    clap::Command::new("forget-profile")
+                        .about(i18n.tr("cli-oauth-forget"))
+                        .arg(clap::Arg::new("profile").required(true)),
+                )
+                .subcommand(
+                    clap::Command::new("add")
+                        .about(i18n.tr("cli-account-add-about"))
+                        .arg(
+                            clap::Arg::new("profile")
+                                .long("profile")
+                                .help(i18n.tr("gui-oauth-saved")),
+                        ),
+                )
                 .subcommand(
                     clap::Command::new("status")
                         .about(i18n.tr("cli-account-status-about"))
@@ -358,7 +380,10 @@ fn from_matches(matches: &ArgMatches) -> Command {
         Some(("status", _)) => Command::Status,
         Some(("account", m)) => Command::Account(match m.subcommand() {
             Some(("list", _)) => AccountCommand::List,
-            Some(("add", _)) => AccountCommand::Add,
+            Some(("profiles", _)) => AccountCommand::Profiles,
+            Some(("import", m)) => AccountCommand::Import(m.get_one::<PathBuf>("json").cloned()),
+            Some(("forget-profile", m)) => AccountCommand::ForgetProfile(string(m, "profile")),
+            Some(("add", m)) => AccountCommand::Add(m.get_one::<String>("profile").cloned()),
             Some(("status", m)) => AccountCommand::Status {
                 email: m.get_one::<String>("email").cloned(),
             },

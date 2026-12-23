@@ -171,7 +171,7 @@ mod tests {
     };
     use crate::use_cases::{SyncAccount, SyncOptions};
 
-    const ACCOUNT_DIR: &str = "/home/ana/GoogleDrive/ana@x.com";
+    const ACCOUNT_DIR: &str = "/home/ana/GoogleDrive/account-31";
 
     struct World {
         ana: Account,
@@ -244,7 +244,7 @@ mod tests {
 
         let change = w.switch(SyncMode::Stream).unwrap();
 
-        let kept = "/home/ana/GoogleDrive/ana@x.com (kept)";
+        let kept = "/home/ana/GoogleDrive/account-31 (kept)";
         assert_eq!(change.kept_folder.as_deref(), Some(Path::new(kept)));
         assert_eq!(w.fs.files_under(kept), ["My Drive/Docs/a.txt", "notes.txt"]);
         assert_eq!(

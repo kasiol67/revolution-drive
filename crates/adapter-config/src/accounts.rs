@@ -46,7 +46,8 @@ impl TomlAccountRepository {
             Err(e) => return Err(self.error(e)),
         };
         let file: AccountsFile = toml::from_str(&text).map_err(|e| self.error(e))?;
-        file.accounts
+        let accounts: Vec<Account> = file
+            .accounts
             .into_iter()
             .map(|entry| {
                 Ok(Account {
@@ -55,10 +56,13 @@ impl TomlAccountRepository {
                     display_name: entry.display_name,
                 })
             })
-            .collect()
+            .collect::<Result<_, PortError>>()?;
+        validate(&accounts)?;
+        Ok(accounts)
     }
 
     fn store(&self, accounts: &[Account]) -> Result<(), PortError> {
+        validate(accounts)?;
         let file = AccountsFile {
             accounts: accounts
                 .iter()
@@ -79,6 +83,16 @@ impl TomlAccountRepository {
 }
 
 impl AccountRepository for TomlAccountRepository {
+    fn begin_change(&self) -> Result<Option<fs::File>, PortError> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| self.error("account.path"))?;
+        fs::create_dir_all(dir).map_err(|e| self.error(e))?;
+        let guard = fs::File::open(dir).map_err(|e| self.error(e))?;
+        guard.try_lock().map_err(|_| self.error("account.busy"))?;
+        Ok(Some(guard))
+    }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         self.load()
     }
@@ -168,4 +182,35 @@ mod tests {
 
         assert!(error.contains("accounts.toml"), "{error}");
     }
+}
+
+fn validate(accounts: &[Account]) -> Result<(), PortError> {
+    let mut ids = std::collections::HashSet::new();
+    let mut addresses = std::collections::HashSet::new();
+    if accounts
+        .iter()
+        .any(|a| !a.id.valid() || !ids.insert(&a.id) || !addresses.insert(&a.email))
+    {
+        return Err(PortError::new("account.ambiguous"));
+    }
+    Ok(())
+}
+#[test]
+fn duplicate_emails_cannot_redirect_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = TomlAccountRepository::new(dir.path().join("accounts.toml"));
+    let first = Account {
+        id: AccountId::new("1"),
+        email: Email::parse("same@example.invalid").unwrap(),
+        display_name: None,
+    };
+    let second = Account {
+        id: AccountId::new("2"),
+        ..first.clone()
+    };
+    assert_ne!(first.storage_name(), second.storage_name());
+    repo.save(&first).unwrap();
+    assert!(repo.save(&second).is_err());
+    assert_eq!(repo.list().unwrap(), [first]);
+    assert!(!AccountId::new("../other").valid());
 }

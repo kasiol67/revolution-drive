@@ -8,7 +8,7 @@ use crate::use_cases::fakes::{
     account,
 };
 
-const DIR: &str = "/home/ana/GoogleDrive/ana@x.com/My Drive";
+const DIR: &str = "/home/ana/GoogleDrive/account-31/My Drive";
 
 struct World {
     account: Account,
@@ -1085,7 +1085,7 @@ async fn a_same_name_folder_above_a_selected_one_changes_no_path() {
 
 #[tokio::test]
 async fn a_same_name_shared_drive_changes_no_path() {
-    let shared = |path: &str| format!("/home/ana/GoogleDrive/ana@x.com/Shared drives/{path}");
+    let shared = |path: &str| format!("/home/ana/GoogleDrive/account-31/Shared drives/{path}");
     let mut w = world();
     w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
         .with_folder("none", "sd2", "Team")

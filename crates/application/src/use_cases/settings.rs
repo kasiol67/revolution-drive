@@ -81,7 +81,7 @@ where
     }
 
     pub fn execute(&self, root: PathBuf) -> Result<(), AppError> {
-        if !root.is_absolute() {
+        if !self.settings.valid_root(&root) {
             return Err(AppError::InvalidSyncRoot(root));
         }
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
@@ -110,7 +110,7 @@ where
             {
                 moves.push((
                     settings.account_dir(account),
-                    root.join(account.folder_name()),
+                    root.join(account.storage_name()),
                 ));
             }
         }
@@ -214,7 +214,7 @@ mod tests {
     fn moves_account_folders_to_the_new_root() {
         let w = world();
         synced(&w);
-        w.fs.write_local("/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt", "alpha");
+        w.fs.write_local("/home/ana/GoogleDrive/account-31/My Drive/a.txt", "alpha");
 
         w.set("/data/drive").unwrap();
 
@@ -223,17 +223,18 @@ mod tests {
             PathBuf::from("/data/drive")
         );
         assert_eq!(
-            w.fs.read("/data/drive/ana@x.com/My Drive/a.txt").as_deref(),
+            w.fs.read("/data/drive/account-31/My Drive/a.txt")
+                .as_deref(),
             Some("alpha")
         );
-        assert!(!w.fs.is_dir("/home/ana/GoogleDrive/ana@x.com"));
+        assert!(!w.fs.is_dir("/home/ana/GoogleDrive/account-31"));
     }
 
     #[test]
     fn leaves_folders_it_never_synced_alone() {
         let w = world();
         w.fs.write_local(
-            "/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt",
+            "/home/ana/GoogleDrive/account-31/My Drive/a.txt",
             "someone else's",
         );
 
@@ -244,18 +245,18 @@ mod tests {
             PathBuf::from("/data/drive")
         );
         assert!(
-            w.fs.read("/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt")
+            w.fs.read("/home/ana/GoogleDrive/account-31/My Drive/a.txt")
                 .is_some()
         );
-        assert!(!w.fs.is_dir("/data/drive/ana@x.com"));
+        assert!(!w.fs.is_dir("/data/drive/account-31"));
     }
 
     #[test]
     fn refuses_to_merge_into_an_existing_folder() {
         let w = world();
         synced(&w);
-        w.fs.write_local("/home/ana/GoogleDrive/ana@x.com/a.txt", "alpha");
-        w.fs.write_local("/data/drive/ana@x.com/other.txt", "other");
+        w.fs.write_local("/home/ana/GoogleDrive/account-31/a.txt", "alpha");
+        w.fs.write_local("/data/drive/account-31/other.txt", "other");
 
         assert!(matches!(
             w.set("/data/drive"),

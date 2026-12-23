@@ -126,12 +126,74 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 }
             }
         }
-        Command::Account(AccountCommand::Add) => {
-            let services = Services::new(i18n).await?;
-            let add = services.add_account();
-            let pending = add.start().await.map_err(app_error)?;
 
-            open_in_browser(pending.url());
+        Command::Account(AccountCommand::Profiles) => {
+            let services = Services::new(i18n).await?;
+            let profiles = services
+                .tokens
+                .credentials()
+                .profiles()
+                .await
+                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+            if profiles.is_empty() {
+                println!("{}", i18n.tr("error-oauth-client-missing"));
+            }
+            for profile in profiles {
+                println!("{profile}");
+            }
+        }
+        Command::Account(AccountCommand::ForgetProfile(profile)) => {
+            let services = Services::new(i18n).await?;
+            services
+                .tokens
+                .credentials()
+                .remove_profile(&profile)
+                .await
+                .map_err(|_| i18n.tr("error-oauth-remove"))?;
+        }
+        Command::Account(AccountCommand::Import(path)) => {
+            use revolution_drive_composition::ClientConfig;
+            let services = Services::new(i18n).await?;
+            let config = match path {
+                Some(path) => ClientConfig::import(&path),
+                None => {
+                    eprintln!("{}", i18n.tr("gui-oauth-setup-body"));
+                    ClientConfig::manual(
+                        hidden(i18n, "gui-oauth-client-id")?,
+                        hidden(i18n, "gui-oauth-client-secret")?,
+                    )
+                }
+            }
+            .ok_or_else(|| i18n.tr("error-oauth-input"))?;
+            let name = services
+                .tokens
+                .credentials()
+                .add_profile(config.client_id, config.client_secret)
+                .await
+                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+            println!("{name}");
+        }
+        Command::Account(AccountCommand::Add(profile)) => {
+            let services = Services::new(i18n).await?;
+            let profiles = services
+                .tokens
+                .credentials()
+                .profiles()
+                .await
+                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+            let profile = match profile {
+                Some(p) if profiles.contains(&p) => p,
+                None if profiles.len() == 1 => profiles[0].clone(),
+                _ => return Err(i18n.tr("error-oauth-client-missing")),
+            };
+            let add = services.add_account();
+            let pending = services
+                .tokens
+                .auth()
+                .start_profile(profile)
+                .await
+                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+            open_in_browser(pending.url()).map_err(|_| i18n.tr("auth-callback-failure"))?;
             println!("{}", i18n.tr("cli-account-add-waiting"));
             let added = add.finish(pending).await.map_err(app_error)?;
             let email = added.info.account.email.to_string();
@@ -194,6 +256,9 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .execute(&email)
                 .await
                 .map_err(app_error)?;
+            if let Some(client) = Client::connect().await {
+                let _ = client.sync_now().await;
+            }
             println!(
                 "{}",
                 i18n.tr_args(
@@ -765,11 +830,43 @@ fn find_account(local: &LocalServices, email: &str, i18n: &Localizer) -> Result<
         .ok_or_else(|| i18n.app_error(&AppError::AccountNotFound(email)))
 }
 
-/// Best effort: the URL is also printed, for headless sessions.
-fn open_in_browser(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
+fn hidden(i18n: &Localizer, key: &str) -> Result<String, String> {
+    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+    use std::io::{BufRead, Read};
+    struct Reset(Termios);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Flush, &self.0);
+        }
+    }
+    let input = std::io::stdin();
+    let failed = |_| i18n.tr("error-oauth-input");
+    let original = tcgetattr(&input).map_err(failed)?;
+    let mut masked = original.clone();
+    masked
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ISIG);
+    tcsetattr(&input, OptionalActions::Flush, &masked).map_err(failed)?;
+    let _reset = Reset(original);
+    eprintln!("{}", i18n.tr(key));
+    let mut line = String::new();
+    input
+        .lock()
+        .take(1026)
+        .read_line(&mut line)
+        .map_err(|_| i18n.tr("error-oauth-input"))?;
+    if !line.ends_with('\n') {
+        return Err(i18n.tr("error-oauth-input"));
+    }
+    line.pop();
+    Ok(line)
+}
+
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .map(|_| ())
 }

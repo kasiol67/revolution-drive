@@ -74,18 +74,20 @@ where
             .account_info(&tokens.access)
             .await
             .map_err(AppError::Drive)?;
-        self.tokens
-            .credentials()
-            .store(&info.account.id, &tokens.refresh)
-            .await
-            .map_err(AppError::Credentials)?;
-        self.tokens.forget(&info.account);
-        let linked = self
-            .accounts
-            .list()
-            .map_err(AppError::Storage)?
-            .iter()
-            .any(|a| a.id == info.account.id);
+
+        let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        let accounts = self.accounts.list().map_err(AppError::Storage)?;
+        if !info.account.id.valid()
+            || accounts
+                .iter()
+                .any(|a| a.id != info.account.id && a.email == info.account.email)
+        {
+            return Err(AppError::Auth(crate::ports::PortError::new(
+                "account.ambiguous",
+            )));
+        }
+        let previous = accounts.iter().find(|a| a.id == info.account.id);
+        let linked = previous.is_some();
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         let folder = settings.account_dir(&info.account);
         // A folder left from an earlier link stays mirrored: a mount would
@@ -97,6 +99,23 @@ where
         self.accounts
             .save(&info.account)
             .map_err(AppError::Storage)?;
+
+        // The last step is the only credential write. A failed earlier write
+        // cannot orphan a new session or replace an existing grant.
+        if let Err(e) = self
+            .tokens
+            .credentials()
+            .store(&info.account.id, &tokens.refresh)
+            .await
+        {
+            match previous {
+                Some(old) => self.accounts.save(old),
+                None => self.accounts.remove(&info.account.id),
+            }
+            .map_err(AppError::Storage)?;
+            return Err(AppError::Credentials(e));
+        }
+        self.tokens.forget(&info.account);
         let mode = settings.mode(&info.account.id);
         Ok(AddedAccount { info, mode, folder })
     }
@@ -187,7 +206,7 @@ mod tests {
         assert_eq!(w.mode(), SyncMode::Stream);
         assert_eq!(
             added.folder,
-            std::path::Path::new("/home/ana/GoogleDrive/ana@x.com")
+            std::path::Path::new("/home/ana/GoogleDrive/account-31")
         );
     }
 
@@ -203,7 +222,10 @@ mod tests {
     #[tokio::test]
     async fn a_folder_left_from_an_earlier_link_stays_mirrored() {
         let w = world();
-        w.fs.write_local("/home/ana/GoogleDrive/ana@x.com/My Drive/notes.txt", "kept");
+        w.fs.write_local(
+            "/home/ana/GoogleDrive/account-31/My Drive/notes.txt",
+            "kept",
+        );
 
         assert_eq!(w.add().await.mode, SyncMode::Mirror);
         assert_eq!(w.mode(), SyncMode::Mirror);

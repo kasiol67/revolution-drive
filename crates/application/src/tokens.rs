@@ -181,4 +181,81 @@ mod tests {
         let result = tokens.access_token(&account("1", "ana@x.com")).await;
         assert!(matches!(result, Err(AppError::MissingCredentials(_))));
     }
+
+    #[tokio::test]
+    async fn expiry_revocation_and_offline_backoff_are_account_bound() {
+        use crate::ports::{AccessGrant, AuthorizedTokens};
+        use crate::use_cases::fakes::FakePending;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Sequence(AtomicUsize);
+        impl Authenticator for Sequence {
+            type Pending = FakePending;
+            async fn start(&self) -> Result<FakePending, PortError> {
+                unreachable!()
+            }
+            async fn finish(&self, _: FakePending) -> Result<AuthorizedTokens, PortError> {
+                unreachable!()
+            }
+            async fn refresh(&self, source: &RefreshToken) -> Result<AccessGrant, PortError> {
+                let n = self.0.fetch_add(1, Ordering::Relaxed);
+                if n == 1 {
+                    return Err(PortError::new("network"));
+                }
+                if n == 3 {
+                    return Err(PortError::revoked());
+                }
+                Ok(AccessGrant {
+                    token: AccessToken::new(format!("{}-{n}", source.secret())),
+                    expires_in: Duration::from_secs(if n == 0 { 1 } else { 3600 }),
+                    rotated: None,
+                })
+            }
+        }
+        let tokens = TokenProvider::new(
+            Sequence(AtomicUsize::new(0)),
+            InMemoryCredentials::with_token("a", "first"),
+        );
+        let a = account("a", "a@example.invalid");
+        let b = account("b", "b@example.invalid");
+        let first = tokens.access_token(&a).await.unwrap();
+        for _ in 0..3 {
+            assert!(matches!(
+                tokens.access_token(&a).await,
+                Err(AppError::Auth(_))
+            ));
+        }
+        assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 2);
+        let session = tokens.session(&a.id);
+        session.cached.lock().unwrap().as_mut().unwrap().state = State::Offline(Instant::now());
+        let recovered = tokens.access_token(&a).await.unwrap();
+        assert_ne!(first, recovered);
+        recovered.reject();
+        for _ in 0..3 {
+            assert!(matches!(
+                tokens.access_token(&a).await,
+                Err(AppError::MissingCredentials(_))
+            ));
+        }
+        assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 4);
+        tokens
+            .credentials()
+            .store(&b.id, &RefreshToken::new("other"))
+            .await
+            .unwrap();
+        let other = tokens.access_token(&b).await.unwrap();
+        tokens
+            .credentials()
+            .store(&a.id, &RefreshToken::new("new"))
+            .await
+            .unwrap();
+        let linked = tokens.access_token(&a).await.unwrap();
+        assert_ne!(linked, other);
+        linked.reject();
+        tokens.access_token(&a).await.unwrap().reject();
+        assert!(matches!(
+            tokens.access_token(&a).await,
+            Err(AppError::MissingCredentials(_))
+        ));
+        assert_eq!(tokens.access_token(&b).await.unwrap(), other);
+    }
 }

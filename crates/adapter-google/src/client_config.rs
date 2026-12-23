@@ -54,11 +54,6 @@ impl ClientConfig {
         file.take(MAX_INPUT + 1).read_to_end(&mut input).ok()?;
         Self::from_desktop_json(&input)
     }
-
-    /// Fail closed until an encrypted profile can be opened without plaintext fallback.
-    pub fn protected_profile() -> Option<Self> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -83,7 +78,8 @@ mod tests {
 
     #[test]
     fn no_implicit_client() {
-        assert!(ClientConfig::protected_profile().is_none());
+        assert!(ClientConfig::manual(String::new(), String::new()).is_none());
+        assert!(ClientConfig::from_desktop_json(b"{}").is_none());
     }
 
     #[test]

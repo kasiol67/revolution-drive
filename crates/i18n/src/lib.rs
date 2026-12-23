@@ -133,8 +133,9 @@ impl Localizer {
                 self.tr_args("error-not-a-folder", [("id", id.to_string().into())])
             }
             AppError::Storage(e) => details("error-storage", e),
-            AppError::Auth(e) => details("error-auth", e),
-            AppError::Credentials(e) => details("error-credentials", e),
+            AppError::Auth(_) => self.tr("error-auth"),
+            AppError::Credentials(_) => self.tr("gui-keyring-body"),
+            AppError::Drive(e) if e.is_revoked() => self.tr("error-auth"),
             AppError::Drive(e) => details("error-drive", e),
         }
     }

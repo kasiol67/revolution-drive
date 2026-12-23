@@ -6,5 +6,8 @@ use super::PortError;
 pub trait SettingsRepository: Sync {
     fn load(&self) -> Result<Settings, PortError>;
 
+    fn valid_root(&self, root: &std::path::Path) -> bool {
+        root.is_absolute()
+    }
     fn save(&self, settings: &Settings) -> Result<(), PortError>;
 }

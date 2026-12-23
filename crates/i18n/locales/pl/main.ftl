@@ -1,6 +1,6 @@
 app-name = Revolution Drive
-desktop-comment = Klient Dysku Google w wersji rozwojowej bez dostępu do sieci
-desktop-description = Wersja rozwojowa niezależnego klienta Dysku Google dla Linuksa. Dostęp do sieci jest wyłączony na czas testów bezpieczeństwa.
+desktop-comment = Klient Dysku Google w wersji rozwojowej
+desktop-description = Niezależny klient Dysku Google dla Linuksa z lokalną konfiguracją OAuth. Używaj tylko tymczasowych danych testowych.
 
 ## Shared
 
@@ -10,7 +10,7 @@ account-removed = Odłączono konto { $email }. Pliki lokalne pozostały na komp
 account-added = Połączono konto { $email }.
 quota-used = Zajęte miejsce: { $used } z { $total } (wolne: { $free })
 quota-used-unlimited = Zajęte miejsce: { $used }
-auth-callback-success = Logowanie powiodło się. Możesz zamknąć tę kartę i wrócić do aplikacji Revolution Drive.
+auth-callback-success = Wróć do Revolution Drive, aby sprawdzić wynik logowania. Możesz zamknąć tę kartę.
 auth-callback-failure = Nie ukończono logowania. Wróć do aplikacji Revolution Drive i spróbuj ponownie.
 
 # Folders created inside each account folder. Chosen once, on first use.
@@ -116,7 +116,7 @@ cache-cleared = Zwolniono { $freed }. Pliki zostaną ponownie pobrane przy otwar
 
 ## CLI
 
-cli-about = Klient Dysku Google w wersji rozwojowej. Dostęp do Dysku Google jest wyłączony.
+cli-about = Niezależny klient Dysku Google dla Linuksa z lokalną konfiguracją OAuth. Używaj tylko tymczasowych danych testowych.
 cli-heading-usage = Użycie:
 cli-heading-commands = Polecenia
 cli-heading-arguments = Argumenty
@@ -127,7 +127,7 @@ cli-account-about = Zarządzaj połączonymi kontami Google
 cli-account-list-about = Wyświetl połączone konta
 cli-account-remove-about = Odłącz konto (pliki lokalne pozostaną na komputerze)
 cli-account-remove-email = Adres e-mail konta do odłączenia
-cli-account-add-about = Połącz konto Google (logowanie jest wyłączone w tej wersji)
+cli-account-add-about = Połącz konto Google w przeglądarce
 cli-account-status-about = Pokaż wykorzystanie miejsca na połączonych kontach
 cli-account-status-email = Tylko to konto (domyślnie wszystkie)
 cli-account-add-waiting = Oczekiwanie na zalogowanie…
@@ -235,7 +235,7 @@ gui-main-menu = Menu główne
 gui-preferences = Preferencje
 gui-about = O aplikacji Revolution Drive
 gui-quit = Zakończ
-gui-about-comments = Klient Dysku Google w wersji rozwojowej. Dostęp do Dysku Google jest wyłączony.
+gui-about-comments = Niezależny klient Dysku Google dla Linuksa z lokalną konfiguracją OAuth. Używaj tylko tymczasowych danych testowych.
 gui-about-contributors = Współtwórcy Revolution Drive
 gui-storage = Miejsce na dysku
 gui-sync-group = Synchronizacja
@@ -361,10 +361,10 @@ error-invalid-email = Nieprawidłowy adres e-mail: { $email }
 error-storage = Nie udało się uzyskać dostępu do zapisanych danych: { $details }
 error-no-config-dir = Nie udało się ustalić katalogu konfiguracji. Czy ustawiono zmienną $HOME?
 error-missing-credentials = Brak zapisanych danych logowania do konta { $email }. Dodaj konto ponownie.
-error-auth = Logowanie nie powiodło się: { $details }
+error-auth = Autoryzacja nie powiodła się. Sprawdź połączenie i spróbuj ponownie. Jeśli zgoda została cofnięta, połącz konto ponownie.
 error-credentials = Nie udało się uzyskać dostępu do systemowego magazynu kluczy: { $details }
 error-drive = Żądanie do Dysku Google nie powiodło się: { $details }
-error-oauth-client-missing = Logowanie przez Google jest wyłączone w tej wersji rozwojowej do czasu udostępnienia bezpiecznej konfiguracji lokalnej.
+error-oauth-client-missing = Zaimportuj klienta poleceniem account import lub wybierz zapisany profil poleceniem account add --profile.
 error-invalid-sync-root = Ścieżka do folderu synchronizacji musi być bezwzględna: { $path }
 error-not-a-folder = Ten element nie jest folderem: { $id }
 error-sync-in-progress = To konto jest już synchronizowane przez ten lub inny proces Revolution Drive.
@@ -386,3 +386,16 @@ gui-language-label = Język
 gui-language-system = Język systemu
 gui-language-name = Polski
 gui-apply = Zastosuj
+gui-oauth-setup-body = Wybierz +, aby zaimportować plik JSON klienta OAuth dla aplikacji komputerowej lub wpisać jego dane. Hasło Google podawaj tylko w witrynie Google w przeglądarce.
+gui-oauth-saved = Użyj zapisanego profilu
+gui-oauth-custom = Zapisz klienta i kontynuuj
+gui-oauth-import = Importuj JSON
+gui-oauth-client-id = Identyfikator klienta OAuth
+gui-oauth-client-secret = Tajny klucz klienta OAuth
+gui-keyring-title = Bezpieczny magazyn jest niedostępny
+gui-keyring-body = Odblokuj systemowy magazyn kluczy i spróbuj ponownie. Dostęp jest wstrzymany do czasu przywrócenia magazynu.
+gui-retry = Ponów próbę
+cli-oauth-import = Zapisz klienta OAuth aplikacji komputerowej z pliku JSON lub wpisz obie wartości w prywatnym terminalu
+cli-oauth-forget = Usuń nieużywany lokalny profil klienta OAuth
+error-oauth-remove = Nie można usunąć profilu. Sprawdź magazyn kluczy i odłącz powiązane konta.
+error-oauth-input = Nieprawidłowe dane klienta. Sprawdź plik JSON lub wpisz obie wartości w terminalu albo aplikacji.

@@ -2,20 +2,20 @@
 <component type="desktop-application">
   <id>io.github.kasiol67.RevolutionDrive</id>
   <name>Revolution Drive</name>
-  <summary>Development build of a Google Drive client with online access disabled</summary>
-  <summary xml:lang="es">Cliente de Google Drive en desarrollo con acceso en línea desactivado</summary>
-  <summary xml:lang="pl">Klient Dysku Google w wersji rozwojowej bez dostępu do sieci</summary>
-  <summary xml:lang="pt_BR">Cliente do Google Drive em desenvolvimento com acesso on-line desativado</summary>
+  <summary>Google Drive client in development</summary>
+  <summary xml:lang="es">Cliente de Google Drive en desarrollo</summary>
+  <summary xml:lang="pl">Klient Dysku Google w wersji rozwojowej</summary>
+  <summary xml:lang="pt_BR">Cliente do Google Drive em desenvolvimento</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <developer id="io.github.kasiol67">
     <name>Revolution Drive contributors</name>
   </developer>
   <description>
-    <p>Development build of an independent Linux client for Google Drive. Online access is disabled during safety validation.</p>
-    <p xml:lang="es">Versión de desarrollo de un cliente independiente de Google Drive para Linux. El acceso en línea está desactivado durante las pruebas de seguridad.</p>
-    <p xml:lang="pl">Wersja rozwojowa niezależnego klienta Dysku Google dla Linuksa. Dostęp do sieci jest wyłączony na czas testów bezpieczeństwa.</p>
-    <p xml:lang="pt_BR">Versão de desenvolvimento de um cliente independente do Google Drive para Linux. O acesso on-line fica desativado durante os testes de segurança.</p>
+    <p>Independent Google Drive client for Linux with local OAuth setup. Use only with disposable test data.</p>
+    <p xml:lang="es">Cliente independiente de Google Drive para Linux con configuración local de OAuth. Usa solo datos de prueba desechables.</p>
+    <p xml:lang="pl">Niezależny klient Dysku Google dla Linuksa z lokalną konfiguracją OAuth. Używaj tylko tymczasowych danych testowych.</p>
+    <p xml:lang="pt_BR">Cliente independente do Google Drive para Linux com configuração local do OAuth. Use apenas dados de teste descartáveis.</p>
   </description>
   <launchable type="desktop-id">io.github.kasiol67.RevolutionDrive.desktop</launchable>
   <url type="homepage">https://github.com/kasiol67/revolution-drive</url>

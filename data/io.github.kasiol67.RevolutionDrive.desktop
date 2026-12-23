@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Revolution Drive
-Comment=Development build of a Google Drive client with online access disabled
-Comment[es]=Cliente de Google Drive en desarrollo con acceso en línea desactivado
-Comment[pl]=Klient Dysku Google w wersji rozwojowej bez dostępu do sieci
-Comment[pt_BR]=Cliente do Google Drive em desenvolvimento com acesso on-line desativado
+Comment=Google Drive client in development
+Comment[es]=Cliente de Google Drive en desarrollo
+Comment[pl]=Klient Dysku Google w wersji rozwojowej
+Comment[pt_BR]=Cliente do Google Drive em desenvolvimento
 Exec=revolution-drive-gui
 Icon=io.github.kasiol67.RevolutionDrive
 Terminal=false

@@ -2444,6 +2444,7 @@ dependencies = [
  "revolution-drive-composition",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "rustix",
  "tokio",
 ]
 

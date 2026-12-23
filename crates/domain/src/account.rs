@@ -8,6 +8,15 @@ use crate::DomainError;
 pub struct AccountId(String);
 
 impl AccountId {
+    pub fn valid(&self) -> bool {
+        !self.0.is_empty()
+            && self.0.len() <= 100
+            && self
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
@@ -70,7 +79,17 @@ pub struct Account {
 }
 
 impl Account {
-    /// Name of the subfolder, under the sync root, that holds this account's files.
+    /// Directory identity must survive renames and reassigned email addresses.
+    pub fn storage_name(&self) -> String {
+        let mut name = String::from("account-");
+        for b in self.id.as_str().bytes() {
+            use std::fmt::Write;
+            write!(name, "{b:02x}").unwrap();
+        }
+        name
+    }
+
+    /// The human-readable folder label only.
     pub fn folder_name(&self) -> &str {
         self.email.as_str()
     }

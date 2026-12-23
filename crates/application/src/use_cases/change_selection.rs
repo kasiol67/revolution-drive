@@ -153,7 +153,7 @@ mod tests {
         InMemorySyncState, account,
     };
 
-    const DIR: &str = "/home/ana/GoogleDrive/ana@x.com/My Drive";
+    const DIR: &str = "/home/ana/GoogleDrive/account-31/My Drive";
 
     struct World {
         ana: Account,

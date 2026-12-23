@@ -43,6 +43,17 @@ where
             .find_by_email(email)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::AccountNotFound(email.clone()))?;
+        self.disconnect(&account).await
+    }
+    pub async fn disconnect(&self, expected: &Account) -> Result<Account, AppError> {
+        let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        let account = self
+            .accounts
+            .list()
+            .map_err(AppError::Storage)?
+            .into_iter()
+            .find(|a| a.id == expected.id && a.email == expected.email)
+            .ok_or_else(|| AppError::AccountNotFound(expected.email.clone()))?;
         // Credentials go first: if removing the account then fails, it can be
         // re-added, whereas the opposite order would leave an orphan secret.
         self.tokens
@@ -52,7 +63,10 @@ where
             .map_err(AppError::Credentials)?;
         self.tokens.forget(&account);
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
-        if settings.selections.remove(&account.id).is_some() {
+        let selected = settings.selections.remove(&account.id).is_some();
+        let streamed = settings.streamed.remove(&account.id);
+        let pinned = settings.offline.remove(&account.id).is_some();
+        if selected || streamed || pinned {
             self.settings.save(&settings).map_err(AppError::Storage)?;
         }
         self.index.forget(&account.id).map_err(AppError::Storage)?;
