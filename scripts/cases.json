@@ -48,7 +48,8 @@
   "FS07": {
     "tests": [
       "revolution_drive_application/use_cases::sync::tests::listing_error_aborts_before_touching_anything",
-      "revolution_drive_adapter_google/drive::tests::reads_the_change_feed_item_by_item"
+      "revolution_drive_adapter_google/drive::tests::reads_the_change_feed_item_by_item",
+      "revolution_drive_adapter_google/drive::transport::incomplete_or_repeating_pages_never_publish_a_partial_folder"
     ],
     "gap": "Multi-page burst, repeats and interruptions"
   },
@@ -248,7 +249,8 @@
       "revolution_drive_adapter_google/auth::tests::rejects_wrong_state_and_errors",
       "revolution_drive_adapter_google/auth::tests::fake_browser_exchange_checks_pkce_and_consumes_callback_once",
       "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
-      "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding"
+      "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding",
+      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant"
     ]
   },
   "AU03": {
@@ -308,7 +310,8 @@
       "revolution_drive_application/streaming::tests::late_index_rebuild_or_delta_cannot_restore_a_disconnected_index",
       "revolution_drive_application/use_cases::sync_mode::tests::same_identity_relink_invalidates_old_mode_and_disconnect_dialogs",
       "revolution_drive_adapter_config/accounts::tests::same_identity_relink_invalidates_a_pending_confirmation",
-      "revolution_drive_application/use_cases::offline::tests::responses_for_the_previous_mode_cannot_restore_selections_or_pins"
+      "revolution_drive_application/use_cases::offline::tests::responses_for_the_previous_mode_cannot_restore_selections_or_pins",
+      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant"
     ]
   },
   "AU06": {
@@ -364,7 +367,9 @@
       "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks",
       "revolution_drive_adapter_cache/tests::concurrent_empty_handles_cannot_evict_another_accounts_pins",
       "revolution_drive_application/use_cases::offline::tests::stale_unpin_cannot_change_a_new_session",
-      "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline"
+      "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline",
+      "revolution_drive_adapter_google/drive::transport::incomplete_or_repeating_pages_never_publish_a_partial_folder",
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pinned_subfolder_preserves_all_cached_descendants"
     ],
     "gap": "Remount under pressure with dirty content"
   },

@@ -934,6 +934,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_pinned_subfolder_preserves_all_cached_descendants() {
+        let w = world();
+        let offline = w.offline();
+        offline
+            .add(&w.ana, Path::new("My Drive/Docs"))
+            .await
+            .unwrap();
+        let files = offline.files(&w.ana).await.unwrap();
+        assert_eq!(files.len(), 2);
+        offline.download(&w.ana, &files).await.unwrap();
+        assert_eq!(w.cache.usage(), 24);
+        w.drive.fail_listing("sub");
+        assert!(
+            offline
+                .clear_cache(std::slice::from_ref(&w.ana))
+                .await
+                .is_err()
+        );
+        assert_eq!(w.cache.usage(), 24);
+        for file in files {
+            assert_eq!(offline.cached_bytes(&file), file.size);
+        }
+        assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn incomplete_pin_listing_does_not_clear_saved_blocks() {
         let w = world();
         let offline = w.offline();

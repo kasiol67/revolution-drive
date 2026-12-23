@@ -91,10 +91,22 @@ impl AccountRepository for TomlAccountRepository {
         // Accounts are atomically replaced, even on a same-identity relink.
         // Holding the old descriptor rules out inode reuse during a dialog.
         let path = self.path.clone();
-        let held = fs::File::open(&path).map_err(PortError::new)?;
-        Ok(std::sync::Arc::new(
-            move || matches!((held.metadata(),fs::metadata(&path)),(Ok(a),Ok(b)) if (a.dev(),a.ino()) == (b.dev(),b.ino())),
-        ))
+        let held = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Even removing the last account atomically writes an empty list.
+                return Ok(std::sync::Arc::new(
+                    move || matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                ));
+            }
+            Err(e) => return Err(PortError::new(e)),
+        };
+        Ok(std::sync::Arc::new(move || {
+            matches!(
+                (held.metadata(), fs::metadata(&path)),
+                (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+            )
+        }))
     }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         self.load()
@@ -142,10 +154,14 @@ mod tests {
     fn same_identity_relink_invalidates_a_pending_confirmation() {
         let (_dir, repo) = repo();
         let a = account("1", "a@example.invalid", None);
+        let empty = repo.revision().unwrap();
+        assert!(empty());
         repo.save(&a).unwrap();
+        assert!(!empty());
         let current = repo.revision().unwrap();
         assert!(current());
         repo.remove(&a.id).unwrap();
+        assert!(!empty());
         repo.save(&a).unwrap();
         assert!(!current());
         assert!(repo.revision().unwrap()());

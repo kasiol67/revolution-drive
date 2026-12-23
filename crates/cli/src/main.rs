@@ -193,10 +193,8 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 _ => return Err(i18n.tr("error-oauth-client-missing")),
             };
             let add = services.add_account();
-            let pending = services
-                .tokens
-                .auth()
-                .start_profile(profile)
+            let pending = add
+                .start_with(services.tokens.auth().start_profile(profile))
                 .await
                 .map_err(|_| i18n.tr("gui-keyring-body"))?;
             open_in_browser(pending.url())

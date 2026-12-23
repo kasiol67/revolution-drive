@@ -43,12 +43,13 @@ where
 
     /// Returns the removed account.
     pub async fn execute(&self, email: &Email) -> Result<Account, AppError> {
+        let revision = self.accounts.revision().map_err(AppError::Storage)?;
         let account = self
             .accounts
             .find_by_email(email)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::AccountNotFound(email.clone()))?;
-        self.disconnect(&account).await
+        self.disconnect_confirmed(&account, &revision).await
     }
     pub async fn disconnect(&self, expected: &Account) -> Result<Account, AppError> {
         let revision = self.accounts.revision().map_err(AppError::Storage)?;

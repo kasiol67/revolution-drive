@@ -386,7 +386,10 @@ impl AccountsPage {
                     }
                     Err(None) => unreachable!(),
                 };
-                services.tokens.auth().start_profile(profile).await
+                services
+                    .add_account()
+                    .start_with(services.tokens.auth().start_profile(profile))
+                    .await
             },
             move |result| {
                 let Some(page) = weak.upgrade() else { return };
@@ -405,7 +408,11 @@ impl AccountsPage {
         );
     }
 
-    fn wait_for_sign_in(self: &Rc<Self>, button: &gtk::Button, pending: PendingSignIn) {
+    fn wait_for_sign_in(
+        self: &Rc<Self>,
+        button: &gtk::Button,
+        pending: revolution_drive_application::use_cases::PendingLink<PendingSignIn>,
+    ) {
         let i18n = &self.ctx.i18n;
         let url = pending.url().to_owned();
         gtk::UriLauncher::new(&url).launch(

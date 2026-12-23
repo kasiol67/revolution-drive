@@ -4,7 +4,7 @@ An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Versi
 
 ## Local sign-in
 
-Choose **+** and either import an installed desktop client JSON file or enter the client ID and secret in the two masked fields. Keep the original file outside all sync roots. Use a saved profile to authorize another account independently. Each profile has a random local identifier. Check the browser account before granting access. Enter a Google password only on Google's website. Cancel before the browser step completes to leave the account list unchanged. A client profile saved before sign-in remains available.
+Choose **+** and either import an installed desktop client JSON file or enter the client ID and secret in the two masked fields. Keep the original file outside all sync roots. Use a saved profile to authorize another account independently. Each profile has a random local identifier. Check the browser account before granting access. Enter a Google password only on Google's website. Cancel before the browser step completes to leave the account list unchanged. A client profile saved before sign-in remains available. If the linked accounts change while the browser is open, start sign-in again.
 
 From the CLI, run `revolution-drive account import` for two hidden prompts on a private terminal, or `revolution-drive account import PATH` for a local desktop JSON file. The result is a profile identifier. Use `revolution-drive account profiles` to list identifiers and `revolution-drive account add --profile ID` to open the system browser. With one profile, `revolution-drive account add` selects it. No client values belong on the command line. The CLI uses the OpenURI portal.
 

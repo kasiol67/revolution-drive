@@ -36,6 +36,35 @@ impl GoogleDrive {
         Self { http }
     }
 
+    async fn children_at(
+        &self,
+        token: &AccessToken,
+        folder: &DriveItemId,
+        url: Url,
+    ) -> Result<Vec<DriveItem>, PortError> {
+        let q = format!(
+            "'{}' in parents and trashed = false",
+            escape_query(folder.as_str())
+        );
+        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
+        let files = self
+            .get_all(
+                token,
+                url,
+                &[
+                    ("q", &q),
+                    ("fields", &fields),
+                    ("pageSize", "1000"),
+                    ("corpora", "allDrives"),
+                    ("includeItemsFromAllDrives", "true"),
+                    ("supportsAllDrives", "true"),
+                ],
+                |page: FileList| (page.files, page.next_page_token),
+            )
+            .await?;
+        files.into_iter().map(file_to_item).collect()
+    }
+
     async fn trash_at(
         &self,
         token: &AccessToken,
@@ -190,6 +219,7 @@ impl GoogleDrive {
     {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let mut page_query = query.to_vec();
             if let Some(page) = &page_token {
@@ -198,7 +228,10 @@ impl GoogleDrive {
             let (batch, next) = items(self.get(token, url.clone(), &page_query).await?);
             all.extend(batch);
             match next {
-                Some(next) => page_token = Some(next),
+                Some(next) if !next.is_empty() && seen.insert(next.clone()) => {
+                    page_token = Some(next)
+                }
+                Some(_) => return Err(PortError::new("drive.request_failed")),
                 None => return Ok(all),
             }
         }
@@ -292,9 +325,24 @@ struct TrashedFile {
     explicitly_trashed: Option<bool>,
 }
 
+// Do not return any prefix if Drive reports an incomplete search on any page.
+// This is a successful HTTP response, even if a whole drive was omitted.
+fn require_complete_search<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    if bool::deserialize(input)? {
+        return Err(serde::de::Error::custom("drive.request_failed"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrashList {
+    #[serde(
+        default,
+        rename = "incompleteSearch",
+        deserialize_with = "require_complete_search"
+    )]
+    _complete: (),
     next_page_token: Option<String>,
     #[serde(default)]
     files: Vec<TrashedFile>,
@@ -303,6 +351,12 @@ struct TrashList {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileList {
+    #[serde(
+        default,
+        rename = "incompleteSearch",
+        deserialize_with = "require_complete_search"
+    )]
+    _complete: (),
     next_page_token: Option<String>,
     #[serde(default)]
     files: Vec<File>,
@@ -424,27 +478,7 @@ impl DriveService for GoogleDrive {
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
-        let q = format!(
-            "'{}' in parents and trashed = false",
-            escape_query(folder.as_str())
-        );
-        let fields = format!("nextPageToken,files({FILE_FIELDS})");
-        let files = self
-            .get_all(
-                token,
-                endpoint(&["files"]),
-                &[
-                    ("q", &q),
-                    ("fields", &fields),
-                    ("pageSize", "1000"),
-                    ("corpora", "allDrives"),
-                    ("includeItemsFromAllDrives", "true"),
-                    ("supportsAllDrives", "true"),
-                ],
-                |page: FileList| (page.files, page.next_page_token),
-            )
-            .await?;
-        files.into_iter().map(file_to_item).collect()
+        self.children_at(token, folder, endpoint(&["files"])).await
     }
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
@@ -551,7 +585,7 @@ impl DriveService for GoogleDrive {
         token: &AccessToken,
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
-        let fields = format!("nextPageToken,files({FILE_FIELDS})");
+        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
         let mut query = vec![
             ("q", "trashed = false"),
             ("fields", fields.as_str()),
@@ -719,7 +753,9 @@ impl DriveService for GoogleDrive {
     }
 
     async fn trashed_items(&self, token: &AccessToken) -> Result<Vec<TrashedItem>, PortError> {
-        let fields = format!("nextPageToken,files({FILE_FIELDS},trashedTime,explicitlyTrashed)");
+        let fields = format!(
+            "nextPageToken,incompleteSearch,files({FILE_FIELDS},trashedTime,explicitlyTrashed)"
+        );
         let files = self
             .get_all(
                 token,
@@ -1090,6 +1126,66 @@ mod transport {
         net::TcpListener,
         time::timeout,
     };
+
+    #[tokio::test]
+    async fn incomplete_or_repeating_pages_never_publish_a_partial_folder() {
+        for (last, complete) in [
+            (r#"{"incompleteSearch":true,"files":[]}"#, false),
+            (r#"{"nextPageToken":"again","files":[]}"#, false),
+            (r#"{"incompleteSearch":false,"files":[]}"#, true),
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/drive/v3/files",
+                socket.local_addr().unwrap()
+            ))
+            .unwrap();
+            let server = async move {
+                let first = r#"{"nextPageToken":"again","files":[{"id":"a","name":"A","mimeType":"application/vnd.google-apps.folder"}]}"#;
+                for (i, body) in [first, last].into_iter().enumerate() {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("GET /drive/v3/files?"));
+                    assert!(line.contains("incompleteSearch"));
+                    assert!(line.contains("corpora=allDrives"));
+                    assert_eq!(line.contains("pageToken=again"), i == 1);
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let message = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(message.as_bytes()).await.unwrap();
+                }
+                // A repeated token must fail locally without a third request.
+                socket
+            };
+            let drive = GoogleDrive::new(crate::http_client());
+            let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+            let folder = DriveItemId::new("root");
+            let client = drive.children_at(&token, &folder, url);
+            let (_, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), complete);
+            if complete {
+                let items = result.unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, DriveItemId::new("a"));
+            }
+        }
+        let partial = r#"{"incompleteSearch":true,"files":[]}"#;
+        assert!(serde_json::from_str::<TrashList>(partial).is_err());
+    }
 
     #[tokio::test]
     async fn trash_http_contract() {

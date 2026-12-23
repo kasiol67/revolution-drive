@@ -8,8 +8,22 @@ use crate::ports::{
 };
 use crate::{AppError, TokenProvider};
 
+/// Bind the whole browser flow to the linked accounts at its start.
+/// Only the application can pair a pending authorization with its revision.
+pub struct PendingLink<P> {
+    pending: P,
+    revision: crate::ports::AccountRevision,
+}
+
+impl<P: crate::ports::PendingAuthorization> crate::ports::PendingAuthorization for PendingLink<P> {
+    fn url(&self) -> &str {
+        self.pending.url()
+    }
+}
+
 /// The browser stage can be cancelled without publishing an account.
 pub struct VerifiedSignIn {
+    revision: crate::ports::AccountRevision,
     info: DriveAccountInfo,
     refresh: crate::ports::RefreshToken,
 }
@@ -62,17 +76,41 @@ where
     }
 
     /// The user must then open [`url`](crate::ports::PendingAuthorization::url) to sign in.
-    pub async fn start(&self) -> Result<A::Pending, AppError> {
-        self.tokens.auth().start().await.map_err(AppError::Auth)
+    pub async fn start(&self) -> Result<PendingLink<A::Pending>, AppError> {
+        self.start_with(self.tokens.auth().start())
+            .await
+            .map_err(AppError::Auth)
+    }
+
+    /// Capture the revision before even opening a selected client profile.
+    pub async fn start_with(
+        &self,
+        request: impl Future<Output = Result<A::Pending, crate::ports::PortError>>,
+    ) -> Result<PendingLink<A::Pending>, crate::ports::PortError> {
+        let revision = {
+            let _guard = self.accounts.begin_change()?;
+            self.accounts.revision()?
+        };
+        Ok(PendingLink {
+            revision,
+            pending: request.await?,
+        })
     }
 
     /// Waits for the user to sign in, then stores the account and its credentials.
-    pub async fn finish(&self, pending: A::Pending) -> Result<AddedAccount, AppError> {
+    pub async fn finish(&self, pending: PendingLink<A::Pending>) -> Result<AddedAccount, AppError> {
         let verified = self.verify(pending).await?;
         self.commit(verified).await
     }
 
-    pub async fn verify(&self, pending: A::Pending) -> Result<VerifiedSignIn, AppError> {
+    pub async fn verify(
+        &self,
+        pending: PendingLink<A::Pending>,
+    ) -> Result<VerifiedSignIn, AppError> {
+        let PendingLink { pending, revision } = pending;
+        if !revision() {
+            return Err(AppError::Auth(crate::ports::PortError::isolation()));
+        }
         let tokens = self
             .tokens
             .auth()
@@ -86,6 +124,7 @@ where
             .map_err(AppError::Drive)?;
 
         Ok(VerifiedSignIn {
+            revision,
             info,
             refresh: tokens.refresh,
         })
@@ -93,8 +132,15 @@ where
 
     /// The UI closes its cancellation dialog before this point.
     pub async fn commit(&self, verified: VerifiedSignIn) -> Result<AddedAccount, AppError> {
-        let VerifiedSignIn { info, refresh } = verified;
+        let VerifiedSignIn {
+            info,
+            refresh,
+            revision,
+        } = verified;
         let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        if !revision() {
+            return Err(AppError::Auth(crate::ports::PortError::isolation()));
+        }
         let accounts = self.accounts.list().map_err(AppError::Storage)?;
         if !info.account.id.valid()
             || accounts
@@ -218,6 +264,53 @@ mod tests {
                 .load()
                 .unwrap()
                 .mode(&revolution_drive_domain::AccountId::new("1"))
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant() {
+        use crate::use_cases::RemoveAccount;
+        use crate::use_cases::fakes::{InMemoryIndex, InMemorySyncState};
+        for relink in [false, true] {
+            let w = world();
+            let add = AddAccount::new(&w.tokens, &w.drive, &w.accounts, &w.settings, &w.fs);
+            let initial = add.start().await.unwrap();
+            let ana = w.add().await.info.account;
+            assert!(add.finish(initial).await.is_err());
+            let other = account("2", "other@example.invalid");
+            w.accounts.save(&other).unwrap();
+            let credentials = w.tokens.credentials();
+            let other_grant = RefreshToken::new("other-session");
+            credentials.store(&other.id, &other_grant).await.unwrap();
+            let pending = add.start().await.unwrap();
+            let verified = add.verify(add.start().await.unwrap()).await.unwrap();
+            RemoveAccount::new(
+                &w.tokens,
+                &w.accounts,
+                &w.settings,
+                &InMemoryIndex::default(),
+                &InMemorySyncState::default(),
+            )
+            .disconnect(&ana)
+            .await
+            .unwrap();
+            let expected = if relink {
+                assert_eq!(w.add().await.info.account, ana);
+                let newer = RefreshToken::new("new-session");
+                credentials.store(&ana.id, &newer).await.unwrap();
+                Some(newer)
+            } else {
+                None
+            };
+            let settings = w.settings.load().unwrap();
+            let accounts = w.accounts.list().unwrap();
+            assert!(add.finish(pending).await.is_err());
+            assert!(add.commit(verified).await.is_err());
+            assert_eq!(credentials.token("1"), expected);
+            assert_eq!(credentials.token("2"), Some(other_grant));
+            assert_eq!(w.accounts.list().unwrap(), accounts);
+            assert_eq!(w.settings.load().unwrap(), settings);
+            assert!(w.drive.requests().is_empty());
         }
     }
 
