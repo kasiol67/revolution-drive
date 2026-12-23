@@ -2,18 +2,43 @@
 from contextlib import redirect_stdout
 from copy import deepcopy
 import io
-import os
-from unittest.mock import patch
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+from unittest.mock import patch
 
 import evidence as ev
 import regression
 from workflow_tests import deny
 
 
+def check_transport():
+    # Simulate a launcher that directs both streams to the same log.
+    child = """
+import os, sys
+sys.path.insert(0, "scripts")
+import evidence
+os.dup2(1, 2)
+with evidence.observation_channel() as channel:
+    assert not os.get_inheritable(channel.fileno())
+    assert os.read(0, 1) == b""
+    if "complete" in sys.argv[1]:
+        print("CI05 simulated diagnostic", file=sys.stderr)
+        print("CI05 simulated wrapper output")
+    channel.write(sys.argv[1])
+sys.exit(int(sys.argv[2]))
+"""
+    def collect(data, code):
+        return regression.observations([sys.executable, "-IB", "-c", child, data, str(code)])
+    assert collect('{"complete":true}', 0) == {"complete": True}
+    for data, code in (("", 0), ("{", 0), ("{}", 1)):
+        deny(collect, data, code)
+
+
 def verdicts(run_check):
+    check_transport()
     source = dict(sha="a"*64, head="b"*64, run="42", attempt="1", digest="c"*64,
                   repository="fixture", ref="refs/pull/1/merge", event="pull_request")
     rows = {key: {"tests": [f"probe.{key}"]} for key in ev.REQUIRED}

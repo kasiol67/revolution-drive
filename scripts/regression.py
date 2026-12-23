@@ -171,9 +171,19 @@ def run(work):
         mkdir -m700 "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
         exec dbus-run-session -- xvfb-run -a python3 -B scripts/suite.py
     """]
-    result = sp.run(args, timeout=3600, stdout=sp.PIPE)
-    evidence.require(result.returncode == 0, "namespace or process failure")
-    return source, evidence.parse(result.stdout)
+    return source, observations(args)
+
+
+def observations(args):
+    # sudo closes extra FDs. Pass only an unlinked, empty file on stdin.
+    # Launchers may merge stdout and stderr. Neither carries machine evidence.
+    with tempfile.TemporaryFile(dir="/tmp") as channel:
+        result = sp.run(args, timeout=3600, stdin=channel)
+        evidence.require(result.returncode == 0, "namespace or process failure")
+        evidence.require(0 < os.fstat(channel.fileno()).st_size <= 4 * 1024 * 1024,
+                         "missing or oversized execution evidence")
+        channel.seek(0)
+        return evidence.parse(channel.read())
 
 
 def collect():

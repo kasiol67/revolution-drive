@@ -116,8 +116,8 @@ def execute():
 
 
 if __name__ == "__main__":
-    with redirect_stdout(sys.stderr):
+    with evidence.observation_channel() as channel, redirect_stdout(sys.stderr):
         result = execute()
-    if not isinstance(result, dict):
-        sys.exit(2)
-    json.dump(result, sys.stdout)
+        if not isinstance(result, dict):
+            sys.exit(2)
+        json.dump(result, channel)

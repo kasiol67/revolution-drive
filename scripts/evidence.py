@@ -1,6 +1,8 @@
 """Turn completed, isolated checks into reproducible regression and release decisions."""
 from collections import Counter
 import json
+import os
+import stat
 from pathlib import Path
 import re
 
@@ -18,6 +20,17 @@ REQUIRED = {f"{prefix}{number:02}" for prefix, total in
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def observation_channel():
+    """Take the private result descriptor before starting any checks."""
+    info = os.fstat(0)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and info.st_size == 0,
+            "expected a private, empty execution channel")
+    channel = os.fdopen(os.dup(0), "w", encoding="utf-8")
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), 0)
+    return channel
 
 
 def parse(data):
