@@ -13,6 +13,8 @@ pub use drive::GoogleDrive;
 pub fn http_client() -> oauth2::reqwest::Client {
     oauth2::reqwest::Client::builder()
         .redirect(oauth2::reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
         .build()
         .expect("TLS backend is available")
 }

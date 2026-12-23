@@ -2371,12 +2371,14 @@ dependencies = [
  "oauth2",
  "revolution-drive-application",
  "revolution-drive-domain",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2386,7 +2388,13 @@ dependencies = [
  "oo7",
  "revolution-drive-application",
  "revolution-drive-domain",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2422,6 +2430,7 @@ dependencies = [
  "revolution-drive-domain",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

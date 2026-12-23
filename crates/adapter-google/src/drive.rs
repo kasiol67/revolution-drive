@@ -79,6 +79,7 @@ impl GoogleDrive {
         url: Url,
         query: &[(&str, &str)],
     ) -> Result<T, PortError> {
+        token.check().await?;
         let response = self
             .http
             .get(url)
@@ -86,10 +87,13 @@ impl GoogleDrive {
             .bearer_auth(token.secret())
             .send()
             .await
-            .map_err(PortError::new)?;
-        let response = check_status(response).await?;
-        let body = response.bytes().await.map_err(PortError::new)?;
-        serde_json::from_slice(&body).map_err(PortError::new)
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let response = check_status(token, response).await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        serde_json::from_slice(&body).map_err(|_| PortError::new("drive.request_failed"))
     }
 
     /// Sends a JSON request and parses the JSON response.
@@ -101,28 +105,43 @@ impl GoogleDrive {
         query: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<T, PortError> {
+        token.check().await?;
         let response = self
             .http
             .request(method, url)
             .query(query)
             .bearer_auth(token.secret())
             .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
-            .body(serde_json::to_vec(body).map_err(PortError::new)?)
+            .body(serde_json::to_vec(body).map_err(|_| PortError::new("drive.request_failed"))?)
             .send()
             .await
-            .map_err(PortError::new)?;
-        let response = check_status(response).await?;
-        let bytes = response.bytes().await.map_err(PortError::new)?;
-        serde_json::from_slice(&bytes).map_err(PortError::new)
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let response = check_status(token, response).await?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        serde_json::from_slice(&bytes).map_err(|_| PortError::new("drive.request_failed"))
     }
 
     /// Sends the content of a resumable upload session, piece by piece.
     async fn send_content<R: FileReader>(
         &self,
+        token: &AccessToken,
         session: &str,
         size: u64,
         content: &mut R,
     ) -> Result<File, PortError> {
+        let location = Url::parse(session).map_err(|_| PortError::new("drive.invalid_session"))?;
+        if location.scheme() != "https"
+            || location.host_str() != Some("www.googleapis.com")
+            || location.port().is_some()
+            || !location.username().is_empty()
+            || location.password().is_some()
+            || !location.path().starts_with("/upload/drive/v3/")
+        {
+            return Err(PortError::new("drive.invalid_session"));
+        }
         let mut buf = vec![0; UPLOAD_CHUNK];
         let mut sent: u64 = 0;
         loop {
@@ -132,6 +151,7 @@ impl GoogleDrive {
                 0 => return Err(PortError::new("file shrank during upload")),
                 n => format!("bytes {sent}-{}/{size}", sent + n as u64 - 1),
             };
+            token.check().await?;
             let response = self
                 .http
                 .put(session)
@@ -141,15 +161,19 @@ impl GoogleDrive {
                 .body(buf[..read].to_vec())
                 .send()
                 .await
-                .map_err(PortError::new)?;
+                .map_err(|_| PortError::new("drive.request_failed"))?;
             sent += read as u64;
             if response.status() == StatusCode::PERMANENT_REDIRECT {
                 // "Resume incomplete": Drive wants the next piece.
                 continue;
             }
-            let response = check_status(response).await?;
-            let bytes = response.bytes().await.map_err(PortError::new)?;
-            return serde_json::from_slice(&bytes).map_err(PortError::new);
+            let response = check_status(token, response).await?;
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|_| PortError::new("drive.request_failed"))?;
+            return serde_json::from_slice(&bytes)
+                .map_err(|_| PortError::new("drive.request_failed"));
         }
     }
 
@@ -183,9 +207,14 @@ impl GoogleDrive {
 
 /// Turns an error response into a `PortError` without provider-controlled data.
 async fn check_status(
+    token: &AccessToken,
     response: oauth2::reqwest::Response,
 ) -> Result<oauth2::reqwest::Response, PortError> {
     let status = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        token.reject();
+        return Err(PortError::revoked());
+    }
     if status.is_success() {
         return Ok(response);
     }
@@ -586,6 +615,7 @@ impl DriveService for GoogleDrive {
             ("fields", FILE_FIELDS),
             ("supportsAllDrives", "true"),
         ];
+        token.check().await?;
         let response = self
             .http
             .request(method, url)
@@ -593,18 +623,21 @@ impl DriveService for GoogleDrive {
             .bearer_auth(token.secret())
             .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
             .header("X-Upload-Content-Length", size)
-            .body(serde_json::to_vec(&metadata).map_err(PortError::new)?)
+            .body(
+                serde_json::to_vec(&metadata)
+                    .map_err(|_| PortError::new("drive.request_failed"))?,
+            )
             .send()
             .await
-            .map_err(PortError::new)?;
-        let response = check_status(response).await?;
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let response = check_status(token, response).await?;
         let session = response
             .headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| PortError::new("upload session without location"))?
             .to_owned();
-        file_to_item(self.send_content(&session, size, content).await?)
+        file_to_item(self.send_content(token, &session, size, content).await?)
     }
 
     async fn move_item(
@@ -650,6 +683,7 @@ impl DriveService for GoogleDrive {
         if len == 0 {
             return Ok(Vec::new());
         }
+        token.check().await?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -661,16 +695,16 @@ impl DriveService for GoogleDrive {
             )
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(|_| PortError::new("drive.request_failed"))?;
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(Vec::new()); // Starts past the end.
         }
         let ranged = response.status() == StatusCode::PARTIAL_CONTENT;
-        let bytes = check_status(response)
+        let bytes = check_status(token, response)
             .await?
             .bytes()
             .await
-            .map_err(PortError::new)?;
+            .map_err(|_| PortError::new("drive.request_failed"))?;
         if ranged {
             return Ok(bytes.to_vec());
         }
@@ -728,6 +762,7 @@ impl DriveService for GoogleDrive {
         id: &DriveItemId,
         out: &mut W,
     ) -> Result<(), PortError> {
+        token.check().await?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -735,9 +770,13 @@ impl DriveService for GoogleDrive {
             .bearer_auth(token.secret())
             .send()
             .await
-            .map_err(PortError::new)?;
-        let mut response = check_status(response).await?;
-        while let Some(chunk) = response.chunk().await.map_err(PortError::new)? {
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let mut response = check_status(token, response).await?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))?
+        {
             out.write(&chunk).await?;
         }
         Ok(())

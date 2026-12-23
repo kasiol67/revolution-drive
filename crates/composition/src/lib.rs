@@ -117,9 +117,11 @@ impl Services {
             success: i18n.tr("auth-callback-success"),
             failure: i18n.tr("auth-callback-failure"),
         };
-        let credentials = KeyringCredentialStore::new()
-            .await
-            .map_err(|e| i18n.tr_args("error-credentials", [("details", e.to_string().into())]))?;
+        let credentials = KeyringCredentialStore::new(
+            revolution_drive_adapter_config::credentials_dir()
+                .ok_or_else(|| i18n.tr("error-no-config-dir"))?,
+        )
+        .map_err(|e| i18n.tr_args("error-credentials", [("details", e.to_string().into())]))?;
         let http = http_client();
         Ok(Self {
             local,

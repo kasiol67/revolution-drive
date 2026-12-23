@@ -1,72 +1,158 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use crate::{
+    AppError,
+    ports::{AccessToken, Authenticator, CredentialStore, PortError, RefreshToken},
+};
+use revolution_drive_domain::{Account, AccountId};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use revolution_drive_domain::Account;
-
-use crate::AppError;
-use crate::ports::{AccessToken, Authenticator, CredentialStore};
-
-/// Renew tokens this long before Google says they expire, so a token never
-/// expires in the middle of a request.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
-
-/// Hands out access tokens for accounts, refreshing them only when needed.
-/// Shared by all use cases that call Google APIs.
+struct Cached {
+    source: RefreshToken,
+    state: State,
+}
+enum State {
+    Valid(AccessToken, Instant, bool),
+    Offline(Instant),
+    Revoked,
+}
+#[derive(Default)]
+struct Session {
+    serial: tokio::sync::Mutex<()>,
+    cached: Mutex<Option<Cached>>,
+}
+/// Every use case shares this cache. A refresh in one account never locks another.
 pub struct TokenProvider<A, C> {
     auth: A,
     credentials: C,
-    cache: Mutex<HashMap<revolution_drive_domain::AccountId, (AccessToken, Instant)>>,
+    sessions: Mutex<HashMap<AccountId, Arc<Session>>>,
 }
-
 impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
     pub fn new(auth: A, credentials: C) -> Self {
         Self {
             auth,
             credentials,
-            cache: Mutex::default(),
+            sessions: Mutex::default(),
         }
     }
-
     pub fn auth(&self) -> &A {
         &self.auth
     }
-
     pub fn credentials(&self) -> &C {
         &self.credentials
     }
-
+    fn session(&self, id: &AccountId) -> Arc<Session> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
     pub async fn access_token(&self, account: &Account) -> Result<AccessToken, AppError> {
-        if let Some((token, valid_until)) =
-            self.cache.lock().expect("lock poisoned").get(&account.id)
-            && Instant::now() < *valid_until
+        let session = self.session(&account.id);
+        let _serial = session.serial.lock().await;
+        let missing = || AppError::MissingCredentials(account.email.clone());
+        let mut source = match self.credentials.load(&account.id).await {
+            Ok(Some(t)) => t,
+            other => {
+                self.forget(account);
+                return Err(other
+                    .err()
+                    .map(AppError::Credentials)
+                    .unwrap_or_else(missing));
+            }
+        };
+        let mut after_rejection = false;
         {
-            return Ok(token.clone());
+            let mut cached = session.cached.lock().unwrap();
+            if let Some(record) = cached.as_mut()
+                && record.source == source
+            {
+                match &record.state {
+                    State::Revoked => return Err(missing()),
+                    State::Offline(until) if Instant::now() < *until => {
+                        return Err(AppError::Auth(PortError::new("auth.offline")));
+                    }
+                    State::Valid(token, until, had_rejection) if token.rejected() => {
+                        if *had_rejection && Instant::now() < *until {
+                            record.state = State::Revoked;
+                            return Err(missing());
+                        }
+                        after_rejection = true;
+                    }
+                    State::Valid(token, until, _) if Instant::now() < *until => {
+                        return Ok(token.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
-        let refresh = self
+        let result = self.auth.refresh(&source).await;
+        // Disconnect, reauthorization and an independently running daemon may race the network.
+        if self
             .credentials
             .load(&account.id)
             .await
             .map_err(AppError::Credentials)?
-            .ok_or_else(|| AppError::MissingCredentials(account.email.clone()))?;
-        let grant = self.auth.refresh(&refresh).await.map_err(AppError::Auth)?;
-        let valid_until = Instant::now() + grant.expires_in.saturating_sub(EXPIRY_MARGIN);
-        self.cache
-            .lock()
-            .expect("lock poisoned")
-            .insert(account.id.clone(), (grant.token.clone(), valid_until));
+            .as_ref()
+            != Some(&source)
+            || !Arc::ptr_eq(&session, &self.session(&account.id))
+        {
+            return Err(missing());
+        }
+        let mut grant = match result {
+            Ok(grant) => grant,
+            Err(e) => {
+                let revoked = e.is_revoked();
+                let state = if revoked {
+                    State::Revoked
+                } else {
+                    State::Offline(Instant::now() + Duration::from_secs(30))
+                };
+                *session.cached.lock().unwrap() = Some(Cached { source, state });
+                return Err(if revoked {
+                    missing()
+                } else {
+                    AppError::Auth(e)
+                });
+            }
+        };
+        if grant.expires_in.is_zero() || grant.token.secret().trim().is_empty() {
+            return Err(missing());
+        }
+        if let Some(new) = grant.rotated {
+            self.credentials
+                .rotate(&account.id, &source, &new)
+                .await
+                .map_err(AppError::Credentials)?;
+            source = new;
+        }
+        let until = Instant::now()
+            .checked_add(grant.expires_in.saturating_sub(EXPIRY_MARGIN))
+            .ok_or_else(missing)?;
+        self.credentials
+            .bind(&account.id, &source, &mut grant.token);
+        *session.cached.lock().unwrap() = Some(Cached {
+            source,
+            state: State::Valid(grant.token.clone(), until, after_rejection),
+        });
         Ok(grant.token)
     }
-
-    /// Forgets the cached token, e.g. after the account is removed.
     pub fn forget(&self, account: &Account) {
-        self.cache
-            .lock()
-            .expect("lock poisoned")
-            .remove(&account.id);
+        if let Some(s) = self.sessions.lock().unwrap().remove(&account.id)
+            && let Some(Cached {
+                state: State::Valid(t, ..),
+                ..
+            }) = s.cached.lock().unwrap().take()
+        {
+            t.reject();
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

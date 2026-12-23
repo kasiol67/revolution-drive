@@ -13,6 +13,7 @@ mod sync_state;
 pub use account_repository::AccountRepository;
 pub use auth::{
     AccessGrant, AccessToken, Authenticator, AuthorizedTokens, PendingAuthorization, RefreshToken,
+    Session,
 };
 pub use block_cache::{BlockCache, BlockKey};
 pub use credentials::CredentialStore;

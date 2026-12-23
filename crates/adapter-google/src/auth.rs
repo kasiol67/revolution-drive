@@ -9,8 +9,9 @@ use revolution_drive_application::ports::{
     AccessGrant, AccessToken, Authenticator, AuthorizedTokens, PendingAuthorization, PortError,
     RefreshToken,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(test)]
 use url::Url;
 
 use crate::ClientConfig;
@@ -106,6 +107,7 @@ impl Authenticator for GoogleAuthenticator {
         let code = tokio::time::timeout(SIGN_IN_TIMEOUT, self.receive_code(&pending))
             .await
             .map_err(|_| PortError::new("timed out waiting for sign-in"))??;
+        drop(pending.listener);
         let response = self
             .client
             .clone()
@@ -115,8 +117,15 @@ impl Authenticator for GoogleAuthenticator {
             .request_async(&self.http)
             .await
             .map_err(|_| PortError::new("token exchange failed"))?;
+        if response.access_token().secret().trim().is_empty()
+            || response.expires_in().is_some_and(|s| s.is_zero())
+            || !matches!(response.token_type(), oauth2::basic::BasicTokenType::Bearer)
+        {
+            return Err(PortError::new("auth.invalid_response"));
+        }
         let refresh = response
             .refresh_token()
+            .filter(|t| !t.secret().trim().is_empty())
             .ok_or_else(|| PortError::new("Google did not return a refresh token"))?;
         Ok(AuthorizedTokens {
             access: AccessToken::new(response.access_token().secret()),
@@ -130,8 +139,33 @@ impl Authenticator for GoogleAuthenticator {
             .exchange_refresh_token(&oauth2::RefreshToken::new(token.secret().to_owned()))
             .request_async(&self.http)
             .await
-            .map_err(|_| PortError::new("token refresh failed"))?;
+            .map_err(|error| {
+                use oauth2::basic::BasicErrorResponseType::{
+                    InvalidClient, InvalidGrant, UnauthorizedClient,
+                };
+                match error {
+                    oauth2::RequestTokenError::ServerResponse(e)
+                        if matches!(
+                            e.error(),
+                            InvalidGrant | InvalidClient | UnauthorizedClient
+                        ) =>
+                    {
+                        PortError::revoked()
+                    }
+                    _ => PortError::new("auth.refresh_failed"),
+                }
+            })?;
+        if !matches!(response.token_type(), oauth2::basic::BasicTokenType::Bearer)
+            || response
+                .refresh_token()
+                .is_some_and(|r| r.secret().trim().is_empty())
+        {
+            return Err(PortError::new("auth.invalid_response"));
+        }
         Ok(AccessGrant {
+            rotated: response
+                .refresh_token()
+                .map(|t| RefreshToken::new(t.secret())),
             token: AccessToken::new(response.access_token().secret()),
             // Google access tokens last one hour; it always sends `expires_in`.
             expires_in: response.expires_in().unwrap_or(DEFAULT_TOKEN_LIFETIME),
@@ -147,7 +181,9 @@ impl GoogleAuthenticator {
     ) -> Result<AuthorizationCode, PortError> {
         loop {
             let (mut stream, _) = pending.listener.accept().await.map_err(PortError::new)?;
-            let Some(query) = read_request_query(&mut stream).await else {
+            let Ok(Some(query)) =
+                tokio::time::timeout(Duration::from_secs(3), read_request_query(&mut stream)).await
+            else {
                 // Not the redirect (e.g. a favicon request).
                 respond(&mut stream, "404 Not Found", "").await;
                 continue;
@@ -165,34 +201,62 @@ impl GoogleAuthenticator {
 
 /// Returns the query string of an HTTP `GET /?...` request.
 async fn read_request_query(stream: &mut TcpStream) -> Option<String> {
+    let host = stream.local_addr().ok()?.to_string();
+    let mut input = BufReader::new(stream.take(16384));
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await.ok()?;
-    let target = line.strip_prefix("GET ")?.split(' ').next()?;
-    let query = target.strip_prefix("/?")?;
-    Some(query.to_owned())
+    input.read_line(&mut line).await.ok()?;
+    let mut parts = line.trim_end().split(' ');
+    if parts.next() != Some("GET") {
+        return None;
+    }
+    let query = parts.next()?.strip_prefix("/?")?.to_owned();
+    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) || parts.next().is_some() {
+        return None;
+    }
+    let mut seen = false;
+    loop {
+        line.clear();
+        if input.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        if line == "\r\n" {
+            return seen.then_some(query);
+        }
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("host") {
+            if seen || value.trim() != host {
+                return None;
+            }
+            seen = true;
+        }
+    }
 }
 
 fn parse_redirect(query: &str, expected_state: &str) -> Result<AuthorizationCode, PortError> {
-    let url = Url::parse(&format!("http://localhost/?{query}")).map_err(PortError::new)?;
-    let param = |name: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-    };
-    if param("error").is_some() {
-        return Err(PortError::new("sign-in was not completed"));
+    let invalid = || PortError::new("auth.invalid_callback");
+    let mut state = None;
+    let mut code = None;
+    let mut denied = false;
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match name.as_ref() {
+            "state" if state.is_none() => state = Some(value),
+            "code" if code.is_none() => code = Some(value),
+            "error" if !denied => denied = true,
+            "state" | "code" | "error" => return Err(invalid()),
+            _ => {}
+        }
     }
-    if param("state").as_deref() != Some(expected_state) {
-        return Err(PortError::new("sign-in response has an invalid state"));
+    if state.as_deref() != Some(expected_state) || denied || query.contains('#') {
+        return Err(invalid());
     }
-    param("code")
-        .map(AuthorizationCode::new)
-        .ok_or_else(|| PortError::new("sign-in response has no code"))
+    code.filter(|s| !s.trim().is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(|s| AuthorizationCode::new(s.into_owned()))
+        .ok_or_else(invalid)
 }
 
 async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     // The browser may have gone away; the sign-in result is what matters.

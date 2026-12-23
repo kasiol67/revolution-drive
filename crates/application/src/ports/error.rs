@@ -12,3 +12,15 @@ impl PortError {
         Self(source.into())
     }
 }
+
+#[derive(Debug, Error)]
+#[error("authorization.revoked")]
+struct Revoked;
+impl PortError {
+    pub fn revoked() -> Self {
+        Self::new(Revoked)
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.0.is::<Revoked>()
+    }
+}

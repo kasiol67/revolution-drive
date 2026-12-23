@@ -4,37 +4,89 @@ use std::time::Duration;
 
 use super::PortError;
 
-/// Long-lived OAuth token used to obtain access tokens. Must be kept secret.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+/// The profile identifier travels with the credential, never with the active view.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RefreshToken(String);
+pub struct RefreshToken(Zeroizing<String>, Option<String>);
 
-/// Short-lived OAuth token sent with each API request.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AccessToken(String);
-
-macro_rules! secret_string {
-    ($name:ident) => {
-        impl $name {
-            pub fn new(token: impl Into<String>) -> Self {
-                Self(token.into())
-            }
-
-            pub fn secret(&self) -> &str {
-                &self.0
-            }
-        }
-
-        /// Never prints the token, so it cannot leak into logs.
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(concat!(stringify!($name), "(<redacted>)"))
-            }
-        }
-    };
+impl RefreshToken {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()), None)
+    }
+    pub fn bind(mut self, profile: String) -> Self {
+        self.1 = Some(profile);
+        self
+    }
+    pub fn profile(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
 }
 
-secret_string!(RefreshToken);
-secret_string!(AccessToken);
+/// Check the issuing session again before a queued HTTP request leaves the process.
+pub trait Session: Send + Sync {
+    fn check(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<(), PortError>> + Send + '_>>;
+}
+
+#[derive(Clone)]
+pub struct AccessToken {
+    secret: Arc<Zeroizing<String>>,
+    rejected: Arc<AtomicBool>,
+    session: Option<Arc<dyn Session>>,
+}
+impl AccessToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            secret: Arc::new(Zeroizing::new(token.into())),
+            rejected: Arc::default(),
+            session: None,
+        }
+    }
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+    pub fn bind_session(&mut self, session: Arc<dyn Session>) {
+        self.session = Some(session);
+    }
+    pub fn reject(&self) {
+        self.rejected.store(true, Ordering::Release);
+    }
+    pub fn rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+    pub async fn check(&self) -> Result<(), PortError> {
+        if let Some(session) = &self.session {
+            session.check().await?;
+        }
+        if self.rejected() {
+            return Err(PortError::revoked());
+        }
+        Ok(())
+    }
+}
+impl PartialEq for AccessToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.secret == other.secret
+    }
+}
+impl Eq for AccessToken {}
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessToken(<redacted>)")
+    }
+}
+impl fmt::Debug for RefreshToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RefreshToken(<redacted>)")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthorizedTokens {
@@ -47,6 +99,7 @@ pub struct AuthorizedTokens {
 pub struct AccessGrant {
     pub token: AccessToken,
     pub expires_in: Duration,
+    pub rotated: Option<RefreshToken>,
 }
 
 /// An authorization started with [`Authenticator::start`], waiting for the

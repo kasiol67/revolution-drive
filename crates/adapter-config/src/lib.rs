@@ -35,3 +35,16 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path)
 }
+
+/// Flatpak already namespaces the XDG data home for this app.
+pub fn credentials_dir() -> Option<PathBuf> {
+    if Path::new("/.flatpak-info").exists() {
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME")?);
+        if !data.is_absolute() {
+            return None;
+        }
+        Some(data.join("credentials"))
+    } else {
+        Some(data_dir()?.join("credentials"))
+    }
+}

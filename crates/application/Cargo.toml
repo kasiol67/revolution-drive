@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { version = "1.54.1", features = ["sync"] }
+zeroize = "1.9.1"
 revolution-drive-domain = { path = "../domain" }
 thiserror = "2.0.21"
 md-5 = "0.11.0"

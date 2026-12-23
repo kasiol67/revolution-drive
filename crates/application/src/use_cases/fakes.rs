@@ -181,6 +181,7 @@ impl Authenticator for FakeAuth {
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         if token.secret() == Self::REFRESH_TOKEN {
             Ok(AccessGrant {
+                rotated: None,
                 token: AccessToken::new(self.grant.as_deref().unwrap_or(Self::ACCESS_TOKEN)),
                 expires_in: Duration::from_secs(3600),
             })
