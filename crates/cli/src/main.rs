@@ -4,7 +4,7 @@
 mod cli;
 
 use std::io::{IsTerminal, Write};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use revolution_drive_adapter_dbus::Client;
@@ -193,7 +193,9 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .start_profile(profile)
                 .await
                 .map_err(|_| i18n.tr("gui-keyring-body"))?;
-            open_in_browser(pending.url()).map_err(|_| i18n.tr("auth-callback-failure"))?;
+            open_in_browser(pending.url())
+                .await
+                .map_err(|_| i18n.tr("auth-callback-failure"))?;
             println!("{}", i18n.tr("cli-account-add-waiting"));
             let added = add.finish(pending).await.map_err(app_error)?;
             let email = added.info.account.email.to_string();
@@ -598,15 +600,6 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
     let services = Arc::new(Services::new(i18n).await?);
     let account = find_account(&services.local, email, i18n)?;
     let mountpoint = std::path::absolute(mountpoint).unwrap_or_else(|_| mountpoint.to_owned());
-    std::fs::create_dir_all(&mountpoint).map_err(|e| {
-        i18n.tr_args(
-            "error-mount",
-            [
-                ("path", mountpoint.display().to_string().into()),
-                ("details", e.to_string().into()),
-            ],
-        )
-    })?;
     // Two mounts of one account would upload its pending files twice.
     let settings = services
         .local
@@ -862,11 +855,12 @@ fn hidden(i18n: &Localizer, key: &str) -> Result<String, String> {
     Ok(line)
 }
 
-fn open_in_browser(url: &str) -> std::io::Result<()> {
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+async fn open_in_browser(url: &str) -> Result<(), ()> {
+    let uri = ashpd::Uri::parse(url).map_err(|_| ())?;
+    ashpd::desktop::open_uri::OpenFileRequest::default()
+        .send_uri(&uri)
+        .await
+        .map_err(|_| ())?
+        .response()
+        .map_err(|_| ())
 }

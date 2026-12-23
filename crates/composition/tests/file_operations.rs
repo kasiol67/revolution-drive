@@ -1325,3 +1325,75 @@ async fn fs04_missing_remote_digest_defers_the_replacement() {
         }
     }
 }
+
+#[tokio::test]
+async fn au05_disconnect_cannot_retarget_pending_edit() {
+    use ports::{AccountRepository, CredentialStore, RefreshToken};
+    use revolution_drive_application::use_cases::RemoveAccount;
+    let f = Fixture::new();
+    f.pass().await;
+    let queued = (f.owner.clone(), f.evidence("sample"));
+    let pending = f.mapped("sample");
+    fs::write(&pending, b"queued").unwrap();
+    let b = account("B", "b@example.invalid");
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone(), b.clone()]);
+    let tokens = f.tokens();
+    let grant = tokens.access_token(&f.owner).await.unwrap();
+    tokens
+        .credentials()
+        .store(&b.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+        .await
+        .unwrap();
+    let drive_b = FakeDrive::new(b.clone())
+        .with_account_guard()
+        .with_folder("root", "docs", "Docs")
+        .with_content("docs", "sample", "résumé.txt", "other");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&b.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let active = &b;
+    let index = fakes::InMemoryIndex::default();
+    let remove = RemoveAccount::new(&tokens, &accounts, &f.settings, &index);
+    remove.disconnect(&queued.0).await.unwrap();
+    assert!(grant.rejected());
+    assert!(tokens.access_token(&queued.0).await.is_err());
+    assert_eq!(
+        accounts.list().unwrap().as_slice(),
+        std::slice::from_ref(active)
+    );
+    assert!(
+        tokens
+            .credentials()
+            .load(&active.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let b_provider = TokenProvider::new(
+        FakeAuth::scoped("B"),
+        InMemoryCredentials::with_token("B", FakeAuth::REFRESH_TOKEN),
+    );
+    let state = f.state();
+    SyncAccount::new(&b_provider, &drive_b, &Filesystem, &f.settings, &state)
+        .execute(active, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    let result = SyncAccount::new(&tokens, &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&queued.0, &SyncOptions::default(), &|_| {})
+        .await;
+    assert!(result.is_err());
+    assert_eq!(f.evidence("sample"), queued.1);
+    assert_eq!(fs::read(&pending).unwrap(), b"queued");
+    assert_eq!(
+        fs::read(
+            settings
+                .account_dir(active)
+                .join("My Drive/Docs/résumé.txt")
+        )
+        .unwrap(),
+        b"other"
+    );
+    assert!(f.drive.requests().is_empty() && drive_b.requests().is_empty());
+    assert_eq!(f.drive.raw("sample"), b"first");
+    assert_eq!(drive_b.raw("sample"), b"other");
+}

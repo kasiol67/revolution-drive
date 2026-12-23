@@ -462,10 +462,8 @@ impl Mounts {
         i18n: &Localizer,
         reporter: &Arc<Reporter>,
     ) {
-        // A mount left by a crash makes the folder unusable in any mode.
-        for account in accounts {
-            crate::stream::clear_stale_mount(&settings.account_dir(account));
-        }
+        // ENOTCONN alone does not establish ownership. Leave an unknown
+        // dead mount in place for review instead of unmounting by path.
         let wanted: HashMap<AccountId, (&Account, PathBuf)> = accounts
             .iter()
             .filter(|a| settings.mode(&a.id) == SyncMode::Stream)
@@ -518,13 +516,6 @@ impl Mounts {
                     (reporter.log)(line);
                 }
             };
-            if std::fs::create_dir_all(&dir).is_err() || !crate::stream::is_empty_dir(&dir) {
-                problem(i18n.tr_args(
-                    "error-mount-not-empty",
-                    [("path", dir.display().to_string().into())],
-                ));
-                continue;
-            }
             let cache = match &self.cache {
                 Some(cache) => cache.clone(),
                 None => match crate::stream::open_cache(i18n, settings.cache_limit) {

@@ -8,6 +8,11 @@ use crate::ports::{
 };
 use crate::{AppError, TokenProvider};
 
+/// The browser stage can be cancelled without publishing an account.
+pub struct VerifiedSignIn {
+    info: DriveAccountInfo,
+    refresh: crate::ports::RefreshToken,
+}
 /// A linked account.
 #[derive(Debug)]
 pub struct AddedAccount {
@@ -63,6 +68,11 @@ where
 
     /// Waits for the user to sign in, then stores the account and its credentials.
     pub async fn finish(&self, pending: A::Pending) -> Result<AddedAccount, AppError> {
+        let verified = self.verify(pending).await?;
+        self.commit(verified).await
+    }
+
+    pub async fn verify(&self, pending: A::Pending) -> Result<VerifiedSignIn, AppError> {
         let tokens = self
             .tokens
             .auth()
@@ -75,6 +85,15 @@ where
             .await
             .map_err(AppError::Drive)?;
 
+        Ok(VerifiedSignIn {
+            info,
+            refresh: tokens.refresh,
+        })
+    }
+
+    /// The UI closes its cancellation dialog before this point.
+    pub async fn commit(&self, verified: VerifiedSignIn) -> Result<AddedAccount, AppError> {
+        let VerifiedSignIn { info, refresh } = verified;
         let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
         let accounts = self.accounts.list().map_err(AppError::Storage)?;
         if !info.account.id.valid()
@@ -89,23 +108,30 @@ where
         let previous = accounts.iter().find(|a| a.id == info.account.id);
         let linked = previous.is_some();
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        let original = settings.clone();
         let folder = settings.account_dir(&info.account);
         // A folder left from an earlier link stays mirrored: a mount would
         // hide what is in it (and refuses a folder that is not empty).
         if !linked && self.is_empty_or_missing(&folder) {
             settings.set_mode(&info.account.id, SyncMode::Stream);
+        }
+        let changed = settings != original;
+        if changed {
             self.settings.save(&settings).map_err(AppError::Storage)?;
         }
-        self.accounts
-            .save(&info.account)
-            .map_err(AppError::Storage)?;
+        if let Err(e) = self.accounts.save(&info.account) {
+            if changed {
+                self.settings.save(&original).map_err(AppError::Storage)?;
+            }
+            return Err(AppError::Storage(e));
+        }
 
         // The last step is the only credential write. A failed earlier write
         // cannot orphan a new session or replace an existing grant.
         if let Err(e) = self
             .tokens
             .credentials()
-            .store(&info.account.id, &tokens.refresh)
+            .store(&info.account.id, &refresh)
             .await
         {
             match previous {
@@ -113,6 +139,9 @@ where
                 None => self.accounts.remove(&info.account.id),
             }
             .map_err(AppError::Storage)?;
+            if changed {
+                self.settings.save(&original).map_err(AppError::Storage)?;
+            }
             return Err(AppError::Credentials(e));
         }
         self.tokens.forget(&info.account);
@@ -229,5 +258,46 @@ mod tests {
 
         assert_eq!(w.add().await.mode, SyncMode::Mirror);
         assert_eq!(w.mode(), SyncMode::Mirror);
+    }
+
+    #[tokio::test]
+    async fn cancelling_verified_sign_in_or_losing_storage_preserves_metadata() {
+        struct Locked;
+        impl CredentialStore for Locked {
+            async fn load(
+                &self,
+                _: &revolution_drive_domain::AccountId,
+            ) -> Result<Option<RefreshToken>, crate::ports::PortError> {
+                Err(crate::ports::PortError::locked())
+            }
+            async fn store(
+                &self,
+                _: &revolution_drive_domain::AccountId,
+                _: &RefreshToken,
+            ) -> Result<(), crate::ports::PortError> {
+                Err(crate::ports::PortError::locked())
+            }
+            async fn delete(
+                &self,
+                _: &revolution_drive_domain::AccountId,
+            ) -> Result<(), crate::ports::PortError> {
+                unreachable!()
+            }
+        }
+        let w = world();
+        let tokens = TokenProvider::new(FakeAuth::default(), Locked);
+        let add = AddAccount::new(&tokens, &w.drive, &w.accounts, &w.settings, &w.fs);
+        let before = w.settings.load().unwrap();
+        let verified = add.verify(add.start().await.unwrap()).await.unwrap();
+        drop(verified);
+        assert!(w.accounts.list().unwrap().is_empty());
+        assert_eq!(w.settings.load().unwrap(), before);
+        assert!(matches!(
+            add.finish(add.start().await.unwrap()).await,
+            Err(AppError::Credentials(_))
+        ));
+        assert!(w.accounts.list().unwrap().is_empty());
+        assert_eq!(w.settings.load().unwrap(), before);
+        assert!(w.drive.requests().is_empty());
     }
 }

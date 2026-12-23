@@ -2395,6 +2395,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zbus",
  "zeroize",
 ]
 
@@ -2438,6 +2439,7 @@ dependencies = [
 name = "revolution-drive-cli"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "clap",
  "revolution-drive-adapter-dbus",
  "revolution-drive-application",
@@ -2465,6 +2467,7 @@ dependencies = [
  "revolution-drive-application",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "rustix",
  "tempfile",
  "tokio",
  "zbus",

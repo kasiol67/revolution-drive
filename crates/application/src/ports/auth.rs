@@ -12,11 +12,19 @@ use zeroize::Zeroizing;
 
 /// The profile identifier travels with the credential, never with the active view.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RefreshToken(Zeroizing<String>, Option<String>);
+pub struct RefreshToken(Zeroizing<String>, Option<String>, Option<[u8; 16]>);
 
 impl RefreshToken {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(Zeroizing::new(value.into()), None)
+        Self(Zeroizing::new(value.into()), None, None)
+    }
+
+    pub fn session(&self) -> Option<[u8; 16]> {
+        self.2
+    }
+    pub fn with_session(mut self, session: Option<[u8; 16]>) -> Self {
+        self.2 = session;
+        self
     }
     pub fn bind(mut self, profile: String) -> Self {
         self.1 = Some(profile);

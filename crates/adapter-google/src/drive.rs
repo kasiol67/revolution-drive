@@ -792,7 +792,8 @@ fn about_to_info(about: About) -> Result<DriveAccountInfo, PortError> {
     Ok(DriveAccountInfo {
         account: Account {
             id: AccountId::new(about.user.permission_id),
-            email: Email::parse(&about.user.email_address).map_err(PortError::new)?,
+            email: Email::parse(&about.user.email_address)
+                .map_err(|_| PortError::new("drive.invalid_identity"))?,
             display_name: about.user.display_name.filter(|name| !name.is_empty()),
         },
         quota: StorageQuota {
@@ -1179,4 +1180,15 @@ mod transport {
             assert_eq!(result.is_ok(), success, "{scenario}");
         }
     }
+}
+
+#[test]
+fn malformed_identity_never_reaches_diagnostics() {
+    let marker = format!("synthetic-{}", std::process::id());
+    let info: About = serde_json::from_value(
+        serde_json::json!({"user":{"permissionId":"123","emailAddress":marker},"storageQuota":{}}),
+    )
+    .unwrap();
+    let err = about_to_info(info).unwrap_err();
+    assert!(!format!("{err:?} {err}").contains(&marker));
 }

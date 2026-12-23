@@ -48,6 +48,11 @@ fn private_file(path: &Path, write: bool) -> io::Result<File> {
 }
 
 impl DiskStaging {
+    pub fn acquire_mount(&self) -> Result<(), PortError> {
+        self.dir
+            .try_lock()
+            .map_err(|_| PortError::new("stream.in_use"))
+    }
     pub fn open(base: &Path, account: &AccountId) -> Result<Self, PortError> {
         let id = account.as_str();
         if id.is_empty()
@@ -328,4 +333,20 @@ mod tests {
         assert!(a.remove("k").is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"protected");
     }
+}
+
+#[test]
+fn one_mount_per_account() {
+    let t = tempfile::tempdir().unwrap();
+    let id = AccountId::new("a");
+    let first = DiskStaging::open(t.path(), &id).unwrap();
+    first.acquire_mount().unwrap();
+    let second = DiskStaging::open(t.path(), &id).unwrap();
+    assert!(second.acquire_mount().is_err());
+    DiskStaging::open(t.path(), &AccountId::new("b"))
+        .unwrap()
+        .acquire_mount()
+        .unwrap();
+    drop(first);
+    second.acquire_mount().unwrap();
 }

@@ -99,3 +99,78 @@ def startup():
         finally:
             gui.terminate()
             gui.wait(timeout=10)
+
+
+def authentication():
+    """Exercise the packaged CLI parser with no browser or live secret service."""
+    import json
+    import pty
+    import secrets
+    import select
+    import termios
+    import time
+    cli = "/target/debug/revolution-drive"
+    for locale, tag in (("en_US.UTF-8", "en-US"), ("pl_PL.UTF-8", "pl")):
+        catalog = (LOCALES / tag / "main.ftl").read_text()
+        def message(name):
+            return re.search("^" + name + " = (.+)$", catalog, re.M)[1].encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = dict(os.environ, HOME=tmp, LANG=locale, LC_ALL=locale,
+                       XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config",
+                       XDG_CACHE_HOME=tmp + "/cache", DBUS_SESSION_BUS_ADDRESS="unix:path="+tmp+"/absent")
+            source = home / "input"
+            markers = [secrets.token_hex(24).encode() for _ in range(2)]
+            def clean(data):
+                assert all(value not in data for value in markers)
+
+            def run(*args, ok=False):
+                result = sp.run([cli, *args], env=env, stdin=sp.DEVNULL,
+                                stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
+                clean(result.stdout + result.stderr)
+                assert (result.returncode == 0) == ok
+                return result.stdout + result.stderr
+
+            assert message("error-oauth-client-missing") in run("account", "profiles", ok=True)
+            assert not list(home.rglob("credentials"))
+            source.write_bytes(markers[0])
+            assert message("error-oauth-input") in run("account", "import", source)
+            content = json.dumps({"installed": dict(zip(("client_id", "client_secret"),
+                                                         [m.decode() for m in markers]))}).encode()
+            source.write_bytes(content)
+            assert message("gui-keyring-body") in run("account", "import", source)
+            assert source.read_bytes() == content
+            master, slave = pty.openpty()
+            try:
+                with sp.Popen([cli, "account", "import"], env=env, stdin=slave,
+                              stdout=sp.PIPE, stderr=sp.PIPE) as child:
+                    try:
+                        output = b""
+                        for key, value in zip(("gui-oauth-client-id", "gui-oauth-client-secret"), markers):
+                            end = time.monotonic() + 10
+                            while message(key) not in output:
+                                assert select.select([child.stderr], [], [], max(0, end-time.monotonic()))[0]
+                                chunk = os.read(child.stderr.fileno(), 4096)
+                                assert chunk
+                                output += chunk
+                            assert not termios.tcgetattr(slave)[3] & termios.ECHO
+                            os.write(master, value + b"\n")
+                        out, err = child.communicate(timeout=10)
+                        clean(output + out + err)
+                        assert message("gui-keyring-body") in err and child.returncode != 0
+                        assert not select.select([master], [], [], 0)[0]
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+            finally:
+                os.close(master)
+                os.close(slave)
+            run("config", "sync-root", home)
+            run("config", "sync-root", home / "data/revolution-drive/credentials")
+            assert not list(home.rglob("accounts.toml"))
+            assert not list(home.rglob("vault.v1"))
+            assert not list(home.rglob("settings.toml"))
+            for entry in home.rglob("*"):
+                if entry.is_file() and entry != source:
+                    clean(entry.read_bytes())

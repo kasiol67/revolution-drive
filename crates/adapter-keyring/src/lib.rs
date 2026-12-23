@@ -28,7 +28,7 @@ const FILE: &str = "vault.v1";
 const MAX: u64 = 4 * 1024 * 1024;
 type Result<T> = std::result::Result<T, PortError>;
 fn unavailable() -> PortError {
-    PortError::new("credentials.unavailable")
+    PortError::locked()
 }
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut value = [0; N];
@@ -45,12 +45,15 @@ struct Client {
 }
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct Record {
+    session: [u8; 16],
     profile: String,
     token: String,
 }
 impl Record {
     fn grant(&self) -> RefreshToken {
-        RefreshToken::new(&self.token).bind(self.profile.clone())
+        RefreshToken::new(&self.token)
+            .bind(self.profile.clone())
+            .with_session(Some(self.session))
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -113,6 +116,8 @@ pub struct KeyringCredentialStore {
     home: PathBuf,
     path: PathBuf,
     #[cfg(test)]
+    portal: Option<zbus::Connection>,
+    #[cfg(test)]
     fake: Option<Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 }
 
@@ -122,6 +127,8 @@ impl KeyringCredentialStore {
         Ok(Self {
             home,
             path,
+            #[cfg(test)]
+            portal: None,
             #[cfg(test)]
             fake: None,
         })
@@ -137,17 +144,19 @@ impl KeyringCredentialStore {
                 .map(Zeroizing::new)
                 .ok_or_else(unavailable);
         }
-        if oo7::ashpd::is_sandboxed() || Path::new("/.flatpak-info").exists() {
-            let secret = Zeroizing::new(
-                oo7::ashpd::desktop::secret::retrieve()
+
+        use oo7::ashpd::desktop::secret::Secret;
+        #[cfg(test)]
+        if let Some(bus) = &self.portal {
+            return portal_secret(
+                Secret::with_connection(bus.clone())
                     .await
                     .map_err(|_| unavailable())?,
-            );
-            return if secret.len() >= 32 {
-                Ok(secret)
-            } else {
-                Err(unavailable())
-            };
+            )
+            .await;
+        }
+        if oo7::ashpd::is_sandboxed() || Path::new("/.flatpak-info").exists() {
+            return portal_secret(Secret::new().await.map_err(|_| unavailable())?).await;
         }
         let ring = oo7::Keyring::new().await.map_err(|_| unavailable())?;
         if ring.is_locked().await.map_err(|_| unavailable())? {
@@ -321,10 +330,7 @@ impl KeyringCredentialStore {
     ) -> Result<()> {
         self.transaction(true, |v| {
             let profile = token.profile().ok_or_else(unavailable)?;
-            if !v.profiles.contains_key(profile)
-                || account.as_str().is_empty()
-                || token.secret().is_empty()
-            {
+            if !v.profiles.contains_key(profile) || !account.valid() || token.secret().is_empty() {
                 return Err(unavailable());
             }
             if let Some(old) = expected
@@ -336,6 +342,10 @@ impl KeyringCredentialStore {
             v.accounts.insert(
                 account.to_string(),
                 Record {
+                    session: match expected {
+                        Some(old) => old.session().ok_or_else(unavailable)?,
+                        None => random()?,
+                    },
                     profile: profile.to_owned(),
                     token: token.secret().into(),
                 },
@@ -401,6 +411,7 @@ mod tests {
         let store = KeyringCredentialStore {
             home: home.path().into(),
             path: home.path().join("data/credentials"),
+            portal: None,
             fake: Some(Arc::new(std::sync::Mutex::new(Some(
                 random::<32>().unwrap().to_vec(),
             )))),
@@ -420,6 +431,7 @@ mod tests {
         let account = AccountId::new("account-A");
         let grant = RefreshToken::new(&refresh).bind(name.clone());
         s.store(&account, &grant).await.unwrap();
+        let grant = grant.with_session(s.load(&account).await.unwrap().unwrap().session());
         let path = s.path.join(FILE);
         let raw = std::fs::read(&path).unwrap();
         let key = s.fake.as_ref().unwrap().lock().unwrap().take().unwrap();
@@ -454,12 +466,27 @@ mod tests {
         let tb = RefreshToken::new(marker()).bind(pb);
         s.store(&a, &ta).await.unwrap();
         s.store(&b, &tb).await.unwrap();
+
+        let ta = s.load(&a).await.unwrap().unwrap();
+        let tb = tb.with_session(s.load(&b).await.unwrap().unwrap().session());
         let mut pending = AccessToken::new(marker());
         s.bind(&a, &ta, &mut pending);
         pending.check().await.unwrap();
         s.clone().delete(&a).await.unwrap();
         assert!(pending.check().await.is_err());
         assert!(s.rotate(&a, &ta, &ta).await.is_err());
+
+        s.store(&a, &ta).await.unwrap();
+        assert!(pending.check().await.is_err());
+        let current = s.load(&a).await.unwrap().unwrap();
+        assert_ne!(ta.session(), current.session());
+        let newer = RefreshToken::new(marker())
+            .bind(pa.clone())
+            .with_session(current.session());
+        s.rotate(&a, &current, &newer).await.unwrap();
+        assert_eq!(s.load(&a).await.unwrap(), Some(newer));
+        assert!(s.rotate(&a, &current, &ta).await.is_err());
+        s.delete(&a).await.unwrap();
         s.remove_profile(&pa).await.unwrap();
         assert_eq!(s.load(&b).await.unwrap(), Some(tb));
         assert!(s.load(&a).await.unwrap().is_none());
@@ -486,9 +513,145 @@ mod tests {
         let a = AccountId::new(marker());
         let token = RefreshToken::new(marker()).bind(p);
         s.store(&a, &token).await.unwrap();
-        assert_eq!(s.load(&a).await.unwrap(), Some(token));
+        let saved = s.load(&a).await.unwrap().unwrap();
+        assert_eq!(token.with_session(saved.session()), saved);
         s.delete(&a).await.unwrap();
         assert!(s.load(&a).await.unwrap().is_none());
         drop(home);
+    }
+}
+
+async fn portal_secret(proxy: oo7::ashpd::desktop::secret::Secret) -> Result<Zeroizing<Vec<u8>>> {
+    use tokio::{io::AsyncReadExt, net::UnixStream};
+    let (read, write) = UnixStream::pair().map_err(|_| unavailable())?;
+    proxy
+        .retrieve(&write, Default::default())
+        .await
+        .map_err(|_| unavailable())?
+        .response()
+        .map_err(|_| unavailable())?;
+    drop(write);
+    let mut bytes = Zeroizing::new(Vec::new());
+    read.take(4097)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| unavailable())?;
+    if !(32..=4096).contains(&bytes.len()) {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+#[cfg(test)]
+mod portal_tests {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        io::BufRead,
+        process::{Child, Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use zbus::{
+        connection::Builder,
+        zvariant::{OwnedFd, OwnedObjectPath, OwnedValue},
+    };
+    struct Bus(Child);
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct Portal {
+        key: [u8; 32],
+        locked: Arc<AtomicBool>,
+    }
+    #[zbus::interface(name = "org.freedesktop.portal.Secret")]
+    impl Portal {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            1
+        }
+        async fn retrieve_secret(
+            &self,
+            fd: OwnedFd,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] bus: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let sender = header
+                .sender()
+                .unwrap()
+                .as_str()
+                .trim_start_matches(':')
+                .replace('.', "_");
+            let path = OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+            ))
+            .unwrap();
+            let out: std::os::fd::OwnedFd = fd.into();
+            File::from(out).write_all(&self.key).unwrap();
+            // Even if a faulty provider returns bytes, a denied request cannot unlock.
+            let status = if self.locked.load(Ordering::SeqCst) {
+                2u32
+            } else {
+                0
+            };
+            bus.emit_signal(
+                None::<&str>,
+                path.as_str(),
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(status, HashMap::<String, OwnedValue>::new()),
+            )
+            .await
+            .unwrap();
+            path
+        }
+    }
+    #[tokio::test]
+    async fn private_secret_portal_handles_lock_and_reopen() {
+        let mut bus = Bus(Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap());
+        let mut address = String::new();
+        std::io::BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let locked = Arc::new(AtomicBool::new(false));
+        let portal = Portal {
+            key: random().unwrap(),
+            locked: locked.clone(),
+        };
+        let _service = Builder::address(address.trim())
+            .unwrap()
+            .name("org.freedesktop.portal.Desktop")
+            .unwrap()
+            .serve_at("/org/freedesktop/portal/desktop", portal)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let s = KeyringCredentialStore {
+            home: home.path().into(),
+            path: home.path().join("data/credentials"),
+            fake: None,
+            portal: Some(
+                Builder::address(address.trim())
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap(),
+            ),
+        };
+        let marker = format!("{:032x}", u128::from_be_bytes(random().unwrap()));
+        let name = s.add_profile(marker.clone(), marker.clone()).await.unwrap();
+        locked.store(true, Ordering::SeqCst);
+        assert!(s.profiles().await.unwrap_err().is_locked());
+        locked.store(false, Ordering::SeqCst);
+        assert_eq!(s.clone().profiles().await.unwrap(), vec![name]);
     }
 }

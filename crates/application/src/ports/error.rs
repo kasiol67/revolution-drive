@@ -24,3 +24,15 @@ impl PortError {
         self.0.is::<Revoked>()
     }
 }
+
+#[derive(Debug, Error)]
+#[error("credentials.unavailable")]
+struct Unavailable;
+impl PortError {
+    pub fn locked() -> Self {
+        Self::new(Unavailable)
+    }
+    pub fn is_locked(&self) -> bool {
+        self.0.is::<Unavailable>()
+    }
+}

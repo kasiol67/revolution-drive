@@ -88,6 +88,13 @@ impl AccountStream {
         )
     }
 
+    async fn check_session(&self) -> Result<(), StreamError> {
+        self.services
+            .tokens
+            .check_local_session(&self.account)
+            .await
+            .map_err(StreamError::Failed)
+    }
     fn log_outcome(&self, outcome: &UploadOutcome) {
         if let Some(copy) = &outcome.conflict_copy {
             (self.events)(StreamEvent::ConflictCopy {
@@ -154,26 +161,31 @@ impl StreamBackend for AccountStream {
     }
 
     async fn list(&self, dir: NodeId) -> Result<Vec<Entry>, StreamError> {
+        self.check_session().await?;
         let entries = self.fs().list(dir).await;
         self.wake_refresh();
         entries
     }
 
     async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
+        self.check_session().await?;
         let entry = self.fs().lookup(dir, name).await;
         self.wake_refresh();
         entry
     }
 
     async fn read(&self, id: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
+        self.check_session().await?;
         self.fs().read(id, offset, size).await
     }
 
     async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        self.check_session().await?;
         self.fs().create(dir, name).await
     }
 
     async fn open_write(&self, id: NodeId, truncate: bool) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().open_write(id, truncate).await
     }
 
@@ -182,6 +194,7 @@ impl StreamBackend for AccountStream {
     }
 
     async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().set_len(id, len).await
     }
 
@@ -193,14 +206,17 @@ impl StreamBackend for AccountStream {
     }
 
     async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        self.check_session().await?;
         self.fs().mkdir(dir, name).await
     }
 
     async fn unlink(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().unlink(dir, name).await
     }
 
     async fn rmdir(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().rmdir(dir, name).await
     }
 
@@ -211,10 +227,12 @@ impl StreamBackend for AccountStream {
         new_dir: NodeId,
         new_name: &str,
     ) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().rename(dir, name, new_dir, new_name).await
     }
 
     async fn quota(&self) -> Option<StorageQuota> {
+        self.check_session().await.ok()?;
         if let Some((at, quota)) = *self.quota.lock().ok()?
             && at.elapsed() < QUOTA_TTL
         {
@@ -308,8 +326,45 @@ pub fn mount(
     i18n: Localizer,
     events: EventSink,
 ) -> Result<StreamMount, String> {
+    use revolution_drive_application::ports::{LocalFileSystem, SettingsRepository};
+    let settings = services
+        .local
+        .get_settings()
+        .execute()
+        .map_err(|e| i18n.app_error(&e))?;
+    let invalid = || {
+        i18n.tr_args(
+            "error-mount-not-empty",
+            [("path", mountpoint.display().to_string().into())],
+        )
+    };
+    if !allowed_mount(&settings, &account, mountpoint)
+        || !services.local.settings.valid_root(mountpoint)
+    {
+        return Err(invalid());
+    }
     let staging = open_staging(&i18n, &account)?;
-    clear_stale_mount(mountpoint);
+    staging.acquire_mount().map_err(|_| {
+        i18n.tr_args(
+            "cli-stream-already-mounted",
+            [("email", account.email.to_string().into())],
+        )
+    })?;
+    services
+        .local
+        .fs
+        .create_dir_all(mountpoint)
+        .map_err(|_| invalid())?;
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(mountpoint).map_err(|_| invalid())?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || !is_empty_dir(mountpoint)
+        || !services.local.settings.valid_root(mountpoint)
+    {
+        return Err(invalid());
+    }
+
     let drive = IndexedDrive::new(
         services.drive.clone(),
         services.local.index.clone(),
@@ -392,25 +447,38 @@ pub fn open_staging(i18n: &Localizer, account: &Account) -> Result<DiskStaging, 
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
 
-/// After a crash the mount point is left dead ("Transport endpoint is not
-/// connected") and cannot be mounted again until it is unmounted.
-pub(crate) fn clear_stale_mount(mountpoint: &Path) {
-    let dead = matches!(std::fs::metadata(mountpoint), Err(e) if e.raw_os_error() == Some(107)); // ENOTCONN
-    if dead {
-        let _ = std::process::Command::new(fusermount())
-            .args(["-u", "-z"])
-            .arg(mountpoint)
-            .status();
+fn allowed_mount(
+    settings: &revolution_drive_domain::Settings,
+    account: &Account,
+    path: &Path,
+) -> bool {
+    let root = &settings.sync_root;
+    path == settings.account_dir(account) || (!path.starts_with(root) && !root.starts_with(path))
+}
+
+#[test]
+fn custom_mount_cannot_cover_another_account() {
+    use revolution_drive_domain::{AccountId, Email};
+    let a = Account {
+        id: AccountId::new("1"),
+        email: Email::parse("a@example.invalid").unwrap(),
+        display_name: None,
+    };
+    let b = Account {
+        id: AccountId::new("2"),
+        ..a.clone()
+    };
+    let s = crate::default_settings(&Localizer::from_system()).unwrap();
+    assert!(allowed_mount(&s, &a, &s.account_dir(&a)));
+    for p in [
+        s.sync_root.clone(),
+        s.account_dir(&b),
+        s.account_dir(&b).join("nested"),
+        s.sync_root.parent().unwrap().to_path_buf(),
+    ] {
+        assert!(!allowed_mount(&s, &a, &p));
     }
 }
-
-/// The `fusermount3` to run: `FUSERMOUNT_PATH` if set, as fuser does for the
-/// mounts themselves. The Flatpak sets it to a wrapper that runs the host's,
-/// since mounting needs a setuid helper the sandbox cannot have.
-fn fusermount() -> std::ffi::OsString {
-    std::env::var_os("FUSERMOUNT_PATH").unwrap_or_else(|| "fusermount3".into())
-}
-
 /// Whether a folder is empty (or missing), so a Drive can be mounted on it.
 pub fn is_empty_dir(path: &Path) -> bool {
     match std::fs::read_dir(path) {

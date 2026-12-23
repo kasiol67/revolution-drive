@@ -379,36 +379,63 @@ impl AccountsPage {
 
         let services = self.ctx.services.clone();
         let (finished, weak, add) = (dialog.downgrade(), Rc::downgrade(self), button.clone());
-        // Aborting drops the pending authorization, which closes the loopback server.
+
+        // The main loop arbitrates cancellation even if a completed network
+        // result is already queued for delivery. Only commit is non-cancellable.
+        let cancelled = Rc::new(std::cell::Cell::new(false));
+        let check = cancelled.clone();
         let abort = spawn(
-            async move {
-                let added = services.add_account().finish(pending).await?;
-                // Streamed (as new accounts are): mounted on the next round.
-                crate::ctx::wake_host().await;
-                Ok(added)
-            },
+            async move { services.add_account().verify(pending).await },
             move |result| {
+                if check.get() {
+                    return;
+                }
                 if let Some(dialog) = finished.upgrade() {
                     dialog.force_close();
                 }
-                add.set_sensitive(true);
                 let Some(page) = weak.upgrade() else { return };
-                let i18n = &page.ctx.i18n;
-                match result {
-                    Ok(added) => {
-                        let email = added.info.account.email.to_string();
-                        page.ctx
-                            .toast(&i18n.tr_args("account-added", [("email", email.into())]));
-                        page.refresh();
+                let verified = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        add.set_sensitive(true);
+                        page.ctx.toast(&page.ctx.i18n.app_error(&e));
+                        return;
                     }
-                    Err(e) => page.ctx.toast(&i18n.app_error(&e)),
-                }
+                };
+                let services = page.ctx.services.clone();
+                spawn(
+                    async move {
+                        let result = services.add_account().commit(verified).await;
+                        if result.is_ok() {
+                            crate::ctx::wake_host().await;
+                        }
+                        result
+                    },
+                    move |result| {
+                        add.set_sensitive(true);
+                        let Some(page) = weak.upgrade() else { return };
+                        let i18n = &page.ctx.i18n;
+                        match result {
+                            Ok(added) => {
+                                let email = added.info.account.email.to_string();
+                                page.ctx.toast(
+                                    &i18n.tr_args("account-added", [("email", email.into())]),
+                                );
+                                page.refresh();
+                            }
+                            Err(revolution_drive_application::AppError::Credentials(_)) => {
+                                page.retry(&add)
+                            }
+                            Err(e) => page.ctx.toast(&i18n.app_error(&e)),
+                        }
+                    },
+                );
             },
         );
         let add = button.downgrade();
         dialog.connect_response(Some("cancel"), move |_, _| {
+            cancelled.set(true);
             abort.abort();
-            // An aborted task's continuation never runs, so re-enable here.
             if let Some(add) = add.upgrade() {
                 add.set_sensitive(true);
             }

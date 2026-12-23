@@ -88,4 +88,32 @@ mod tests {
         assert_eq!(info.quota, FakeDrive::QUOTA);
         assert_eq!(repo.list().unwrap(), [current]);
     }
+
+    #[tokio::test]
+    async fn cannot_update_another_account_or_restore_a_disconnected_one() {
+        let a = account("a", "a@example.invalid");
+        let b = account("b", "b@example.invalid");
+        let repo = InMemoryAccounts::with([a.clone(), b.clone()]);
+        let tokens = TokenProvider::new(
+            FakeAuth::default(),
+            InMemoryCredentials::with_token("a", FakeAuth::REFRESH_TOKEN),
+        );
+        let foreign = FakeDrive::new(b.clone());
+        assert!(
+            GetAccountStatus::new(&tokens, &foreign, &repo)
+                .execute(&a)
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.list().unwrap(), vec![a.clone(), b.clone()]);
+        repo.remove(&a.id).unwrap();
+        let original = FakeDrive::new(a.clone());
+        assert!(
+            GetAccountStatus::new(&tokens, &original, &repo)
+                .execute(&a)
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.list().unwrap(), [b]);
+    }
 }

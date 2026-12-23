@@ -97,6 +97,7 @@ def execute():
     print(f"Rust passed={rust} failed={len(failed_tests)} ignored={len(ignored)} missing={len(baseline-executed-failed_tests)}")
     check("locale_tests.lc01_report",locale_tests.lc01_report)
     check("locale_tests.startup",locale_tests.startup)
+    check("locale_tests.authentication",locale_tests.authentication)
     check("locale_tests.lc02",locale_tests.lc02)
     check("locale_tests.lc05",locale_tests.lc05)
     counts = dict(PASS=0, FAIL=0, PARTIAL=0, MISSING=0)
