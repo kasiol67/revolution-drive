@@ -197,7 +197,57 @@ impl FileWriter for Writer {
     }
 }
 
+// Linux mountinfo escapes whitespace and backslashes as octal sequences.
+// Inspect the namespace without traversing a potentially dead FUSE mount.
+fn contains_mount(root: &Path, info: &[u8]) -> Result<bool, PortError> {
+    use std::os::unix::ffi::OsStrExt;
+    if info.is_empty() {
+        return Err(PortError::isolation());
+    }
+    for line in info.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let mut encoded = line
+            .split(|b| *b == b' ')
+            .nth(4)
+            .ok_or_else(PortError::isolation)?;
+        let mut path = Vec::new();
+        while let Some((&first, rest)) = encoded.split_first() {
+            if first == b'\\' {
+                let digits = rest.get(..3).ok_or_else(PortError::isolation)?;
+                let byte = std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|v| u8::from_str_radix(v, 8).ok())
+                    .ok_or_else(PortError::isolation)?;
+                path.push(byte);
+                encoded = &rest[3..];
+            } else {
+                path.push(first);
+                encoded = rest;
+            }
+        }
+        if Path::new(std::ffi::OsStr::from_bytes(&path)).starts_with(root) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn detects_nested_and_escaped_mountpoints() {
+    let info = br"4 3 0:1 / /a\040b/account-31/x rw - fuse unit rw";
+    assert!(contains_mount(Path::new("/a b/account-31"), info).unwrap());
+    assert!(!contains_mount(Path::new("/a b/account-3"), info).unwrap());
+    assert!(contains_mount(Path::new("/a"), b"broken").is_err());
+}
+
 impl LocalFileSystem for Filesystem {
+    fn ensure_unmounted(&self, root: &Path) -> Result<(), PortError> {
+        let info = fs::read("/proc/self/mountinfo").map_err(PortError::new)?;
+        if contains_mount(root, &info)? {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+
     type Writer = Writer;
     type Reader = Reader;
 

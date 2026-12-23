@@ -37,6 +37,8 @@ pub trait FileWriter: Send {
 
 /// The local side of the sync. Paths are absolute.
 pub trait LocalFileSystem: Sync {
+    /// Reject a mounted account tree before any mirror traversal or cleanup.
+    fn ensure_unmounted(&self, root: &Path) -> Result<(), PortError>;
     type Writer: FileWriter;
     type Reader: FileReader;
 

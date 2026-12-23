@@ -189,6 +189,10 @@ where
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
         let settings = self.settings.load().map_err(AppError::Storage)?;
         let dir = settings.account_dir(account);
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+            return Err(AppError::SyncInProgress(account.email.clone()));
+        }
+        self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
         let mut report = SyncReport::default();
 
         let state: HashMap<DriveItemId, SyncedItem> = self

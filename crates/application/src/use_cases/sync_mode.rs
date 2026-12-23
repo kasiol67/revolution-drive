@@ -52,6 +52,7 @@ where
         mode: SyncMode,
         kept_label: &str,
     ) -> Result<ModeChange, AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.mode(&account.id) == mode {
             return Ok(ModeChange::default());
@@ -65,6 +66,7 @@ where
         let mut change = ModeChange::default();
         match mode {
             SyncMode::Stream => {
+                self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
                 change.removed = self.remove_mirrored_copies(account, &dir)?;
                 prune_empty_dirs(self.fs, &dir)?;
                 let leftovers = self.fs.metadata(&dir).map_err(AppError::Storage)?.is_some()
@@ -218,6 +220,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations() {
+        let w = mirrored().await;
+        let child = Path::new(ACCOUNT_DIR).join("My Drive/empty");
+        w.fs.create_dir_all(&child).unwrap();
+        let before = w.drive.requests();
+        let items = w.state.items(&w.ana.id).unwrap();
+        w.fs.mounted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            w.switch(SyncMode::Stream),
+            Err(AppError::Storage(_))
+        ));
+        assert!(
+            SyncAccount::new(&w.tokens, &w.drive, &w.fs, &w.settings, &w.state)
+                .execute(&w.ana, &SyncOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+        assert!(w.fs.metadata(&child).unwrap().is_some());
+        assert_eq!(w.state.items(&w.ana.id).unwrap(), items);
+        assert_eq!(w.drive.requests(), before);
+        assert_eq!(w.settings.load().unwrap().mode(&w.ana.id), SyncMode::Mirror);
+    }
+
+    #[tokio::test]
     async fn streaming_clears_the_mirrored_copies() {
         let w = mirrored().await;
 
@@ -259,6 +286,7 @@ mod tests {
         w.switch(SyncMode::Stream).unwrap();
         w.staging
             .create(&StagedFile {
+                pending: true,
                 key: "k".into(),
                 name: "draft.txt".into(),
                 target: StagedTarget::New {

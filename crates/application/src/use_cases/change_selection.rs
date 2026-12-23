@@ -71,6 +71,7 @@ where
         if item.kind != ItemKind::Folder {
             return Err(AppError::NotAFolder(folder.clone()));
         }
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         // Drive resolves aliases such as "root" to the real id; store that.
         settings.select(&account.id, item.id);
@@ -90,9 +91,14 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.deselect(&account.id, folder);
         let dir = settings.account_dir(account);
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+            return Err(AppError::SyncInProgress(account.email.clone()));
+        }
+        self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
         let mut synced: Vec<_> = self
             .state
             .items(&account.id)

@@ -26,6 +26,7 @@ enum TargetFile {
 
 #[derive(Serialize, Deserialize)]
 struct MetaFile {
+    pending: bool,
     account: String,
     inode: u64,
     key: String,
@@ -97,6 +98,7 @@ impl DiskStaging {
         }
         Ok((
             StagedFile {
+                pending: meta.pending,
                 key: meta.key,
                 name: meta.name,
                 target: match meta.target {
@@ -123,6 +125,7 @@ impl DiskStaging {
     fn save_meta(&self, file: &StagedFile, data: File, create: bool) -> io::Result<()> {
         data.sync_all()?;
         let meta = MetaFile {
+            pending: file.pending,
             account: self.account.to_string(),
             inode: data.metadata()?.ino(),
             key: file.key.clone(),
@@ -186,7 +189,10 @@ impl StagingArea for DiskStaging {
         for entry in fs::read_dir(super::pinned(&self.dir)).map_err(PortError::new)? {
             let path = entry.map_err(PortError::new)?.path();
             if path.extension().is_some_and(|e| e == "json") {
-                files.push(self.record(&path, false).map_err(PortError::new)?.0);
+                let file = self.record(&path, false).map_err(PortError::new)?.0;
+                if file.pending {
+                    files.push(file);
+                }
             }
         }
         Ok(files)
@@ -239,6 +245,7 @@ mod tests {
 
     fn file(key: &str) -> StagedFile {
         StagedFile {
+            pending: true,
             key: key.into(),
             name: "relatório.txt".into(),
             target: StagedTarget::Existing {
@@ -247,6 +254,24 @@ mod tests {
             },
             modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789),
         }
+    }
+
+    #[test]
+    fn prefill_is_private_until_an_edit_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || DiskStaging::open(dir.path(), &AccountId::new("A")).unwrap();
+        let stage = open();
+        let mut f = file("k");
+        f.pending = false;
+        stage.create(&f).unwrap();
+        stage.write_at("k", 0, b"partial").unwrap();
+        assert!(open().list().unwrap().is_empty());
+        stage.write_at("k", 0, b"edited!").unwrap();
+        f.pending = true;
+        stage.update(&f).unwrap();
+        let reopened = open();
+        assert_eq!(reopened.list().unwrap(), [f]);
+        assert_eq!(reopened.read_at("k", 0, 7).unwrap(), b"edited!");
     }
 
     #[test]

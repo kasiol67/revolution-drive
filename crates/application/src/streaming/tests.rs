@@ -1353,3 +1353,41 @@ async fn names_kept_by_background_listings_are_recorded_too() {
         HashMap::from([(DriveItemId::new("0a"), "a (2).txt".to_owned())])
     );
 }
+
+#[tokio::test]
+async fn interrupted_or_unchanged_prefill_never_replays_as_an_edit() {
+    for interrupt in [true, false] {
+        let mut w = world(Duration::from_secs(60));
+        let a = w.node("a.txt").await;
+        let original = "0123456789abcdefghij";
+        if interrupt {
+            w.drive.set_content("a", "short");
+            assert!(w.fs().open_write(a, false).await.is_err());
+            w.drive.set_content("a", original);
+        } else {
+            w.fs().open_write(a, false).await.unwrap();
+            w.fs().write(a, 0, b"").unwrap();
+        }
+        w.state = StreamState::new(w.state.config);
+        assert_eq!(w.fs().recover().unwrap(), 0);
+        assert!(w.fs().upload_pending().await.is_empty());
+        assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 0);
+        assert_eq!(w.drive.content("a").as_deref(), Some(original));
+    }
+}
+
+#[tokio::test]
+async fn editing_a_prefill_survives_restart() {
+    let mut w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, false).await.unwrap();
+    w.fs().write(a, 0, b"XYZ").unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 1);
+    let results = w.fs().upload_pending().await;
+    assert!(matches!(results.as_slice(), [(_, Ok(_))]));
+    assert_eq!(
+        w.drive.content("a").as_deref(),
+        Some("XYZ3456789abcdefghij")
+    );
+}

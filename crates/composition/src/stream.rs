@@ -326,7 +326,15 @@ pub fn mount(
     i18n: Localizer,
     events: EventSink,
 ) -> Result<StreamMount, String> {
-    use revolution_drive_application::ports::{LocalFileSystem, SettingsRepository};
+    use revolution_drive_application::ports::{
+        LocalFileSystem, SettingsRepository, SyncStateStore,
+    };
+    let _guard = services
+        .local
+        .state
+        .try_lock(&account.id)
+        .map_err(|e| i18n.app_error(&revolution_drive_application::AppError::Storage(e)))?
+        .ok_or_else(|| i18n.tr("error-sync-in-progress"))?;
     let settings = services
         .local
         .get_settings()
@@ -453,7 +461,9 @@ fn allowed_mount(
     path: &Path,
 ) -> bool {
     let root = &settings.sync_root;
-    path == settings.account_dir(account) || (!path.starts_with(root) && !root.starts_with(path))
+    (path == settings.account_dir(account)
+        && settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream)
+        || (!path.starts_with(root) && !root.starts_with(path))
 }
 
 #[test]
@@ -468,7 +478,9 @@ fn custom_mount_cannot_cover_another_account() {
         id: AccountId::new("2"),
         ..a.clone()
     };
-    let s = crate::default_settings(&Localizer::from_system()).unwrap();
+    let mut s = crate::default_settings(&Localizer::from_system()).unwrap();
+    assert!(!allowed_mount(&s, &a, &s.account_dir(&a)));
+    s.set_mode(&a.id, revolution_drive_domain::SyncMode::Stream);
     assert!(allowed_mount(&s, &a, &s.account_dir(&a)));
     for p in [
         s.sync_root.clone(),

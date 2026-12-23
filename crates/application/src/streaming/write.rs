@@ -146,6 +146,7 @@ where
         }
         let parent = self.folder_of(dir)?;
         let file = StagedFile {
+            pending: true,
             key: self.new_key(),
             name: name.to_owned(),
             target: StagedTarget::New { parent },
@@ -207,6 +208,7 @@ where
                     .await
                     .map_err(AppError::Drive)?;
                 let file = StagedFile {
+                    pending: truncate,
                     key: self.new_key(),
                     name: item.name,
                     target: StagedTarget::Existing {
@@ -269,12 +271,16 @@ where
             return Ok(written);
         }
         let key = self.staged_key(node)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
         self.staging
             .write_at(&key, offset, data)
             .map_err(AppError::Storage)?;
         let mut table = self.state.table();
         if let Some(staging) = table.staged.get_mut(&key) {
             staging.len = staging.len.max(offset + data.len() as u64);
+            self.publish_edit(staging)?;
             staging.generation += 1;
             staging.changed = Instant::now();
             staging.file.modified = SystemTime::now();
@@ -868,11 +874,22 @@ where
         Ok(())
     }
 
+    fn publish_edit(&self, staging: &mut Staging) -> Result<(), AppError> {
+        if !staging.file.pending {
+            let mut file = staging.file.clone();
+            file.pending = true;
+            self.staging.update(&file).map_err(AppError::Storage)?;
+            staging.file = file;
+        }
+        Ok(())
+    }
+
     fn resize(&self, key: &str, len: u64) -> Result<(), StreamError> {
         self.staging.set_len(key, len).map_err(AppError::Storage)?;
         let mut table = self.state.table();
         if let Some(staging) = table.staged.get_mut(key) {
             staging.len = len;
+            self.publish_edit(staging)?;
             staging.generation += 1;
             staging.changed = Instant::now();
             staging.file.modified = SystemTime::now();

@@ -834,6 +834,7 @@ enum Node {
 /// keep inodes and every write (save) creates a new one.
 #[derive(Default)]
 pub struct FakeFileSystem {
+    pub mounted: std::sync::atomic::AtomicBool,
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
     clock: AtomicU64,
     inodes: AtomicU64,
@@ -956,6 +957,13 @@ fn meta(node: &Node) -> LocalMetadata {
 }
 
 impl LocalFileSystem for FakeFileSystem {
+    fn ensure_unmounted(&self, _: &Path) -> Result<(), PortError> {
+        if self.mounted.load(Ordering::Relaxed) {
+            Err(PortError::isolation())
+        } else {
+            Ok(())
+        }
+    }
     type Writer = FakeWriter;
     type Reader = FakeReader;
 
@@ -1252,6 +1260,7 @@ impl StagingArea for InMemoryStaging {
             .lock()
             .unwrap()
             .values()
+            .filter(|(f, _)| f.pending)
             .map(|(f, _)| f.clone())
             .collect())
     }

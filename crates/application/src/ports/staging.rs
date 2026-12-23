@@ -19,6 +19,8 @@ pub enum StagedTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedFile {
+    /// Only explicit creation, truncation or a real write authorizes replay.
+    pub pending: bool,
     /// Unique, and stable across restarts.
     pub key: String,
     /// Name in Drive.
@@ -36,7 +38,7 @@ pub trait StagingArea: Sync {
     /// Saves changed details (name, target) of a staged file.
     fn update(&self, file: &StagedFile) -> Result<(), PortError>;
 
-    /// Everything staged, e.g. left from before a restart.
+    /// Only pending edits, never incomplete or unchanged source copies.
     fn list(&self) -> Result<Vec<StagedFile>, PortError>;
 
     fn len(&self, key: &str) -> Result<u64, PortError>;
