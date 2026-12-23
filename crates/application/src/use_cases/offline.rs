@@ -5,7 +5,9 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path};
 
 use revolution_drive_domain::local_name::{assign_names_keeping, local_name};
-use revolution_drive_domain::{Account, AccountId, DriveItem, DriveItemId, DriveKind, ItemKind};
+use revolution_drive_domain::{
+    Account, AccountId, DriveItem, DriveItemId, DriveKind, ItemKind, Settings,
+};
 
 use crate::ports::{
     AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveIndex, DriveService,
@@ -98,6 +100,9 @@ where
         // The metadata request may have outlived a disconnect or a relink.
         token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Stream {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         settings
             .offline
             .entry(account.id.clone())
@@ -133,6 +138,9 @@ where
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Stream {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         if let Some(items) = settings.offline.get_mut(&account.id) {
             items.remove(id);
             if items.is_empty() {
@@ -144,12 +152,24 @@ where
 
     /// Every file under the account's offline items, at its current version.
     pub async fn files(&self, account: &Account) -> Result<Vec<OfflineFile>, AppError> {
-        Ok(self.status_and_files(account).await?.1)
+        let settings = self.settings.load().map_err(AppError::Storage)?;
+        self.files_for_snapshot(account, &settings).await
+    }
+
+    /// Resolve every account against the same immutable pin selection.
+    /// A temporary unpin followed by a repin must never shrink this list.
+    pub async fn files_for_snapshot(
+        &self,
+        account: &Account,
+        settings: &Settings,
+    ) -> Result<Vec<OfflineFile>, AppError> {
+        Ok(self.status_and_files(account, settings).await?.1)
     }
 
     /// Each offline item, with how much of it is cached.
     pub async fn status(&self, account: &Account) -> Result<Vec<OfflineItem>, AppError> {
-        Ok(self.status_and_files(account).await?.0)
+        let settings = self.settings.load().map_err(AppError::Storage)?;
+        Ok(self.status_and_files(account, &settings).await?.0)
     }
 
     /// Downloads the blocks of `files` that are not cached yet. Returns the
@@ -223,7 +243,7 @@ where
         let mut keep = Vec::new();
         for account in accounts {
             keep.extend(
-                self.files(account)
+                self.files_for_snapshot(account, &settings)
                     .await?
                     .into_iter()
                     .map(|f| (f.account, f.id, f.version)),
@@ -272,8 +292,8 @@ where
     async fn status_and_files(
         &self,
         account: &Account,
+        settings: &Settings,
     ) -> Result<(Vec<OfflineItem>, Vec<OfflineFile>), AppError> {
-        let settings = self.settings.load().map_err(AppError::Storage)?;
         let ids: Vec<DriveItemId> = settings.offline_items(&account.id).cloned().collect();
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -303,6 +323,7 @@ where
             });
             all.extend(files.into_iter().filter(|f| seen.insert(f.id.clone())));
         }
+        token.check().await.map_err(AppError::Auth)?;
         Ok((items, all))
     }
 
@@ -448,6 +469,8 @@ mod tests {
 
     fn world() -> World {
         let ana = account("1", "ana@x.com");
+        let settings = InMemorySettings::default();
+        settings.update(|s| s.set_mode(&ana.id, revolution_drive_domain::SyncMode::Stream));
         World {
             tokens: TokenProvider::new(
                 FakeAuth::default(),
@@ -461,7 +484,7 @@ mod tests {
                 .with_content("root", "c", "c.txt", "gamma"),
             ana,
             cache: InMemoryBlocks::default(),
-            settings: InMemorySettings::default(),
+            settings,
             index: InMemoryIndex::default(),
         }
     }
@@ -599,6 +622,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interleaved_unpin_and_repin_keeps_both_accounts_offline() {
+        use crate::ports::RefreshToken;
+        let mut w = world();
+        let b = account("2", "b@example.invalid");
+        w.tokens
+            .credentials()
+            .store(&b.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        let selected = DriveItemId::new("c");
+        w.settings.update(|s| {
+            s.offline
+                .insert(w.ana.id.clone(), [DriveItemId::new("a")].into());
+            s.offline.insert(
+                b.id.clone(),
+                [DriveItemId::new("b"), selected.clone()].into(),
+            );
+        });
+        let initial = w.settings.load().unwrap();
+        let accounts = [w.ana.clone(), b.clone()];
+        for account in &accounts {
+            let files = w.offline().files(account).await.unwrap();
+            w.offline().download(account, &files).await.unwrap();
+        }
+        let bytes = w.cache.usage();
+        assert_eq!(bytes, 29);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        w.drive.metadata_barrier = Some(barrier.clone());
+        let offline = w.offline();
+        let interleave = async {
+            // A is awaiting its first metadata reply.
+            barrier.wait().await;
+            w.settings.update(|s| {
+                s.offline.get_mut(&b.id).unwrap().remove(&selected);
+            });
+            barrier.wait().await;
+            // B is awaiting its first reply. Restore the original snapshot.
+            barrier.wait().await;
+            w.settings.save(&initial).unwrap();
+            barrier.wait().await;
+            // Release the remaining metadata request if the snapshot was complete.
+            loop {
+                barrier.wait().await;
+            }
+        };
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = offline.clear_cache(&accounts) => result.unwrap(),
+                () = interleave => unreachable!(),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(w.settings.load().unwrap(), initial);
+        assert_eq!(freed, 0);
+        assert_eq!(w.cache.usage(), bytes);
+        w.drive.metadata_barrier = None;
+        for account in &accounts {
+            assert!(
+                w.offline()
+                    .status(account)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(OfflineItem::complete)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn clearing_the_cache_keeps_offline_items() {
         use crate::streaming::{ROOT, StreamConfig, StreamState, StreamingDrive};
         use crate::use_cases::fakes::InMemoryStaging;
@@ -666,7 +759,10 @@ mod tests {
             let accounts = InMemoryAccounts::with([w.ana.clone(), b.clone()]);
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
             w.drive.metadata_barrier = Some(barrier.clone());
-            let before = w.settings.load().unwrap();
+            let before = InMemorySettings::default().load().unwrap();
+            if !pin {
+                w.settings.save(&before).unwrap();
+            }
             let delayed = async {
                 if pin {
                     w.offline()
@@ -708,6 +804,63 @@ mod tests {
             assert_eq!(before, w.settings.load().unwrap());
             assert_eq!(accounts.list().unwrap(), std::slice::from_ref(&b));
             assert_eq!(w.offline().clear_cache(&[b]).await.unwrap(), 0);
+            assert!(w.drive.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_for_the_previous_mode_cannot_restore_selections_or_pins() {
+        use crate::use_cases::ChangeSelection;
+        use crate::use_cases::fakes::{FakeFileSystem, InMemorySyncState};
+        use revolution_drive_domain::SyncMode;
+        for pin in [true, false] {
+            let mut w = world();
+            if !pin {
+                w.settings
+                    .update(|s| s.set_mode(&w.ana.id, SyncMode::Mirror));
+            }
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            w.drive.metadata_barrier = Some(barrier.clone());
+            let request = async {
+                if pin {
+                    w.offline()
+                        .add(&w.ana, Path::new("My Drive"))
+                        .await
+                        .map(|_| ())
+                } else {
+                    ChangeSelection::new(
+                        &w.tokens,
+                        &w.drive,
+                        &w.settings,
+                        &FakeFileSystem::default(),
+                        &InMemorySyncState::default(),
+                    )
+                    .select(&w.ana, &DriveItemId::new("docs"))
+                    .await
+                }
+            };
+            let change = async {
+                barrier.wait().await;
+                w.settings.update(|s| {
+                    s.set_mode(
+                        &w.ana.id,
+                        if pin {
+                            SyncMode::Mirror
+                        } else {
+                            SyncMode::Stream
+                        },
+                    )
+                });
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(request, change)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result,Err(AppError::Storage(e)) if e.is_isolation()));
+            let after = w.settings.load().unwrap();
+            assert!(after.offline.is_empty() && after.selections.is_empty());
             assert!(w.drive.requests().is_empty());
         }
     }

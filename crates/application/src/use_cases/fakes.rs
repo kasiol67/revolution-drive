@@ -20,15 +20,20 @@ use crate::ports::{
 };
 
 #[derive(Default)]
-pub struct InMemoryAccounts(Mutex<Vec<Account>>);
+pub struct InMemoryAccounts(Mutex<Vec<Account>>, Arc<AtomicU64>);
 
 impl InMemoryAccounts {
     pub fn with(accounts: impl IntoIterator<Item = Account>) -> Self {
-        Self(Mutex::new(accounts.into_iter().collect()))
+        Self(Mutex::new(accounts.into_iter().collect()), Arc::default())
     }
 }
 
 impl AccountRepository for InMemoryAccounts {
+    fn revision(&self) -> Result<crate::ports::AccountRevision, PortError> {
+        let counter = self.1.clone();
+        let value = counter.load(Ordering::SeqCst);
+        Ok(Arc::new(move || counter.load(Ordering::SeqCst) == value))
+    }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         Ok(self.0.lock().unwrap().clone())
     }
@@ -44,6 +49,7 @@ impl AccountRepository for InMemoryAccounts {
     }
 
     fn save(&self, account: &Account) -> Result<(), PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         let mut accounts = self.0.lock().unwrap();
         match accounts.iter_mut().find(|a| a.id == account.id) {
             Some(existing) => *existing = account.clone(),
@@ -53,6 +59,7 @@ impl AccountRepository for InMemoryAccounts {
     }
 
     fn remove(&self, id: &AccountId) -> Result<(), PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.lock().unwrap().retain(|a| &a.id != id);
         Ok(())
     }
@@ -559,6 +566,10 @@ impl DriveService for FakeDrive {
         cursor: &str,
     ) -> Result<ChangedItems, PortError> {
         self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         let current = state.version.to_string();
@@ -595,6 +606,10 @@ impl DriveService for FakeDrive {
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
         self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         let state = self.state();
         if state.failing.contains(&drive.root) {
             return Err(PortError::new("listing failed"));

@@ -304,6 +304,10 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         }
         Command::Config(ConfigCommand::Mode { email, stream }) => {
             let local = LocalServices::new(i18n)?;
+            let revision = local
+                .accounts
+                .revision()
+                .map_err(|e| app_error(AppError::Storage(e)))?;
             let account = find_account(&local, &email, i18n)?;
             let staging = revolution_drive_composition::stream::open_staging(i18n, &account)?;
             let mode = if stream {
@@ -313,7 +317,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             };
             let change = local
                 .set_sync_mode(&staging)
-                .execute(&account, mode, &i18n.tr("kept-files-label"))
+                .execute(&account, mode, &i18n.tr("kept-files-label"), &revision)
                 .map_err(app_error)?;
             if let Some(kept) = &change.kept_folder {
                 println!(

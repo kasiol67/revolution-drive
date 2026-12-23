@@ -5,7 +5,7 @@ use crate::ports::DriveIndex;
 use crate::use_cases::fakes::{
     FakeAuth, FakeDrive, InMemoryBlocks, InMemoryCredentials, InMemorySettings, account,
 };
-use crate::use_cases::fakes::{InMemoryIndex, InMemoryStaging};
+use crate::use_cases::fakes::{InMemoryAccounts, InMemoryIndex, InMemoryStaging};
 
 type Fs<'a> = StreamingDrive<
     'a,
@@ -940,7 +940,13 @@ impl IndexWorld {
             staging,
             state,
         } = world(Duration::from_secs(60));
-        let drive = IndexedDrive::new(more(drive), InMemoryIndex::default(), account.id.clone());
+        settings.update(|s| s.set_mode(&account.id, revolution_drive_domain::SyncMode::Stream));
+        let drive = IndexedDrive::new(
+            more(drive),
+            InMemoryIndex::default(),
+            account.id.clone(),
+            InMemoryAccounts::with([account.clone()]),
+        );
         Self {
             account,
             tokens,
@@ -979,9 +985,14 @@ impl IndexWorld {
 
     /// Runs an index update as the mount's task does.
     async fn update(&self) -> Result<IndexUpdate, AppError> {
-        let update = UpdateIndex::new(&self.tokens, self.fake(), self.index())
-            .execute(&self.account)
-            .await?;
+        let update = UpdateIndex::new(
+            &self.tokens,
+            self.fake(),
+            self.index(),
+            &InMemoryAccounts::with([self.account.clone()]),
+        )
+        .execute(&self.account)
+        .await?;
         self.state.index_changed(&update);
         Ok(update)
     }
@@ -1337,10 +1348,15 @@ async fn names_kept_by_background_listings_are_recorded_too() {
 
     // Changes reach the index, and the expired listing is refreshed.
     w.fake().move_to("0a", "docs");
-    UpdateIndex::new(&w.tokens, w.fake(), w.index())
-        .execute(&w.account)
-        .await
-        .unwrap();
+    UpdateIndex::new(
+        &w.tokens,
+        w.fake(),
+        w.index(),
+        &InMemoryAccounts::with([w.account.clone()]),
+    )
+    .execute(&w.account)
+    .await
+    .unwrap();
     w.names(&["My Drive", "Docs"]).await;
     while w.fs().refresh_next().await {}
 
@@ -1390,4 +1406,63 @@ async fn editing_a_prefill_survives_restart() {
         w.drive.content("a").as_deref(),
         Some("XYZ3456789abcdefghij")
     );
+}
+
+#[tokio::test]
+async fn late_index_rebuild_or_delta_cannot_restore_a_disconnected_index() {
+    use crate::ports::{AccountRepository, CredentialStore, RefreshToken};
+    use crate::use_cases::RemoveAccount;
+    use crate::use_cases::fakes::InMemorySyncState;
+    for delta in [false, true] {
+        for relink in [false, true] {
+            let mut w = world(Duration::ZERO);
+            let b = account("2", "b@example.invalid");
+            let repo = InMemoryAccounts::with([w.account.clone(), b.clone()]);
+            let index = InMemoryIndex::default();
+            index
+                .rebuild(&b.id, &[], &[], "other", SystemTime::now())
+                .unwrap();
+            let other = index.status(&b.id).unwrap();
+            if delta {
+                UpdateIndex::new(&w.tokens, &w.drive, &index, &repo)
+                    .execute(&w.account)
+                    .await
+                    .unwrap();
+            }
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            w.drive.metadata_barrier = Some(barrier.clone());
+            let update = UpdateIndex::new(&w.tokens, &w.drive, &index, &repo);
+            let disconnect = async {
+                barrier.wait().await;
+                RemoveAccount::new(
+                    &w.tokens,
+                    &repo,
+                    &w.settings,
+                    &index,
+                    &InMemorySyncState::default(),
+                )
+                .disconnect(&w.account)
+                .await
+                .unwrap();
+                if relink {
+                    repo.save(&w.account).unwrap();
+                    w.tokens
+                        .credentials()
+                        .store(&w.account.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+                        .await
+                        .unwrap();
+                }
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(update.execute(&w.account), disconnect)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            assert!(index.status(&w.account.id).unwrap().is_none());
+            assert_eq!(index.status(&b.id).unwrap(), other);
+            assert!(w.drive.requests().is_empty());
+        }
+    }
 }

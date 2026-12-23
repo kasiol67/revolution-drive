@@ -51,7 +51,19 @@ where
         self.disconnect(&account).await
     }
     pub async fn disconnect(&self, expected: &Account) -> Result<Account, AppError> {
+        let revision = self.accounts.revision().map_err(AppError::Storage)?;
+        self.disconnect_confirmed(expected, &revision).await
+    }
+
+    pub async fn disconnect_confirmed(
+        &self,
+        expected: &Account,
+        revision: &crate::ports::AccountRevision,
+    ) -> Result<Account, AppError> {
         let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
+        if !revision() {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         let account = self
             .accounts
             .list()

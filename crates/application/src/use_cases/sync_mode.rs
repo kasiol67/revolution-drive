@@ -61,6 +61,7 @@ where
         account: &Account,
         mode: SyncMode,
         kept_label: &str,
+        revision: &crate::ports::AccountRevision,
     ) -> Result<ModeChange, AppError> {
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         if !self
@@ -71,6 +72,9 @@ where
             .any(|a| a.id == account.id && a.email == account.email)
         {
             return Err(AppError::AccountNotFound(account.email.clone()));
+        }
+        if !revision() {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
         }
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.mode(&account.id) == mode {
@@ -242,7 +246,7 @@ mod tests {
                 &self.staging,
                 &self.accounts,
             )
-            .execute(&self.ana, mode, "kept")
+            .execute(&self.ana, mode, "kept", &self.accounts.revision().unwrap())
         }
     }
 
@@ -277,6 +281,43 @@ mod tests {
             assert_eq!(w.state.items(&w.ana.id).unwrap(), mappings);
             assert!(w.drive.requests().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn same_identity_relink_invalidates_old_mode_and_disconnect_dialogs() {
+        use crate::ports::{CredentialStore, RefreshToken};
+        let w = mirrored().await;
+        let old = w.accounts.revision().unwrap();
+        let index = crate::use_cases::fakes::InMemoryIndex::default();
+        let remove = crate::use_cases::RemoveAccount::new(
+            &w.tokens,
+            &w.accounts,
+            &w.settings,
+            &index,
+            &w.state,
+        );
+        remove.disconnect(&w.ana).await.unwrap();
+        w.accounts.save(&w.ana).unwrap();
+        w.tokens
+            .credentials()
+            .store(&w.ana.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        let files = w.fs.files_under(ACCOUNT_DIR);
+        let before = w.settings.load().unwrap();
+        let mappings = w.state.items(&w.ana.id).unwrap();
+        let switch = SetSyncMode::new(&w.settings, &w.state, &w.fs, &w.staging, &w.accounts);
+        assert!(
+            switch
+                .execute(&w.ana, SyncMode::Stream, "kept", &old)
+                .is_err()
+        );
+        assert!(remove.disconnect_confirmed(&w.ana, &old).await.is_err());
+        assert!(w.tokens.access_token(&w.ana).await.is_ok());
+        assert_eq!(files, w.fs.files_under(ACCOUNT_DIR));
+        assert_eq!(mappings, w.state.items(&w.ana.id).unwrap());
+        assert_eq!(before, w.settings.load().unwrap());
+        assert!(w.drive.requests().is_empty());
     }
 
     #[tokio::test]

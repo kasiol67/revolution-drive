@@ -411,7 +411,7 @@ impl Mounts {
             let mut pinned = Vec::new();
             let mut wanted = Vec::new();
             for account in accounts {
-                match offline.files(&account).await {
+                match offline.files_for_snapshot(&account, &initial).await {
                     Ok(files) => {
                         pinned.extend(
                             files

@@ -125,9 +125,14 @@ impl AccountStream {
     /// Failures (e.g. offline) are told once, until it works again.
     async fn update_index(&self, failing: &mut bool) {
         let index = &*self.services.local.index;
-        let result = UpdateIndex::new(&self.services.tokens, &self.services.drive, index)
-            .execute(&self.account)
-            .await;
+        let result = UpdateIndex::new(
+            &self.services.tokens,
+            &self.services.drive,
+            index,
+            &self.services.local.accounts,
+        )
+        .execute(&self.account)
+        .await;
         match result {
             Ok(update) => {
                 self.state.index_changed(&update);
@@ -400,6 +405,7 @@ pub fn mount(
         services.drive.clone(),
         services.local.index.clone(),
         account.id.clone(),
+        revolution_drive_adapter_config::TomlAccountRepository::new(services.local.accounts.path()),
     );
     let stream = Arc::new(AccountStream {
         drive,

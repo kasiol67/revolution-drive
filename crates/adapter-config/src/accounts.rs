@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use revolution_drive_application::ports::{AccountRepository, PortError};
+use revolution_drive_application::ports::{AccountRepository, AccountRevision, PortError};
 use revolution_drive_domain::{Account, AccountId, Email};
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,16 @@ impl AccountRepository for TomlAccountRepository {
     fn begin_change(&self) -> Result<Option<fs::File>, PortError> {
         crate::config_lock(&self.path).map(Some)
     }
+    fn revision(&self) -> Result<AccountRevision, PortError> {
+        use std::os::unix::fs::MetadataExt;
+        // Accounts are atomically replaced, even on a same-identity relink.
+        // Holding the old descriptor rules out inode reuse during a dialog.
+        let path = self.path.clone();
+        let held = fs::File::open(&path).map_err(PortError::new)?;
+        Ok(std::sync::Arc::new(
+            move || matches!((held.metadata(),fs::metadata(&path)),(Ok(a),Ok(b)) if (a.dev(),a.ino()) == (b.dev(),b.ino())),
+        ))
+    }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         self.load()
     }
@@ -126,6 +136,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = TomlAccountRepository::new(dir.path().join("nested/accounts.toml"));
         (dir, repo)
+    }
+
+    #[test]
+    fn same_identity_relink_invalidates_a_pending_confirmation() {
+        let (_dir, repo) = repo();
+        let a = account("1", "a@example.invalid", None);
+        repo.save(&a).unwrap();
+        let current = repo.revision().unwrap();
+        assert!(current());
+        repo.remove(&a.id).unwrap();
+        repo.save(&a).unwrap();
+        assert!(!current());
+        assert!(repo.revision().unwrap()());
     }
 
     #[test]

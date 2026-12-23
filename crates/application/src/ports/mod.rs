@@ -10,7 +10,7 @@ mod settings;
 mod staging;
 mod sync_state;
 
-pub use account_repository::AccountRepository;
+pub use account_repository::{AccountRepository, AccountRevision};
 pub use auth::{
     AccessGrant, AccessToken, Authenticator, AuthorizedTokens, PendingAuthorization, RefreshToken,
     Session,

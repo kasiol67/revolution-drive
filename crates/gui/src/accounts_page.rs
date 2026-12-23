@@ -3,7 +3,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::gio;
-use revolution_drive_application::ports::PendingAuthorization;
+use revolution_drive_application::ports::{AccountRepository, PendingAuthorization};
 use revolution_drive_composition::{ClientConfig, PendingSignIn};
 use revolution_drive_domain::Account;
 
@@ -497,6 +497,10 @@ impl AccountsPage {
 
     fn confirm_remove(self: &Rc<Self>, parent: &gtk::Button, account: &Account) {
         let i18n = &self.ctx.i18n;
+        let Ok(revision) = self.ctx.services.local.accounts.revision() else {
+            self.ctx.toast(&i18n.tr("error-isolation"));
+            return;
+        };
         let email = account.email.to_string();
         let dialog = adw::AlertDialog::new(
             Some(&i18n.tr_args("gui-remove-confirm-title", [("email", email.into())])),
@@ -516,10 +520,11 @@ impl AccountsPage {
             let Some(page) = weak.upgrade() else { return };
             let services = page.ctx.services.clone();
             let expected = expected.clone();
+            let revision = revision.clone();
             let weak = Rc::downgrade(&page);
             spawn(
                 async move {
-                    let result = services.remove_account().disconnect(&expected).await;
+                    let result = services.remove_account().disconnect_confirmed(&expected,&revision).await;
                     if result.is_ok() || matches!(&result, Err(revolution_drive_application::AppError::Credentials(e)) if e.is_committed()) {
                         crate::ctx::wake_host().await;
                     }

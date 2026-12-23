@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use revolution_drive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
 
 use crate::ports::{
-    AccessToken, Authenticator, ChangedItems, Changes, CredentialStore, DriveAccountInfo,
-    DriveIndex, DriveService, FileReader, FileWriter, ItemChange, PortError, UploadTarget,
+    AccessToken, AccountRepository, Authenticator, ChangedItems, Changes, CredentialStore,
+    DriveAccountInfo, DriveIndex, DriveService, FileReader, FileWriter, ItemChange, PortError,
+    UploadTarget,
 };
 use crate::{AppError, TokenProvider};
 
@@ -28,12 +29,26 @@ pub struct IndexUpdate {
     pub drives_changed: bool,
 }
 
+// Only serialize the local commit. The network request must not keep
+// disconnect waiting. Return the guard to retain it through the index write.
+fn linked_guard(
+    accounts: &dyn AccountRepository,
+    id: &AccountId,
+) -> Result<Option<std::fs::File>, PortError> {
+    let guard = accounts.begin_change()?;
+    if !accounts.list()?.iter().any(|a| a.id == *id) {
+        return Err(PortError::revoked());
+    }
+    Ok(guard)
+}
+
 /// Brings an account's index up to date: lists the whole Drive the first
 /// time (and every `REBUILD_INTERVAL`), then reads only the change feed.
 pub struct UpdateIndex<'a, A, C, D, I> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
     index: &'a I,
+    accounts: &'a dyn AccountRepository,
 }
 
 impl<'a, A, C, D, I> UpdateIndex<'a, A, C, D, I>
@@ -43,17 +58,23 @@ where
     D: DriveService,
     I: DriveIndex,
 {
-    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a D, index: &'a I) -> Self {
+    pub fn new(
+        tokens: &'a TokenProvider<A, C>,
+        drive: &'a D,
+        index: &'a I,
+        accounts: &'a dyn AccountRepository,
+    ) -> Self {
         Self {
             tokens,
             drive,
             index,
+            accounts,
         }
     }
 
     pub async fn execute(&self, account: &Account) -> Result<IndexUpdate, AppError> {
-        let status = self.index.status(&account.id).map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
+        let status = self.index.status(&account.id).map_err(AppError::Storage)?;
         // A build time in the future (clock changed) also rebuilds.
         let current = status.filter(|s| s.built.elapsed().is_ok_and(|age| age < REBUILD_INTERVAL));
         let Some(status) = current else {
@@ -68,8 +89,14 @@ where
             .changed_items(&token, &status.cursor)
             .await
             .map_err(AppError::Drive)?;
-        if changed.drives_changed {
-            let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+        let drives = if changed.drives_changed {
+            Some(self.drive.drives(&token).await.map_err(AppError::Drive)?)
+        } else {
+            None
+        };
+        let _guard = linked_guard(self.accounts, &account.id).map_err(AppError::Storage)?;
+        token.check().await.map_err(AppError::Auth)?;
+        if let Some(drives) = drives {
             self.index
                 .set_drives(&account.id, &drives)
                 .map_err(AppError::Storage)?;
@@ -104,6 +131,8 @@ where
                     .map_err(AppError::Drive)?,
             );
         }
+        let _guard = linked_guard(self.accounts, &account.id).map_err(AppError::Storage)?;
+        token.check().await.map_err(AppError::Auth)?;
         self.index
             .rebuild(&account.id, &drives, &items, &cursor, SystemTime::now())
             .map_err(AppError::Storage)
@@ -117,13 +146,20 @@ pub struct IndexedDrive<D, I> {
     drive: D,
     index: I,
     account: AccountId,
+    accounts: Box<dyn AccountRepository + Send>,
 }
 
 impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
-    pub fn new(drive: D, index: I, account: AccountId) -> Self {
+    pub fn new(
+        drive: D,
+        index: I,
+        account: AccountId,
+        accounts: impl AccountRepository + Send + 'static,
+    ) -> Self {
         Self {
             drive,
             index,
+            accounts: Box::new(accounts),
             account,
         }
     }
@@ -139,8 +175,11 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
 
     /// Ahead of the change feed. If recording fails, the feed brings the
     /// change a little later.
-    fn record(&self, change: ItemChange) {
-        if self.ready() {
+    async fn record(&self, token: &AccessToken, change: ItemChange) {
+        if let Ok(_guard) = linked_guard(&*self.accounts, &self.account)
+            && token.check().await.is_ok()
+            && self.ready()
+        {
             let _ = self.index.apply(&self.account, &[change], None);
         }
     }
@@ -172,7 +211,9 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
 
     /// If recording fails, the mount records them with its next listing.
     fn set_local_names(&self, folder: &DriveItemId, names: &HashMap<DriveItemId, String>) {
-        let _ = self.index.set_local_names(&self.account, folder, names);
+        if let Ok(_guard) = linked_guard(&*self.accounts, &self.account) {
+            let _ = self.index.set_local_names(&self.account, folder, names);
+        }
     }
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
@@ -238,7 +279,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         name: &str,
     ) -> Result<DriveItem, PortError> {
         let item = self.drive.create_folder(token, parent, name).await?;
-        self.record(ItemChange::Changed(item.clone()));
+        self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
 
@@ -254,7 +295,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             .drive
             .upload(token, target, size, modified, content)
             .await?;
-        self.record(ItemChange::Changed(item.clone()));
+        self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
 
@@ -267,13 +308,13 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         name: &str,
     ) -> Result<DriveItem, PortError> {
         let item = self.drive.move_item(token, id, from, to, name).await?;
-        self.record(ItemChange::Changed(item.clone()));
+        self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
         self.drive.trash(token, id).await?;
-        self.record(ItemChange::Removed(id.clone()));
+        self.record(token, ItemChange::Removed(id.clone())).await;
         Ok(())
     }
 
@@ -288,7 +329,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     /// removes only the trashed item from it.
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         let item = self.drive.restore(token, id).await?;
-        self.record(ItemChange::Changed(item.clone()));
+        self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
 

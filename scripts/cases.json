@@ -303,7 +303,12 @@
       "revolution_drive_application/use_cases::change_selection::tests::stale_deselection_cannot_clean_up_a_retained_mapping",
       "revolution_drive_adapter_cache/tests::concurrent_empty_handles_cannot_evict_another_accounts_pins",
       "revolution_drive_application/use_cases::offline::tests::stale_unpin_cannot_change_a_new_session",
-      "revolution_drive_application/use_cases::get_account_status::tests::old_quota_reply_cannot_overwrite_relinked_account"
+      "revolution_drive_application/use_cases::get_account_status::tests::old_quota_reply_cannot_overwrite_relinked_account",
+      "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline",
+      "revolution_drive_application/streaming::tests::late_index_rebuild_or_delta_cannot_restore_a_disconnected_index",
+      "revolution_drive_application/use_cases::sync_mode::tests::same_identity_relink_invalidates_old_mode_and_disconnect_dialogs",
+      "revolution_drive_adapter_config/accounts::tests::same_identity_relink_invalidates_a_pending_confirmation",
+      "revolution_drive_application/use_cases::offline::tests::responses_for_the_previous_mode_cannot_restore_selections_or_pins"
     ]
   },
   "AU06": {
@@ -343,7 +348,8 @@
       "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks",
       "revolution_drive_application/streaming::tests::interrupted_or_unchanged_prefill_never_replays_as_an_edit",
       "revolution_drive_application/streaming::tests::editing_a_prefill_survives_restart",
-      "revolution_drive_adapter_localfs/staging::tests::prefill_is_private_until_an_edit_is_published"
+      "revolution_drive_adapter_localfs/staging::tests::prefill_is_private_until_an_edit_is_published",
+      "revolution_drive_application/streaming::tests::late_index_rebuild_or_delta_cannot_restore_a_disconnected_index"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -357,7 +363,8 @@
       "revolution_drive_adapter_localfs/staging::one_mount_per_account",
       "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks",
       "revolution_drive_adapter_cache/tests::concurrent_empty_handles_cannot_evict_another_accounts_pins",
-      "revolution_drive_application/use_cases::offline::tests::stale_unpin_cannot_change_a_new_session"
+      "revolution_drive_application/use_cases::offline::tests::stale_unpin_cannot_change_a_new_session",
+      "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline"
     ],
     "gap": "Remount under pressure with dirty content"
   },

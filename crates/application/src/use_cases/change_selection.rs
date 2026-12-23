@@ -75,6 +75,9 @@ where
         // The metadata request may have outlived a disconnect or a relink.
         token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         // Drive resolves aliases such as "root" to the real id; store that.
         settings.select(&account.id, item.id);
         self.settings.save(&settings).map_err(AppError::Storage)
