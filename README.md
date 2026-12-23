@@ -1,6 +1,16 @@
 # Revolution Drive
 
-An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Version 0.1.0 is in development. Online account access is disabled during safety validation. Do not use this build with personal files.
+An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Version 0.1.0 is in development. This draft can authorize a desktop client and run background synchronization. Do not use it with personal files. Integration and distribution remain blocked. Real Google sign-in is a separate manual developer check.
+
+## Local sign-in
+
+Choose **+** and either import an installed desktop client JSON file or enter the client ID and secret in the two masked fields. Keep the original file outside all sync roots. Use a saved profile to authorize another account independently. Each profile has a random local identifier. Check the browser account before granting access. Enter a Google password only on Google's website. Cancel before the browser step completes to leave the account list unchanged. A client profile saved before sign-in remains available.
+
+From the CLI, run `revolution-drive account import` for two hidden prompts on a private terminal, or `revolution-drive account import PATH` for a local desktop JSON file. The result is a profile identifier. Use `revolution-drive account profiles` to list identifiers and `revolution-drive account add --profile ID` to open the system browser. With one profile, `revolution-drive account add` selects it. No client values belong on the command line. The CLI uses the OpenURI portal.
+
+Unlock the desktop keyring and retry if secure storage is unavailable. Reauthorize a revoked account with the same Google identity. `revolution-drive account remove EMAIL` disconnects locally and preserves local files and pending bytes. It does not revoke other grants at Google. Remove an unused saved client with `revolution-drive account forget-profile ID`. A client still linked to any account cannot be removed.
+
+The [storage notes](docs/database.md) explain the new account directories, old staging records and recovery limits. Do not move files into a different account's directory or remove the old cache to repair an interrupted upload.
 
 Start with [architecture and provenance](docs/architecture.md), [storage](docs/database.md), [requirements](docs/requirements.md) and [test setup](docs/tests.md#reproduce-the-foundation-checks). After preparing locked dependencies run `bash scripts/test-regression.sh` after every change. Incomplete cases block integration. See the [development workflow](docs/github.md) and [changelog](CHANGELOG.md).
 

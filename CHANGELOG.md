@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
-- Establish the independent development identity and separate local state. Online access remains disabled pending secure setup and data safety validation.
+- Establish the independent development identity and separate local state. The draft remains unsuitable for personal data.
+- Support runtime-only OAuth desktop profiles in GTK and CLI, browser PKCE, encrypted local storage with the Secret portal in Flatpak and desktop Secret Service otherwise. Pause on lock, revocation or network failure. Disconnect by verified identity.
+- Use ID-based account directories, account-scoped cache keys, protected staging records and exclusive Stream mounts. Retain prior email-named folders, legacy cache and unverified pending data for review. Avoid forcibly detaching an unverified stale mount.
+- Extend the isolated regression suite with a private Secret portal, simulated browser and token server, hidden CLI input and account isolation checks. Raise the project instruction budget to 65,536 bytes.
 - Remove credential embedding and parent detachment on Trash denial. Check the returned item ID and Trash state. Refuse existing partial files during downloads.
 - Require original account and item evidence for Mirror Trash. Keep child mappings after denied folder operations, verify local bytes before cleanup and avoid uploading timestamp-only changes. Detect atomic replacements with unchanged timestamps and sizes. Reject stale folder confirmations when a tracked item moves into the folder.
 - Protect Mirror downloads against redirected parents. Recheck local identity on cleanup and retain edits and their mappings after a remote deletion, including on reselection. Hold divergent Mirror files and edited shortcuts for review without automatically overwriting or publishing a copy. Derive shortcut fingerprints from generated HTML and preserve identities of already renamed copies during exclusion. Hold both files when a new item occupies the old path. Require a content check even after interrupted cleanup. Retain deletion conflicts when a parent is selected instead of the original folder. Hold uncertain transfers after a narrower selection and protect files moved out of a missing folder. Hold ambiguous moves after atomic saves, cross-root replacements and occupied file moves that could otherwise update a different Drive ID.

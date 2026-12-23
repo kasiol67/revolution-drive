@@ -32,7 +32,9 @@
   },
   "FS05": {
     "tests": [
-      "revolution_drive_application/background::tests::failed_sync_keeps_the_cursor_so_it_retries"
+      "revolution_drive_application/background::tests::failed_sync_keeps_the_cursor_so_it_retries",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound"
     ],
     "gap": "Durable offline Mirror edits and conflict after pause"
   },
@@ -55,13 +57,18 @@
       "revolution_drive_adapter_localfs/tests::lists_entries_without_symlinks_and_reads_them",
       "revolution_drive_adapter_localfs/tests::partial_symlink_cannot_truncate_an_external_file",
       "file_operations/fs08_remote_update_never_traverses_a_replaced_parent",
-      "revolution_drive_adapter_localfs/tests::a_replaced_parent_cannot_redirect_commit_or_rollback"
+      "revolution_drive_adapter_localfs/tests::a_replaced_parent_cannot_redirect_commit_or_rollback",
+      "revolution_drive_adapter_config/settings::rejects_parent_descendant_and_redirected_storage",
+      "revolution_drive_composition/stream::custom_mount_cannot_cover_another_account",
+      "revolution_drive_adapter_cache/tests::cache_paths_do_not_alias_or_follow_links",
+      "revolution_drive_adapter_localfs/staging::tests::staging_rejects_traversal_and_linked_data"
     ],
     "gap": "User-defined filename and extension filters"
   },
   "FS09": {
     "tests": [
-      "file_operations/fs09_duplicate_survivors_and_other_account"
+      "file_operations/fs09_duplicate_survivors_and_other_account",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit"
     ],
     "gap": "Repeat deletion and replacement for duplicate folders and queued view changes"
   },
@@ -102,7 +109,10 @@
       "revolution_drive_application/use_cases::sync::tests::many_deletions_wait_for_confirmation",
       "revolution_drive_application/use_cases::sync::tests::listing_error_aborts_before_touching_anything",
       "file_operations/tr05_foreign_confirmation_and_symlink_are_not_deletions",
-      "revolution_drive_application/use_cases::sync::tests::missing_path_without_evidence_never_trashes"
+      "revolution_drive_application/use_cases::sync::tests::missing_path_without_evidence_never_trashes",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_application/use_cases::sync_mode::tests::stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations",
+      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints"
     ],
     "gap": "Missing DB, disconnection and access loss"
   },
@@ -145,7 +155,10 @@
   "EX05": {
     "tests": [
       "revolution_drive_application/use_cases::offline::tests::clearing_the_cache_keeps_offline_items",
-      "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index"
+      "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_adapter_cache/tests::account_pins_survive_restart_pressure_and_incomplete_refresh",
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks"
     ],
     "gap": "Trace pause, unpin, eviction and unmount"
   },
@@ -196,13 +209,15 @@
   },
   "RC01": {
     "tests": [
-      "revolution_drive_application/streaming::tests::failed_background_listings_wait_before_retrying"
+      "revolution_drive_application/streaming::tests::failed_background_listings_wait_before_retrying",
+      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound"
     ],
     "gap": "Clock-controlled throttling, outage and write recovery"
   },
   "RC02": {
     "tests": [
-      "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart"
+      "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
+      "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record"
     ],
     "gap": "Crash after server acceptance before acknowledgement"
   },
@@ -218,47 +233,86 @@
     "tests": [
       "revolution_drive_adapter_google/client_config::tests::no_implicit_client",
       "revolution_drive_adapter_google/client_config::tests::parses_google_desktop_client_file",
-      "revolution_drive_adapter_google/client_config::tests::rejects_web_client_file"
-    ],
-    "gap": "Manual entry and protected import flow"
+      "revolution_drive_adapter_google/client_config::tests::rejects_web_client_file",
+      "revolution_drive_adapter_google/client_config::tests::runtime_input_is_bounded_and_read_only",
+      "locale_tests.authentication",
+      "revolution_drive_adapter_keyring/tests::protected_profiles_reopen_lock_and_reject_tampering",
+      "locale_tests.startup"
+    ]
   },
   "AU02": {
     "tests": [
       "revolution_drive_adapter_google/auth::tests::loopback_receives_code_and_ignores_other_requests",
-      "revolution_drive_adapter_google/auth::tests::rejects_wrong_state_and_errors"
-    ],
-    "gap": "Fake token exchange, cancellation and replay"
+      "revolution_drive_adapter_google/auth::tests::rejects_wrong_state_and_errors",
+      "revolution_drive_adapter_google/auth::tests::fake_browser_exchange_checks_pkce_and_consumes_callback_once",
+      "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
+      "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding"
+    ]
   },
   "AU03": {
     "tests": [
       "revolution_drive_application/tokens::tests::caches_token_until_expiry",
-      "revolution_drive_application/tokens::tests::fails_without_credentials"
-    ],
-    "gap": "Expiry, revocation and reconnection"
+      "revolution_drive_application/tokens::tests::fails_without_credentials",
+      "revolution_drive_adapter_google/auth::tests::refresh_distinguishes_revocation_from_network_loss",
+      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound",
+      "revolution_drive_application/tokens::tests::locked_warm_session_and_disconnect_during_refresh",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
+      "revolution_drive_application/streaming::tests::interrupted_or_unchanged_prefill_never_replays_as_an_edit",
+      "revolution_drive_application/streaming::tests::editing_a_prefill_survives_restart",
+      "revolution_drive_adapter_localfs/staging::tests::prefill_is_private_until_an_edit_is_published"
+    ]
   },
   "AU04": {
     "tests": [
-      "file_operations/au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback"
-    ],
-    "gap": "Encrypted profile, filesystem permissions and portal integration"
+      "file_operations/au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback",
+      "revolution_drive_adapter_keyring/tests::protected_profiles_reopen_lock_and_reject_tampering",
+      "revolution_drive_application/tokens::tests::locked_warm_session_and_disconnect_during_refresh",
+      "revolution_drive_adapter_keyring/portal_tests::private_secret_portal_handles_lock_and_reopen",
+      "revolution_drive_adapter_keyring/tests::unsafe_paths_fail_closed",
+      "locale_tests.authentication",
+      "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
+      "revolution_drive_adapter_keyring/tests::directory_sync_failure_reports_the_live_grant_as_committed"
+    ]
   },
   "AU05": {
     "tests": [
       "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index",
-      "revolution_drive_adapter_config/accounts::tests::remove_deletes_only_matching_account"
-    ],
-    "gap": "Cross-account disconnect with queued operation"
+      "revolution_drive_adapter_config/accounts::tests::remove_deletes_only_matching_account",
+      "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_application/tokens::tests::locked_warm_session_and_disconnect_during_refresh",
+      "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record",
+      "revolution_drive_adapter_cache/tests::account_pins_survive_restart_pressure_and_incomplete_refresh",
+      "revolution_drive_application/use_cases::offline::tests::foreign_offline_batch_is_rejected_before_fetching_any_block",
+      "revolution_drive_adapter_config/accounts::duplicate_emails_cannot_redirect_queued_work",
+      "revolution_drive_application/use_cases::get_account_status::tests::cannot_update_another_account_or_restore_a_disconnected_one",
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+      "revolution_drive_adapter_dbus/tests::client_controls_the_served_host",
+      "revolution_drive_adapter_config/settings::tests::settings_and_account_updates_share_a_cross_process_lock",
+      "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
+      "revolution_drive_application/use_cases::sync_mode::tests::stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations",
+      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints"
+    ]
   },
   "AU06": {
     "tests": [
-      "revolution_drive_application/ports::auth::tests::tokens_are_redacted_in_debug_output"
-    ],
-    "gap": "Scan controlled marker across storage, logs and sync parent"
+      "revolution_drive_application/ports::auth::tests::tokens_are_redacted_in_debug_output",
+      "locale_tests.authentication",
+      "revolution_drive_adapter_keyring/tests::protected_profiles_reopen_lock_and_reject_tampering",
+      "revolution_drive_adapter_config/settings::rejects_parent_descendant_and_redirected_storage",
+      "revolution_drive_composition/stream::custom_mount_cannot_cover_another_account",
+      "revolution_drive_adapter_google/drive::malformed_identity_never_reaches_diagnostics",
+      "revolution_drive_adapter_google/auth::tests::refresh_distinguishes_revocation_from_network_loss"
+    ]
   },
   "UI01": {
     "tests": [
       "revolution_drive_adapter_dbus/tests::client_controls_the_served_host",
-      "revolution_drive_application/use_cases::sync::tests::reports_progress"
+      "revolution_drive_application/use_cases::sync::tests::reports_progress",
+      "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused"
     ],
     "gap": "Switcher, cancellation and persistent problems in GTK"
   },
@@ -273,7 +327,12 @@
     "tests": [
       "revolution_drive_application/streaming::tests::shows_the_drive_without_downloading_anything",
       "revolution_drive_application/streaming::tests::reads_fetch_only_the_blocks_needed_and_only_once",
-      "revolution_drive_application/use_cases::offline::tests::the_streamed_folder_reads_offline_files_without_the_network"
+      "revolution_drive_application/use_cases::offline::tests::the_streamed_folder_reads_offline_files_without_the_network",
+      "revolution_drive_application/use_cases::offline::tests::foreign_offline_batch_is_rejected_before_fetching_any_block",
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks",
+      "revolution_drive_application/streaming::tests::interrupted_or_unchanged_prefill_never_replays_as_an_edit",
+      "revolution_drive_application/streaming::tests::editing_a_prefill_survives_restart",
+      "revolution_drive_adapter_localfs/staging::tests::prefill_is_private_until_an_edit_is_published"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -281,7 +340,11 @@
     "tests": [
       "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
       "revolution_drive_adapter_cache/tests::pinned_files_are_never_evicted_and_do_not_count",
-      "revolution_drive_adapter_localfs/staging::tests::keeps_content_and_details_across_reopening"
+      "revolution_drive_adapter_localfs/staging::tests::keeps_content_and_details_across_reopening",
+      "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record",
+      "revolution_drive_adapter_cache/tests::account_pins_survive_restart_pressure_and_incomplete_refresh",
+      "revolution_drive_adapter_localfs/staging::one_mount_per_account",
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks"
     ],
     "gap": "Remount under pressure with dirty content"
   },
@@ -331,7 +394,8 @@
   },
   "LC06": {
     "tests": [
-      "locale_tests.startup"
+      "locale_tests.startup",
+      "locale_tests.authentication"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
