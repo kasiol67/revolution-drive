@@ -224,8 +224,24 @@ fn contains_mount(root: &Path, info: &[u8]) -> Result<bool, PortError> {
                 encoded = rest;
             }
         }
-        if Path::new(std::ffi::OsStr::from_bytes(&path)).starts_with(root) {
+        let mounted = Path::new(std::ffi::OsStr::from_bytes(&path));
+        if mounted.starts_with(root) {
             return Ok(true);
+        }
+        // Never create a nested root through another account's Stream.
+        // Ordinary backing filesystems such as /home are valid ancestors.
+        if root.starts_with(mounted) {
+            let mut fields = line.split(|b| *b == b' ').skip(6);
+            fields
+                .find(|f| *f == b"-")
+                .ok_or_else(PortError::isolation)?;
+            let kind = fields.next().ok_or_else(PortError::isolation)?;
+            let source = fields.next().ok_or_else(PortError::isolation)?;
+            if kind == b"fuse.revolution-drive"
+                || (kind == b"fuse" && source == b"revolution-drive")
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -237,6 +253,12 @@ fn detects_nested_and_escaped_mountpoints() {
     assert!(contains_mount(Path::new("/a b/account-31"), info).unwrap());
     assert!(!contains_mount(Path::new("/a b/account-3"), info).unwrap());
     assert!(contains_mount(Path::new("/a"), b"broken").is_err());
+    let info = b"1 0 0:1 / / rw - ext4 root rw\n2 1 0:2 / /home rw shared:1 - ext4 disk rw\n3 1 0:3 / /mnt/custom rw - fuse.revolution-drive revolution-drive rw";
+    assert!(contains_mount(Path::new("/mnt/custom/My Drive/new"), info).unwrap());
+    assert!(!contains_mount(Path::new("/mnt/custom-other/x"), info).unwrap());
+    assert!(!contains_mount(Path::new("/home/test/folder"), info).unwrap());
+    let legacy = b"4 3 0:1 / /mnt/custom rw - fuse revolution-drive rw";
+    assert!(contains_mount(Path::new("/mnt/custom/sub"), legacy).unwrap());
 }
 
 impl LocalFileSystem for Filesystem {

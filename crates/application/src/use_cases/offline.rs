@@ -92,6 +92,8 @@ where
         let token = self.tokens.access_token(account).await?;
         let item = self.resolve(&token, account, path).await?;
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        // The metadata request may have outlived a disconnect or a relink.
+        token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings
             .offline
@@ -632,6 +634,57 @@ mod tests {
             w.offline().status(&w.ana).await.unwrap()[0].complete(),
             "offline item untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn delayed_metadata_cannot_restore_disconnected_selections_or_pins() {
+        use crate::ports::AccountRepository;
+        use crate::use_cases::fakes::{FakeFileSystem, InMemoryAccounts, InMemorySyncState};
+        use crate::use_cases::{ChangeSelection, RemoveAccount};
+        for pin in [true, false] {
+            let mut w = world();
+            let b = account("2", "b@example.invalid");
+            let accounts = InMemoryAccounts::with([w.ana.clone(), b.clone()]);
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            w.drive.metadata_barrier = Some(barrier.clone());
+            let before = w.settings.load().unwrap();
+            let delayed = async {
+                if pin {
+                    w.offline()
+                        .add(&w.ana, Path::new("My Drive"))
+                        .await
+                        .map(|_| ())
+                } else {
+                    ChangeSelection::new(
+                        &w.tokens,
+                        &w.drive,
+                        &w.settings,
+                        &FakeFileSystem::default(),
+                        &InMemorySyncState::default(),
+                    )
+                    .select(&w.ana, &DriveItemId::new("docs"))
+                    .await
+                }
+            };
+            let disconnect = async {
+                barrier.wait().await;
+                RemoveAccount::new(&w.tokens, &accounts, &w.settings, &w.index)
+                    .disconnect(&w.ana)
+                    .await
+                    .unwrap();
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(delayed, disconnect)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result,Err(AppError::Auth(e)) if e.is_revoked()));
+            assert_eq!(before, w.settings.load().unwrap());
+            assert_eq!(accounts.list().unwrap(), std::slice::from_ref(&b));
+            assert_eq!(w.offline().clear_cache(&[b]).await.unwrap(), 0);
+            assert!(w.drive.requests().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -329,6 +329,15 @@ pub fn mount(
     use revolution_drive_application::ports::{
         LocalFileSystem, SettingsRepository, SyncStateStore,
     };
+    // Also serialize custom mount setup across different accounts and
+    // against sync-root moves. Check ancestors before any mkdir or traversal.
+    let storage = |e| i18n.app_error(&revolution_drive_application::AppError::Storage(e));
+    let _config = services.local.settings.begin_change().map_err(storage)?;
+    services
+        .local
+        .fs
+        .ensure_unmounted(mountpoint)
+        .map_err(storage)?;
     let _guard = services
         .local
         .state

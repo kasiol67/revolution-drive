@@ -203,7 +203,14 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .await
                 .map_err(|_| i18n.tr("auth-callback-failure"))?;
             println!("{}", i18n.tr("cli-account-add-waiting"));
-            let added = add.finish(pending).await.map_err(app_error)?;
+            let result = add.finish(pending).await;
+            if (result.is_ok()
+                || matches!(&result, Err(AppError::Credentials(e)) if e.is_committed()))
+                && let Some(client) = Client::connect().await
+            {
+                let _ = client.reconcile().await;
+            }
+            let added = result.map_err(app_error)?;
             let email = added.info.account.email.to_string();
             println!(
                 "{}",
@@ -221,10 +228,6 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                         ]
                     )
                 );
-                // The background process mounts it on its next round.
-                if let Some(client) = Client::connect().await {
-                    let _ = client.reconcile().await;
-                }
             }
         }
         Command::Account(AccountCommand::Status { email }) => {

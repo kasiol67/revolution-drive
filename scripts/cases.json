@@ -272,7 +272,8 @@
       "revolution_drive_adapter_keyring/tests::unsafe_paths_fail_closed",
       "locale_tests.authentication",
       "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
-      "revolution_drive_adapter_keyring/tests::directory_sync_failure_reports_the_live_grant_as_committed"
+      "revolution_drive_adapter_keyring/tests::directory_sync_failure_reports_the_live_grant_as_committed",
+      "revolution_drive_gui/accounts_page::active_grant_warns_and_refreshes_instead_of_prompting_for_unlock"
     ]
   },
   "AU05": {
@@ -292,7 +293,9 @@
       "revolution_drive_adapter_config/settings::tests::settings_and_account_updates_share_a_cross_process_lock",
       "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
       "revolution_drive_application/use_cases::sync_mode::tests::stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations",
-      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints"
+      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints",
+      "revolution_drive_application/use_cases::offline::tests::delayed_metadata_cannot_restore_disconnected_selections_or_pins",
+      "revolution_drive_application/use_cases::settings::tests::rejects_a_root_inside_another_stream_before_creating_directories"
     ]
   },
   "AU06": {

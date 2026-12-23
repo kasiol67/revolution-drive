@@ -10,6 +10,54 @@ use revolution_drive_domain::Account;
 use crate::ctx::{Ctx, keep_alive, navigation_page, spawn};
 use crate::{account_page, preferences};
 
+enum LinkOutcome {
+    Linked(String),
+    CommittedWarning(revolution_drive_application::AppError),
+    Unlock,
+    Failed(revolution_drive_application::AppError),
+}
+
+impl LinkOutcome {
+    fn from_commit(
+        result: Result<
+            revolution_drive_application::use_cases::AddedAccount,
+            revolution_drive_application::AppError,
+        >,
+    ) -> Self {
+        use revolution_drive_application::AppError;
+        match result {
+            Ok(added) => Self::Linked(added.info.account.email.to_string()),
+            Err(AppError::Credentials(e)) if e.is_committed() => {
+                Self::CommittedWarning(AppError::Credentials(e))
+            }
+            Err(AppError::Credentials(_)) => Self::Unlock,
+            Err(e) => Self::Failed(e),
+        }
+    }
+
+    fn changed(&self) -> bool {
+        matches!(self, Self::Linked(_) | Self::CommittedWarning(_))
+    }
+}
+
+#[test]
+fn active_grant_warns_and_refreshes_instead_of_prompting_for_unlock() {
+    use revolution_drive_application::{AppError, ports::PortError};
+    let outcome = LinkOutcome::from_commit(Err(AppError::Credentials(PortError::durability())));
+    assert!(outcome.changed());
+    let LinkOutcome::CommittedWarning(e) = outcome else {
+        panic!("expected committed warning")
+    };
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let t = revolution_drive_i18n::Localizer::new(tag);
+        assert_eq!(t.app_error(&e), t.tr("error-vault-durability"));
+        assert_ne!(t.app_error(&e), t.tr("gui-keyring-body"));
+    }
+    let locked = LinkOutcome::from_commit(Err(AppError::Credentials(PortError::locked())));
+    assert!(!locked.changed());
+    assert!(matches!(locked, LinkOutcome::Unlock));
+}
+
 /// Lists linked accounts with their storage usage, and lets the user link and
 /// unlink accounts.
 struct AccountsPage {
@@ -409,8 +457,9 @@ impl AccountsPage {
                 let services = page.ctx.services.clone();
                 spawn(
                     async move {
-                        let result = services.add_account().commit(verified).await;
-                        if result.is_ok() {
+                        let result =
+                            LinkOutcome::from_commit(services.add_account().commit(verified).await);
+                        if result.changed() {
                             crate::ctx::wake_host().await;
                         }
                         result
@@ -419,18 +468,17 @@ impl AccountsPage {
                         add.set_sensitive(true);
                         let Some(page) = weak.upgrade() else { return };
                         let i18n = &page.ctx.i18n;
+                        if result.changed() {
+                            page.refresh();
+                        }
                         match result {
-                            Ok(added) => {
-                                let email = added.info.account.email.to_string();
-                                page.ctx.toast(
-                                    &i18n.tr_args("account-added", [("email", email.into())]),
-                                );
-                                page.refresh();
+                            LinkOutcome::Linked(email) => page
+                                .ctx
+                                .toast(&i18n.tr_args("account-added", [("email", email.into())])),
+                            LinkOutcome::Unlock => page.retry(&add),
+                            LinkOutcome::CommittedWarning(e) | LinkOutcome::Failed(e) => {
+                                page.ctx.toast(&i18n.app_error(&e))
                             }
-                            Err(revolution_drive_application::AppError::Credentials(_)) => {
-                                page.retry(&add)
-                            }
-                            Err(e) => page.ctx.toast(&i18n.app_error(&e)),
                         }
                     },
                 );

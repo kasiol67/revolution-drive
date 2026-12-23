@@ -194,6 +194,7 @@ impl Authenticator for FakeAuth {
 /// A Drive with one account, a My Drive with root id `root`, and items added
 /// with the `with_*` builders. Only accepts [`FakeAuth::ACCESS_TOKEN`].
 pub struct FakeDrive {
+    pub metadata_barrier: Option<Arc<tokio::sync::Barrier>>,
     account: Account,
     inner: Mutex<DriveState>,
     scoped: bool,
@@ -312,6 +313,7 @@ impl FakeDrive {
         Self {
             account,
             inner: Mutex::new(state),
+            metadata_barrier: None,
             scoped: false,
             changes_calls: AtomicUsize::new(0),
             children_calls: AtomicUsize::new(0),
@@ -522,7 +524,12 @@ impl DriveService for FakeDrive {
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.check(token)?;
-        self.get(id)
+        let reply = self.get(id);
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        reply
     }
 
     async fn changes_since(
@@ -834,6 +841,7 @@ enum Node {
 /// keep inodes and every write (save) creates a new one.
 #[derive(Default)]
 pub struct FakeFileSystem {
+    pub mkdir_calls: AtomicUsize,
     pub mounted: std::sync::atomic::AtomicBool,
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
     clock: AtomicU64,
@@ -996,6 +1004,7 @@ impl LocalFileSystem for FakeFileSystem {
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<(), PortError> {
+        self.mkdir_calls.fetch_add(1, Ordering::Relaxed);
         let missing: Vec<PathBuf> = {
             let nodes = self.nodes.lock().unwrap();
             let mut missing = Vec::new();

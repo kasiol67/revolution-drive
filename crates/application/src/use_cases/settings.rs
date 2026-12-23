@@ -83,13 +83,17 @@ where
     }
 
     pub fn execute(&self, root: PathBuf) -> Result<(), AppError> {
-        if !self.settings.valid_root(&root) {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        if !root.is_absolute() {
             return Err(AppError::InvalidSyncRoot(root));
         }
-        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.sync_root == root {
             return Ok(());
+        }
+        self.fs.ensure_unmounted(&root).map_err(AppError::Storage)?;
+        if !self.settings.valid_root(&root) {
+            return Err(AppError::InvalidSyncRoot(root));
         }
         let accounts = self.accounts.list().map_err(AppError::Storage)?;
         // Nothing may sync while folders move.
@@ -118,6 +122,7 @@ where
             }
         }
         for (from, to) in &moves {
+            self.fs.ensure_unmounted(from).map_err(AppError::Storage)?;
             let from_exists = self.fs.metadata(from).map_err(AppError::Storage)?.is_some();
             if from_exists && self.fs.metadata(to).map_err(AppError::Storage)?.is_some() {
                 return Err(AppError::FolderExists(to.clone()));
@@ -183,6 +188,22 @@ mod tests {
         assert_eq!(
             w.settings.load().unwrap().cache_limit,
             Settings::MIN_CACHE_LIMIT
+        );
+    }
+
+    #[test]
+    fn rejects_a_root_inside_another_stream_before_creating_directories() {
+        let w = world();
+        let before = w.settings.load().unwrap();
+        let nested = "/mnt/custom/My Drive/new";
+        w.fs.mounted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(w.set(nested), Err(AppError::Storage(e)) if e.is_isolation()));
+        assert!(!w.fs.is_dir(nested));
+        assert_eq!(w.settings.load().unwrap(), before);
+        assert_eq!(
+            w.fs.mkdir_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0
         );
     }
 

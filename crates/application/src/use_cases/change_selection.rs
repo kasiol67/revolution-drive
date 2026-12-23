@@ -72,6 +72,8 @@ where
             return Err(AppError::NotAFolder(folder.clone()));
         }
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        // The metadata request may have outlived a disconnect or a relink.
+        token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         // Drive resolves aliases such as "root" to the real id; store that.
         settings.select(&account.id, item.id);
