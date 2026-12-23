@@ -38,18 +38,21 @@ where
 
         let _guard = self.accounts.begin_change().map_err(AppError::Storage)?;
         access.check().await.map_err(AppError::Auth)?;
-        if info.account.id != account.id
-            || !self
-                .accounts
-                .list()
-                .map_err(AppError::Storage)?
-                .iter()
-                .any(|a| a.id == account.id && a.email == account.email)
-        {
+        if info.account.id != account.id {
             access.reject();
             return Err(AppError::MissingCredentials(account.email.clone()));
         }
-        if info.account != *account {
+        let accounts = self.accounts.list().map_err(AppError::Storage)?;
+        let stored = accounts
+            .iter()
+            .find(|a| a.id == account.id)
+            .ok_or_else(|| AppError::MissingCredentials(account.email.clone()))?;
+        if *stored != info.account {
+            // A mount can outlive an email change. A stale local snapshot
+            // cannot overwrite newer metadata or count as an HTTP rejection.
+            if stored != account {
+                return Err(AppError::Storage(crate::ports::PortError::isolation()));
+            }
             self.accounts
                 .save(&info.account)
                 .map_err(AppError::Storage)?;
@@ -88,6 +91,40 @@ mod tests {
 
         assert_eq!(info.quota, FakeDrive::QUOTA);
         assert_eq!(repo.list().unwrap(), [current]);
+    }
+
+    #[tokio::test]
+    async fn quota_from_a_mount_with_an_old_email_never_rejects_live_access() {
+        let old = account("a", "old@example.invalid");
+        let new = account("a", "new@example.invalid");
+        let repo = InMemoryAccounts::with([old.clone()]);
+        let tokens = TokenProvider::new(
+            FakeAuth::default(),
+            InMemoryCredentials::with_token("a", FakeAuth::REFRESH_TOKEN),
+        );
+        let drive = FakeDrive::new(new.clone());
+        let status = GetAccountStatus::new(&tokens, &drive, &repo);
+        let warm = tokens.access_token(&old).await.unwrap();
+        assert_eq!(status.execute(&old).await.unwrap().account, new);
+        let revision = repo.revision().unwrap();
+        assert_eq!(status.execute(&old).await.unwrap().account, new);
+        let stale = FakeDrive::new(old.clone());
+        assert!(
+            GetAccountStatus::new(&tokens, &stale, &repo)
+                .execute(&old)
+                .await
+                .is_err()
+        );
+        assert!(revision());
+        assert_eq!(repo.list().unwrap().as_slice(), std::slice::from_ref(&new));
+        warm.check().await.unwrap();
+        assert_eq!(tokens.auth().refresh_count(), 1);
+        warm.reject();
+        let replacement = tokens.access_token(&new).await.unwrap();
+        replacement.check().await.unwrap();
+        tokens.check_local_session(&new).await.unwrap();
+        assert_eq!(tokens.auth().refresh_count(), 2);
+        assert!(drive.requests().is_empty() && stale.requests().is_empty());
     }
 
     #[tokio::test]

@@ -22,6 +22,16 @@ enum State {
     Revoked,
 }
 impl Cached {
+    // The provider already partitions sessions by account. Another process
+    // can rotate the secret within this same profile and session generation.
+    // Only the exact stored token may supply reusable access credentials.
+    fn same_grant(&self, source: &RefreshToken) -> bool {
+        self.source == *source
+            || (source.session().is_some()
+                && self.source.session() == source.session()
+                && self.source.profile() == source.profile())
+    }
+
     fn revoked(&self) -> bool {
         matches!(self.state, State::Revoked) || self.history.blocked()
     }
@@ -102,7 +112,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         }
         let mut state = session.cached.lock().unwrap();
         if let Some(cache) = state.as_mut()
-            && cache.source == source
+            && cache.same_grant(&source)
             && cache.revoked()
         {
             cache.state = State::Revoked;
@@ -123,7 +133,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         let history = {
             let mut cached = session.cached.lock().unwrap();
             if let Some(record) = cached.as_mut()
-                && record.source == source
+                && record.same_grant(&source)
             {
                 if record.revoked() {
                     return Err(missing());
@@ -132,7 +142,11 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                     State::Offline(until) if Instant::now() < *until => {
                         return Err(AppError::Auth(PortError::new("auth.offline")));
                     }
-                    State::Valid(token, until) if Instant::now() < *until && !token.rejected() => {
+                    State::Valid(token, until)
+                        if record.source == source
+                            && Instant::now() < *until
+                            && !token.rejected() =>
+                    {
                         return Ok(token.clone());
                     }
                     State::Valid(token, _) => {
@@ -346,6 +360,16 @@ mod tests {
         async fn store(&self, id: &AccountId, t: &RefreshToken) -> Result<(), PortError> {
             self.1.store(id, t).await
         }
+        async fn rotate(
+            &self,
+            id: &AccountId,
+            expected: &RefreshToken,
+            new: &RefreshToken,
+        ) -> Result<(), PortError> {
+            assert_eq!(self.load(id).await?.as_ref(), Some(expected));
+            self.store(id, new).await?;
+            Err(PortError::durability())
+        }
         async fn delete(&self, id: &AccountId) -> Result<(), PortError> {
             self.1.delete(id).await
         }
@@ -433,6 +457,97 @@ mod tests {
             .check()
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotation_with_a_durability_warning_preserves_pending_replies() {
+        struct Rotating(Short);
+        impl Authenticator for Rotating {
+            type Pending = FakePending;
+            async fn start(&self) -> Result<FakePending, PortError> {
+                unreachable!()
+            }
+            async fn finish(&self, _: FakePending) -> Result<AuthorizedTokens, PortError> {
+                unreachable!()
+            }
+            async fn refresh(&self, source: &RefreshToken) -> Result<AccessGrant, PortError> {
+                let mut grant = self.0.refresh(source).await?;
+                if self.0.0.load(Ordering::Relaxed) == 3 {
+                    grant.rotated = Some(RefreshToken::new("next").bind("client".into()));
+                }
+                Ok(grant)
+            }
+        }
+        let a = account("a", "a@example.invalid");
+        let store = Store(AtomicBool::new(false), InMemoryCredentials::default());
+        let first = RefreshToken::new("original")
+            .bind("client".into())
+            .with_session(Some([1; 16]));
+        store.store(&a.id, &first).await.unwrap();
+        let tokens = TokenProvider::new(Rotating(Short(AtomicUsize::new(0), 60, false)), store);
+        let one = tokens.access_token(&a).await.unwrap();
+        one.check().await.unwrap();
+        let two = tokens.access_token(&a).await.unwrap();
+        two.check().await.unwrap();
+        assert!(
+            matches!(tokens.access_token(&a).await,Err(AppError::Credentials(e)) if e.is_committed())
+        );
+        let rotated = tokens.credentials().load(&a.id).await.unwrap().unwrap();
+        assert_ne!(rotated, first);
+        assert_eq!(rotated.session(), first.session());
+        one.reject();
+        two.reject();
+        assert!(tokens.check_local_session(&a).await.is_err());
+        assert!(matches!(
+            tokens.access_token(&a).await,
+            Err(AppError::MissingCredentials(_))
+        ));
+        assert_eq!(tokens.auth().0.0.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn rotating_a_secret_keeps_the_pause_but_never_reuses_warm_access() {
+        let a = account("a", "a@example.invalid");
+        let b = account("b", "b@example.invalid");
+        let tokens = TokenProvider::new(
+            Short(AtomicUsize::new(0), 3600, false),
+            InMemoryCredentials::default(),
+        );
+        let grant = |value: &str, generation: u8| {
+            RefreshToken::new(value)
+                .bind("profile".into())
+                .with_session(Some([generation; 16]))
+        };
+        let store = tokens.credentials();
+        store.store(&a.id, &grant("initial", 1)).await.unwrap();
+        store.store(&b.id, &grant("initial", 1)).await.unwrap();
+        let initial = tokens.access_token(&a).await.unwrap();
+        // Another process rotated the secret without a new authorization.
+        store.store(&a.id, &grant("rotated", 1)).await.unwrap();
+        let updated = tokens.access_token(&a).await.unwrap();
+        assert_ne!(initial, updated);
+        assert!(initial.check().await.is_err());
+        updated.reject();
+        store.store(&a.id, &grant("second", 1)).await.unwrap();
+        tokens.access_token(&a).await.unwrap().reject();
+        store.store(&a.id, &grant("third", 1)).await.unwrap();
+        assert!(tokens.check_local_session(&a).await.is_err());
+        assert!(matches!(
+            tokens.access_token(&a).await,
+            Err(AppError::MissingCredentials(_))
+        ));
+        assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 3);
+        let other = tokens.access_token(&b).await.unwrap();
+        store.store(&a.id, &grant("third", 2)).await.unwrap();
+        tokens.check_local_session(&a).await.unwrap();
+        tokens
+            .access_token(&a)
+            .await
+            .unwrap()
+            .check()
+            .await
+            .unwrap();
+        other.check().await.unwrap();
     }
 
     #[tokio::test]

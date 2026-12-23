@@ -273,7 +273,10 @@
       "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply",
       "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant",
       "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline",
-      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement"
+      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement",
+      "revolution_drive_application/tokens::tests::rotating_a_secret_keeps_the_pause_but_never_reuses_warm_access",
+      "revolution_drive_application/use_cases::get_account_status::tests::quota_from_a_mount_with_an_old_email_never_rejects_live_access",
+      "revolution_drive_application/tokens::tests::rotation_with_a_durability_warning_preserves_pending_replies"
     ]
   },
   "AU04": {
@@ -291,7 +294,8 @@
       "revolution_drive_application/tokens::tests::storage_lock_does_not_reset_network_backoff",
       "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply",
       "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline",
-      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure"
+      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure",
+      "revolution_drive_application/tokens::tests::rotation_with_a_durability_warning_preserves_pending_replies"
     ]
   },
   "AU05": {
@@ -330,7 +334,9 @@
       "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in",
       "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins",
       "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant",
-      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement"
+      "revolution_drive_application/tokens::tests::overlapping_rejections_follow_the_grant_even_after_token_replacement",
+      "revolution_drive_application/tokens::tests::rotating_a_secret_keeps_the_pause_but_never_reuses_warm_access",
+      "revolution_drive_application/use_cases::get_account_status::tests::quota_from_a_mount_with_an_old_email_never_rejects_live_access"
     ]
   },
   "AU06": {
