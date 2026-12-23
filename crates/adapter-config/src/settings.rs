@@ -199,6 +199,29 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_cache_settings_preserves_explicit_values_and_fills_missing_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let open = || TomlSettingsRepository::new(&path, defaults());
+        for (text, expected) in [
+            ("notifications = false", 5u64 << 30),
+            (
+                "notifications = false\ncache_limit_bytes = 1073741824",
+                1u64 << 30,
+            ),
+        ] {
+            fs::write(&path, text).unwrap();
+            let settings = open().load().unwrap();
+            assert!(!settings.notifications);
+            assert_eq!(settings.cache_limit, expected);
+            open().save(&settings).unwrap();
+            assert_eq!(open().load().unwrap(), settings);
+        }
+        fs::write(&path, "cache_limit_bytes = -1").unwrap();
+        assert!(open().load().is_err());
+    }
+
+    #[test]
     fn round_trips_and_pins_folder_names() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
@@ -244,7 +267,84 @@ fn disjoint(root: &Path, private: &Path) -> bool {
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
             })
     }
-    clean(root) && clean(private) && !root.starts_with(private) && !private.starts_with(root)
+    if !clean(root) || !clean(private) || root.starts_with(private) || private.starts_with(root) {
+        return false;
+    }
+    let Ok(info) = fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (
+        backing_location(root, &info),
+        backing_location(private, &info),
+    ) else {
+        return false;
+    };
+    isolated(&a, &b)
+}
+
+fn isolated(a: &(String, PathBuf), b: &(String, PathBuf)) -> bool {
+    a.0 != b.0 || (!a.1.starts_with(&b.1) && !b.1.starts_with(&a.1))
+}
+
+// Resolve even a proposed directory on an existing bind-mounted ancestor.
+// Use the opened directory's mount ID, since stacked mounts can share a path.
+fn backing_location(path: &Path, info: &[u8]) -> Option<(String, PathBuf)> {
+    use std::os::fd::AsRawFd;
+    let mut existing = path;
+    while !existing.try_exists().ok()? {
+        existing = existing.parent()?;
+    }
+    let dir = fs::File::open(existing).ok()?;
+    let fields = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).ok()?;
+    let id = fields
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim();
+    mount_location(path, info, id)
+}
+
+fn mount_location(path: &Path, info: &[u8], id: &str) -> Option<(String, PathBuf)> {
+    fn decode(mut value: &[u8]) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = Vec::new();
+        while let Some((&ch, rest)) = value.split_first() {
+            if ch == b'\\' {
+                let digits = std::str::from_utf8(rest.get(..3)?).ok()?;
+                bytes.push(u8::from_str_radix(digits, 8).ok()?);
+                value = &rest[3..];
+            } else {
+                bytes.push(ch);
+                value = rest;
+            }
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        path.is_absolute().then_some(path)
+    }
+    let mut fields = info
+        .split(|c| *c == b'\n')
+        .find(|line| line.split(|c| *c == b' ').next() == Some(id.as_bytes()))?
+        .split(|c| *c == b' ');
+    let device = std::str::from_utf8(fields.nth(2)?).ok()?;
+    let base = decode(fields.next()?)?;
+    let point = decode(fields.next()?)?;
+    Some((device.to_owned(), base.join(path.strip_prefix(point).ok()?)))
+}
+
+#[test]
+fn same_device_bind_aliases_cannot_hide_private_state() {
+    let info = br"1 0 8:1 / / rw - ext4 root rw
+2 1 8:1 /Mirror/A/My\040Drive/Docs /profile rw - ext4 root rw
+3 1 8:1 /private /alternate rw - ext4 root rw";
+    let sync = mount_location(Path::new("/Mirror"), info, "1").unwrap();
+    let data = mount_location(Path::new("/profile/revolution-drive"), info, "2").unwrap();
+    assert!(!isolated(&sync, &data));
+    assert!(!isolated(&data, &sync));
+    assert!(isolated(
+        &sync,
+        &mount_location(Path::new("/alternate/app"), info, "3").unwrap()
+    ));
+    assert!(mount_location(Path::new("/profile"), info, "4").is_none());
+    assert!(mount_location(Path::new("/other"), info, "2").is_none());
 }
 impl TomlSettingsRepository {
     fn validate(&self, s: &Settings) -> Result<(), PortError> {

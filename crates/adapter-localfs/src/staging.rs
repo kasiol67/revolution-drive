@@ -27,6 +27,10 @@ enum TargetFile {
 #[derive(Serialize, Deserialize)]
 struct MetaFile {
     pending: bool,
+    #[serde(default)]
+    editing: bool,
+    #[serde(default)]
+    expected_parent: Option<String>,
     account: String,
     inode: u64,
     key: String,
@@ -99,6 +103,8 @@ impl DiskStaging {
         Ok((
             StagedFile {
                 pending: meta.pending,
+                editing: meta.editing,
+                expected_parent: meta.expected_parent.map(DriveItemId::new),
                 key: meta.key,
                 name: meta.name,
                 target: match meta.target {
@@ -122,10 +128,47 @@ impl DiskStaging {
             .map_err(PortError::new)
     }
 
+    // Preserve the overwritten range of the last complete generation before
+    // touching the data file. The header records the old length and offset.
+    fn before_edit(&self, key: &str, offset: u64, limit: u64) -> Result<File, PortError> {
+        fn protect(area: &DiskStaging, key: &str, offset: u64, limit: u64) -> io::Result<File> {
+            let (meta, mut data) = area.record(&area.path(key, "json"), true)?;
+            if meta.editing {
+                let length = data.metadata()?.len();
+                let count = length.saturating_sub(offset).min(limit);
+                let mut undo = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(area.path(key, "undo"))?;
+                undo.write_all(&length.to_le_bytes())?;
+                undo.write_all(&offset.to_le_bytes())?;
+                data.seek(SeekFrom::Start(offset))?;
+                if io::copy(&mut Read::by_ref(&mut data).take(count), &mut undo)? != count {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                undo.sync_all()?;
+                area.dir.sync_all()?;
+            }
+            Ok(data)
+        }
+        protect(self, key, offset, limit).map_err(PortError::new)
+    }
+
+    fn has_undo(&self, key: &str) -> Result<bool, PortError> {
+        match fs::symlink_metadata(self.path(key, "undo")) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(PortError::new(error)),
+        }
+    }
+
     fn save_meta(&self, file: &StagedFile, data: File, create: bool) -> io::Result<()> {
         data.sync_all()?;
         let meta = MetaFile {
             pending: file.pending,
+            editing: file.editing,
+            expected_parent: file.expected_parent.as_ref().map(ToString::to_string),
             account: self.account.to_string(),
             inode: data.metadata()?.ino(),
             key: file.key.clone(),
@@ -180,16 +223,36 @@ impl StagingArea for DiskStaging {
     }
 
     fn update(&self, file: &StagedFile) -> Result<(), PortError> {
-        self.save_meta(file, self.data(&file.key, false)?, false)
-            .map_err(PortError::new)
+        let (previous, data) = self
+            .record(&self.path(&file.key, "json"), false)
+            .map_err(PortError::new)?;
+        if !previous.editing && self.has_undo(&file.key)? {
+            return Err(PortError::isolation());
+        }
+        let publish = previous.editing && !file.editing;
+        if publish && !self.has_undo(&file.key)? {
+            return Err(PortError::isolation());
+        }
+        self.save_meta(file, data, false).map_err(PortError::new)?;
+        if publish {
+            fs::remove_file(self.path(&file.key, "undo")).map_err(PortError::new)?;
+            self.dir.sync_all().map_err(PortError::new)?;
+        }
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<StagedFile>, PortError> {
         let mut files = Vec::new();
         for entry in fs::read_dir(super::pinned(&self.dir)).map_err(PortError::new)? {
             let path = entry.map_err(PortError::new)?.path();
+            if path.extension().is_some_and(|e| e == "undo") {
+                return Err(PortError::isolation());
+            }
             if path.extension().is_some_and(|e| e == "json") {
                 let file = self.record(&path, false).map_err(PortError::new)?.0;
+                if file.editing {
+                    return Err(PortError::isolation());
+                }
                 if file.pending {
                     files.push(file);
                 }
@@ -216,21 +279,29 @@ impl StagingArea for DiskStaging {
     }
 
     fn write_at(&self, key: &str, offset: u64, data: &[u8]) -> Result<(), PortError> {
-        let file = self.data(key, true)?;
+        let file = self.before_edit(key, offset, data.len() as u64)?;
         file.write_all_at(data, offset)
             .and_then(|()| file.sync_data())
             .map_err(PortError::new)
     }
 
     fn set_len(&self, key: &str, len: u64) -> Result<(), PortError> {
-        let file = self.data(key, true)?;
+        let file = self.before_edit(key, len, u64::MAX)?;
         file.set_len(len)
             .and_then(|()| file.sync_data())
             .map_err(PortError::new)
     }
 
     fn remove(&self, key: &str) -> Result<(), PortError> {
-        let _data = self.data(key, false)?;
+        let (file, _data) = self
+            .record(&self.path(key, "json"), false)
+            .map_err(PortError::new)?;
+        if file.editing {
+            return Err(PortError::isolation());
+        }
+        if self.has_undo(key)? {
+            return Err(PortError::isolation());
+        }
         for extension in ["json", "data"] {
             fs::remove_file(self.path(key, extension)).map_err(PortError::new)?;
             self.dir.sync_all().map_err(PortError::new)?;
@@ -246,6 +317,8 @@ mod tests {
     fn file(key: &str) -> StagedFile {
         StagedFile {
             pending: true,
+            editing: false,
+            expected_parent: None,
             key: key.into(),
             name: "relatório.txt".into(),
             target: StagedTarget::Existing {
@@ -254,6 +327,30 @@ mod tests {
             },
             modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789),
         }
+    }
+
+    #[test]
+    fn unfinished_edits_keep_their_bytes_and_block_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || DiskStaging::open(dir.path(), &AccountId::new("A")).unwrap();
+        let mut f = file("k");
+        let stage = open();
+        stage.create(&f).unwrap();
+        stage.write_at("k", 0, b"prior").unwrap();
+        f.editing = true;
+        stage.update(&f).unwrap();
+        stage.write_at("k", 0, b"ab").unwrap();
+        drop(stage);
+        let stage = open();
+        assert!(stage.list().is_err());
+        assert!(stage.remove("k").is_err());
+        assert_eq!(stage.read_at("k", 0, 5).unwrap(), b"abior");
+        let undo = fs::read(stage.path("k", "undo")).unwrap();
+        assert_eq!(&undo[16..], b"pr");
+        f.editing = false;
+        stage.update(&f).unwrap();
+        assert!(!stage.has_undo("k").unwrap());
+        assert_eq!(open().list().unwrap(), [f]);
     }
 
     #[test]

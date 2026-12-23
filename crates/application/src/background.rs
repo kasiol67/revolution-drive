@@ -128,6 +128,12 @@ where
         }
         .await;
         let changes = match changes {
+            Ok(changes) if changes.cursor.trim().is_empty() => {
+                return on_event(SyncEvent::CheckFailed(
+                    account,
+                    &AppError::Drive(crate::ports::PortError::isolation()),
+                ));
+            }
             Ok(changes) => changes,
             Err(e) => return on_event(SyncEvent::CheckFailed(account, &e)),
         };

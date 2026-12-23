@@ -107,3 +107,13 @@ These screens are approved targets. The existing account deletion prompt, Drive 
 Sections 5 through 8 cover settings introduced after the four mockups were drawn. Optional single-version conflict actions remain proposals. The owner will review the Stream experience after the first build.
 
 When a PR changes a screen or action, update the affected description, localized messages, consequences and any misleading mockup in the same PR. Check them against the [synchronization rules](synchronization.md) and [acceptance scenarios](requirements.md).
+
+## Implemented phase 3 entry points
+
+Only a deliberate first-setup action in GTK or the CLI initialize command creates an empty profile. A headless start never supplies consent. The CLI backup command requests a verified manual state snapshot. CLI status can show a recovery pause without a daemon, database connection or keyring. GTK shows a translated blocking status before opening normal services. The complete review interface, decisions for differences and schedule editor remain release gaps.
+
+On a prepared candidate the GTK recovery page and CLI review command can request a read-only survey. They show incident and revision, capture time, rejected copy count, accounts, checked records and unresolved differences. Keep paused is the default. Only a viewed, complete report without differences enables explicit approval. The CLI requires an interactive terminal and the exact confirmation word APPROVE. A second survey rechecks the input. Losing account access, changing settings, a pending stage or a stale report blocks activation. Detailed per-item resolutions remain outstanding.
+
+Without a usable backup, GTK offers Start reconstruction. The CLI reconstruct command stages the same isolated baseline. Use review separately. Any configured account, missing generation or unresolved input holds reconstruction. Recreating trustworthy file associations requires individual decisions that remain pending.
+
+The Restore action uses the Trash row selected for this account. The CLI looks up the requested ID in the current account before restoring. The desktop Trash retains the entry verified after the original request. A changed or ambiguous entry stops restoration. Check the current listing again before making another decision.

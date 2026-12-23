@@ -396,3 +396,18 @@ mass-count =
         [one] { $count } archivo
        *[other] { $count } archivos
     }
+
+recovery-blocked = La sincronización está en pausa. Comprueba el almacenamiento local privado, la compatibilidad de las bases de datos y la recuperación. Conserva todas las bases de datos y los archivos pendientes.
+
+profile-create = Crear un perfil local nuevo
+profile-needed = Para una instalación nueva, crea aquí un perfil local o ejecuta revolution-drive initialize. Si ya usaste esta instalación, detente y comprueba la ubicación de los datos.
+backup-create = Crear una copia local verificada de la base de datos
+backup-failed = No se pudo crear la copia de la base de datos. Conserva las copias existentes y comprueba el almacenamiento local.
+
+analysis-run = Ejecutar el análisis de recuperación
+analysis-incomplete = El análisis está incompleto o desactualizado. La sincronización sigue en pausa. Comprueba el acceso y repite el análisis.
+analysis-report = Incidente { $incident }, revisión { $revision }. Copia del { $date }. Copias rechazadas { $rejected }. Cuentas { $accounts }. Registros verificados { $verified }. Diferencias o comprobaciones pendientes { $differences }. Sincronización en pausa.
+analysis-prompt = Escribe APPROVE para aprobar el informe y permitir la sincronización tras una nueva comprobación. Pulsa Intro para mantener la pausa.
+
+reconstruct-start = Iniciar reconstrucción
+reconstruct-needed = No se encontró una copia válida. La reconstrucción prepara una comparación aislada. Algunos archivos pueden quedar sin identificar. La sincronización seguirá en pausa hasta que revises y apruebes el resultado por separado.

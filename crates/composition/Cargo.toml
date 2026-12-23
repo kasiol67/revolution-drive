@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Debug-only startup probes in the network-isolated Bubblewrap sandbox.
+isolated-fixtures = []
+
 [dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 jiff = "1.1.1"

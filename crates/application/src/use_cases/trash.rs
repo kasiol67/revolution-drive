@@ -9,6 +9,7 @@ use crate::{AppError, TokenProvider};
 /// Something in the trash, with where it will go back to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashEntry {
+    pub account: revolution_drive_domain::AccountId,
     pub item: DriveItem,
     /// Unknown for My Drive items: Drive does not report it.
     pub trashed_at: Option<SystemTime>,
@@ -67,6 +68,7 @@ where
                 None => None,
             };
             entries.push(TrashEntry {
+                account: account.id.clone(),
                 item: trashed.item,
                 trashed_at: trashed.trashed_at,
                 location,
@@ -83,8 +85,33 @@ where
         id: &DriveItemId,
     ) -> Result<DriveItem, AppError> {
         let token = self.tokens.access_token(account).await?;
+        let entry = self
+            .drive
+            .trash_entry(&token, id)
+            .await
+            .map_err(AppError::Drive)?;
         self.drive
-            .restore(&token, id)
+            .restore_observed(&token, &account.id, &entry)
+            .await
+            .map_err(AppError::Drive)
+    }
+
+    /// Use the exact row selected in this account, even after a refresh.
+    pub async fn restore_entry(
+        &self,
+        account: &Account,
+        entry: &TrashEntry,
+    ) -> Result<DriveItem, AppError> {
+        if entry.account != account.id {
+            return Err(AppError::Drive(crate::ports::PortError::isolation()));
+        }
+        let token = self.tokens.access_token(account).await?;
+        let expected = revolution_drive_domain::TrashedItem {
+            item: entry.item.clone(),
+            trashed_at: entry.trashed_at,
+        };
+        self.drive
+            .restore_observed(&token, &account.id, &expected)
             .await
             .map_err(AppError::Drive)
     }

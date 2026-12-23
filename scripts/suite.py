@@ -107,6 +107,8 @@ def execute():
     command("cargo test --workspace --locked --offline --no-fail-fast", True)
     command("cargo test --locked --offline -p revolution-drive-adapter-dbus -- --ignored client_controls_the_served_host", True)
     command("cargo build --workspace --locked --offline")
+    check("locale_tests.reject_volatile",locale_tests.reject_volatile)
+    command("cargo build --workspace --locked --offline --features revolution-drive-composition/isolated-fixtures")
     check("locale_tests.lc01_report",locale_tests.lc01_report)
     check("locale_tests.startup",locale_tests.startup)
     check("locale_tests.authentication",locale_tests.authentication)

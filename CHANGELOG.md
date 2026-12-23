@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- Check the exact Trash entry before restore. Keep empty-folder operations separate from intentional recursive Trash and retain staged edits when Drive lacks revision evidence.
+
+- Hold both items during Stream replacement, preserve child deletion prompts across parent moves and detect unexpected loss of all rows in a state table. Allow isolated recovery during an independent mass pause.
+
+- Require explicit profile initialization. Support explicit isolated reconstruction when no backup is usable. Add local backup, read-only recovery analysis and reviewed activation with a second inventory. Preserve independent pauses and hold work with missing evidence.
+- Check Stream content fingerprints and displayed deletion evidence. Evaluate the default mass-change limits on Mirror batches and individual Stream writes. Full settings, delays and incident resolution remain pending.
+- Journal Mirror effects and conflicts. Keep ambiguous outcomes across restart and reconcile confirmed Trash without resending the request.
+- Add independently versioned SQLite layouts, pre-upgrade snapshots, durable Stream name assignments and isolated recovery candidates. Affected profiles can remain paused pending review.
+
 - Record the approved 0.1.0 history, mass change, database recovery and storage requirements. Extend regression tracking and safety message catalogs. The complete workflows remain pending.
 
 - Show regression and release readiness separately from one verified run. Keep Full regression as the required combined check. Preserve case and test coverage across revisions and require fresh complete evidence before packaging.

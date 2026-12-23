@@ -104,6 +104,17 @@ where
                 .try_lock(&account.id)
                 .map_err(AppError::Storage)?;
             locks.push(lock.ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?);
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
+            if let Some(journal) = self.state.journal()
+                && !journal
+                    .unresolved(&account.id)
+                    .map_err(AppError::Storage)?
+                    .is_empty()
+            {
+                return Err(AppError::Storage(crate::ports::PortError::isolation()));
+            }
         }
         // Only folders this installation synced are ours to move; a folder that
         // merely has the same name (another installation's, a backup…) is not.

@@ -7,7 +7,7 @@
 //! sync state: each item's own path, and for the folders above the selected
 //! ones (which are not synced themselves), the selected folders' paths.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use revolution_drive_domain::local_name::{assign_names_keeping, local_name};
@@ -25,6 +25,7 @@ const MAX_DEPTH: usize = 256;
 /// A Drive item that should exist locally.
 #[derive(Debug, Clone)]
 pub(super) struct Wanted {
+    pub drive: String,
     pub item: DriveItem,
     /// Relative to the account folder.
     pub path: PathBuf,
@@ -47,8 +48,15 @@ pub(super) async fn list<D: DriveService>(
     settings: &Settings,
     state: &HashMap<DriveItemId, SyncedItem>,
     report: &mut SyncReport,
+    survey_roots: Option<&[Drive]>,
 ) -> Result<(BTreeMap<DriveItemId, Wanted>, Vec<Root>), AppError> {
-    let drives = drive.drives(token).await.map_err(AppError::Drive)?;
+    let mut drives = drive.drives(token).await.map_err(AppError::Drive)?;
+    if let Some(expected) = survey_roots {
+        drives.sort_by(|a, b| a.root.cmp(&b.root));
+        if drives != expected {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
+    }
     // Every selected folder is climbed first: the folders above them must get
     // the same names for all of them, and all their recorded paths tell which
     // names to keep.
@@ -57,18 +65,45 @@ pub(super) async fn list<D: DriveService>(
         let climbed = climb(drive, token, &drives, selection).await;
         climbs.push((selection.clone(), climbed));
     }
-    let names = Names {
+    let mut names = Names {
+        seen: HashMap::new(),
+        members: HashMap::new(),
+        survey_roots,
         state,
         above: names_above(state, settings, &drives, &climbs),
     };
+    for (_, climbed) in &climbs {
+        if let Ok(path) = climbed {
+            if survey_roots.is_some()
+                && path.chain.iter().any(|entry| {
+                    if entry.id == drives[path.drive].root {
+                        !entry.parents.is_empty()
+                    } else {
+                        entry.parents.len() != 1
+                    }
+                })
+            {
+                return Err(AppError::Drive(PortError::isolation()));
+            }
+            for item in &path.chain {
+                if names
+                    .seen
+                    .insert(item.id.clone(), item.clone())
+                    .is_some_and(|prior| prior != *item)
+                {
+                    return Err(AppError::Drive(PortError::isolation()));
+                }
+            }
+        }
+    }
     let mut siblings = HashMap::new();
     let mut wanted = BTreeMap::new();
     let mut roots = Vec::new();
     for (selection, climbed) in climbs {
+        let climbed = climbed?;
         if wanted.contains_key(&selection) {
             continue; // Inside another selected folder.
         }
-        let climbed = climbed?;
         let path = names
             .root_path(drive, token, settings, &drives, &climbed, &mut siblings)
             .await?;
@@ -80,6 +115,7 @@ pub(super) async fn list<D: DriveService>(
         wanted.insert(
             root.id.clone(),
             Wanted {
+                drive: drives[climbed.drive].root.to_string(),
                 item: root,
                 path: path.clone(),
                 selection: selection.clone(),
@@ -91,6 +127,7 @@ pub(super) async fn list<D: DriveService>(
                 .children(token, &folder)
                 .await
                 .map_err(AppError::Drive)?;
+            names.inspect(&folder, &children)?;
             let (local, other): (Vec<_>, Vec<_>) = children.into_iter().partition(has_local_copy);
             for item in other {
                 let reason = match item.kind {
@@ -113,6 +150,7 @@ pub(super) async fn list<D: DriveService>(
                 wanted.insert(
                     item.id.clone(),
                     Wanted {
+                        drive: drives[climbed.drive].root.to_string(),
                         item,
                         path: child,
                         selection: selection.clone(),
@@ -139,6 +177,9 @@ async fn climb<D: DriveService>(
     id: &DriveItemId,
 ) -> Result<Climb, AppError> {
     let target = drive.item(token, id).await.map_err(AppError::Drive)?;
+    if target.id != *id || id.as_str().is_empty() {
+        return Err(AppError::Drive(PortError::isolation()));
+    }
     if target.kind != ItemKind::Folder {
         return Err(AppError::NotAFolder(id.clone()));
     }
@@ -160,7 +201,15 @@ async fn climb<D: DriveService>(
                 ))));
             }
         };
-        chain.push(drive.item(token, &parent).await.map_err(AppError::Drive)?);
+        let next = drive.item(token, &parent).await.map_err(AppError::Drive)?;
+        if next.id != parent
+            || next.kind != ItemKind::Folder
+            || parent.as_str().is_empty()
+            || chain.iter().any(|entry| entry.id == parent)
+        {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
+        chain.push(next);
     }
 }
 
@@ -212,12 +261,41 @@ fn names_above(
 
 /// Assigns local names, keeping those of the last sync.
 struct Names<'a> {
+    survey_roots: Option<&'a [Drive]>,
+    seen: HashMap<DriveItemId, DriveItem>,
+    members: HashMap<DriveItemId, HashSet<DriveItemId>>,
     state: &'a HashMap<DriveItemId, SyncedItem>,
     /// See [`names_above`].
     above: HashMap<DriveItemId, String>,
 }
 
 impl Names<'_> {
+    /// Filtering an inaccessible tracked ID must not turn it into a deletion.
+    /// Overlapping selections may observe the same item, but must agree.
+    fn inspect(&mut self, folder: &DriveItemId, children: &[DriveItem]) -> Result<(), AppError> {
+        let mut ids = HashSet::new();
+        for item in children {
+            if item.id.as_str().is_empty()
+                || item.id == *folder
+                || !item.parents.contains(folder)
+                || self.survey_roots.is_some_and(|roots| {
+                    item.parents.len() != 1 || roots.iter().any(|root| root.root == item.id)
+                })
+                || !ids.insert(item.id.clone())
+                || (!has_local_copy(item) && self.state.contains_key(&item.id))
+                || self.seen.get(&item.id).is_some_and(|prior| prior != item)
+            {
+                return Err(AppError::Drive(PortError::isolation()));
+            }
+            self.seen.insert(item.id.clone(), item.clone());
+        }
+        if self.members.get(folder).is_some_and(|prior| prior != &ids) {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
+        self.members.insert(folder.clone(), ids);
+        Ok(())
+    }
+
     /// The name an item had at the last sync in the same Drive folder.
     fn previous(&self, id: &DriveItemId, folder: &DriveItemId) -> Option<String> {
         let own = match (self.state.get(id), self.state.get(folder)) {
@@ -244,7 +322,7 @@ impl Names<'_> {
     /// children of a Drive folder are kept in `siblings`, so every selection
     /// under it agrees.
     async fn root_path<D: DriveService>(
-        &self,
+        &mut self,
         drive: &D,
         token: &AccessToken,
         settings: &Settings,
@@ -260,13 +338,16 @@ impl Names<'_> {
                     .children(token, &parent.id)
                     .await
                     .map_err(AppError::Drive)?;
+                self.inspect(&parent.id, &children)?;
                 let local: Vec<DriveItem> = children.into_iter().filter(has_local_copy).collect();
                 siblings.insert(parent.id.clone(), self.assign(&parent.id, &local));
             }
+            if self.seen.get(&child.id) != Some(child) {
+                return Err(AppError::Drive(PortError::isolation()));
+            }
             let name = siblings[&parent.id]
                 .get(&child.id)
-                .cloned()
-                .unwrap_or_else(|| local_name(&child.name, &child.kind));
+                .ok_or_else(|| AppError::Drive(PortError::isolation()))?;
             path.push(name);
         }
         Ok(path)

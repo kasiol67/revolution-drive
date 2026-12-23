@@ -1,8 +1,18 @@
 //! Sync state, and the index of streamed Drives, in SQLite databases.
 
+mod backup;
+#[cfg(test)]
+mod checks;
 mod drive_index;
+mod journal;
+mod profile;
+pub mod recovery;
+mod schema;
+mod storage;
+pub use profile::Profile;
+use std::sync::Arc;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -32,30 +42,55 @@ CREATE TABLE IF NOT EXISTS cursors (
 );
 ";
 
+#[derive(Clone)]
 pub struct SqliteSyncState {
-    connection: Mutex<Connection>,
-    /// One lock file per account, held with `flock` while syncing.
+    connection: Arc<Mutex<Connection>>,
+    lease: Arc<profile::Lease>,
     lock_dir: PathBuf,
 }
 
 impl SqliteSyncState {
-    pub fn open(path: &Path) -> Result<Self, PortError> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(PortError::new)?;
+    #[cfg(test)]
+    fn open(path: &std::path::Path) -> Result<Self, PortError> {
+        Profile::initialize(path.parent().unwrap()).map(|pair| pair.0)
+    }
+    fn change<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
+        self.check_dispatch()?;
+        let mut connection = self.connection.lock().map_err(|_| PortError::isolation())?;
+        let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
+        writer.try_lock().map_err(PortError::new)?;
+        self.check_dispatch()?;
+        let marker = self.lease.root.join("installation.json");
+        let mut profile: profile::Installation = storage::read(&marker).map_err(PortError::new)?;
+        if schema::generation(&connection).map_err(PortError::new)? < profile.generation {
+            return Err(PortError::isolation());
         }
-        let connection = Connection::open(path).map_err(PortError::new)?;
-        // WAL: readers (e.g. the GUI) do not block the sync while it writes.
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(PortError::new)?;
-        connection.execute_batch(SCHEMA).map_err(PortError::new)?;
-        migrate(&connection).map_err(PortError::new)?;
-        let lock_dir = path.with_file_name("locks");
-        std::fs::create_dir_all(&lock_dir).map_err(PortError::new)?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-            lock_dir,
-        })
+        self.lease
+            .check_schema(&tx, schema::Kind::State)
+            .map_err(PortError::new)?;
+        schema::occupancy(&tx).map_err(PortError::new)?;
+        let result = f(&tx).map_err(PortError::new)?;
+        schema::record_occupancy(&tx).map_err(PortError::new)?;
+        tx.execute("UPDATE identity SET generation=generation+1", [])
+            .map_err(PortError::new)?;
+        let next = schema::generation(&tx).map_err(PortError::new)?;
+        self.check_dispatch()?;
+        // Reserve separately. Until both the database and marker are durable
+        // no dispatcher can use this generation. Exclusive startup can prove
+        // which side of COMMIT survived a crash.
+        profile.committing = Some(next);
+        storage::json(&marker, &profile, true).map_err(PortError::new)?;
+        tx.commit().map_err(PortError::new)?;
+        profile.committing = None;
+        profile.generation = next;
+        storage::json(&marker, &profile, true).map_err(PortError::new)?;
+        Ok(result)
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, PortError> {
@@ -65,20 +100,6 @@ impl SqliteSyncState {
             .map_err(|_| PortError::new("state lock poisoned"))?;
         f(&connection).map_err(PortError::new)
     }
-}
-
-/// Brings databases created by older versions up to date.
-fn migrate(connection: &Connection) -> rusqlite::Result<()> {
-    let has_inode = connection
-        .prepare("SELECT 1 FROM pragma_table_info('synced_items') WHERE name = 'local_inode'")?
-        .exists([])?;
-    if !has_inode {
-        // 0 means unknown; sync fills it in.
-        connection.execute_batch(
-            "ALTER TABLE synced_items ADD COLUMN local_inode INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    Ok(())
 }
 
 /// Nanoseconds since the Unix epoch: exact enough to compare file mtimes.
@@ -107,9 +128,12 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<SyncedItem> {
     let kind = match kind.as_str() {
         "folder" => SyncedKind::Folder,
         "google_doc" => SyncedKind::GoogleDoc,
-        _ => SyncedKind::File,
+        "file" => SyncedKind::File,
+        _ => return Err(rusqlite::Error::InvalidQuery),
     };
-    let size: i64 = row.get("local_size")?;
+    let unsigned = |name: &str| -> rusqlite::Result<u64> {
+        u64::try_from(row.get::<_, i64>(name)?).map_err(|_| rusqlite::Error::InvalidQuery)
+    };
     Ok(SyncedItem {
         id: DriveItemId::new(row.get::<_, String>("item_id")?),
         selection: DriveItemId::new(row.get::<_, String>("selection_id")?),
@@ -117,9 +141,9 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<SyncedItem> {
         kind,
         remote_modified: from_nanos(row.get("remote_modified")?),
         remote_md5: row.get("remote_md5")?,
-        local_size: u64::try_from(size).unwrap_or(0),
+        local_size: unsigned("local_size")?,
         local_modified: from_nanos(row.get("local_modified")?),
-        local_inode: u64::try_from(row.get::<_, i64>("local_inode")?).unwrap_or(0),
+        local_inode: unsigned("local_inode")?,
     })
 }
 
@@ -140,18 +164,17 @@ fn lock_file_name(account: &AccountId) -> String {
 }
 
 impl SyncStateStore for SqliteSyncState {
+    fn journal(&self) -> Option<&dyn revolution_drive_application::ports::Journal> {
+        Some(self)
+    }
     /// The kernel releases the lock when the file is closed, even if the
     /// process crashes.
     type Lock = std::fs::File;
 
     fn try_lock(&self, account: &AccountId) -> Result<Option<std::fs::File>, PortError> {
+        self.check_dispatch()?;
         let path = self.lock_dir.join(lock_file_name(account));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(PortError::new)?;
+        let file = storage::lock(&path).map_err(PortError::new)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -171,7 +194,16 @@ impl SyncStateStore for SqliteSyncState {
     }
 
     fn set_cursor(&self, account: &AccountId, cursor: &str) -> Result<(), PortError> {
-        self.with(|c| {
+        if account.as_str().trim().is_empty() || cursor.trim().is_empty() {
+            return Err(PortError::isolation());
+        }
+        self.change(|c| {
+            if c.prepare("SELECT 1 FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
+                UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1 AND decision IS NULL")?
+                .exists([account.as_str()])?
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             c.prepare_cached("INSERT OR REPLACE INTO cursors (account_id, cursor) VALUES (?1, ?2)")?
                 .execute([account.as_str(), cursor])
                 .map(drop)
@@ -189,35 +221,17 @@ impl SyncStateStore for SqliteSyncState {
     }
 
     fn upsert(&self, account: &AccountId, item: &SyncedItem) -> Result<(), PortError> {
-        // Drive names are UTF-8, so local paths built from them are too.
-        let path = item
-            .path
-            .to_str()
-            .ok_or_else(|| PortError::new("path is not valid UTF-8"))?;
-        self.with(|c| {
-            c.prepare_cached(
-                "INSERT OR REPLACE INTO synced_items
-                 (account_id, item_id, selection_id, path, kind, remote_modified, remote_md5, local_size, local_modified, local_inode)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?
-            .execute(params![
-                account.as_str(),
-                item.id.as_str(),
-                item.selection.as_str(),
-                path,
-                kind_name(item.kind),
-                to_nanos(item.remote_modified),
-                item.remote_md5,
-                i64::try_from(item.local_size).unwrap_or(i64::MAX),
-                to_nanos(item.local_modified),
-                i64::try_from(item.local_inode).unwrap_or(0),
-            ])
-            .map(drop)
+        self.change(|c| {
+            journal::guard_mapping(c, account, &item.id, Some(item))?;
+            journal::guard_prompt(c, account, &item.id)?;
+            store_item(c, account, item)
         })
     }
 
     fn remove(&self, account: &AccountId, item: &DriveItemId) -> Result<(), PortError> {
-        self.with(|c| {
+        self.change(|c| {
+            journal::guard_mapping(c, account, item, None)?;
+            journal::guard_prompt(c, account, item)?;
             c.prepare_cached("DELETE FROM synced_items WHERE account_id = ?1 AND item_id = ?2")?
                 .execute([account.as_str(), item.as_str()])
                 .map(drop)
@@ -237,6 +251,28 @@ impl SqliteSyncState {
             .map(|n| u64::try_from(n).unwrap_or(0))
         })
     }
+}
+
+fn store_item(c: &Connection, account: &AccountId, item: &SyncedItem) -> rusqlite::Result<()> {
+    let path = item.path.to_str().ok_or(rusqlite::Error::InvalidQuery)?;
+    c.prepare_cached(
+                "INSERT OR REPLACE INTO synced_items
+                 (account_id, item_id, selection_id, path, kind, remote_modified, remote_md5, local_size, local_modified, local_inode)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?
+            .execute(params![
+                account.as_str(),
+                item.id.as_str(),
+                item.selection.as_str(),
+                path,
+                kind_name(item.kind),
+                to_nanos(item.remote_modified),
+                item.remote_md5,
+                i64::try_from(item.local_size).unwrap_or(i64::MAX),
+                to_nanos(item.local_modified),
+                i64::try_from(item.local_inode).unwrap_or(0),
+            ])
+            .map(drop)
 }
 
 #[cfg(test)]

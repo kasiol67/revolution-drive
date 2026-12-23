@@ -4,6 +4,8 @@ An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Versi
 
 ## Local sign-in
 
+On a new installation, choose **Create a new local profile** or run `revolution-drive initialize`. If you previously used the installation, check the data location before taking any action. Use `revolution-drive status` to check for a recovery pause and `revolution-drive backup` to request a verified manual snapshot.
+
 Choose **+** and either import an installed desktop client JSON file or enter the client ID and secret in the two masked fields. Keep the original file outside all sync roots. Use a saved profile to authorize another account independently. Each profile has a random local identifier. Check the browser account before granting access. Enter a Google password only on Google's website. Cancel before the browser step completes to leave the account list unchanged. A client profile saved before sign-in remains available. If the linked accounts change while the browser is open, start sign-in again.
 
 From the CLI, run `revolution-drive account import` for two hidden prompts on a private terminal, or `revolution-drive account import PATH` for a local desktop JSON file. The result is a profile identifier. Use `revolution-drive account profiles` to list identifiers and `revolution-drive account add --profile ID` to open the system browser. With one profile, `revolution-drive account add` selects it. No client values belong on the command line. The CLI uses the OpenURI portal.
@@ -23,3 +25,5 @@ Licensed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 Review the [implementation sequence](docs/architecture.md#release-gaps-and-proposed-sequence) before testing. The draft does not yet deliver [per-account file history](docs/versioning.md), [global mass change protection](docs/mass-change-protection.md), the full [SQLite recovery workflow](docs/sqlite-recovery.md) or [disk space controls](docs/storage-management.md). The existing deletion check and Stream cache limit cover narrower situations.
 
 Keep private application data local and separate from sync and archives. Preserve the entire profile, sidecars and pending files on failure. Stop workers before diagnosis. Never substitute an empty database or delete staging to free space. [Acceptance gaps](scripts/cases.json) block release.
+
+If an isolated recovery candidate is ready, run `revolution-drive review` or use the recovery page. Review the current evidence before resuming. Unresolved differences keep the profile paused. Do not remove pause records or replace live database files manually.

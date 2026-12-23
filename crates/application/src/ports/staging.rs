@@ -21,6 +21,10 @@ pub enum StagedTarget {
 pub struct StagedFile {
     /// Only explicit creation, truncation or a real write authorizes replay.
     pub pending: bool,
+    /// An interrupted local edit may have written a prefix. Never send or discard it.
+    pub editing: bool,
+    /// Parent of an existing destination when the edit was authorized.
+    pub expected_parent: Option<DriveItemId>,
     /// Unique, and stable across restarts.
     pub key: String,
     /// Name in Drive.
@@ -38,7 +42,7 @@ pub trait StagingArea: Sync {
     /// Saves changed details (name, target) of a staged file.
     fn update(&self, file: &StagedFile) -> Result<(), PortError>;
 
-    /// Only pending edits, never incomplete or unchanged source copies.
+    /// Return pending edits only. Block recovery on uncertain writes.
     fn list(&self) -> Result<Vec<StagedFile>, PortError>;
 
     fn len(&self, key: &str) -> Result<u64, PortError>;

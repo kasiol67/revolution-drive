@@ -341,3 +341,117 @@ The owner separately reported a successful read-only bindfs mount, read and unmo
 The same six checks on `365d6fe` used the test executable with SHA-256 `2b469e77f5ae34d50532bf7e6ba1fe7f760412b57d0bcc4fcee76538fa66e3d7`. Results matched the baseline. The explicit helper rejected descriptor 10 and Bubblewrap fallback rejected descriptor 9. There were no residual test mounts. The direct helper test had no matching audit event available for attribution.
 
 The normal regression sandbox has a private /dev. The additional diagnostic left that runner unchanged. The native branch uses fuser. The explicit branch calls [the helper adapter](../crates/adapter-fuse/src/fusermount.rs). A Bubblewrap trace showed a socket pair and a failed descriptor lookup after helper exec, followed by EOF instead of a returned descriptor. A separate socket-forwarding control without application code also reproduced rejection by the helper. Native mounting works in LXD. The helper failure extends beyond Bubblewrap. Its exact system policy or helper cause remains unconfirmed. Verify the actual Flatpak wrapper, both architectures, Fedora Atomic, offline pins and retry separately. Do not relax confinement to obtain a pass.
+
+## Phase 3 adapter evidence
+
+Use disposable private profiles to exercise the two schema versions, refused layouts, WAL snapshots, duplicate names after index loss and isolated candidate recovery. Compare the original bytes, selected snapshot and persistent pauses. The zero-difference fixture supplies synthetic inventory directly. It does not certify collection by a running GUI or daemon. Keep the remaining assertions in the [case map](../scripts/cases.json).
+
+The file_operations lost-response fixture mutates simulated Drive, drops the response and recreates the worker. Check one request, retained mappings until positive Trash evidence, and a held ambiguous create. The SQLite journal fixture exercises backoff, stale and cross-account acknowledgements, partial transaction rollback, cursor gating and persistent conflict evidence. These tests cover parts of RC01, RC02 and DB09. Full interruption and reconstruction coverage is pending.
+
+Exercise interrupted legacy migration and live state-file replacement on private synthetic directories. Inject an unreviewed WAL between candidate comparison and approval. The candidate must remain isolated with the original evidence intact.
+
+Bubblewrap supplies isolated tmpfs homes. First build the ordinary clients and verify that the CLI refuses volatile application data without creating SQLite. An additional mandatory debug build enables isolated-fixtures for the startup and authentication probes. The exception only admits disposable paths in a network namespace with no external interfaces. It is absent from ordinary and release binaries. Test explicit first setup once, reject repeated initialization, create a manual backup and keep both existing locale and authentication checks. The D-Bus pause probe creates its own isolated profile. Child test output cannot be accepted as workspace results.
+
+Test all five default limits and inclusive boundaries, duplicate identities and a cross-account trigger after restart. Observe the persistent denial of cursor writes. The activation interruption case must preserve damaged bytes and reject the previous review. Incident review and full timing behavior remain unverified.
+
+Run the Mirror recovery survey with real isolated settings and filesystem, a verified SQLite snapshot and a simulated account. Alter local bytes after the report is viewed. Assert stale approval fails, reanalysis shows differences, no Drive writes occur and the profile stays blocked.
+
+Stop on both sides of the SQLite commit marker update and both sides of the recovery installation update. Check that rollback restores the original generation floor, requires a new review and leaves other pauses independent.
+
+For lost regular-file update and move responses require the same final ID, bytes and destination after reopening. Count exactly one mutation. Unknown creates remain unresolved. Restore ambiguity and changed remote permissions still require additional coverage.
+
+Inject a provider edit after planning and before the final metadata check. Both update and Trash must preserve the newer provider revision. A Stream reader reporting a different fingerprint must leave one uncertain operation and its stage key. Run activation rollback before and after the installation marker changes.
+
+Inject a changed, absent or unreadable grandchild during the final folder check. Retain every mapping and send no Trash. Change a cached Stream item's parent or content before unlink. Exercise a 100-file timestamp-only pass, reject mode changes and deselection during an uncertain operation and verify manual pause through restart and recovery. A lost database with a provisional commit cannot yield a clean report.
+
+Simulate nine days of verified rotation, unchanged hours and an independent manual copy. Detach all backup classes, lose a newer generation and request reconstruction. Require a second review, a reported gap and no active replacement.
+
+Survey and explicitly approve an unchanged multi-file Mirror inventory with eight identical names. Preserve each ID and assigned local name, then verify an idle pass. With two live clients, inject an unexpected index during maintenance. Require denial across clients until exclusive revalidation.
+
+The phase 3 synthetic checks include same-device mount mismatches, maintenance lock contention, missing descendants, atomic subtree acknowledgement after restart, hidden or late Stream children, stale rename sources and detached staging. A local storage refusal does not establish settings upgrade coverage. DS01 covers legacy cache defaults, an explicit value, a negative value and restart. Additional storage thresholds remain open.
+
+For DS07, simulate a two-byte prefix followed by an error and a failed resize flush over a pending edit. Check that close, background upload, cleanup and recovery never publish the uncertain bytes. Reopen an actual private staging directory with an interrupted edit and verify that the bytes remain available for diagnosis.
+
+Refresh a listing during rename, replacing a destination with a same-name ID. Move a temporary save target before retargeting and before replay after an unsuccessful upload. Preserve both originals and any unsent bytes. Render recovery messages and both zero and nonzero reports with synthetic values and verify the literal CLI approval token in every catalog.
+
+Reopen unresolved tracked and untracked conflicts after a remote edit reverts or disappears. Check the original ID, renamed local file, parent Trash, deselection and independent sibling and account. A fresh worker must report the conflict again without publishing an unresolved version.
+
+After an unconfirmed local deletion, choose restoration and verify the downloaded digest. Back up that generation and lose the database. A new review must show no stale deletion prompt and still require explicit approval.
+
+During a successful simulated Mirror move, change local bytes or change the remote content. Assert that the response does not authorize either new baseline. Lose a Stream create reply and reopen with a same-name child. Reject unlink. Before a legacy upgrade, withhold the index in turn with Stream enabled, staging present and a detached sidecar. Verify that no replacement index or installation marker appears.
+
+Repeat deletion prompt recovery with a nested folder, including denied Trash permission. Recreating the matching directory and restoring its child must leave zero obsolete prompts without authorizing automatic resume.
+
+Repeat with an outstanding deletion prompt for a child followed by a confirmed parent Trash. A single provider request must retire the matching child prompt in the same transaction without clearing other conflicts.
+
+With a retry deadline in the future, repeat the capacity deferral and dispatch requests after restart. Neither can consume an attempt or change the deadline. Advance eligibility before allowing a single new dispatch.
+
+Recreate a missing Mirror folder after a provider rename, with and without a previous deletion prompt. Reopen, update an independent sibling and recover from a current backup. Require the original IDs at the new location and no stale prompt or uncertain operation.
+
+Verify exclusive directory creation at a renamed destination with an unrelated occupant. A changed child can cause a warning after a directory was already recreated. Keep the warning in the pass report without reopening the obsolete prompt. After an uncertain Stream update or Trash, a sibling ID remains usable and a named destination stays reserved.
+
+Remove all records while retaining a valid database, generation and profile. Refuse further commits and backup publication. Require isolated recovery on reopen, including across a provisional commit. Trigger a real counter threshold in the simulator before loss and verify recovery approval preserves the incident and observations. Reverse approval order still requires the incident review workflow.
+
+For Stream replacement, interrupt a previous operation on either ID or the named destination and reopen. Assert zero provider mutations on refusal. Lose the response after Trash and verify that both IDs and the destination stay reserved across restart while a sibling remains available. When only a Mirror child is missing, rename its existing parent and restore the child. Repeat in both directions, returning to a path with an earlier decision. Run Ask before the rename, after the rename and at both points before explicitly restoring the child. Compare a current backup and require zero obsolete prompts.
+
+Verify that unrecorded additions, invalid cursor records, missing occupancy evidence and mixed gains and losses stop processing without selecting an earlier snapshot. Check the original database digest and absence of automatic recovery for each of these ambiguous cases.
+
+Interrupt a move after the dispatch claim. On exclusive reopen require the old mapping and unresolved prompt to agree. Only a verified acknowledgement may carry both to the new path and revision.
+
+Verify that whitespace normalization cannot turn a typeless column with a different name into a known column. Reject unexpected triggers even if they share a table name. Require unchanged bytes and version without installation or recovery writes. Retain the prior ALTER TABLE upgrade path with cursor, digest and default inode across reopen.
+
+For an ordinary Stream move, simulate a changed digest at the same size, an extra parent, another ID, a changed kind and an unexpected name. Reject an ambiguous source before any request. After a divergent response verify the same index, one provider mutation, an uncertain operation across restart and no replay.
+
+Lose a Mirror move or update response. Supply another raw provider name with the same local projection or an additional parent. Require the previous mapping and one request through repeated restarts. Confirm only after the actual remote coordinate matches again. Return an unexpected ID, name or additional parent on a create or update. Keep local bytes and unrelated mappings. A create without positive identity must remain held.
+
+For a file without a digest, a native document and a folder, change only the returned modification time. Ordinary Stream moves and replacements must retain the uncertain outcome across restart.
+
+Change user_version or add an unexpected index to either live database with two clients open. Before maintenance, require both to stop dispatch, state and index writes and manual backup. Verify unchanged generations, cursor and mappings without automatic recovery. Separately inject an invalid record with unchanged occupancy and check the maintenance interlock through exclusive revalidation.
+
+Make both simulated listings and fresh lookups omit the checksum and modification time. Change five bytes to five different bytes. Require zero mutations for confirmed Mirror Trash, nested child deletion, Stream unlink, desktop folder Trash and staged edits across restart. Repeat with an empty checksum. Confirm retention of pending bytes and the original mappings. Include a timestamped positive control and an unchanged time with a different size.
+
+Move a child into an apparently empty folder immediately after the first unfiltered empty response without changing the folder metadata. Exercise rmdir and a folder replacement. Require zero provider mutations, retained source, destination and child, and no automatic retry after restart.
+
+Use a stale Trash selection, the wrong account, duplicate IDs, changed revision or changed Trash date. Require no provider mutation. Exercise a unique undated entry with a known revision. Lose or alter the restore response, reopen SQLite and require the exact original evidence and one request. For indexed folder Trash count exactly two provider preflight listings and zero additional folder reads while restoring and browsing.
+
+Restart before an earlier ID with the same name arrives, including a pin before the first mount. Verify plain and numbered assignments, stale writer refusal, v0 ambiguity rollback and projection loss. Read and protect a pre-upgrade timestamp-only pin while clearing the cache, then require fresh bytes for an edit. Return duplicate and contradictory entries after a lost Trash response. Preserve the mapping and request count until exactly one current entry qualifies.
+
+Hold an older projection across pinning, fail the live listing and then add a duplicate. Verify the pinned name after restart and retire the old path only after a fresh move check. Test a listing refresh during edit open, same-length wrong cached bytes and two competing opens. Rebuild with conflicting duplicate IDs and invalid parent links. Verify rollback of roots, cursor and metadata. Reject contradictory explicit Trash flags before filtering children.
+
+Keep a mount alive across an offline pin that assigns a reused path to a different ID. Return the previous owner with an earlier ID and verify both online and offline that the remembered display name cannot displace the newer pin.
+
+Pause through the private bus while another handle holds the authority lock. Assert that other clients and a reopened profile remain stopped until explicit Resume. Reopen with nested conflicts, uncertain uploads and pending edits before moving a Stream folder to desktop Trash. Require zero provider mutations for protected descendants and permit an independent sibling. Lose the folder response and check that descendants remain reserved.
+
+Hide a pinned ID without changing its parent. Browse and pin a same-name sibling across restarts. The hidden ID cannot be selected, its name remains reserved and access restoration returns that path to its original owner.
+
+Let a shared manual reader outlast the old timeout and verify the requesting client stops immediately. Check a second client after publication. Inject a short download with missing and empty provider checksums. Retain the last complete file and mapping. Race unlink and desktop Trash with writing a clean stage, then race a pending truncation with successful Trash.
+
+At the final Mirror publication boundary after temporary-file verification, request Pause from a second client or change the destination bytes in place and restore its mtime. Require both replacements to fail and keep the last local bytes.
+
+Hide a mapped Mirror ID while a lower-ID duplicate appears. Repeat after reopening with the local copy present and absent. Keep the mapping and previous bytes, send no request to modify Drive and restore the original path after access returns.
+
+Repeat an ancestor listing through a nested Mirror selection and omit a sibling on the second read. Require failure before planning, with bytes and mapping intact. For ordinary Google item metadata and upload receipt decoding, exercise true, false and absent Trash flags on synthetic records with identical metadata. Only an explicit false flag and matching ID may count as active evidence. Verify uncertain receipt handling and retained stages separately.
+
+Between the Mirror planning check and upload session startup, change only the remote digest and content while retaining ID, size, parent, name and timestamp. Assert no update request, no mapping change, a pending journal entry and both copies intact.
+
+Recreate identical local bytes on a fresh inode after a deletion prompt. Compare again after backup and loss of state. Repeat with explicit restore of an item lacking a provider checksum. Require prompt retirement without inventing a checksum or approving unverifiable inventory. Test invalid feed positions, inconsistent item IDs, missing payloads and blank cursor writes. Reopen with the previous cursor intact.
+
+Move a file and a populated folder out of a selected tree and back after Ask, preserving inode and timestamps. Require zero transfers, unchanged mappings, no obsolete prompt and an exact comparison after backup and loss of state.
+
+Give the synthetic account a My Drive ID different from the root alias. Select root, verify that only the canonical ID was saved and require zero provider mutations.
+
+Return the same inode with changed bytes, matching length and restored mtime after Ask. Repeat for a child inside a returned folder. Require a durable conflict on that ID across two workers, both copies intact, rejection of direct cursor advancement and one successful independent sibling edit.
+
+After Ask, omit a file, folder or descendant from the provider listing. Repeat across restart with and without a same-inode local return. Require visible conflicts, stable mappings and local bytes, no mutations or cursor advancement and fresh verification when the original IDs reappear.
+
+Return the same Stream item twice with conflicting parents on two recovery surveys. Both must fail before comparison. Omit a required ancestor and verify that the saved alias still blocks approval. A complete unambiguous survey must permit review without activating the profile.
+
+Return an existing file or folder ID for a new Stream operation. Also test a known identical item, a durable alias, a contradictory concurrent feed event and a matching new event before the receipt. Reopen the profile and check the pending stage, original projected identity and mutation count. Reject folder cycles and nonfolder parents on both rebuild and incremental apply without replacing the prior cursor or listing.
+
+Publish the matching Stream alias between the first feed event and the creation receipt. Confirm only a new assignment with the exact parent and name. Repeat with a different concurrent alias and a matching pre-existing alias. Retain both uncertain outcomes and stages across restart.
+
+Publish a child referencing the proposed new ID as its parent before a file receipt. After projection loss reuse an exact ID from a prior folder operation, then test a distinct ID sharing the same prefix. Require exact identity comparisons and retention of uncertain work.
+
+Repeat Mirror recovery with a selected folder also parented by its child, a multiparent leaf and a root reporting a parent. Reject each contradictory survey. Change only the declared length with unchanged digest during comparison and again between review and activation. Retain the recovery pause. EX03 also checks canonical root selection, deselection and reselection.
+
+FS06 also reports a length one byte below or above the actual ordinary file size, with a matching provider checksum. Require a failed download without publication, successful independent work and exactly one download after correcting the length.

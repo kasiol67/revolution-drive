@@ -203,7 +203,21 @@ async fn run(
     status: watch::Sender<HostStatus>,
 ) {
     let background = services.background_sync();
-    let mut paused = false;
+    let mut maintenance = std::time::Instant::now();
+    let mut paused = services.local.state.check_dispatch().is_err();
+    if paused {
+        status.send_modify(|s| s.state = STATE_PAUSED.into());
+    }
+    let pause = || async {
+        let state = services.local.state.clone();
+        let saved = tokio::task::spawn_blocking(move || state.manual_pause(true)).await;
+        status.send_modify(|s| {
+            s.state = STATE_PAUSED.into();
+            if !matches!(saved, Ok(Ok(()))) {
+                s.errors.push((String::new(), i18n.tr("recovery-blocked")));
+            }
+        });
+    };
     let mut reconcile_only = false;
     let mut force = false;
     let mut confirmed: HashSet<AccountId> = HashSet::new();
@@ -221,6 +235,20 @@ async fn run(
         Some(services.local.accounts.find_by_email(&email).ok()??.id)
     };
     loop {
+        if !paused && maintenance.elapsed() >= Duration::from_secs(60) {
+            let state = services.local.state.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || state.maintain()).await,
+                Ok(Ok(()))
+            ) {
+                paused = true;
+                status.send_modify(|s| {
+                    s.state = STATE_PAUSED.into();
+                    s.errors.push((String::new(), i18n.tr("backup-failed")));
+                });
+            }
+            maintenance = std::time::Instant::now();
+        }
         if let (Ok(settings), Ok(accounts)) = (
             services.local.get_settings().execute(),
             services.local.list_accounts().execute(),
@@ -279,7 +307,7 @@ async fn run(
                         command = commands.recv() => match command {
                             None => return,
                             Some(Command::Pause) => {
-                                paused = true;
+                                pause().await;paused = true;
                                 break None;
                             }
                             Some(Command::SyncNow) => force = true,
@@ -334,17 +362,15 @@ async fn run(
                 Some(Command::Reconcile) => reconcile_only = true,
                 Some(Command::SyncNow) => {
                     force = true;
-                    if paused {
-                        // Syncing now implies resuming.
-                        paused = false;
-                    }
+                    // A request for work never clears a durable pause.
                 }
                 Some(Command::Pause) => {
                     paused = true;
-                    status.send_modify(|s| s.state = STATE_PAUSED.into());
+                    pause().await;
                 }
                 Some(Command::Resume) => {
-                    paused = false;
+                    let state=services.local.state.clone();
+                    paused = !matches!(tokio::task::spawn_blocking(move||state.manual_pause(false)).await,Ok(Ok(())));
                     force = true;
                 }
                 Some(Command::Shutdown(done)) => {
@@ -353,8 +379,7 @@ async fn run(
                     return;
                 }
                 Some(Command::ConfirmDeletions(email)) => {
-                    confirmed.extend(account_id(&email));
-                    paused = false;
+                    if !paused{confirmed.extend(account_id(&email));}
                 }
             },
         }
@@ -837,7 +862,10 @@ mod tests {
                 .output()
                 .unwrap();
             let out = String::from_utf8_lossy(&result.stdout);
-            assert!(result.status.success() && out.contains("1 passed"), "{out}");
+            assert!(
+                result.status.success() && out.contains("1 passed"),
+                "isolated pause probe failed"
+            );
             return;
         }
         let marker = PathBuf::from(std::env::var_os("RD_ISOLATED_PAUSE_PROBE").unwrap());
@@ -845,6 +873,7 @@ mod tests {
         assert!(std::env::var_os("XDG_CONFIG_HOME").is_none());
         assert!(std::env::var_os("XDG_DATA_HOME").is_none());
         let i18n = Localizer::from_system();
+        crate::LocalServices::initialize(&i18n).unwrap();
         let services = Arc::new(Services::new(&i18n).await.unwrap());
         let make = |id: &str| Account {
             id: AccountId::new(id),
@@ -860,12 +889,28 @@ mod tests {
             .unwrap();
         let mut status = host.status();
         let client = Client::connect().await.unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(
+                revolution_drive_adapter_config::data_dir()
+                    .unwrap()
+                    .join("locks/authority"),
+            )
+            .unwrap();
+        held.lock().unwrap();
         client.pause().await.unwrap();
         let timeout = Duration::from_secs(5);
         tokio::time::timeout(timeout, status.wait_for(|s| s.state == STATE_PAUSED))
             .await
             .unwrap()
             .unwrap();
+        assert!(local.state.check_dispatch().is_err());
+        drop(held);
+        assert!(local.state.check_dispatch().is_err());
         let mut settings = local.settings.load().unwrap();
         settings.select(&b.id, DriveItemId::new("folder"));
         local.settings.save(&settings).unwrap();
@@ -882,6 +927,7 @@ mod tests {
             .unwrap();
         assert_eq!(*status.borrow(), before);
         assert_eq!(client.status().await.unwrap().state, STATE_PAUSED);
+        assert!(local.state.check_dispatch().is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"pending");
         client.resume().await.unwrap();
         tokio::time::timeout(
@@ -891,6 +937,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(local.state.check_dispatch().is_ok());
         host.shutdown().await;
     }
 

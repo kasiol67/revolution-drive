@@ -36,13 +36,30 @@ pub struct UploadOutcome {
 
 /// Reads a staged file for uploading.
 struct StagedReader<'a, G> {
+    state: &'a StreamState,
+    generation: u64,
     staging: &'a G,
     key: String,
     offset: u64,
+    digest: Option<String>,
 }
 
 impl<G: StagingArea> FileReader for StagedReader<'_, G> {
+    fn stage_digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+    fn stage_key(&self) -> Option<&str> {
+        Some(&self.key)
+    }
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
+        let table = self.state.table();
+        if table
+            .staged
+            .get(&self.key)
+            .is_none_or(|s| s.file.editing || s.generation != self.generation)
+        {
+            return Err(PortError::isolation());
+        }
         let data = self.staging.read_at(&self.key, self.offset, buf.len())?;
         buf[..data.len()].copy_from_slice(&data);
         self.offset += data.len() as u64;
@@ -65,6 +82,77 @@ struct Sent {
 struct UploadClaim<'a> {
     state: &'a StreamState,
     key: String,
+}
+
+/// Do not hold a table mutex across a provider await. Reservation release
+/// also runs when the request is cancelled.
+pub(super) struct Retiring<'a> {
+    state: &'a StreamState,
+    members: std::sync::Mutex<Vec<DriveItemId>>,
+}
+impl<'a> Retiring<'a> {
+    fn new(state: &'a StreamState) -> Self {
+        Self {
+            state,
+            members: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    fn invalidate_observations(&self) {
+        let mut table = self.state.table();
+        if let Ok(ids) = self.members.lock() {
+            table
+                .observed
+                .retain(|_, item| ids.binary_search(&item.id).is_err());
+        }
+    }
+
+    fn reserve(
+        &self,
+        ids: &[DriveItemId],
+        staging: &impl StagingArea,
+        clean: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut table = self.state.table();
+        let affected = |file: &StagedFile| {
+            file.expected_parent
+                .as_ref()
+                .is_some_and(|p| ids.binary_search(p).is_ok())
+                || match &file.target {
+                    StagedTarget::Existing { id, .. } => {
+                        ids.binary_search(id).is_ok() || file.expected_parent.is_none()
+                    }
+                    StagedTarget::New { parent } => ids.binary_search(parent).is_ok(),
+                }
+        };
+        if ids.iter().any(|id| table.retiring.contains(id))
+            || table.staged.iter().any(|(key, s)| {
+                affected(&s.file)
+                    && (clean != Some(key.as_str())
+                        || s.dirty()
+                        || s.file.pending
+                        || s.file.editing
+                        || table.uploading.contains_key(key))
+            })
+            || staging.list()?.iter().any(affected)
+        {
+            return Err(PortError::isolation());
+        }
+        let mut members = self.members.lock().map_err(|_| PortError::isolation())?;
+        members.extend_from_slice(ids);
+        table.retiring.extend(ids.iter().cloned());
+        Ok(())
+    }
+}
+impl Drop for Retiring<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.state.table.lock()
+            && let Ok(ids) = self.members.get_mut()
+        {
+            for id in ids {
+                table.retiring.remove(id);
+            }
+        }
+    }
 }
 
 impl Drop for UploadClaim<'_> {
@@ -90,6 +178,9 @@ where
         let files = self.staging.list().map_err(AppError::Storage)?;
         let mut lens = Vec::with_capacity(files.len());
         for file in &files {
+            if file.editing {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
             lens.push(self.staging.len(&file.key).map_err(AppError::Storage)?);
         }
         let mut table = self.state.table();
@@ -124,7 +215,7 @@ where
             table
                 .staged
                 .values()
-                .filter(|s| s.dirty() && !is_ignored(&s.file.name))
+                .filter(|s| s.dirty() && !s.file.editing && !is_ignored(&s.file.name))
                 .filter(|s| s.retry_after.is_none_or(|at| Instant::now() >= at))
                 .filter(|s| match s.file.target {
                     StagedTarget::Existing { .. } => true,
@@ -147,13 +238,20 @@ where
         let parent = self.folder_of(dir)?;
         let file = StagedFile {
             pending: true,
+            editing: false,
+            expected_parent: None,
             key: self.new_key(),
             name: name.to_owned(),
             target: StagedTarget::New { parent },
             modified: SystemTime::now(),
         };
-        self.staging.create(&file).map_err(AppError::Storage)?;
         let mut table = self.state.table();
+        if let StagedTarget::New { parent } = &file.target
+            && table.retiring.contains(parent)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        self.staging.create(&file).map_err(AppError::Storage)?;
         let id = table.node_for(dir, format!("staged:{}", file.key));
         table.nodes.insert(
             id,
@@ -188,13 +286,16 @@ where
         if self.resize_local(node, if truncate { 0 } else { u64::MAX }) {
             return Ok(());
         }
-        let content = self
-            .state
-            .table()
-            .content(node)
-            .ok_or(StreamError::NotFound)?;
+        let (content, snapshot) = {
+            let table = self.state.table();
+            (
+                table.content(node).ok_or(StreamError::NotFound)?,
+                table.observed.get(&node).cloned(),
+            )
+        };
         match content {
             Content::Staged(key) => {
+                self.state.table().check_stage(&key)?;
                 if truncate {
                     self.resize(&key, 0)?;
                 }
@@ -207,27 +308,45 @@ where
                     .item(&token, &id)
                     .await
                     .map_err(AppError::Drive)?;
+                let observed = snapshot.ok_or(StreamError::NotPermitted)?;
+                if item.id != id
+                    || item.parents.len() != 1
+                    || item != observed
+                    || version_of(&observed) != version
+                    || !matches!(&observed.kind,ItemKind::File{size:n,..} if *n==size)
+                {
+                    return Err(StreamError::NotPermitted);
+                }
                 let file = StagedFile {
                     pending: truncate,
+                    editing: false,
+                    expected_parent: item.parents.first().cloned(),
                     key: self.new_key(),
                     name: item.name,
                     target: StagedTarget::Existing {
                         id: id.clone(),
-                        base_version: version.clone(),
+                        base_version: super::staged_version(&observed),
                     },
                     modified: item.modified,
                 };
-                self.staging.create(&file).map_err(AppError::Storage)?;
                 let len = if truncate { 0 } else { size };
                 if !truncate {
-                    // Copied in large pieces, through the block cache.
+                    self.staging.create(&file).map_err(AppError::Storage)?;
+                    let digestless = matches!(&observed.kind,ItemKind::File{md5,..} if md5.as_deref().is_none_or(str::is_empty));
+                    // A legacy timestamp-only block can refer to different bytes.
+                    // Keep it for pinned reads but never seed a write with it.
                     let piece =
                         self.state.config.block_size * self.state.config.readahead_blocks.max(1);
                     let mut offset = 0;
                     while offset < size {
                         let end = (offset + piece).min(size);
-                        let data = self
-                            .read_range(
+                        let data = if digestless {
+                            self.drive
+                                .download_range(&token, &id, offset, end - offset)
+                                .await
+                                .map_err(AppError::Drive)?
+                        } else {
+                            self.read_range(
                                 &id,
                                 &version,
                                 size,
@@ -235,14 +354,41 @@ where
                                 end,
                                 self.state.config.readahead_blocks,
                             )
-                            .await?;
+                            .await?
+                        };
+                        if data.len() as u64 != end - offset {
+                            return Err(StreamError::NotPermitted);
+                        }
                         self.staging
                             .write_at(&file.key, offset, &data)
                             .map_err(AppError::Storage)?;
                         offset = end;
                     }
+                    if self.staging.len(&file.key).map_err(AppError::Storage)? != size
+                        || (!digestless && self.fingerprint(&file.key, size)? != version)
+                        || self
+                            .drive
+                            .item(&token, &id)
+                            .await
+                            .map_err(AppError::Drive)?
+                            != observed
+                    {
+                        return Err(StreamError::NotPermitted);
+                    }
                 }
                 let mut table = self.state.table();
+                if table.retiring.contains(&id)
+                    || observed.parents.iter().any(|p| table.retiring.contains(p))
+                    || table.observed.get(&node) != Some(&observed)
+                    || table.staged_by_drive.contains_key(&id)
+                    || !matches!(table.content(node),Some(Content::File{id:live,version:v,size:n}) if live==id && v==version && n==size)
+                {
+                    return Err(StreamError::NotPermitted);
+                }
+                // A competing open must never leave a pending truncation behind.
+                if truncate {
+                    self.staging.create(&file).map_err(AppError::Storage)?;
+                }
                 table.staged_by_drive.insert(id, file.key.clone());
                 if let Some(node) = table.nodes.get_mut(&node) {
                     node.content = Content::Staged(file.key.clone());
@@ -274,17 +420,18 @@ where
         if data.is_empty() {
             return Ok(0);
         }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(StreamError::NotPermitted)?;
+        let mut table = self.state.table();
+        table.check_stage(&key)?;
+        let staging = table.staged.get_mut(&key).ok_or(StreamError::NotFound)?;
+        self.begin_edit(staging)?;
         self.staging
             .write_at(&key, offset, data)
             .map_err(AppError::Storage)?;
-        let mut table = self.state.table();
-        if let Some(staging) = table.staged.get_mut(&key) {
-            staging.len = staging.len.max(offset + data.len() as u64);
-            self.publish_edit(staging)?;
-            staging.generation += 1;
-            staging.changed = Instant::now();
-            staging.file.modified = SystemTime::now();
-        }
+        self.publish_edit(staging)?;
+        staging.len = staging.len.max(end);
         Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
     }
 
@@ -304,6 +451,15 @@ where
         let Ok(key) = self.staged_key(node) else {
             return Ok(None);
         };
+        if self
+            .state
+            .table()
+            .staged
+            .get(&key)
+            .is_some_and(|s| s.file.editing)
+        {
+            return Err(StreamError::NotPermitted);
+        }
         // New files wait for `upload_pending` (see `new_file_quiet`).
         let edit =
             self.state.table().staged.get(&key).is_some_and(|s| {
@@ -328,6 +484,7 @@ where
             .map_err(AppError::Drive)?;
         let mut table = self.state.table();
         let id = table.node_for(dir, item.id.to_string());
+        table.observed.insert(id, item.clone());
         table.nodes.insert(
             id,
             Node {
@@ -360,19 +517,36 @@ where
             .ok_or(StreamError::NotFound)?;
         match content {
             Content::Staged(key) => {
+                self.protect_stage(&key)?;
                 let target = self
                     .state
                     .table()
                     .staged
                     .get(&key)
                     .map(|s| s.file.target.clone());
-                if let Some(StagedTarget::Existing { id, .. }) = target {
-                    self.trash_item(&id, &self.folder_of(dir)?).await?;
-                }
+                let _retiring = if let Some(StagedTarget::Existing { id, .. }) = target {
+                    Some(
+                        self.trash_item(
+                            entry.attr.id,
+                            &id,
+                            &self.folder_of(dir)?,
+                            crate::ports::TrashScope::Entry,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 self.drop_staged(&key)?;
             }
             Content::File { id, .. } | Content::Shortcut { id, .. } => {
-                self.trash_item(&id, &self.folder_of(dir)?).await?;
+                self.trash_item(
+                    entry.attr.id,
+                    &id,
+                    &self.folder_of(dir)?,
+                    crate::ports::TrashScope::Entry,
+                )
+                .await?;
             }
             _ => return Err(StreamError::IsDir),
         }
@@ -401,7 +575,23 @@ where
                 if !self.list(entry.attr.id).await?.is_empty() {
                     return Err(StreamError::NotEmpty);
                 }
-                self.trash_item(&id, &self.folder_of(dir)?).await?;
+                let token = self.tokens.access_token(self.account).await?;
+                if !self
+                    .drive
+                    .fresh_children(&token, &id)
+                    .await
+                    .map_err(AppError::Drive)?
+                    .is_empty()
+                {
+                    return Err(StreamError::NotEmpty);
+                }
+                self.trash_item(
+                    entry.attr.id,
+                    &id,
+                    &self.folder_of(dir)?,
+                    crate::ports::TrashScope::Entry,
+                )
+                .await?;
             }
             Content::Root | Content::SharedDrives => return Err(StreamError::NotPermitted),
             _ => return Err(StreamError::NotDir),
@@ -431,6 +621,7 @@ where
             _ => return Err(StreamError::NotPermitted),
         }
         let source = self.lookup(dir, name).await?.ok_or(StreamError::NotFound)?;
+        let source_snapshot = self.state.table().observed.get(&source.attr.id).cloned();
         let old_parent = self.folder_of(dir)?;
         let new_parent = self.folder_of(new_dir)?;
         let target = self
@@ -446,6 +637,16 @@ where
         // Values are taken out of the table first: a lock in an `if let` or
         // `match` condition lasts for the whole block, and locking again
         // inside it would deadlock.
+        if let Content::Staged(key) = &content
+            && self
+                .state
+                .table()
+                .staged
+                .get(key)
+                .is_none_or(|s| s.file.editing)
+        {
+            return Err(StreamError::NotPermitted);
+        }
         let source_target = match &content {
             Content::Staged(key) => self.staged_target(key),
             _ => None,
@@ -454,19 +655,60 @@ where
             .as_ref()
             .and_then(|t| self.state.table().content(t.attr.id));
 
+        let destination = target
+            .as_ref()
+            .and_then(|entry| self.state.table().observed.get(&entry.attr.id).cloned());
         // A file never uploaded (typically an editor's temporary file).
         if let Content::Staged(key) = &content
-            && let Some(StagedTarget::New { .. }) = source_target
+            && let Some(StagedTarget::New { .. }) = &source_target
         {
+            let captured = self
+                .state
+                .table()
+                .staged
+                .get(key)
+                .map(|s| (s.generation, s.file.clone()))
+                .ok_or(StreamError::NotFound)?;
+            if let Some(entry) = &target {
+                let expected_id = match &target_content {
+                    Some(Content::File { id, .. }) => Some(id.clone()),
+                    Some(Content::Staged(other)) => match self.staged_target(other) {
+                        Some(StagedTarget::Existing { id, .. }) => Some(id),
+                        Some(StagedTarget::New { .. }) => None,
+                        None => return Err(StreamError::NotFound),
+                    },
+                    _ => return Err(StreamError::NotPermitted),
+                };
+                if let Some(id) = expected_id {
+                    let original = destination.as_ref().ok_or(StreamError::NotPermitted)?;
+                    let token = self.tokens.access_token(self.account).await?;
+                    if original.id != id
+                        || !crate::ports::revision_evidence(original)
+                        || original.parents.as_slice() != std::slice::from_ref(&new_parent)
+                        || !original.capabilities.edit
+                        || self
+                            .drive
+                            .item(&token, &id)
+                            .await
+                            .map_err(AppError::Drive)?
+                            != *original
+                        || self.state.table().observed.get(&entry.attr.id) != Some(original)
+                    {
+                        return Err(StreamError::NotPermitted);
+                    }
+                }
+            }
             let new_target = match &target {
                 None => StagedTarget::New {
                     parent: new_parent.clone(),
                 },
                 Some(_) => match target_content {
                     // Saving over a file: its new version, keeping history and sharing.
-                    Some(Content::File { id, version, .. }) => StagedTarget::Existing {
+                    Some(Content::File { id, .. }) => StagedTarget::Existing {
                         id,
-                        base_version: version,
+                        base_version: super::staged_version(
+                            destination.as_ref().ok_or(StreamError::NotPermitted)?,
+                        ),
                     },
                     Some(Content::Staged(other)) => {
                         let replaced = self.staged_target(&other);
@@ -478,12 +720,30 @@ where
                     _ => return Err(StreamError::NotPermitted),
                 },
             };
-            let file = {
+            {
                 let mut table = self.state.table();
+                table.check_stage(key)?;
+                if table.retiring.contains(&new_parent)
+                    || matches!(&new_target,StagedTarget::Existing{id,..} if table.retiring.contains(id))
+                {
+                    return Err(StreamError::NotPermitted);
+                }
                 let staging = table.staged.get_mut(key).ok_or(StreamError::NotFound)?;
-                staging.file.name = new_name.to_owned();
-                staging.file.target = new_target.clone();
-                let file = staging.file.clone();
+                if staging.file.editing
+                    || captured.0 != staging.generation
+                    || captured.1 != staging.file
+                {
+                    return Err(StreamError::NotPermitted);
+                }
+                let mut file = staging.file.clone();
+                file.name = destination
+                    .as_ref()
+                    .map_or_else(|| new_name.to_owned(), |item| item.name.clone());
+                file.target = new_target.clone();
+                file.expected_parent = matches!(&new_target, StagedTarget::Existing { .. })
+                    .then(|| new_parent.clone());
+                self.staging.update(&file).map_err(AppError::Storage)?;
+                staging.file = file;
                 if let StagedTarget::Existing { id, .. } = &new_target {
                     table.staged_by_drive.insert(id.clone(), key.clone());
                     table
@@ -496,9 +756,7 @@ where
                 }
                 table.invalidate(dir);
                 table.invalidate(new_dir);
-                file
-            };
-            self.staging.update(&file).map_err(AppError::Storage)?;
+            }
             // Renamed after it was closed: no flush will come. A failure is
             // retried later; the content is safe in the staging area.
             if !is_ignored(new_name) {
@@ -525,39 +783,121 @@ where
             | Content::TrashInfo(_)
             | Content::Trashed { .. } => return Err(StreamError::NotPermitted),
         };
-        // Replacing: what was there goes to the trash, where it can be restored.
-        if let Some(target) = target {
-            match target.attr.kind {
-                super::NodeKind::File => self.unlink(new_dir, new_name).await?,
-                super::NodeKind::Dir if matches!(kind, ItemKind::Folder) => {
-                    self.rmdir(new_dir, new_name).await?
-                }
-                super::NodeKind::Dir => return Err(StreamError::IsDir),
-            }
-        }
-        let name_in_drive = drive_name(new_name, &kind);
+        let original = source_snapshot.ok_or(StreamError::NotPermitted)?;
         let token = self.tokens.access_token(self.account).await?;
-        self.drive
-            .move_item(&token, &drive_id, &old_parent, &new_parent, &name_in_drive)
-            .await
-            .map_err(AppError::Drive)?;
-        let staged_file = {
+        if original.id != drive_id
+            || !original.capabilities.edit
+            || !original.parents.contains(&old_parent)
+            || self
+                .drive
+                .item(&token, &drive_id)
+                .await
+                .map_err(AppError::Drive)?
+                != original
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        // The name can be rebound while checking the source. Never authorize
+        // removal of a new occupant by looking up the destination a second time.
+        let name_in_drive = drive_name(new_name, &kind);
+        let reservation = Retiring::new(self.state);
+        let moved = if let Some(target) = target {
+            let expected = destination.ok_or(StreamError::NotPermitted)?;
+            if !expected.parents.contains(&new_parent) || !expected.capabilities.trash {
+                return Err(StreamError::NotPermitted);
+            }
+            match target_content {
+                Some(Content::File { id, .. } | Content::Shortcut { id, .. })
+                    if id == expected.id && kind != ItemKind::Folder => {}
+                Some(Content::Folder(id)) if id == expected.id && kind == ItemKind::Folder => {
+                    if !self.list(target.attr.id).await?.is_empty()
+                        || !self
+                            .drive
+                            .fresh_children(&token, &id)
+                            .await
+                            .map_err(AppError::Drive)?
+                            .is_empty()
+                    {
+                        return Err(StreamError::NotEmpty);
+                    }
+                }
+                Some(Content::Folder(_)) => return Err(StreamError::IsDir),
+                _ => return Err(StreamError::NotPermitted),
+            }
+            {
+                let table = self.state.table();
+                if table.observed.get(&target.attr.id) != Some(&expected)
+                    || table.staged_by_drive.contains_key(&expected.id)
+                    || table.staged_by_drive.contains_key(&original.id)
+                    || table.observed.get(&source.attr.id) != Some(&original)
+                {
+                    return Err(StreamError::NotPermitted);
+                }
+            }
+            if self
+                .drive
+                .item(&token, &expected.id)
+                .await
+                .map_err(AppError::Drive)?
+                != expected
+                || self
+                    .drive
+                    .item(&token, &drive_id)
+                    .await
+                    .map_err(AppError::Drive)?
+                    != original
+            {
+                return Err(StreamError::NotPermitted);
+            }
+            let mut ids = [expected.id.clone(), original.id.clone()];
+            ids.sort();
+            reservation
+                .reserve(&ids, self.staging, None)
+                .map_err(AppError::Storage)?;
+            let result = self
+                .drive
+                .replace_observed(
+                    &token,
+                    &original,
+                    &old_parent,
+                    &new_parent,
+                    &name_in_drive,
+                    &expected,
+                )
+                .await;
+            {
+                let mut table = self.state.table();
+                table.observed.remove(&target.attr.id);
+                table.invalidate(dir);
+                table.invalidate(new_dir);
+            }
+            result.map_err(AppError::Drive)?
+        } else {
+            self.drive
+                .move_observed(&token, &original, &old_parent, &new_parent, &name_in_drive)
+                .await
+                .map_err(AppError::Drive)?
+        };
+        {
             let mut table = self.state.table();
+            table.observed.insert(source.attr.id, moved);
             table
                 .by_key
                 .insert((new_dir, drive_id.to_string()), source.attr.id);
             table.invalidate(dir);
             table.invalidate(new_dir);
-            match &content {
-                Content::Staged(key) => table.staged.get_mut(key).map(|s| {
-                    s.file.name = name_in_drive.clone();
-                    s.file.clone()
-                }),
-                _ => None,
+            if let Content::Staged(key) = &content
+                && let Some(s) = table.staged.get_mut(key)
+            {
+                if s.file.editing {
+                    return Err(StreamError::NotPermitted);
+                }
+                let mut file = s.file.clone();
+                file.name = name_in_drive;
+                file.expected_parent = Some(new_parent.clone());
+                self.staging.update(&file).map_err(AppError::Storage)?;
+                s.file = file;
             }
-        };
-        if let Some(file) = staged_file {
-            self.staging.update(&file).map_err(AppError::Storage)?;
         }
         Ok(())
     }
@@ -586,7 +926,7 @@ where
             created,
             current,
             len,
-        } = match self.send(key, &file).await {
+        } = match self.send(key, &file, generation).await {
             Ok(sent) => sent,
             // Deleted or saved over meanwhile, and its content with it (which
             // is likely why this failed): nothing is left to upload.
@@ -598,8 +938,12 @@ where
             // Deleted: what was just created must not stay. (For an edit of
             // an existing file, deleting already trashed it.)
             if created.is_some() {
+                let parent = item
+                    .parents
+                    .first()
+                    .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
                 self.drive
-                    .trash(&token, &item.id)
+                    .trash_observed(&token, &item, parent, crate::ports::TrashScope::Entry)
                     .await
                     .map_err(AppError::Drive)?;
             } else if let StagedTarget::Existing { id, base_version } = &file.target {
@@ -609,13 +953,20 @@ where
             }
             return Ok(UploadOutcome::default());
         };
+        if now.editing {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         let item = match (&file.target, &now.target) {
             // Saved over an existing file (see `rename`): the content goes
             // there as its next version, uploaded next; the file just
             // created must not stay.
             (StagedTarget::New { .. }, StagedTarget::Existing { .. }) => {
+                let parent = item
+                    .parents
+                    .first()
+                    .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
                 self.drive
-                    .trash(&token, &item.id)
+                    .trash_observed(&token, &item, parent, crate::ports::TrashScope::Entry)
                     .await
                     .map_err(AppError::Drive)?;
                 return Ok(UploadOutcome::default());
@@ -626,7 +977,7 @@ where
             {
                 match self
                     .drive
-                    .move_item(&token, &item.id, parent, to, &now.name)
+                    .move_observed(&token, &item, parent, to, &now.name)
                     .await
                 {
                     Ok(moved) => moved,
@@ -653,7 +1004,10 @@ where
     /// A file passed over stays pending, for `upload_pending` to pick up.
     fn claim_upload(&self, key: &str) -> Option<(StagedFile, u64, UploadClaim<'_>)> {
         let mut table = self.state.table();
-        let staging = table.staged.get(key).filter(|s| s.dirty())?;
+        let staging = table
+            .staged
+            .get(key)
+            .filter(|s| s.dirty() && !s.file.editing)?;
         let (file, generation) = (staging.file.clone(), staging.generation);
         let drive_id = match &file.target {
             StagedTarget::Existing { id, .. } => Some(id.clone()),
@@ -675,22 +1029,63 @@ where
     /// Sends a staged file's content to Drive: as a new file, a new version
     /// of the file it edits, or a conflict copy if that file changed in Drive
     /// since editing began.
-    async fn send(&self, key: &str, file: &StagedFile) -> Result<Sent, AppError> {
-        let len = self.staging.len(key).map_err(AppError::Storage)?;
+    async fn send(&self, key: &str, file: &StagedFile, generation: u64) -> Result<Sent, AppError> {
+        let (len, digest) = {
+            let table = self.state.table();
+            if table
+                .staged
+                .get(key)
+                .is_none_or(|s| s.file.editing || s.generation != generation)
+            {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            let len = self.staging.len(key).map_err(AppError::Storage)?;
+            let digest = Some(self.fingerprint(key, len)?);
+            (len, digest)
+        };
         let token = self.tokens.access_token(self.account).await?;
         // (parent and name of a new file, or the file to update), and what
         // the original file is now if this became a conflict copy.
         let (created, existing, current) = match &file.target {
             StagedTarget::Existing { id, base_version } => {
                 let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
-                if version_of(&current) == *base_version {
-                    (None, Some(id.clone()), None)
+                if current.id != *id
+                    || !crate::ports::revision_evidence(&current)
+                    || current.parents.len() != 1
+                    || base_version.is_empty()
+                    || base_version == "t0"
+                    || base_version.starts_with("t0:")
+                    || !current.capabilities.edit
+                    || file
+                        .expected_parent
+                        .as_ref()
+                        .is_none_or(|parent| !current.parents.contains(parent))
+                {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+                if super::staged_version(&current) == *base_version {
+                    if current.name != file.name {
+                        return Err(AppError::Storage(PortError::isolation()));
+                    }
+                    (None, Some(current), None)
                 } else {
                     let parent = current
                         .parents
                         .first()
                         .cloned()
                         .ok_or_else(|| AppError::Drive(PortError::new("file has no folder")))?;
+                    if let Some(journal) = self.drive.journal() {
+                        journal
+                            .conflict(
+                                &self.account.id,
+                                Some(id),
+                                std::path::Path::new(key),
+                                "staged-divergence",
+                                base_version,
+                            )
+                            .map_err(AppError::Storage)?;
+                        return Err(AppError::Storage(PortError::isolation()));
+                    }
                     let name = conflict_copy_name(&file.name, &self.conflict_label);
                     (Some((parent, name)), None, Some(current))
                 }
@@ -699,10 +1094,22 @@ where
         };
         let target = match (&created, &existing) {
             (Some((parent, name)), _) => UploadTarget::New { parent, name },
-            (None, Some(id)) => UploadTarget::Existing(id),
+            (None, Some(item)) => UploadTarget::Existing(item),
             (None, None) => unreachable!("one of them is set"),
         };
+        if self
+            .state
+            .table()
+            .staged
+            .get(key)
+            .is_none_or(|s| s.file.editing || s.generation != generation)
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         let mut reader = StagedReader {
+            state: self.state,
+            generation,
+            digest,
             staging: self.staging,
             key: key.to_owned(),
             offset: 0,
@@ -731,23 +1138,43 @@ where
         replaced: &str,
         uploaded: &DriveItem,
     ) -> Result<(), AppError> {
-        let file = {
-            let mut table = self.state.table();
-            let Some(key) = table.staged_by_drive.get(id).cloned() else {
-                return Ok(());
-            };
-            let Some(staging) = table.staged.get_mut(&key) else {
-                return Ok(());
-            };
-            match &mut staging.file.target {
-                StagedTarget::Existing { base_version, .. } if base_version == replaced => {
-                    *base_version = version_of(uploaded);
-                }
-                _ => return Ok(()),
-            }
-            staging.file.clone()
+        let mut table = self.state.table();
+        let Some(key) = table.staged_by_drive.get(id).cloned() else {
+            return Ok(());
         };
-        self.staging.update(&file).map_err(AppError::Storage)
+        let Some(staging) = table.staged.get_mut(&key) else {
+            return Ok(());
+        };
+        match &mut staging.file.target {
+            StagedTarget::Existing { base_version, .. } if base_version == replaced => {
+                *base_version = super::staged_version(uploaded);
+            }
+            _ => return Ok(()),
+        }
+        self.staging
+            .update(&staging.file)
+            .map_err(AppError::Storage)
+    }
+
+    fn fingerprint(&self, key: &str, len: u64) -> Result<String, AppError> {
+        use md5::{Digest, Md5};
+        let mut hash = Md5::new();
+        let mut offset = 0;
+        while offset < len {
+            let part = self
+                .staging
+                .read_at(key, offset, (len - offset).min(1 << 20) as usize)
+                .map_err(AppError::Storage)?;
+            if part.is_empty() {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            offset += part.len() as u64;
+            hash.update(part);
+        }
+        if offset != len || self.staging.len(key).map_err(AppError::Storage)? != len {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Records an upload. `current` is the original file when the upload
@@ -760,22 +1187,37 @@ where
         current: Option<&DriveItem>,
         len: u64,
     ) -> Result<(), AppError> {
-        if current.is_none() {
-            self.cache_staged(key, item, len);
+        if let Some(journal) = self.drive.journal() {
+            journal.check().map_err(AppError::Storage)?;
         }
+        // The generation check, local bytes, confirmed cache and cleanup form
+        // one critical section with write and resize. No network I/O here.
         let mut table = self.state.table();
         let Some(staging) = table.staged.get_mut(key) else {
-            return Ok(()); // Deleted meanwhile.
+            return Ok(());
         };
+        if staging.file.editing {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        if staging.generation == generation {
+            if self.drive.journal().is_some() && self.fingerprint(key, len)? != version_of(item) {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            if current.is_none() {
+                self.cache_staged(key, item, len);
+            }
+        }
         if staging.generation != generation {
             // Written to during the upload: keep it staged, as an edit of what
             // was just uploaded.
             staging.uploaded = generation;
+            staging.file.name = item.name.clone();
+            staging.file.expected_parent = item.parents.first().cloned();
             let previous = std::mem::replace(
                 &mut staging.file.target,
                 StagedTarget::Existing {
                     id: item.id.clone(),
-                    base_version: version_of(item),
+                    base_version: super::staged_version(item),
                 },
             );
             let file = staging.file.clone();
@@ -786,7 +1228,6 @@ where
             table
                 .staged_by_drive
                 .insert(item.id.clone(), key.to_owned());
-            drop(table);
             return self.staging.update(&file).map_err(AppError::Storage);
         }
         let staging = table.staged.remove(key).expect("checked above");
@@ -795,6 +1236,7 @@ where
         }
         if let Some(node) = table.node_of_staged(key) {
             let shown = current.unwrap_or(item);
+            table.observed.insert(node, shown.clone());
             if let Some(content) = content_of(shown) {
                 table.nodes.insert(
                     node,
@@ -845,25 +1287,74 @@ where
 
     pub(super) async fn trash_item(
         &self,
+        node: NodeId,
         id: &DriveItemId,
-        _parent: &DriveItemId,
-    ) -> Result<(), StreamError> {
-        let token = self.tokens.access_token(self.account).await?;
-        let item = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
-        if item.capabilities.trash {
-            self.drive
-                .trash(&token, id)
-                .await
-                .map_err(AppError::Drive)?;
-        } else {
+        parent: &DriveItemId,
+        scope: crate::ports::TrashScope,
+    ) -> Result<Retiring<'_>, StreamError> {
+        let clean = self.staged_key(node).ok();
+        let original = self
+            .state
+            .table()
+            .observed
+            .get(&node)
+            .cloned()
+            .ok_or(StreamError::NotPermitted)?;
+        if original.id != *id
+            || !crate::ports::revision_evidence(&original)
+            || original.parents.as_slice() != std::slice::from_ref(parent)
+        {
             return Err(StreamError::NotPermitted);
+        }
+        let token = self.tokens.access_token(self.account).await?;
+        let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
+        if original != current || !current.capabilities.trash {
+            return Err(StreamError::NotPermitted);
+        }
+        let reservation = Retiring::new(self.state);
+        let protect =
+            |ids: &[DriveItemId]| reservation.reserve(ids, self.staging, clean.as_deref());
+        let result = self
+            .drive
+            .trash_protected(&token, &original, parent, scope, &protect)
+            .await;
+        reservation.invalidate_observations();
+        result.map_err(AppError::Drive)?;
+        Ok(reservation)
+    }
+
+    pub(super) fn protect_stage(&self, key: &str) -> Result<(), StreamError> {
+        if self
+            .state
+            .table()
+            .staged
+            .get(key)
+            .is_some_and(|s| s.file.editing)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        if let Some(journal) = self.drive.journal() {
+            journal.check().map_err(AppError::Storage)?;
+            let table = self.state.table();
+            if table.uploading.contains_key(key) || table.staged.get(key).is_some_and(|s| s.dirty())
+            {
+                return Err(StreamError::NotPermitted);
+            }
         }
         Ok(())
     }
 
     pub(super) fn drop_staged(&self, key: &str) -> Result<(), StreamError> {
+        self.protect_stage(key)?;
         {
             let mut table = self.state.table();
+            if table.staged.get(key).is_some_and(|s| s.file.editing)
+                || self.drive.journal().is_some()
+                    && (table.uploading.contains_key(key)
+                        || table.staged.get(key).is_none_or(Staging::dirty))
+            {
+                return Err(StreamError::NotPermitted);
+            }
             if let Some(staging) = table.staged.remove(key)
                 && let StagedTarget::Existing { id, .. } = staging.file.target
             {
@@ -874,26 +1365,42 @@ where
         Ok(())
     }
 
-    fn publish_edit(&self, staging: &mut Staging) -> Result<(), AppError> {
-        if !staging.file.pending {
-            let mut file = staging.file.clone();
-            file.pending = true;
-            self.staging.update(&file).map_err(AppError::Storage)?;
-            staging.file = file;
+    // Hold the table across the durable edit marker, byte write, sync and
+    // publication. A failed operation stays protected even after restart.
+    fn begin_edit(&self, staging: &mut Staging) -> Result<(), AppError> {
+        if staging.file.editing {
+            return Err(AppError::Storage(PortError::isolation()));
         }
+        staging.file.editing = true;
+        self.staging
+            .update(&staging.file)
+            .map_err(AppError::Storage)
+    }
+
+    fn publish_edit(&self, staging: &mut Staging) -> Result<(), AppError> {
+        let generation = staging
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let mut file = staging.file.clone();
+        file.pending = true;
+        file.editing = false;
+        file.modified = SystemTime::now();
+        self.staging.update(&file).map_err(AppError::Storage)?;
+        staging.file = file;
+        staging.generation = generation;
+        staging.changed = Instant::now();
         Ok(())
     }
 
     fn resize(&self, key: &str, len: u64) -> Result<(), StreamError> {
-        self.staging.set_len(key, len).map_err(AppError::Storage)?;
         let mut table = self.state.table();
-        if let Some(staging) = table.staged.get_mut(key) {
-            staging.len = len;
-            self.publish_edit(staging)?;
-            staging.generation += 1;
-            staging.changed = Instant::now();
-            staging.file.modified = SystemTime::now();
-        }
+        table.check_stage(key)?;
+        let staging = table.staged.get_mut(key).ok_or(StreamError::NotFound)?;
+        self.begin_edit(staging)?;
+        self.staging.set_len(key, len).map_err(AppError::Storage)?;
+        self.publish_edit(staging)?;
+        staging.len = len;
         Ok(())
     }
 

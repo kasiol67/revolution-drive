@@ -396,3 +396,18 @@ mass-count =
         [one] { $count } file
        *[other] { $count } files
     }
+
+recovery-blocked = Synchronization is paused. Check private local storage, database compatibility and recovery status. Preserve all database and staging files.
+
+profile-create = Create a new local profile
+profile-needed = For a new installation, create a local profile here or run revolution-drive initialize. If you have used this installation before, stop and check its storage location.
+backup-create = Create a verified local database backup
+backup-failed = The database backup failed. Keep existing copies and check local storage.
+
+analysis-run = Run recovery analysis
+analysis-incomplete = Analysis is incomplete or out of date. Synchronization remains paused. Check access and run the analysis again.
+analysis-report = Incident { $incident }, revision { $revision }. Backup from { $date }. Rejected copies { $rejected }. Accounts { $accounts }. Verified file records { $verified }. Differences or unresolved checks { $differences }. Synchronization is paused.
+analysis-prompt = Type APPROVE to approve this report and allow synchronization after rechecking. Press Enter to stay paused.
+
+reconstruct-start = Start reconstruction
+reconstruct-needed = No usable backup was found. Reconstruction prepares an isolated comparison. Files may remain unidentified. Synchronization stays paused until a separate review and explicit approval.

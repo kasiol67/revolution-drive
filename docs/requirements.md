@@ -52,3 +52,5 @@ The developer checks [actual sign-in](tests.md#developer-only-manual-google-sign
 [Sync semantics](synchronization.md) define the two document policies and folder cleanup. The [interface](interface.md) defines which consequences users must see. The [localization guide](localization.md) governs catalog maintenance and language selection. Keep the code and documentation in English regardless of the chat language. The [GitHub workflow](github.md) describes release ownership.
 
 When the owner approves a change, update the affected requirements, acceptance scenarios and related guides in the same PR. Keep proposed features clearly labeled. For future releases, distinguish new targets from behavior already shipped. Use the root `CHANGELOG.md` for release history. Keep [docs/tests.md](tests.md) and its executable cases up to date in every affected PR.
+
+See [phase 3 implementation boundaries](database.md#phase-3-implementation) and [restart behavior](synchronization.md#restart-boundaries-in-phase-3) for the current subset. A passing implementation test cannot authorize a release while any applicable acceptance check is missing.

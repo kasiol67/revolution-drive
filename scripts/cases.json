@@ -1,7 +1,8 @@
 {
   "FS01": {
     "tests": [
-      "file_operations/fs01_real_bytes_and_mappings"
+      "file_operations/fs01_real_bytes_and_mappings",
+      "file_operations/divergent_mirror_uploads_preserve_existing_identities"
     ]
   },
   "FS02": {
@@ -18,7 +19,18 @@
       "file_operations/fs03_atomic_save_then_unmapped_move_keeps_the_source",
       "file_operations/fs03_occupied_move_is_neither_a_deletion_nor_an_update",
       "revolution_drive_application/use_cases::sync::tests::local_renames_and_moves_happen_in_drive",
-      "revolution_drive_application/use_cases::sync::tests::follows_renames_and_moves_in_drive_without_downloading"
+      "revolution_drive_application/use_cases::sync::tests::follows_renames_and_moves_in_drive_without_downloading",
+      "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
+      "revolution_drive_application/streaming::tests::stale_source_cannot_replace_another_file",
+      "revolution_drive_application/streaming::tests::replacement_keeps_the_original_destination_across_a_listing_refresh",
+      "revolution_drive_application/streaming::tests::temporary_save_cannot_update_a_moved_target_before_or_after_restart",
+      "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch",
+      "file_operations/renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress",
+      "file_operations/missing_folder_cannot_take_over_an_occupied_rename_destination",
+      "file_operations/parent_repath_carries_the_exact_child_prompt_to_restore",
+      "file_operations/stream_move_holds_divergent_responses_without_changing_the_index",
+      "file_operations/mirror_reconciliation_requires_the_raw_name_and_sole_parent",
+      "file_operations/stream_moves_without_digests_require_the_original_timestamp"
     ],
     "gap": "Move nested folders between parents in both directions"
   },
@@ -27,21 +39,32 @@
       "file_operations/fs04_atomic_save",
       "file_operations/fs04_missing_remote_digest_defers_the_replacement",
       "file_operations/fs04_equal_metadata_replacement_verifies_bytes_before_rebinding",
-      "revolution_drive_application/streaming::tests::saving_through_a_temporary_file_keeps_the_files_identity"
+      "revolution_drive_application/streaming::tests::saving_through_a_temporary_file_keeps_the_files_identity",
+      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause",
+      "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart"
     ]
   },
   "FS05": {
     "tests": [
       "revolution_drive_application/background::tests::failed_sync_keeps_the_cursor_so_it_retries",
       "file_operations/au05_disconnect_cannot_retarget_pending_edit",
-      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound"
+      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound",
+      "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
+      "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
+      "file_operations/provider_edit_after_planning_prevents_trash_and_update"
     ],
     "gap": "Durable offline Mirror edits and conflict after pause"
   },
   "FS06": {
     "tests": [
       "revolution_drive_application/use_cases::sync::tests::rejects_downloads_with_wrong_checksum",
-      "revolution_drive_adapter_localfs/tests::dropped_writer_leaves_nothing_behind"
+      "revolution_drive_adapter_localfs/tests::dropped_writer_leaves_nothing_behind",
+      "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state",
+      "file_operations/incomplete_digestless_download_preserves_the_previous_mapping_and_bytes",
+      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
+      "file_operations/filtered_mirror_identity_does_not_authorize_deletion_or_path_reuse",
+      "file_operations/overlapping_mirror_selections_require_complete_stable_membership",
+      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest"
     ],
     "gap": "Disk full, denied writes and user edits during recovery"
   },
@@ -62,14 +85,16 @@
       "revolution_drive_adapter_config/settings::rejects_parent_descendant_and_redirected_storage",
       "revolution_drive_composition/stream::custom_mount_cannot_cover_another_account",
       "revolution_drive_adapter_cache/tests::cache_paths_do_not_alias_or_follow_links",
-      "revolution_drive_adapter_localfs/staging::tests::staging_rejects_traversal_and_linked_data"
+      "revolution_drive_adapter_localfs/staging::tests::staging_rejects_traversal_and_linked_data",
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
     ],
     "gap": "User-defined filename and extension filters"
   },
   "FS09": {
     "tests": [
       "file_operations/fs09_duplicate_survivors_and_other_account",
-      "file_operations/au05_disconnect_cannot_retarget_pending_edit"
+      "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval"
     ],
     "gap": "Repeat deletion and replacement for duplicate folders and queued view changes"
   },
@@ -85,7 +110,11 @@
       "file_operations/tr02_moved_out_child_blocks_parent_trash_and_new_upload",
       "revolution_drive_application/use_cases::sync::tests::deleting_a_folder_trashes_it_as_one_item",
       "file_operations/tr02_moved_in_child_invalidates_folder_confirmation",
-      "file_operations/tr02_skipped_shortcut_prevents_trashing_its_parent"
+      "file_operations/tr02_skipped_shortcut_prevents_trashing_its_parent",
+      "file_operations/stale_or_incomplete_subtree_holds_every_mapping",
+      "revolution_drive_application/streaming::tests::rmdir_checks_hidden_and_new_children_beyond_the_index",
+      "file_operations/confirmed_subtree_retires_each_matching_member_prompt",
+      "revolution_drive_application/streaming::tests::trashed_folders_come_back_with_their_content"
     ],
     "gap": "Drive shortcut deletion must preserve its target"
   },
@@ -94,13 +123,42 @@
       "revolution_drive_adapter_google/drive::transport::trash_http_contract",
       "revolution_drive_application/streaming::tests::trash_denial_never_detaches_a_parent",
       "revolution_drive_application/use_cases::sync::tests::trash_denial_never_detaches_a_parent",
-      "revolution_drive_application/use_cases::sync::tests::denied_folder_retains_child_identity"
+      "revolution_drive_application/use_cases::sync::tests::denied_folder_retains_child_identity",
+      "revolution_drive_application/streaming::tests::cached_delete_refuses_moved_and_edited_drive_items",
+      "file_operations/recreated_folder_retires_deletion_prompts_without_resuming_recovery",
+      "file_operations/stale_or_duplicate_trash_selections_cannot_authorize_restore"
     ],
     "gap": "Persistent account-specific problem for denial and ambiguity"
   },
   "TR04": {
     "tests": [
-      "revolution_drive_adapter_google/drive::transport::trash_http_contract"
+      "revolution_drive_adapter_google/drive::transport::trash_http_contract",
+      "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
+      "file_operations/provider_edit_after_planning_prevents_trash_and_update",
+      "file_operations/uncertain_folder_trash_confirms_all_or_none_on_restart",
+      "revolution_drive_application/streaming::tests::stale_source_cannot_replace_another_file",
+      "revolution_drive_application/streaming::tests::replacement_keeps_the_original_destination_across_a_listing_refresh",
+      "revolution_drive_application/streaming::tests::temporary_save_cannot_update_a_moved_target_before_or_after_restart",
+      "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict",
+      "file_operations/verified_restore_retires_only_the_matching_deletion_prompt",
+      "revolution_drive_application/streaming::tests::a_pending_create_and_a_same_name_remote_block_ambiguous_unlink",
+      "file_operations/recreated_folder_retires_deletion_prompts_without_resuming_recovery",
+      "file_operations/confirmed_subtree_retires_each_matching_member_prompt",
+      "file_operations/renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress",
+      "file_operations/recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_prompt",
+      "file_operations/parent_repath_carries_the_exact_child_prompt_to_restore",
+      "file_operations/replacement_claims_both_ids_and_destination_before_trash",
+      "revolution_drive_application/streaming::tests::replacement_cannot_move_a_folder_into_its_descendant",
+      "revolution_drive_adapter_sqlite/checks::resolved_prompts_survive_reuse_of_an_identical_revision",
+      "revolution_drive_adapter_sqlite/checks::interrupted_move_preserves_the_original_prompt_until_verified",
+      "file_operations/mirror_trash_requires_usable_revisions_for_every_member",
+      "file_operations/indexed_trash_needs_revision_evidence_before_reserving",
+      "revolution_drive_application/streaming::tests::missing_revisions_hold_stream_trash_and_staged_bytes_after_restart",
+      "revolution_drive_application/streaming::tests::digestless_size_change_blocks_trash_with_the_same_time",
+      "revolution_drive_application/streaming::tests::rmdir_rejects_a_child_arriving_after_the_empty_listing",
+      "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
+      "file_operations/stale_or_duplicate_trash_selections_cannot_authorize_restore",
+      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay"
     ],
     "gap": "Restart, restore and new edits during ambiguity"
   },
@@ -113,7 +171,13 @@
       "revolution_drive_application/use_cases::sync::tests::missing_path_without_evidence_never_trashes",
       "file_operations/au05_disconnect_cannot_retarget_pending_edit",
       "revolution_drive_application/use_cases::sync_mode::tests::stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations",
-      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints"
+      "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints",
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "file_operations/provider_edit_after_planning_prevents_trash_and_update",
+      "file_operations/stale_or_incomplete_subtree_holds_every_mapping",
+      "revolution_drive_application/streaming::tests::cached_delete_refuses_moved_and_edited_drive_items",
+      "revolution_drive_application/streaming::tests::rmdir_checks_hidden_and_new_children_beyond_the_index",
+      "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings"
     ],
     "gap": "Missing DB, disconnection and access loss"
   },
@@ -125,7 +189,8 @@
       "file_operations/ex01_replaced_entries_survive_cleanup",
       "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline",
       "revolution_drive_gui/folders_page::exclusion_is_unavailable_for_selected_and_inherited_folders",
-      "locale_tests.authentication"
+      "locale_tests.authentication",
+      "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict"
     ],
     "gap": "Nested deselection and protected exports"
   },
@@ -140,7 +205,8 @@
       "revolution_drive_application/use_cases::sync::tests::reselecting_adopts_kept_copies_including_shortcuts",
       "file_operations/ex03_matching_metadata_alone_never_rebinds_a_replacement",
       "file_operations/ex03_remote_rename_does_not_authorize_an_unrelated_local_file",
-      "file_operations/ex03_cleanup_error_revokes_write_authority_before_reselection"
+      "file_operations/ex03_cleanup_error_revokes_write_authority_before_reselection",
+      "revolution_drive_application/use_cases::change_selection::tests::root_alias_selects_only_the_canonical_my_drive_folder"
     ],
     "gap": "Unknown hashes, nested exclusions and type collision"
   },
@@ -169,7 +235,12 @@
     "tests": [
       "revolution_drive_application/use_cases::sync::tests::changed_on_both_sides_keeps_both_versions",
       "revolution_drive_composition/host::tests::each_problem_is_notified_once_until_it_recovers",
-      "file_operations/cf01_reselection_never_overwrites_or_uploads_divergent_edits"
+      "file_operations/cf01_reselection_never_overwrites_or_uploads_divergent_edits",
+      "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
+      "file_operations/provider_edit_after_planning_prevents_trash_and_update",
+      "file_operations/unresolved_versions_survive_restart_and_only_hold_related_work",
+      "file_operations/untracked_collision_is_not_a_new_upload_when_remote_disappears",
+      "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch"
     ],
     "gap": "User choices, persistent notification and full restart"
   },
@@ -181,7 +252,11 @@
   },
   "CF03": {
     "tests": [
-      "revolution_drive_application/use_cases::sync::tests::deleted_file_comes_back_if_it_changed_in_drive"
+      "revolution_drive_application/use_cases::sync::tests::deleted_file_comes_back_if_it_changed_in_drive",
+      "file_operations/unresolved_versions_survive_restart_and_only_hold_related_work",
+      "file_operations/untracked_collision_is_not_a_new_upload_when_remote_disappears",
+      "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict",
+      "file_operations/missing_folder_cannot_take_over_an_occupied_rename_destination"
     ],
     "gap": "Persistent conflict and stale-choice prevention"
   },
@@ -213,22 +288,54 @@
   "RC01": {
     "tests": [
       "revolution_drive_application/streaming::tests::failed_background_listings_wait_before_retrying",
-      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound"
+      "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound",
+      "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
+      "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
+      "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
+      "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget"
     ],
     "gap": "Clock-controlled throttling, outage and write recovery"
   },
   "RC02": {
     "tests": [
       "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
-      "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record"
+      "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record",
+      "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
+      "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
+      "file_operations/restored_mirror_requires_live_identity_bytes_and_fresh_consent",
+      "revolution_drive_adapter_sqlite/checks::unfinished_marker_is_resolved_on_both_sides_of_commit",
+      "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
+      "file_operations/stream_rejects_an_unverified_digest_without_replaying",
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
+      "file_operations/uncertain_folder_trash_confirms_all_or_none_on_restart",
+      "file_operations/unresolved_versions_survive_restart_and_only_hold_related_work",
+      "revolution_drive_adapter_sqlite/checks::uncertain_stream_item_keeps_sibling_ids_independent_and_named_destinations_reserved",
+      "file_operations/replacement_claims_both_ids_and_destination_before_trash",
+      "revolution_drive_adapter_sqlite/checks::interrupted_move_preserves_the_original_prompt_until_verified",
+      "file_operations/stream_move_holds_divergent_responses_without_changing_the_index",
+      "file_operations/mirror_reconciliation_requires_the_raw_name_and_sole_parent",
+      "file_operations/divergent_mirror_uploads_preserve_existing_identities",
+      "file_operations/stream_moves_without_digests_require_the_original_timestamp",
+      "revolution_drive_application/streaming::tests::missing_revisions_hold_stream_trash_and_staged_bytes_after_restart",
+      "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
+      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
+      "file_operations/mirror_revision_change_before_session_preserves_both_copies"
     ],
-    "gap": "Crash after server acceptance before acknowledgement"
+    "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
   "RC03": {
     "tests": [
       "revolution_drive_adapter_sqlite/tests::upgrades_databases_without_inodes",
       "revolution_drive_adapter_sqlite/tests::state_survives_reopening",
-      "revolution_drive_adapter_sqlite/tests::stores_items_per_account_with_exact_times"
+      "revolution_drive_adapter_sqlite/tests::stores_items_per_account_with_exact_times",
+      "revolution_drive_adapter_sqlite/checks::existing_profile_never_reinitializes_missing_state",
+      "revolution_drive_adapter_sqlite/checks::incompatible_or_foreign_layout_is_untouched",
+      "revolution_drive_adapter_sqlite/checks::legacy_names_outlive_index_loss_and_failed_migration_rolls_back",
+      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
+      "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes",
+      "revolution_drive_adapter_sqlite/checks::legacy_column_boundaries_and_same_name_objects_are_not_ignored",
+      "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
+      "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change"
     ],
     "gap": "Migration fault, rollback and pending uploads"
   },
@@ -377,7 +484,11 @@
       "revolution_drive_application/streaming::tests::interrupted_or_unchanged_prefill_never_replays_as_an_edit",
       "revolution_drive_application/streaming::tests::editing_a_prefill_survives_restart",
       "revolution_drive_adapter_localfs/staging::tests::prefill_is_private_until_an_edit_is_published",
-      "revolution_drive_application/streaming::tests::late_index_rebuild_or_delta_cannot_restore_a_disconnected_index"
+      "revolution_drive_application/streaming::tests::late_index_rebuild_or_delta_cannot_restore_a_disconnected_index",
+      "revolution_drive_application/streaming::tests::legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit",
+      "revolution_drive_application/streaming::tests::pin_before_mount_reserves_the_plain_name_across_a_rebuild",
+      "revolution_drive_application/streaming::tests::stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner",
+      "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -395,7 +506,34 @@
       "revolution_drive_application/use_cases::offline::tests::interleaved_unpin_and_repin_keeps_both_accounts_offline",
       "revolution_drive_adapter_google/drive::transport::incomplete_or_repeating_pages_never_publish_a_partial_folder",
       "revolution_drive_application/use_cases::offline::tests::incomplete_pinned_subfolder_preserves_all_cached_descendants",
-      "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins"
+      "revolution_drive_application/use_cases::offline::tests::ambiguous_offline_paths_never_select_an_account_or_change_pins",
+      "revolution_drive_adapter_sqlite/checks::legacy_names_outlive_index_loss_and_failed_migration_rolls_back",
+      "file_operations/stream_rejects_an_unverified_digest_without_replaying",
+      "revolution_drive_application/streaming::tests::cached_delete_refuses_moved_and_edited_drive_items",
+      "revolution_drive_application/streaming::tests::detached_stage_rejects_writes_and_resize",
+      "revolution_drive_adapter_localfs/staging::tests::unfinished_edits_keep_their_bytes_and_block_replay",
+      "revolution_drive_application/streaming::tests::failed_prefix_or_resize_cannot_upload_or_replay",
+      "revolution_drive_application/streaming::tests::replacement_keeps_the_original_destination_across_a_listing_refresh",
+      "revolution_drive_application/streaming::tests::temporary_save_cannot_update_a_moved_target_before_or_after_restart",
+      "revolution_drive_application/streaming::tests::a_pending_create_and_a_same_name_remote_block_ambiguous_unlink",
+      "file_operations/replacement_claims_both_ids_and_destination_before_trash",
+      "revolution_drive_application/streaming::tests::replacement_cannot_move_a_folder_into_its_descendant",
+      "file_operations/stream_move_holds_divergent_responses_without_changing_the_index",
+      "file_operations/stream_moves_without_digests_require_the_original_timestamp",
+      "file_operations/indexed_trash_needs_revision_evidence_before_reserving",
+      "revolution_drive_application/streaming::tests::missing_revisions_hold_stream_trash_and_staged_bytes_after_restart",
+      "revolution_drive_application/streaming::tests::digestless_size_change_blocks_trash_with_the_same_time",
+      "revolution_drive_application/streaming::tests::rmdir_rejects_a_child_arriving_after_the_empty_listing",
+      "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
+      "revolution_drive_application/streaming::tests::trashed_folders_come_back_with_their_content",
+      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
+      "revolution_drive_application/streaming::tests::refreshed_versions_cannot_adopt_an_old_prefill_or_a_competing_truncation",
+      "revolution_drive_application/streaming::tests::desktop_trash_retains_nested_stages_even_after_restart",
+      "file_operations/stream_folder_trash_checks_nested_journal_evidence_and_reserves_children",
+      "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation",
+      "revolution_drive_adapter_google/drive::transport::ordinary_metadata_and_receipts_require_positive_active_identity",
+      "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
+      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss"
     ],
     "gap": "Remount under pressure with dirty content"
   },
@@ -528,8 +666,10 @@
     "gap": "Second writer, different installation, foreign marker or wrong mount at the same path. No archive writes or pruning. Preserve the local queue."
   },
   "VE06": {
-    "tests": [],
-    "gap": "Remote XDG home, network bind mount, symlink to CIFS or unknown backing store. Refuse unsafe SQLite opens before file creation. No database or sidecar reaches the share."
+    "tests": [
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
+    ],
+    "gap": "Verify actual network-backed and aliased XDG roots, including Flatpak views."
   },
   "VE07": {
     "tests": [],
@@ -560,8 +700,11 @@
     "gap": "Exclusion, cache eviction, account disconnection and pruning. Zero Drive mutations caused by archive maintenance. Preserve pending work and the Trash-only rule."
   },
   "MC01": {
-    "tests": [],
-    "gap": "All five rule boundaries. Check one below, exactly at and above each limit, at the exact time boundary and just outside it. Crossing any one rule pauses all accounts."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause"
+    ],
+    "gap": "Extend pure limit checks with complete Stream and multi-account dispatch fixtures and above-limit batches."
   },
   "MC02": {
     "tests": [],
@@ -572,27 +715,40 @@
     "gap": "Delay. A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch."
   },
   "MC04": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account"
+    ],
     "gap": "Burst and timer race. Simulate the 50-file example. Also deliver the triggering event exactly as a timer expires. The blocked batch causes no new writes."
   },
   "MC05": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account"
+    ],
     "gap": "Combined rule. Spread 200 distinct additions and moves across folders and accounts within 60 seconds. Confirm a single incident and an accurate unique total."
   },
   "MC06": {
-    "tests": [],
-    "gap": "Event identity. Repeated saves, duplicate notifications, echoes, changed extensions, atomic replacements and duplicate names across accounts produce correct counts."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause"
+    ],
+    "gap": "Exercise atomic replacements, duplicate names across accounts, verified echoes and extension changes through all clients."
   },
   "MC07": {
-    "tests": [],
-    "gap": "Existing protections. Exercise folder deletion, missing roots, incomplete scans, lost mappings and exclusion. Approval never substitutes for item-level deletion evidence."
+    "tests": [
+      "file_operations/stale_or_incomplete_subtree_holds_every_mapping"
+    ],
+    "gap": "Verify folder descendant limits, independent ratio and threshold ordering with incomplete scans."
   },
   "MC08": {
     "tests": [],
     "gap": "Both directions and all clients. Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause."
   },
   "MC09": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
+      "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval"
+    ],
     "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work."
   },
   "MC10": {
@@ -618,64 +774,194 @@
     "gap": "Verify actual alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback."
   },
   "DB01": {
-    "tests": [],
-    "gap": "New profile, legacy profile, missing database, empty database and missing marker. Only a verified first-time setup creates empty authoritative state. Existing profiles cannot start an accidental initial sync."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::existing_profile_never_reinitializes_missing_state",
+      "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes",
+      "locale_tests.startup",
+      "revolution_drive_adapter_sqlite/checks::legacy_upgrade_preserves_stream_evidence_before_creating_an_index",
+      "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
+      "revolution_drive_adapter_sqlite/checks::mixed_occupancy_changes_never_select_a_backup"
+    ],
+    "gap": "Exercise missing markers and ambiguous first-upgrade evidence in installed clients."
   },
   "DB02": {
-    "tests": [],
-    "gap": "Live WAL and interrupted backup. A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
+      "locale_tests.startup",
+      "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate"
+    ],
+    "gap": "Inject process termination during backup and failure during publication."
   },
   "DB03": {
-    "tests": [],
-    "gap": "Clock, retention and storage. Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, configuration, local-only storage and unresolved cases older than 30 days."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
+      "locale_tests.reject_volatile",
+      "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state"
+    ],
+    "gap": "Check clock jumps, fault injection, configurable retention and independent evidence lifetimes in clients."
   },
   "DB04": {
-    "tests": [],
-    "gap": "Resource failures. Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup"
+    ],
+    "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases."
   },
   "DB05": {
-    "tests": [],
-    "gap": "Physical and logical corruption. Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::incompatible_or_foreign_layout_is_untouched",
+      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
+      "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes",
+      "revolution_drive_adapter_sqlite/checks::approval_refuses_an_unreviewed_candidate_sidecar",
+      "revolution_drive_adapter_sqlite/checks::failed_maintenance_stops_other_clients_until_exclusive_validation",
+      "revolution_drive_adapter_localfs/staging::tests::unfinished_edits_keep_their_bytes_and_block_replay",
+      "revolution_drive_application/streaming::tests::failed_prefix_or_resize_cannot_upload_or_replay",
+      "revolution_drive_adapter_sqlite/checks::mixed_occupancy_changes_never_select_a_backup",
+      "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection",
+      "revolution_drive_adapter_sqlite/drive_index::tests::invalid_projection_cannot_replace_the_last_complete_index",
+      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
+      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest"
+    ],
+    "gap": "Complete application-level checks for staged data and ownership."
   },
   "DB06": {
-    "tests": [],
-    "gap": "Migration failure. Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::incompatible_or_foreign_layout_is_untouched",
+      "revolution_drive_adapter_sqlite/checks::legacy_names_outlive_index_loss_and_failed_migration_rolls_back",
+      "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes",
+      "revolution_drive_adapter_sqlite/checks::legacy_upgrade_preserves_stream_evidence_before_creating_an_index",
+      "revolution_drive_adapter_sqlite/checks::legacy_column_boundaries_and_same_name_objects_are_not_ignored",
+      "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
+      "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change",
+      "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer"
+    ],
+    "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer."
   },
   "DB07": {
-    "tests": [],
-    "gap": "Latest backup invalid. Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals"
+    ],
+    "gap": "Exercise incomplete and foreign manifests and show rejection details in clients."
   },
   "DB08": {
-    "tests": [],
-    "gap": "Snapshot predates later changes. Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay."
+    "tests": [
+      "file_operations/restored_mirror_requires_live_identity_bytes_and_fresh_consent",
+      "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval"
+    ],
+    "gap": "Trace 100 uploads and 30 renames, multiple accounts, protected pending bytes and exclusion across a generation gap."
   },
   "DB09": {
-    "tests": [],
-    "gap": "Lost response and restart. Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action."
+    "tests": [
+      "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
+      "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
+      "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
+      "file_operations/stream_rejects_an_unverified_digest_without_replaying",
+      "file_operations/uncertain_folder_trash_confirms_all_or_none_on_restart",
+      "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch",
+      "revolution_drive_application/streaming::tests::a_pending_create_and_a_same_name_remote_block_ambiguous_unlink",
+      "revolution_drive_adapter_sqlite/checks::uncertain_stream_item_keeps_sibling_ids_independent_and_named_destinations_reserved",
+      "file_operations/replacement_claims_both_ids_and_destination_before_trash",
+      "revolution_drive_adapter_sqlite/checks::interrupted_move_preserves_the_original_prompt_until_verified",
+      "file_operations/stream_move_holds_divergent_responses_without_changing_the_index",
+      "file_operations/mirror_reconciliation_requires_the_raw_name_and_sole_parent",
+      "file_operations/divergent_mirror_uploads_preserve_existing_identities",
+      "file_operations/stream_moves_without_digests_require_the_original_timestamp",
+      "file_operations/mirror_trash_requires_usable_revisions_for_every_member",
+      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
+      "revolution_drive_application/streaming::tests::desktop_trash_retains_nested_stages_even_after_restart",
+      "file_operations/stream_folder_trash_checks_nested_journal_evidence_and_reserves_children",
+      "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation",
+      "revolution_drive_adapter_google/drive::transport::ordinary_metadata_and_receipts_require_positive_active_identity",
+      "file_operations/mirror_revision_change_before_session_preserves_both_copies",
+      "file_operations/manual_reappearance_and_verified_digestless_restore_retire_stale_prompts",
+      "revolution_drive_adapter_google/drive::tests::invalid_change_pages_never_advance_the_cursor",
+      "revolution_drive_adapter_sqlite/checks::empty_cursors_cannot_invalidate_a_reopenable_profile",
+      "file_operations/unchanged_returned_file_and_subtree_close_only_verified_prompts",
+      "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart",
+      "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
+      "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
+      "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
+      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss"
+    ],
+    "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
   },
   "DB10": {
-    "tests": [],
-    "gap": "No valid backup. Keep all data. Require explicit reconstruction, then an independent review and approval."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review"
+    ],
+    "gap": "Complete explicit identity decisions for populated profiles without surviving trustworthy mappings."
   },
   "DB11": {
-    "tests": [],
-    "gap": "Drive and version indexes. Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::legacy_names_outlive_index_loss_and_failed_migration_rolls_back",
+      "revolution_drive_adapter_sqlite/checks::legacy_upgrade_preserves_stream_evidence_before_creating_an_index",
+      "revolution_drive_application/streaming::tests::pin_before_mount_reserves_the_plain_name_across_a_rebuild",
+      "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer",
+      "revolution_drive_adapter_sqlite/drive_index::tests::invalid_projection_cannot_replace_the_last_complete_index",
+      "revolution_drive_application/streaming::tests::stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner",
+      "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning",
+      "file_operations/filtered_mirror_identity_does_not_authorize_deletion_or_path_reuse",
+      "file_operations/overlapping_mirror_selections_require_complete_stable_membership",
+      "file_operations/manual_reappearance_and_verified_digestless_restore_retire_stale_prompts",
+      "file_operations/unchanged_returned_file_and_subtree_close_only_verified_prompts",
+      "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart",
+      "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
+      "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases"
+    ],
+    "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },
   "DB12": {
-    "tests": [],
-    "gap": "Zero differences. Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::existing_profile_never_reinitializes_missing_state",
+      "revolution_drive_adapter_sqlite/checks::unseen_report_and_independent_pause_block_resume",
+      "revolution_drive_adapter_sqlite/checks::interrupted_activation_restores_the_original_set_and_invalidates_consent",
+      "file_operations/restored_mirror_requires_live_identity_bytes_and_fresh_consent",
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
+      "file_operations/verified_restore_retires_only_the_matching_deletion_prompt",
+      "file_operations/recreated_folder_retires_deletion_prompts_without_resuming_recovery",
+      "file_operations/confirmed_subtree_retires_each_matching_member_prompt",
+      "file_operations/renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress",
+      "file_operations/recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_prompt",
+      "file_operations/parent_repath_carries_the_exact_child_prompt_to_restore",
+      "revolution_drive_adapter_sqlite/checks::resolved_prompts_survive_reuse_of_an_identical_revision",
+      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery"
+    ],
+    "gap": "Verify full real client comparison and approval across all worker paths."
   },
   "DB13": {
-    "tests": [],
-    "gap": "Dismissal, stale approval and headless startup. Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::existing_profile_never_reinitializes_missing_state",
+      "revolution_drive_adapter_sqlite/checks::approval_refuses_an_unreviewed_candidate_sidecar",
+      "revolution_drive_adapter_sqlite/checks::interrupted_activation_restores_the_original_set_and_invalidates_consent",
+      "file_operations/restored_mirror_requires_live_identity_bytes_and_fresh_consent",
+      "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
+      "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
+      "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review",
+      "revolution_drive_adapter_sqlite/checks::failed_maintenance_stops_other_clients_until_exclusive_validation",
+      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery"
+    ],
+    "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes."
   },
   "DB14": {
-    "tests": [],
-    "gap": "Independent pauses. Restore a backup predating a mass-change alert. Approve recovery first and then repeat in reverse order. Each remaining pause still blocks sync."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::unseen_report_and_independent_pause_block_resume",
+      "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
+      "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval",
+      "revolution_drive_adapter_sqlite/checks::pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client",
+      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits"
+    ],
+    "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts."
   },
   "DB15": {
-    "tests": [],
-    "gap": "Crash during recovery. Terminate at each durable phase, including candidate activation and the gap before clearing the pause. Restart into a consistent, recoverable state."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::approval_refuses_an_unreviewed_candidate_sidecar",
+      "revolution_drive_adapter_sqlite/checks::interrupted_activation_restores_the_original_set_and_invalidates_consent",
+      "revolution_drive_adapter_sqlite/checks::unfinished_marker_is_resolved_on_both_sides_of_commit",
+      "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
+      "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
+      "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection"
+    ],
+    "gap": "Terminate a real worker during preservation, publication, activation, rollback and marker updates."
   },
   "DB16": {
     "tests": [
@@ -684,15 +970,26 @@
     "gap": "Verify recovery progress, report details, keyboard defaults, activation and client redaction."
   },
   "DS01": {
-    "tests": [],
-    "gap": "Defaults and upgrades. Preserve explicit old settings, apply missing defaults, reject invalid thresholds and persist changes across restart."
+    "tests": [
+      "revolution_drive_adapter_config/settings::tests::upgrading_cache_settings_preserves_explicit_values_and_fills_missing_defaults"
+    ],
+    "gap": "Check every new storage threshold, subminimum values and independent settings through upgrade and restart."
   },
   "DS02": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_application/streaming::tests::legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit",
+      "revolution_drive_application/streaming::tests::stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner",
+      "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning"
+    ],
     "gap": "Shared cache and offline use. Two accounts share 5 GiB. Repeat reads reuse valid ranges. Overflow trims eligible least recently used blocks toward 90%. Offline pins remain readable without a connection."
   },
   "DS03": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_application/streaming::tests::legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit",
+      "revolution_drive_application/streaming::tests::refreshed_versions_cannot_adopt_an_old_prefill_or_a_competing_truncation",
+      "revolution_drive_application/streaming::tests::desktop_trash_retains_nested_stages_even_after_restart",
+      "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation"
+    ],
     "gap": "Eviction races. Simulate incomplete pin discovery, a pin added during cleanup, active reads, conflicting account IDs and a restart without the full snapshot. Preserve every uncertain entry."
   },
   "DS04": {
@@ -700,16 +997,28 @@
     "gap": "Warning and recovery boundaries. Exercise one byte below, exactly at and one byte above 2, 3 and 5 GiB. Verify notification suppression, critical pause and automatic resume only when eligible."
   },
   "DS05": {
-    "tests": [],
-    "gap": "Large replacement. With 9 GiB free, an 8 GiB replacement and a 2 GiB reserve, show at least 1 GiB missing. Recheck with extra capture costs. Preserve the original and concurrent edits."
+    "tests": [
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
+    ],
+    "gap": "Exercise replacement, additional capture costs and a concurrent edit."
   },
   "DS06": {
-    "tests": [],
-    "gap": "Concurrency and isolation. Compete for space across accounts, processes and paths sharing a filesystem. Prevent double allocation. Continue independent work on another volume. Reconcile reservations after a crash."
+    "tests": [
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
+    ],
+    "gap": "Exercise competing processes, quota and reconciliation on multiple volumes."
   },
   "DS07": {
-    "tests": [],
-    "gap": "Interrupted I/O. Inject another writer consuming space, short writes, failed flushes, quota errors and lost permissions during download, staging, upload acknowledgement and conversion. Preserve unsent bytes and reconcile uncertain remote outcomes before retry."
+    "tests": [
+      "file_operations/stream_rejects_an_unverified_digest_without_replaying",
+      "revolution_drive_application/streaming::tests::detached_stage_rejects_writes_and_resize",
+      "revolution_drive_adapter_localfs/staging::tests::unfinished_edits_keep_their_bytes_and_block_replay",
+      "revolution_drive_application/streaming::tests::failed_prefix_or_resize_cannot_upload_or_replay",
+      "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget",
+      "file_operations/incomplete_digestless_download_preserves_the_previous_mapping_and_bytes",
+      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits"
+    ],
+    "gap": "Inject short writes, failed flushes and changing quotas on every affected volume."
   },
   "DS08": {
     "tests": [],
@@ -728,12 +1037,16 @@
     "gap": "Crash during cleanup. Terminate between selection and removal, restart and repeat. Recheck changed identities and new pins. No protected bytes disappear and no deletion propagates."
   },
   "DS12": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup"
+    ],
     "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore."
   },
   "DS13": {
-    "tests": [],
-    "gap": "Independent pauses. Restore capacity during a global mass change pause, a manual pause and SQLite recovery. Restart. No blocked operation resumes until its own conditions and required approvals are satisfied."
+    "tests": [
+      "revolution_drive_adapter_sqlite/checks::unseen_report_and_independent_pause_block_resume"
+    ],
+    "gap": "Exercise actual capacity recovery during independent pauses."
   },
   "DS14": {
     "tests": [],

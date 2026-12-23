@@ -1,7 +1,7 @@
 //! Files and folders of a streamed account made available offline: kept in
 //! full in the block cache, never evicted, and refreshed when they change.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path};
 
 use revolution_drive_domain::local_name::{assign_names_keeping, local_name};
@@ -15,6 +15,12 @@ use crate::ports::{
 };
 use crate::streaming::{SHARED_DRIVES_NAMES, version_of};
 use crate::{AppError, TokenProvider};
+
+struct FolderNames {
+    folder: DriveItemId,
+    expected: HashMap<DriveItemId, String>,
+    assigned: HashMap<DriveItemId, String>,
+}
 
 /// Blocks fetched per request when downloading for offline use.
 const BLOCKS_PER_REQUEST: u64 = 8;
@@ -94,13 +100,33 @@ where
     /// Marks the item at `path` (relative to the account folder, e.g.
     /// `My Drive/Docs/report.pdf`) available offline.
     pub async fn add(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
-        let (token, item) = self.resolve(account, path).await?;
+        let (token, item, bindings) = self.resolve(account, path).await?;
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         // The metadata request may have outlived a disconnect or a relink.
         token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Stream {
             return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
+        // Preserve the first naming decision even when pinning preceded the first mount.
+        for binding in bindings {
+            if binding.expected != binding.assigned {
+                self.index
+                    .compare_local_names(
+                        &account.id,
+                        &binding.folder,
+                        &binding.expected,
+                        &binding.assigned,
+                    )
+                    .map_err(AppError::Storage)?;
+            } else if self
+                .index
+                .local_names(&account.id, &binding.folder)
+                .map_err(AppError::Storage)?
+                != binding.expected
+            {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
         }
         settings
             .offline
@@ -113,7 +139,7 @@ where
 
     /// Unmarks the item at `path` (relative to the account folder).
     pub async fn remove_path(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
-        let (token, item) = self.resolve(account, path).await?;
+        let (token, item, _) = self.resolve(account, path).await?;
         self.unpin(account, &item.id, &token).await?;
         Ok(item)
     }
@@ -362,7 +388,8 @@ where
         &self,
         account: &Account,
         path: &Path,
-    ) -> Result<(AccessToken, DriveItem), AppError> {
+    ) -> Result<(AccessToken, DriveItem, Vec<FolderNames>), AppError> {
+        let mut bindings = Vec::new();
         let not_found = || {
             AppError::Drive(PortError::new(format!(
                 "not in this Google Drive: {}",
@@ -387,7 +414,18 @@ where
         let top = parts.next().ok_or_else(invalid)?;
         let settings = self.settings.load().map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
-        let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+        let shared_before = if top == settings.shared_drives_folder {
+            self.index
+                .local_names(&account.id, &DriveItemId::new(SHARED_DRIVES_NAMES))
+                .map_err(AppError::Storage)?
+        } else {
+            HashMap::new()
+        };
+        let drives = self
+            .drive
+            .fresh_drives(&token)
+            .await
+            .map_err(AppError::Drive)?;
         let root = if top == settings.my_drive_folder {
             drives
                 .iter()
@@ -404,12 +442,17 @@ where
                     DriveKind::MyDrive => None,
                 })
                 .collect();
-            let recorded = self
-                .index
-                .local_names(&account.id, &DriveItemId::new(SHARED_DRIVES_NAMES))
-                .map_err(AppError::Storage)?;
+            let recorded = shared_before;
             let names = assign_names_keeping(shared.iter().map(|(id, n)| (id, n.clone())), |id| {
                 recorded.get(id).cloned()
+            });
+            if names.len() != shared.len() {
+                return Err(invalid());
+            }
+            bindings.push(FolderNames {
+                folder: DriveItemId::new(SHARED_DRIVES_NAMES),
+                expected: recorded,
+                assigned: names.clone().into_iter().collect(),
             });
             names.into_iter().find(|(_, n)| n == name).map(|(id, _)| id)
         } else {
@@ -421,31 +464,45 @@ where
             .await
             .map_err(AppError::Drive)?;
         for name in parts {
-            let children = self
-                .drive
-                .children(&token, &current.id)
-                .await
-                .map_err(AppError::Drive)?;
-            let shown: Vec<&DriveItem> = children
-                .iter()
-                .filter(|i| {
-                    matches!(
-                        i.kind,
-                        ItemKind::Folder | ItemKind::File { .. } | ItemKind::GoogleDoc { .. }
-                    )
-                })
-                .collect();
             let recorded = self
                 .index
                 .local_names(&account.id, &current.id)
                 .map_err(AppError::Storage)?;
+            let children = self
+                .drive
+                .fresh_children(&token, &current.id)
+                .await
+                .map_err(AppError::Drive)?;
+            let mut ids = HashSet::new();
+            if children.iter().any(|i| {
+                i.id.as_str().is_empty() || !ids.insert(&i.id) || !i.parents.contains(&current.id)
+            }) {
+                return Err(invalid());
+            }
+            let mut visible = HashSet::new();
             let names = assign_names_keeping(
-                shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))),
+                children.iter().filter_map(|i| {
+                    if matches!(
+                        i.kind,
+                        ItemKind::Folder | ItemKind::File { .. } | ItemKind::GoogleDoc { .. }
+                    ) {
+                        visible.insert(&i.id);
+                        Some((&i.id, local_name(&i.name, &i.kind)))
+                    } else {
+                        // A hidden ID may reserve its existing name but is never a pin target.
+                        recorded.get(&i.id).cloned().map(|name| (&i.id, name))
+                    }
+                }),
                 |id| recorded.get(id).cloned(),
             );
+            bindings.push(FolderNames {
+                folder: current.id.clone(),
+                expected: recorded,
+                assigned: names.clone().into_iter().collect(),
+            });
             let id = names
                 .into_iter()
-                .find(|(_, n)| n == name)
+                .find(|(id, n)| n == name && visible.contains(id))
                 .map(|(id, _)| id)
                 .ok_or_else(not_found)?;
             current = children
@@ -453,7 +510,7 @@ where
                 .find(|i| i.id == id)
                 .ok_or_else(not_found)?;
         }
-        Ok((token, current))
+        Ok((token, current, bindings))
     }
 }
 

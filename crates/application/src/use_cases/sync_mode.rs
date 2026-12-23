@@ -85,6 +85,17 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
+        self.state
+            .check_cleanup(&account.id)
+            .map_err(AppError::Storage)?;
+        if let Some(journal) = self.state.journal()
+            && !journal
+                .unresolved(&account.id)
+                .map_err(AppError::Storage)?
+                .is_empty()
+        {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         let dir = settings.account_dir(account);
         let mut change = ModeChange::default();
         match mode {
@@ -126,6 +137,9 @@ where
         items.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
         let mut removed = 0;
         for item in items {
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
             if let Removal::Removed = remove_local_copy(self.fs, &dir.join(&item.path), &item)
                 .map_err(AppError::Storage)?
             {
@@ -388,6 +402,8 @@ mod tests {
         w.staging
             .create(&StagedFile {
                 pending: true,
+                editing: false,
+                expected_parent: None,
                 key: "k".into(),
                 name: "draft.txt".into(),
                 target: StagedTarget::New {

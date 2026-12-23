@@ -79,7 +79,24 @@ def lc05():
     build(".")
 
 
+def reject_volatile():
+    """The ordinary binary must refuse a new installation on volatile storage."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config", LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+        result = sp.run(["/target/debug/revolution-drive", "initialize"], env=env, timeout=15, capture_output=True)
+        expected = re.search(r"^recovery-blocked = (.+)$", (LOCALES/"en-US"/"main.ftl").read_text(), re.M)[1]
+        assert result.returncode == 1 and expected.encode() in result.stderr
+        assert not list(Path(tmp).rglob("*.sqlite3"))
+
+
 def startup():
+    cli = "/target/debug/revolution-drive"
+    probe = sp.run([cli,"account","list"],timeout=15,capture_output=True)
+    assert probe.returncode == 1 and not list(Path.home().rglob("*.sqlite3"))
+    sp.run([cli,"initialize"],check=True,timeout=15,capture_output=True)
+    assert sp.run([cli,"initialize"],timeout=15,capture_output=True).returncode == 1
+    sp.run([cli,"backup"],check=True,timeout=15,capture_output=True)
+    assert len(list(Path.home().rglob("backups/manual/*.json"))) == 1
     for locale, default in (("en_US.UTF-8","en-US"),("pl_PL.UTF-8","pl")):
         catalog=LOCALES/effective(locale,default)/"main.ftl"
         expected=re.search(r"^cli-account-list-empty = (.+)$",catalog.read_text(),re.M)[1]
@@ -132,6 +149,7 @@ def authentication():
                 assert (result.returncode == 0) == ok
                 return result.stdout + result.stderr
 
+            run("initialize", ok=True)
             assert message("error-oauth-client-missing") in run("account", "profiles", ok=True)
             assert not list(home.rglob("credentials"))
             for legacy in ("--remove-local", "--keep-local"):

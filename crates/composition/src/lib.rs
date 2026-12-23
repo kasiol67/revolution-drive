@@ -1,7 +1,10 @@
 //! Composition root shared by the front-ends: builds the concrete adapters.
 //! Each failure is returned as a localized message, ready to show.
 
+#[cfg(all(feature = "isolated-fixtures", not(debug_assertions)))]
+compile_error!("isolated-fixtures is restricted to regression debug builds");
 pub mod host;
+pub mod recovery;
 pub mod stream;
 
 use std::collections::BTreeMap;
@@ -15,9 +18,10 @@ mod profiles;
 pub use profiles::{GoogleAuthenticator, PendingSignIn};
 use revolution_drive_adapter_keyring::KeyringCredentialStore;
 use revolution_drive_adapter_localfs::Filesystem;
-use revolution_drive_adapter_sqlite::{SqliteDriveIndex, SqliteSyncState};
+use revolution_drive_adapter_sqlite::{Profile, SqliteDriveIndex, SqliteSyncState};
 use revolution_drive_application::TokenProvider;
 use revolution_drive_application::background::BackgroundSync;
+use revolution_drive_application::ports::SettingsRepository;
 use revolution_drive_application::use_cases::{
     AddAccount, BrowseDrive, ChangeSelection, DriveTrash, GetAccountStatus, GetSettings,
     ListAccounts, RemoveAccount, SetCacheLimit, SetNotifications, SetSyncMode, SetSyncRoot,
@@ -28,8 +32,6 @@ use revolution_drive_i18n::Localizer;
 
 pub type Tokens = TokenProvider<GoogleAuthenticator, KeyringCredentialStore>;
 
-const STATE_FILE: &str = "state.sqlite3";
-const INDEX_FILE: &str = "drive-index.sqlite3";
 /// Default sync folder, inside the home directory.
 const DEFAULT_SYNC_DIR: &str = "RevolutionDrive";
 
@@ -44,18 +46,112 @@ pub struct LocalServices {
     pub index: Arc<SqliteDriveIndex>,
 }
 
+fn client_storage(
+    path: &std::path::Path,
+) -> Result<(), revolution_drive_application::ports::PortError> {
+    #[cfg(all(debug_assertions, any(test, feature = "isolated-fixtures")))]
+    if (path.starts_with("/tmp") || path.starts_with("/home/test"))
+        && std::fs::read_to_string("/proc/net/dev").is_ok_and(|s| {
+            s.lines()
+                .skip(2)
+                .filter_map(|line| line.split_once(':').map(|v| v.0.trim()))
+                .eq(["lo"])
+        })
+    {
+        // No real home, network or credentials. All profile and SQLite checks
+        // still run on the private, volatile filesystem of the test container.
+        return Ok(());
+    }
+    Profile::require_durable(path)
+}
+
 impl LocalServices {
     pub fn new(i18n: &Localizer) -> Result<Self, String> {
+        Self::open(i18n, false)
+    }
+    pub fn initialize(i18n: &Localizer) -> Result<(), String> {
+        Self::open(i18n, true).map(drop)
+    }
+    pub fn first_setup() -> bool {
+        use revolution_drive_adapter_config::{config_dir, credentials_dir, data_dir};
+        let (Some(data), Some(config), Some(credentials)) =
+            (data_dir(), config_dir(), credentials_dir())
+        else {
+            return false;
+        };
+        let absent = |p: &std::path::Path| matches!(std::fs::symlink_metadata(p),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+        client_storage(&data).is_ok()
+            && [
+                config.join("accounts.toml"),
+                config.join("settings.toml"),
+                credentials,
+            ]
+            .iter()
+            .all(|p| absent(p))
+            && (absent(&data) || std::fs::read_dir(data).is_ok_and(|mut dir| dir.next().is_none()))
+    }
+    /// Available even when service startup, Drive and the keyring are unavailable.
+    pub fn pause_status(i18n: &Localizer) -> Option<String> {
+        use revolution_drive_adapter_sqlite::recovery::Incident;
+        let blocked = || Some(i18n.tr("recovery-blocked"));
+        let Some(data) = revolution_drive_adapter_config::data_dir() else {
+            return blocked();
+        };
+        if client_storage(&data).is_err() {
+            return blocked();
+        }
+        match Incident::status(&data) {
+            Ok(Some(incident)) if incident.phase == "reconstruction-required" => {
+                Some(i18n.tr("reconstruct-needed"))
+            }
+            Ok(Some(incident))
+                if incident.phase == "comparison-required" && incident.selected.is_none() =>
+            {
+                Some(i18n.tr("analysis-incomplete"))
+            }
+            Ok(Some(incident)) if incident.phase == "comparison-required" => {
+                Some(i18n.tr("recovery-paused"))
+            }
+            Ok(None) if matches!(Profile::paused(&data), Ok(false)) => None,
+            _ => blocked(),
+        }
+    }
+    fn open(i18n: &Localizer, setup: bool) -> Result<Self, String> {
         let no_config_dir = || i18n.tr("error-no-config-dir");
         let data = revolution_drive_adapter_config::data_dir().ok_or_else(no_config_dir)?;
-        let state = SqliteSyncState::open(&data.join(STATE_FILE))
-            .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
-        let index = SqliteDriveIndex::open(&data.join(INDEX_FILE))
-            .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
+        client_storage(&data).map_err(|_| i18n.tr("recovery-blocked"))?;
+        let accounts = TomlAccountRepository::in_config_dir().ok_or_else(no_config_dir)?;
+        let settings = TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
+            .ok_or_else(no_config_dir)?;
+        let current = settings.load().map_err(|_| i18n.tr("error-isolation"))?;
+        let stream_evidence = !current.streamed.is_empty() || !current.offline.is_empty();
+        let root = current.sync_root;
+        if !settings.valid_root(&root)
+            || !root.is_absolute()
+            || root.starts_with(&data)
+            || data.starts_with(&root)
+            || root
+                .canonicalize()
+                .is_ok_and(|r| r.starts_with(&data) || data.starts_with(r))
+        {
+            return Err(i18n.tr("error-isolation"));
+        }
+        let opened = if setup {
+            if !Self::first_setup() {
+                return Err(i18n.tr("recovery-blocked"));
+            }
+            Profile::initialize(&data)
+        } else {
+            if Self::first_setup() {
+                return Err(i18n.tr("profile-needed"));
+            }
+            Profile::open_configured(&data, stream_evidence)
+        };
+        let (state, index) = opened
+            .map_err(|_| Self::pause_status(i18n).unwrap_or_else(|| i18n.tr("recovery-blocked")))?;
         Ok(Self {
-            accounts: TomlAccountRepository::in_config_dir().ok_or_else(no_config_dir)?,
-            settings: TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
-                .ok_or_else(no_config_dir)?,
+            accounts,
+            settings,
             fs: Filesystem,
             state,
             index: Arc::new(index),
@@ -115,29 +211,22 @@ pub struct Services {
 
 impl Services {
     pub async fn new(i18n: &Localizer) -> Result<Self, String> {
-        let local = LocalServices::new(i18n)?;
+        let language = i18n.clone();
+        let local = tokio::task::spawn_blocking(move || LocalServices::new(&language))
+            .await
+            .map_err(|_| i18n.tr("recovery-blocked"))??;
 
         local
             .get_settings()
             .execute()
             .map_err(|e| i18n.app_error(&e))?;
-        let page = CallbackPage {
-            success: i18n.tr("auth-callback-success"),
-            failure: i18n.tr("auth-callback-failure"),
-        };
-        let credentials = KeyringCredentialStore::new(
-            revolution_drive_adapter_config::credentials_dir()
-                .ok_or_else(|| i18n.tr("error-no-config-dir"))?,
-        )
-        .map_err(|_| i18n.tr("gui-keyring-body"))?;
+        let tokens = recovery_tokens(i18n)?;
         let http = http_client();
+        let drive = GoogleDrive::new(http).with_journal(Arc::new(local.state.clone()));
         Ok(Self {
             local,
-            tokens: TokenProvider::new(
-                GoogleAuthenticator::new(credentials.clone(), page),
-                credentials,
-            ),
-            drive: GoogleDrive::new(http),
+            tokens,
+            drive,
         })
     }
 
@@ -337,4 +426,20 @@ fn default_settings(i18n: &Localizer) -> Result<Settings, String> {
         cache_limit: Settings::DEFAULT_CACHE_LIMIT,
         selections: BTreeMap::new(),
     })
+}
+
+fn recovery_tokens(i18n: &Localizer) -> Result<Tokens, String> {
+    let page = CallbackPage {
+        success: i18n.tr("auth-callback-success"),
+        failure: i18n.tr("auth-callback-failure"),
+    };
+    let credentials = KeyringCredentialStore::new(
+        revolution_drive_adapter_config::credentials_dir()
+            .ok_or_else(|| i18n.tr("error-no-config-dir"))?,
+    )
+    .map_err(|_| i18n.tr("gui-keyring-body"))?;
+    Ok(TokenProvider::new(
+        GoogleAuthenticator::new(credentials.clone(), page),
+        credentials,
+    ))
 }

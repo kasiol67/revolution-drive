@@ -33,6 +33,18 @@ pub struct SyncedItem {
 
 /// Remembers the state of synced items, per account.
 pub trait SyncStateStore: Sync {
+    fn journal(&self) -> Option<&dyn super::Journal>;
+    fn check_cleanup(&self, account: &AccountId) -> Result<(), PortError> {
+        if let Some(journal) = self.journal() {
+            journal.check()?;
+            if !journal.pending(account)?.is_empty()
+                || !journal.deletion_prompts(account)?.is_empty()
+            {
+                return Err(PortError::isolation());
+            }
+        }
+        Ok(())
+    }
     /// Held while an account is being synced; released on drop.
     type Lock: Send;
 
@@ -50,4 +62,36 @@ pub trait SyncStateStore: Sync {
     fn upsert(&self, account: &AccountId, item: &SyncedItem) -> Result<(), PortError>;
 
     fn remove(&self, account: &AccountId, item: &DriveItemId) -> Result<(), PortError>;
+}
+
+impl SyncedItem {
+    /// Canonical evidence for one Trash request, including every saved descendant.
+    /// Recompute in the write transaction to reject stale or partial removals.
+    pub fn trash_manifest<'a>(
+        &self,
+        items: impl Iterator<Item = &'a SyncedItem>,
+    ) -> (String, Vec<DriveItemId>) {
+        let mut rows: Vec<_> = items
+            .filter(|row| row.path.starts_with(&self.path))
+            .map(|row| (row.id.clone(), row.revision()))
+            .collect();
+        rows.sort_unstable();
+        let evidence = format!("{rows:?}");
+        (evidence, rows.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Stable local and remote evidence captured at planning and checked inside acknowledgement.
+    pub fn revision(&self) -> String {
+        format!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{}:{:?}:{}",
+            self.selection,
+            self.path,
+            self.kind,
+            self.remote_modified,
+            self.remote_md5,
+            self.local_size,
+            self.local_modified,
+            self.local_inode
+        )
+    }
 }

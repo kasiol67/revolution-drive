@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::glib;
-use revolution_drive_composition::Services;
 use revolution_drive_composition::host::{Notice, StartError, SyncHost};
+use revolution_drive_composition::{LocalServices, Services};
 use revolution_drive_i18n::Localizer;
 
 const APP_ID: &str = "io.github.kasiol67.RevolutionDrive";
@@ -56,9 +56,51 @@ fn activate(app: &adw::Application, hidden: bool) {
         .default_height(620)
         .build();
 
+    if LocalServices::first_setup() {
+        let button = gtk::Button::with_label(&i18n.tr("profile-create"));
+        button.set_halign(gtk::Align::Center);
+        let page = adw::StatusPage::builder()
+            .title(i18n.tr("app-name"))
+            .description(i18n.tr("profile-needed"))
+            .child(&button)
+            .build();
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&adw::HeaderBar::new());
+        toolbar.set_content(Some(&page));
+        window.set_content(Some(&toolbar));
+        let weak = window.downgrade();
+        let application = app.downgrade();
+        button.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            let language = i18n.clone();
+            let (weak, application) = (weak.clone(), application.clone());
+            ctx::spawn(
+                async move { LocalServices::initialize(&language) },
+                move |result| {
+                    if let (Some(window), Some(app)) = (weak.upgrade(), application.upgrade()) {
+                        match result {
+                            Err(e) => show_error(&window, &e),
+                            Ok(()) => {
+                                window.close();
+                                activate(&app, false);
+                            }
+                        }
+                    }
+                },
+            );
+        });
+        window.present();
+        return;
+    }
     // May show the system prompt to unlock the keyring.
     let services = match ctx::runtime().block_on(Services::new(&i18n)) {
         Ok(services) => Arc::new(services),
+        Err(message)
+            if revolution_drive_composition::recovery::Session::available()
+                || revolution_drive_composition::recovery::Session::requires_reconstruction() =>
+        {
+            return show_review(&window, &i18n, &message, None);
+        }
         Err(message) => return show_error(&window, &message),
     };
     // Notices come from the sync thread; notifications are sent from GTK's.
@@ -196,6 +238,108 @@ fn activate(app: &adw::Application, hidden: bool) {
     if !hidden {
         window.present();
     }
+}
+
+fn show_review(
+    window: &adw::ApplicationWindow,
+    i18n: &Localizer,
+    message: &str,
+    session: Option<revolution_drive_composition::recovery::Session>,
+) {
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    actions.set_halign(gtk::Align::Center);
+    let keep = gtk::Button::with_label(&i18n.tr("recovery-keep"));
+    let weak = window.downgrade();
+    keep.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.close()
+        }
+    });
+    actions.append(&keep);
+    let reconstruct = revolution_drive_composition::recovery::Session::requires_reconstruction();
+    let run = gtk::Button::with_label(&if reconstruct {
+        i18n.tr("reconstruct-start")
+    } else {
+        i18n.tr("analysis-run")
+    });
+    let weak = window.downgrade();
+    let language = i18n.clone();
+    let group = actions.downgrade();
+    run.connect_clicked(move |_| {
+        if let Some(actions) = group.upgrade() {
+            actions.set_sensitive(false)
+        }
+        let weak = weak.clone();
+        let view = language.clone();
+        let worker = view.clone();
+        ctx::spawn(
+            async move {
+                if reconstruct {
+                    revolution_drive_composition::recovery::Session::reconstruct(&worker)?
+                }
+                revolution_drive_composition::recovery::Session::analyze(&worker).await
+            },
+            move |result| {
+                if let Some(window) = weak.upgrade() {
+                    match result {
+                        Ok(mut review) => {
+                            show_review(&window, &view, &review.details(&view), Some(review))
+                        }
+                        Err(error) => show_review(&window, &view, &error, None),
+                    }
+                }
+            },
+        );
+    });
+    actions.append(&run);
+    if let Some(review) = session.filter(|review| review.ready()) {
+        let accept = gtk::Button::with_label(&i18n.tr("recovery-approve"));
+        let once = std::cell::RefCell::new(Some(review));
+        let weak = window.downgrade();
+        let group = actions.downgrade();
+        let language = i18n.clone();
+        accept.connect_clicked(move |_| {
+            let Some(review) = once.take() else { return };
+            if let Some(actions) = group.upgrade() {
+                actions.set_sensitive(false)
+            }
+            let weak = weak.clone();
+            let view = language.clone();
+            let worker = view.clone();
+            ctx::spawn(
+                async move { review.approve(&worker).await },
+                move |result| {
+                    if let Some(window) = weak.upgrade() {
+                        match result {
+                            Ok(()) => {
+                                if let Some(app) = window
+                                    .application()
+                                    .and_then(|a| a.downcast::<adw::Application>().ok())
+                                {
+                                    window.close();
+                                    activate(&app, false);
+                                }
+                            }
+                            Err(error) => show_review(&window, &view, &error, None),
+                        }
+                    }
+                },
+            );
+        });
+        actions.append(&accept);
+    }
+    let page = adw::StatusPage::builder()
+        .title(i18n.tr("app-name"))
+        .description(glib::markup_escape_text(message))
+        .child(&actions)
+        .build();
+    toolbar.set_content(Some(&page));
+    window.set_content(Some(&toolbar));
+    window.set_default_widget(Some(&keep));
+    window.present();
+    keep.grab_focus();
 }
 
 fn show_error(window: &adw::ApplicationWindow, message: &str) {

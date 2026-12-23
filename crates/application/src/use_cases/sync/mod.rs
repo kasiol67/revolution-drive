@@ -130,6 +130,11 @@ impl Default for SyncOptions {
     }
 }
 
+struct ReturnedTree {
+    exact: bool,
+    conflicts: Vec<crate::ports::ConflictHold>,
+}
+
 pub struct SyncAccount<'a, A, C, D, F, S, T> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
@@ -161,6 +166,88 @@ where
             settings,
             state,
         }
+    }
+
+    // A rename out and back can leave every planning attribute unchanged.
+    // Reconcile prompts separately, without granting permission to delete.
+    async fn returned_tree(
+        &self,
+        root: &SyncedItem,
+        token: &crate::ports::AccessToken,
+        dir: &std::path::Path,
+        remote: &BTreeMap<DriveItemId, remote::Wanted>,
+        local: &BTreeMap<PathBuf, crate::ports::LocalMetadata>,
+        state: &HashMap<DriveItemId, SyncedItem>,
+    ) -> Result<ReturnedTree, AppError> {
+        let members: Vec<_> = state
+            .values()
+            .filter(|s| s.path.starts_with(&root.path))
+            .collect();
+        let mut exact = members.len()
+            == local
+                .keys()
+                .filter(|path| path.starts_with(&root.path))
+                .count()
+            && members.len()
+                == remote
+                    .values()
+                    .filter(|entry| entry.path.starts_with(&root.path))
+                    .count();
+        let mut conflicts = Vec::new();
+        for saved in members {
+            let Some(meta) = local.get(&saved.path) else {
+                exact = false;
+                continue;
+            };
+            let found = remote.get(&saved.id);
+            if let Some(entry) = found {
+                if self
+                    .drive
+                    .item(token, &saved.id)
+                    .await
+                    .map_err(AppError::Drive)?
+                    != entry.item
+                {
+                    return Err(AppError::Drive(crate::ports::PortError::isolation()));
+                }
+                exact &=
+                    apply::baseline(&entry.item, &entry.selection, &entry.path, meta) == *saved;
+            } else {
+                exact = false;
+            }
+            let path = dir.join(&saved.path);
+            let digest = if meta.is_dir {
+                None
+            } else {
+                Some(self.fs.md5_hex(&path).await.map_err(AppError::Storage)?)
+            };
+            if self.fs.metadata(&path).map_err(AppError::Storage)?.as_ref() != Some(meta) {
+                return Err(AppError::Storage(crate::ports::PortError::isolation()));
+            }
+            // Inspect every present descendant even if membership already differs.
+            // A missing sibling must not hide an edit with the old size and mtime.
+            let matches = meta.inode != 0
+                && meta.is_dir == (saved.kind == crate::ports::SyncedKind::Folder)
+                && (meta.is_dir
+                    || (digest.as_ref().is_some_and(|actual| !actual.is_empty())
+                        && saved.remote_md5 == digest
+                        && saved.local_size == meta.size));
+            if !matches {
+                exact = false;
+                conflicts.push(crate::ports::ConflictHold {
+                    item: Some(saved.id.clone()),
+                    path: saved.path.clone(),
+                    inode: meta.inode,
+                    digest,
+                    reason: "local-version".into(),
+                });
+            } else if found.is_some_and(
+                |entry| matches!(&entry.item.kind,ItemKind::File{size,..} if *size!=meta.size),
+            ) {
+                exact = false;
+            }
+        }
+        Ok(ReturnedTree { exact, conflicts })
     }
 
     pub async fn execute(
@@ -195,7 +282,7 @@ where
         self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
         let mut report = SyncReport::default();
 
-        let state: HashMap<DriveItemId, SyncedItem> = self
+        let mut state: HashMap<DriveItemId, SyncedItem> = self
             .state
             .items(&account.id)
             .map_err(AppError::Storage)?
@@ -203,8 +290,16 @@ where
             .map(|item| (item.id.clone(), item))
             .collect();
         let token = self.tokens.access_token(account).await?;
-        let (remote, roots) =
-            remote::list(self.drive, &token, account, &settings, &state, &mut report).await?;
+        let (remote, roots) = remote::list(
+            self.drive,
+            &token,
+            account,
+            &settings,
+            &state,
+            &mut report,
+            None,
+        )
+        .await?;
         let local = local::scan(self.fs, &dir, &roots)?;
 
         // A selected folder that was synced before and is now gone entirely is
@@ -216,12 +311,308 @@ where
             }
         }
 
+        let mut protected = Vec::new();
+        let mut held_moves = HashMap::new();
+        if let Some(journal) = self.state.journal() {
+            use crate::ports::Mapping;
+            for hold in journal.unresolved(&account.id).map_err(AppError::Storage)? {
+                let reason = match hold.reason.as_str() {
+                    "remote-deletion" => ConflictReason::RemoteDeletion,
+                    "type-clash" => ConflictReason::TypeClash,
+                    "read-only" => ConflictReason::ReadOnly,
+                    _ => ConflictReason::LocalVersion,
+                };
+                let mut affected = vec![hold.path.clone()];
+                if let Some(id) = &hold.item {
+                    if let Some(saved) = state.get(id) {
+                        affected.push(saved.path.clone())
+                    }
+                    if let Some(current) = remote.get(id) {
+                        affected.push(current.path.clone())
+                    }
+                }
+                if hold.inode != 0 {
+                    affected.extend(
+                        local
+                            .iter()
+                            .filter(|(_, meta)| meta.inode == hold.inode)
+                            .map(|(path, _)| path.clone()),
+                    );
+                }
+                // Only a unique, unchanged, already quarantined local version
+                // can explain a missing path without implicating other edits.
+                if let Some(id) = &hold.item
+                    && let Some(saved) = state.get(id)
+                    && hold.inode != 0
+                    && saved.local_inode == hold.inode
+                    && saved.path == hold.path
+                    && !local.contains_key(&hold.path)
+                    && let Some(hash) = &hold.digest
+                {
+                    let mut matches = local
+                        .iter()
+                        .filter(|(_, meta)| !meta.is_dir && meta.inode == hold.inode);
+                    if let Some((path, meta)) = matches.next()
+                        && matches.next().is_none()
+                        && !state.values().any(|row| {
+                            row.path == *path || (row.id != *id && row.local_inode == hold.inode)
+                        })
+                        && !remote.values().any(|entry| entry.path == *path)
+                        && self
+                            .fs
+                            .cleanup_digest(&dir.join(path))
+                            .as_ref()
+                            .is_ok_and(|value| value == hash)
+                        && self
+                            .fs
+                            .metadata(&dir.join(path))
+                            .is_ok_and(|after| after.as_ref() == Some(meta))
+                    {
+                        held_moves.insert(id.clone(), path.clone());
+                    }
+                }
+                affected.sort();
+                affected.dedup();
+                for path in affected {
+                    let absolute = dir.join(&path);
+                    if !report
+                        .conflicts
+                        .iter()
+                        .any(|entry| entry.path == absolute && entry.reason == reason)
+                    {
+                        report.conflict(absolute, reason);
+                    }
+                    protected.push(crate::ports::ConflictHold {
+                        path,
+                        ..hold.clone()
+                    });
+                }
+            }
+            for operation in journal.pending(&account.id).map_err(AppError::Storage)? {
+                let target = &operation.intent;
+                if protected
+                    .iter()
+                    .any(|hold| hold.protects(target.item.as_ref(), &target.path))
+                {
+                    continue;
+                }
+                if !matches!(operation.phase.as_str(), "uncertain" | "sending" | "held") {
+                    continue;
+                }
+                if operation.phase == "uncertain"
+                    && matches!(
+                        target.action.as_str(),
+                        "update" | "move" | "download" | "move-local"
+                    )
+                    && let Some(id) = &target.item
+                    && let Some(saved) = state.get(id)
+                    && let Some(found) = remote.get(id)
+                    && let Some(meta) = local.get(&target.path)
+                    && !meta.is_dir
+                    && meta.inode != 0
+                    && target.drive == found.drive
+                    && target.path == found.path
+                    && found.item.id == *id
+                    && target.provider_name.as_ref() == Some(&found.item.name)
+                    && target.parent.as_ref().is_some_and(|parent| {
+                        found.item.parents.as_slice() == std::slice::from_ref(parent)
+                    })
+                    && found.selection == saved.selection
+                    && saved.revision() == target.revision
+                    && let ItemKind::File {
+                        md5: Some(digest),
+                        size,
+                    } = &found.item.kind
+                    && meta.size == *size
+                    && target.digest.as_ref().or(saved.remote_md5.as_ref()) == Some(digest)
+                    && (!matches!(target.action.as_str(), "move" | "move-local")
+                        || (saved.local_inode == meta.inode && saved.local_size == meta.size))
+                    && self
+                        .fs
+                        .md5_hex(&dir.join(&target.path))
+                        .await
+                        .map_err(AppError::Storage)?
+                        == *digest
+                    && self.drive.item(&token, id).await.map_err(AppError::Drive)? == found.item
+                    && self
+                        .fs
+                        .metadata(&dir.join(&target.path))
+                        .map_err(AppError::Storage)?
+                        .as_ref()
+                        == Some(meta)
+                {
+                    let matched = apply::baseline(&found.item, &found.selection, &found.path, meta);
+                    journal
+                        .confirm(&operation, id, &[Mapping::Save(matched.clone())])
+                        .map_err(AppError::Storage)?;
+                    state.insert(id.clone(), matched);
+                    continue;
+                }
+                // Never repeat an ambiguous mutation. A matching Trash listing is positive
+                // evidence. Absence from a listing is not evidence of deletion.
+                if operation.phase == "uncertain"
+                    && target.action == "trash"
+                    && let Some(id) = &target.item
+                    && let Some(saved) = state.get(id)
+                    && saved.path == target.path
+                    && !remote.contains_key(id)
+                    && !local.contains_key(&target.path)
+                    && settings.is_selected(&account.id, &saved.selection)
+                    && apply::revision(saved) == target.revision
+                    && let (manifest, affected) = saved.trash_manifest(state.values())
+                    && target.digest.as_ref() == Some(&manifest)
+                    && affected.iter().all(|child| {
+                        !remote.contains_key(child)
+                            && state.get(child).is_some_and(apply::saved_trash_evidence)
+                    })
+                    && !remote.values().any(|w| w.path.starts_with(&target.path))
+                    && !local.keys().any(|path| path.starts_with(&target.path))
+                    && let [entry] = self
+                        .drive
+                        .trashed_items(&token)
+                        .await
+                        .map_err(AppError::Drive)?
+                        .into_iter()
+                        .filter(|entry| entry.item.id == *id)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                    && apply::trash_revision(saved, &entry.item)
+                    && target.provider_name.as_ref() == Some(&entry.item.name)
+                    && target.parent.as_ref().is_some_and(|parent| {
+                        entry.item.parents.as_slice() == std::slice::from_ref(parent)
+                    })
+                {
+                    let changes: Vec<_> = affected.iter().cloned().map(Mapping::Remove).collect();
+                    journal
+                        .confirm(&operation, id, &changes)
+                        .map_err(AppError::Storage)?;
+                    for child in affected {
+                        state.remove(&child);
+                    }
+                    continue;
+                }
+                report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                journal
+                    .conflict(
+                        &account.id,
+                        target.item.as_ref(),
+                        &target.path,
+                        "unknown-outcome",
+                        &target.revision,
+                    )
+                    .map_err(AppError::Storage)?;
+                return Ok(report);
+            }
+            for id in journal
+                .deletion_prompts(&account.id)
+                .map_err(AppError::Storage)?
+            {
+                let Some(saved) = state.get(&id) else {
+                    continue;
+                };
+                // An unanswered deletion is not evidence that Drive removed a file.
+                // Keep all affected identities, including missing descendants, until
+                // the provider can positively identify the complete tree again.
+                let unavailable = state.values().any(|entry| {
+                    entry.path.starts_with(&saved.path) && !remote.contains_key(&entry.id)
+                });
+                if !unavailable && !local.contains_key(&saved.path) {
+                    continue;
+                }
+                let returned = self
+                    .returned_tree(saved, &token, &dir, &remote, &local, &state)
+                    .await?;
+                for hold in returned.conflicts {
+                    let Some(entry) = hold.item.as_ref().and_then(|i| state.get(i)) else {
+                        return Err(AppError::Storage(crate::ports::PortError::isolation()));
+                    };
+                    if protected
+                        .iter()
+                        .any(|existing| existing.protects(hold.item.as_ref(), &hold.path))
+                    {
+                        continue;
+                    }
+                    let revision = format!(
+                        "inode={}:digest={}:{}",
+                        hold.inode,
+                        hold.digest.as_deref().unwrap_or_default(),
+                        entry.revision()
+                    );
+                    journal
+                        .conflict(
+                            &account.id,
+                            hold.item.as_ref(),
+                            &hold.path,
+                            &hold.reason,
+                            &revision,
+                        )
+                        .map_err(AppError::Storage)?;
+                    report.conflict(dir.join(&hold.path), ConflictReason::LocalVersion);
+                    protected.push(hold);
+                }
+                if unavailable {
+                    report.conflict(dir.join(&saved.path), ConflictReason::DeletionUnconfirmed);
+                    for entry in state
+                        .values()
+                        .filter(|entry| entry.path.starts_with(&saved.path))
+                    {
+                        let mut paths = vec![entry.path.clone()];
+                        if let Some(found) = remote.get(&entry.id) {
+                            paths.push(found.path.clone())
+                        }
+                        if entry.local_inode != 0 {
+                            paths.extend(
+                                local
+                                    .iter()
+                                    .filter(|(_, meta)| meta.inode == entry.local_inode)
+                                    .map(|(path, _)| path.clone()),
+                            );
+                        }
+                        for path in paths {
+                            protected.push(crate::ports::ConflictHold {
+                                item: Some(entry.id.clone()),
+                                path,
+                                reason: "deletion-unconfirmed".into(),
+                                inode: entry.local_inode,
+                                digest: entry.remote_md5.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if returned.exact
+                    && !protected
+                        .iter()
+                        .any(|hold| hold.protects(Some(&id), &saved.path))
+                {
+                    journal
+                        .returned(&account.id, saved, &saved.trash_manifest(state.values()).0)
+                        .map_err(AppError::Storage)?;
+                }
+            }
+        }
         let missing = match options.deletions {
             Deletions::Restore => plan::MissingFiles::Restore,
             Deletions::Ask | Deletions::Trash => plan::MissingFiles::Trash,
         };
         let is_selected = |selection: &DriveItemId| settings.is_selected(&account.id, selection);
-        let plan = plan::plan(remote, &roots, local, &state, &is_selected, missing);
+        let plan = plan::plan(
+            remote,
+            &roots,
+            local,
+            &state,
+            &is_selected,
+            missing,
+            &held_moves,
+        );
+        if let Some(journal) = self.state.journal() {
+            journal
+                .observe(
+                    &account.id,
+                    &apply::observe(self.fs, &dir, &plan, &state).await?,
+                )
+                .map_err(AppError::Storage)?;
+        }
         if options.deletions == Deletions::Ask
             && plan.deletions > MASS_DELETION_MIN
             && plan.deletions * 2 > plan.tracked_files
@@ -238,6 +629,9 @@ where
             .map(|w| (w.path.clone(), w.item.id.clone()))
             .collect();
         let mut executor = apply::Executor {
+            active: None,
+            protected,
+            effects: Vec::new(),
             confirmed,
             tokens: self.tokens,
             drive: self.drive,
@@ -253,6 +647,201 @@ where
             held: HashSet::new(),
         };
         executor.run(plan.ops, on_progress).await?;
+        // Never advance a cursor past a prompt still awaiting an explicit decision.
+        if let Some(journal) = self.state.journal() {
+            for id in journal
+                .deletion_prompts(&account.id)
+                .map_err(AppError::Storage)?
+            {
+                if let Some(saved) = executor.state.get(&id) {
+                    let path = executor.dir.join(&saved.path);
+                    if !executor
+                        .report
+                        .conflicts
+                        .iter()
+                        .any(|entry| entry.path.starts_with(&path) || path.starts_with(&entry.path))
+                    {
+                        executor
+                            .report
+                            .conflict(path, ConflictReason::DeletionUnconfirmed)
+                    }
+                }
+            }
+        }
         Ok(executor.report)
     }
+}
+
+/// Read-only recovery inventory. Never call the planner, mutate a mapping,
+/// advance a cursor or download content while the profile is quarantined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Survey {
+    pub verified: Vec<SyncedItem>,
+    pub unresolved: usize,
+    pub metadata: Vec<(String, revolution_drive_domain::DriveItem)>,
+    pub roots: Vec<revolution_drive_domain::Drive>,
+    /// IDs whose parent chain was validated by the Stream survey or Mirror traversal.
+    pub connected: HashSet<DriveItemId>,
+}
+
+impl Survey {
+    fn validate_stream(&self) -> Result<HashSet<DriveItemId>, AppError> {
+        let invalid = || AppError::Drive(crate::ports::PortError::isolation());
+        let roots: HashSet<_> = self.roots.iter().map(|root| &root.root).collect();
+        let mut items = HashMap::new();
+        for (drive, item) in &self.metadata {
+            if item.id.as_str().is_empty()
+                || item.id.as_str().contains(['\n', '\r'])
+                || item.parents.len() > 1
+                || item.parents.iter().any(|id| {
+                    id.as_str().is_empty() || id.as_str().contains(['\n', '\r']) || *id == item.id
+                })
+                || (roots.contains(&item.id)
+                    && (item.id.as_str() != drive
+                        || item.kind != ItemKind::Folder
+                        || !item.parents.is_empty()))
+                || items.insert(&item.id, (drive, item)).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let mut resolved: HashMap<&DriveItemId, bool> = HashMap::new();
+        for (drive, item) in &self.metadata {
+            let mut chain = HashSet::new();
+            let mut id = &item.id;
+            let connected = loop {
+                if roots.contains(id) {
+                    if id.as_str() != drive {
+                        return Err(invalid());
+                    }
+                    break true;
+                }
+                let Some(&(owner, current)) = items.get(id) else {
+                    break false;
+                };
+                if owner != drive
+                    || (id != &item.id && current.kind != ItemKind::Folder)
+                    || !chain.insert(id)
+                {
+                    return Err(invalid());
+                }
+                if let Some(known) = resolved.get(id) {
+                    break *known;
+                }
+                let Some(parent) = current.parents.first() else {
+                    break false;
+                };
+                id = parent;
+            };
+            for entry in chain {
+                resolved.insert(entry, connected);
+            }
+        }
+        Ok(resolved
+            .into_iter()
+            .filter(|(_, connected)| *connected)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+}
+
+pub async fn survey(
+    drive: &impl DriveService,
+    fs: &impl LocalFileSystem,
+    token: &crate::ports::AccessToken,
+    account: &Account,
+    settings: &revolution_drive_domain::Settings,
+    previous: Vec<SyncedItem>,
+) -> Result<Survey, AppError> {
+    let info = drive.account_info(token).await.map_err(AppError::Drive)?;
+    if info.account.id != account.id {
+        return Err(AppError::Storage(crate::ports::PortError::isolation()));
+    }
+    let mut result = Survey {
+        verified: vec![],
+        connected: HashSet::new(),
+        unresolved: 0,
+        metadata: vec![],
+        roots: drive.drives(token).await.map_err(AppError::Drive)?,
+    };
+    result.roots.sort_by(|a, b| a.root.cmp(&b.root));
+    if result.roots.is_empty()
+        || result
+            .roots
+            .iter()
+            .any(|r| r.root.as_str().is_empty() || r.root.as_str().contains(['\n', '\r']))
+        || result
+            .roots
+            .windows(2)
+            .any(|pair| pair[0].root == pair[1].root)
+        || result
+            .roots
+            .iter()
+            .filter(|r| r.kind == revolution_drive_domain::DriveKind::MyDrive)
+            .count()
+            != 1
+    {
+        return Err(AppError::Storage(crate::ports::PortError::isolation()));
+    }
+    if settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream {
+        for root in &result.roots {
+            for item in drive.items_in(token, root).await.map_err(AppError::Drive)? {
+                result.metadata.push((root.root.to_string(), item));
+            }
+        }
+        token.check().await.map_err(AppError::Auth)?;
+        result.connected = result.validate_stream()?;
+        result
+            .metadata
+            .sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
+        return Ok(result);
+    }
+    let dir = settings.account_dir(account);
+    fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
+    let saved = previous.into_iter().map(|s| (s.id.clone(), s)).collect();
+    let mut report = SyncReport::default();
+    let (remote, roots) = remote::list(
+        drive,
+        token,
+        account,
+        settings,
+        &saved,
+        &mut report,
+        Some(&result.roots),
+    )
+    .await?;
+    let mut local = local::scan(fs, &dir, &roots)?;
+    result.unresolved += report.skipped.len();
+    for (_, row) in remote {
+        let item = row.item;
+        if drive.item(token, &item.id).await.map_err(AppError::Drive)? != item {
+            return Err(AppError::Drive(crate::ports::PortError::isolation()));
+        }
+        result.connected.insert(item.id.clone());
+        result.metadata.push((row.drive, item.clone()));
+        let Some(meta) = local.remove(&row.path) else {
+            result.unresolved += 1;
+            continue;
+        };
+        let verified = apply::baseline(&item, &row.selection, &row.path, &meta);
+        if meta.is_dir != (item.kind == ItemKind::Folder) || meta.inode == 0 {
+            result.unresolved += 1;
+            continue;
+        }
+        if !meta.is_dir {
+            let path = dir.join(&row.path);
+            let digest = fs.md5_hex(&path).await.map_err(AppError::Storage)?;
+            if matches!(&item.kind,ItemKind::File{size,..} if *size!=meta.size)
+                || verified.remote_md5.as_ref() != Some(&digest)
+                || fs.metadata(&path).map_err(AppError::Storage)?.as_ref() != Some(&meta)
+            {
+                result.unresolved += 1;
+                continue;
+            }
+        }
+        result.verified.push(verified);
+    }
+    result.unresolved += local.len();
+    token.check().await.map_err(AppError::Auth)?;
+    Ok(result)
 }

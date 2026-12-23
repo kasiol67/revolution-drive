@@ -160,7 +160,7 @@ pub fn assign_names_keeping<'a>(
 }
 
 /// Whether `candidate` is `name` or a numbered variant of it (`name (3)`).
-fn is_variant(candidate: &str, name: &str) -> bool {
+pub fn is_variant(candidate: &str, name: &str) -> bool {
     candidate == name
         || candidate.match_indices(" (").any(|(at, _)| {
             let rest = &candidate[at + 2..];

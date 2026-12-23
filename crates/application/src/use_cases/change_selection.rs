@@ -63,11 +63,36 @@ where
     /// Selects a folder or a drive root (whose id is also a folder in Drive).
     pub async fn select(&self, account: &Account, folder: &DriveItemId) -> Result<(), AppError> {
         let token = self.tokens.access_token(account).await?;
+        let resolved = if folder.as_str() == "root" {
+            let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+            let mut personal = drives
+                .iter()
+                .filter(|d| d.kind == revolution_drive_domain::DriveKind::MyDrive);
+            let root = &personal
+                .next()
+                .ok_or_else(|| AppError::Drive(crate::ports::PortError::isolation()))?
+                .root;
+            if root.as_str().is_empty()
+                || personal.next().is_some()
+                || drives.iter().filter(|d| &d.root == root).count() != 1
+            {
+                return Err(AppError::Drive(crate::ports::PortError::isolation()));
+            }
+            root.clone()
+        } else {
+            folder.clone()
+        };
         let item = self
             .drive
-            .item(&token, folder)
+            .item(&token, &resolved)
             .await
             .map_err(AppError::Drive)?;
+        if item.id != resolved
+            || item.id.as_str().is_empty()
+            || (folder.as_str() == "root" && !item.parents.is_empty())
+        {
+            return Err(AppError::Drive(crate::ports::PortError::isolation()));
+        }
         if item.kind != ItemKind::Folder {
             return Err(AppError::NotAFolder(folder.clone()));
         }
@@ -78,7 +103,7 @@ where
         if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
             return Err(AppError::Storage(crate::ports::PortError::isolation()));
         }
-        // Drive resolves aliases such as "root" to the real id; store that.
+        // Store only the canonical identity from the current account.
         settings.select(&account.id, item.id);
         self.settings.save(&settings).map_err(AppError::Storage)
     }
@@ -96,6 +121,9 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
+        self.state
+            .check_cleanup(&account.id)
+            .map_err(AppError::Storage)?;
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         // A stale event is not permission to clean up a retained mapping.
@@ -115,6 +143,13 @@ where
             .into_iter()
             .filter(|item| item.selection == *folder)
             .collect();
+        let protected = self
+            .state
+            .journal()
+            .map(|j| j.unresolved(&account.id))
+            .transpose()
+            .map_err(AppError::Storage)?
+            .unwrap_or_default();
         // Invalidate upload and deletion authority first. A failed cleanup,
         // interrupted selection save or restart must require re-verification.
         // Keep the original snapshots in memory only for verified removal.
@@ -133,6 +168,24 @@ where
 
         let mut report = DeselectReport::default();
         for item in synced {
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
+            if protected.iter().any(|hold| {
+                hold.protects(Some(&item.id), &item.path)
+                    || (hold.inode != 0 && item.local_inode == hold.inode)
+            }) {
+                let path = dir.join(&item.path);
+                if self
+                    .fs
+                    .metadata(&path)
+                    .map_err(AppError::Storage)?
+                    .is_some()
+                {
+                    report.kept.push(path)
+                }
+                continue;
+            }
             if copies == LocalCopies::Remove {
                 let path = dir.join(&item.path);
                 match remove_local_copy(self.fs, &path, &item) {
@@ -240,6 +293,27 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn root_alias_selects_only_the_canonical_my_drive_folder() {
+        let w = world();
+        w.drive.set_personal_root("personal");
+        w.change()
+            .select(&w.ana, &DriveItemId::new("root"))
+            .await
+            .unwrap();
+        w.change()
+            .deselect(&w.ana, &DriveItemId::new("personal"), LocalCopies::Remove)
+            .unwrap();
+        w.change()
+            .select(&w.ana, &DriveItemId::new("root"))
+            .await
+            .unwrap();
+        let settings = w.settings.load().unwrap();
+        assert!(settings.is_selected(&w.ana.id, &DriveItemId::new("personal")));
+        assert!(!settings.is_selected(&w.ana.id, &DriveItemId::new("root")));
+        assert!(w.drive.requests().is_empty());
     }
 
     #[tokio::test]

@@ -86,3 +86,5 @@ Codex must run the entire [automated suite](tests.md#run-after-every-change) aft
 ## References
 
 [Fluent variables](https://projectfluent.org/fluent/guide/variables.html) · [Plural selectors](https://projectfluent.org/fluent/guide/selectors.html) · [Static resource loading](https://docs.rs/fluent-templates/0.15.1/fluent_templates/) · [Loader API](https://docs.rs/fluent-templates/0.15.1/fluent_templates/trait.Loader.html)
+
+The profile setup action, manual backup, recovery analysis and review controls use the same four Fluent catalogs. Keep incident IDs opaque and format capture dates with the selected locale. The interactive CLI confirmation token APPROVE is a fixed protocol input. Enter without that token leaves recovery paused.

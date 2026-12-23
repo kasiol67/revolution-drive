@@ -2418,9 +2418,14 @@ dependencies = [
 name = "revolution-drive-adapter-sqlite"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "revolution-drive-application",
  "revolution-drive-domain",
  "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

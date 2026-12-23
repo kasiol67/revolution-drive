@@ -9,6 +9,10 @@ use revolution_drive_i18n::Localizer;
 
 pub enum Command {
     Daemon,
+    Initialize,
+    Review,
+    Reconstruct,
+    Backup,
     Status,
     Account(AccountCommand),
     Config(ConfigCommand),
@@ -120,6 +124,10 @@ fn command(i18n: &Localizer) -> clap::Command {
                 .action(ArgAction::Version)
                 .help(i18n.tr("cli-version")),
         )
+        .subcommand(clap::Command::new("initialize").about(i18n.tr("profile-create")))
+        .subcommand(clap::Command::new("backup").about(i18n.tr("backup-create")))
+        .subcommand(clap::Command::new("reconstruct").about(i18n.tr("reconstruct-start")))
+        .subcommand(clap::Command::new("review").about(i18n.tr("analysis-run")))
         .subcommand(clap::Command::new("status").about(i18n.tr("cli-status-about")))
         .subcommand(clap::Command::new("daemon").about(i18n.tr("cli-daemon-about")))
         .subcommand(
@@ -378,6 +386,10 @@ fn no_subcommand() -> ! {
 fn from_matches(matches: &ArgMatches) -> Command {
     match matches.subcommand() {
         Some(("daemon", _)) => Command::Daemon,
+        Some(("initialize", _)) => Command::Initialize,
+        Some(("backup", _)) => Command::Backup,
+        Some(("reconstruct", _)) => Command::Reconstruct,
+        Some(("review", _)) => Command::Review,
         Some(("status", _)) => Command::Status,
         Some(("account", m)) => Command::Account(match m.subcommand() {
             Some(("list", _)) => AccountCommand::List,

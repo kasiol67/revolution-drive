@@ -88,6 +88,7 @@ pub(super) fn plan(
     state: &HashMap<DriveItemId, SyncedItem>,
     is_selected: &dyn Fn(&DriveItemId) -> bool,
     missing: MissingFiles,
+    held_moves: &HashMap<DriveItemId, PathBuf>,
 ) -> Plan {
     let mut planner = Planner::default();
     let mut base: BTreeMap<DriveItemId, SyncedItem> = BTreeMap::new();
@@ -123,7 +124,9 @@ pub(super) fn plan(
     let mut unassigned = Vec::new();
     for (path, meta) in &local {
         if !meta.is_dir && !tracked.contains(path) && root_of(roots, path).is_some() {
-            unassigned.push(path);
+            if !held_moves.values().any(|held| held == path) {
+                unassigned.push(path);
+            }
             if meta.inode != 0 && !known.contains(path) {
                 by_inode.entry(meta.inode).or_default().push(path.clone());
             }
@@ -154,7 +157,7 @@ pub(super) fn plan(
                         .is_some_and(|meta| uncertain_destination(b, meta))
             }));
 
-    let ambiguous = occupied_moves(&base, &local);
+    let ambiguous = occupied_moves(&base, &local, held_moves);
     let handled = trash_deleted_folders(&mut planner, &base, &remote, &local, missing);
     // A save-by-replacement can destroy the last inode before the rename.
     // Consider every scanned root. Even a confirmed old path cannot justify
@@ -782,6 +785,7 @@ fn on_cycle(
 fn occupied_moves(
     base: &BTreeMap<DriveItemId, SyncedItem>,
     local: &BTreeMap<PathBuf, LocalMetadata>,
+    held_moves: &HashMap<DriveItemId, PathBuf>,
 ) -> HashSet<DriveItemId> {
     let files = || {
         base.values()
@@ -793,6 +797,7 @@ fn occupied_moves(
     let mut incoming = HashSet::new();
     for b in files() {
         match local.get(&b.path) {
+            None if held_moves.contains_key(&b.id) => {}
             None => missing.push(&b.id),
             Some(meta) if meta.is_dir || meta.inode != b.local_inode => {
                 replaced.push(&b.id);
@@ -956,9 +961,9 @@ fn trash_deleted_folders(
         let tracked: Vec<&SyncedItem> = base.values().filter(|b| inside(&b.path)).collect();
         let untouched = tracked.iter().all(|b| {
             !local.contains_key(&b.path)
-                && remote
-                    .get(&b.id)
-                    .is_none_or(|w| w.path == b.path && !remote_changed(b, &w.item))
+                && remote.get(&b.id).is_some_and(|w| {
+                    w.path == b.path && w.selection == b.selection && !remote_changed(b, &w.item)
+                })
         });
         let added_in_drive = remote.iter().any(|(id, w)| {
             inside(&w.path)
@@ -970,6 +975,10 @@ fn trash_deleted_folders(
             protected.push(folder.path.clone());
             planner.keep(&folder.path, ConflictReason::DeletionUnconfirmed);
             for b in tracked {
+                if !remote.contains_key(&b.id) && !local.contains_key(&b.path) {
+                    // Incomplete provider trees never authorize forgetting an identity.
+                    handled.insert(b.id.clone());
+                }
                 if b.kind != SyncedKind::Folder
                     && !local.contains_key(&b.path)
                     && remote.get(&b.id).is_some_and(|w| w.path == b.path)
@@ -988,7 +997,6 @@ fn trash_deleted_folders(
         handled.insert(folder.id.clone());
         for b in tracked {
             handled.insert(b.id.clone());
-            planner.delete.push(Op::Forget(b.id.clone()));
         }
     }
     handled
@@ -996,7 +1004,12 @@ fn trash_deleted_folders(
 
 pub(super) fn remote_changed(synced: &SyncedItem, item: &DriveItem) -> bool {
     match &item.kind {
-        ItemKind::File { md5: Some(md5), .. } => synced.remote_md5.as_ref() != Some(md5),
+        ItemKind::File { md5: Some(md5), .. } if !md5.is_empty() => {
+            synced.remote_md5.as_ref() != Some(md5)
+        }
+        ItemKind::File { size, .. } => {
+            *size != synced.local_size || synced.remote_modified != item.modified
+        }
         _ => synced.remote_modified != item.modified,
     }
 }

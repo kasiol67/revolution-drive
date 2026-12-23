@@ -1,8 +1,7 @@
 //! The index of streamed accounts' Drives in a SQLite database.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Mutex, TryLockError};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use revolution_drive_application::ports::{DriveIndex, IndexStatus, ItemChange, PortError};
@@ -13,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::{from_nanos, to_nanos};
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS index_status (
     account_id TEXT PRIMARY KEY,
     cursor     TEXT NOT NULL,
@@ -67,27 +66,12 @@ const ITEM_COLUMNS: &str = "i.item_id, i.name, i.kind, i.size, i.md5, i.url, i.m
 /// write (a rebuild writes the whole Drive in one transaction): with WAL,
 /// readers see the last committed state meanwhile.
 pub struct SqliteDriveIndex {
-    reader: Mutex<Connection>,
-    writer: Mutex<Connection>,
+    pub(crate) reader: Mutex<Connection>,
+    pub(crate) writer: Mutex<Connection>,
+    pub(crate) authority: super::SqliteSyncState,
 }
 
 impl SqliteDriveIndex {
-    pub fn open(path: &Path) -> Result<Self, PortError> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(PortError::new)?;
-        }
-        let writer = Connection::open(path).map_err(PortError::new)?;
-        writer
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(PortError::new)?;
-        writer.execute_batch(SCHEMA).map_err(PortError::new)?;
-        let reader = Connection::open(path).map_err(PortError::new)?;
-        Ok(Self {
-            reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
-        })
-    }
-
     fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, PortError> {
         let connection = self
             .reader
@@ -100,25 +84,18 @@ impl SqliteDriveIndex {
         &self,
         f: impl FnOnce(Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
+        self.authority.check_dispatch()?;
         let mut connection = self
             .writer
             .lock()
             .map_err(|_| PortError::new("index lock poisoned"))?;
-        let tx = connection.transaction().map_err(PortError::new)?;
-        f(tx).map_err(PortError::new)
-    }
-
-    /// Like `write`, but does nothing while another write (a rebuild) runs.
-    fn try_write(
-        &self,
-        f: impl FnOnce(Transaction<'_>) -> rusqlite::Result<()>,
-    ) -> Result<(), PortError> {
-        let mut connection = match self.writer.try_lock() {
-            Ok(connection) => connection,
-            Err(TryLockError::WouldBlock) => return Ok(()),
-            Err(TryLockError::Poisoned(_)) => return Err(PortError::new("index lock poisoned")),
-        };
-        let tx = connection.transaction().map_err(PortError::new)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(PortError::new)?;
+        self.authority
+            .lease
+            .check_schema(&tx, crate::schema::Kind::Stream)
+            .map_err(PortError::new)?;
         f(tx).map_err(PortError::new)
     }
 }
@@ -150,7 +127,8 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<DriveItem> {
             url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         },
         "shortcut" => ItemKind::Shortcut,
-        _ => ItemKind::NotDownloadable,
+        "not_downloadable" => ItemKind::NotDownloadable,
+        _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let parents: String = row.get(7)?;
     Ok(DriveItem {
@@ -168,10 +146,18 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<DriveItem> {
 }
 
 fn insert_item(tx: &Transaction<'_>, account: &str, item: &DriveItem) -> rusqlite::Result<()> {
+    if account.is_empty()
+        || item.id.as_str().is_empty()
+        || item.parents.iter().any(|id| {
+            id.as_str().is_empty() || id.as_str().contains(['\n', '\r']) || id == &item.id
+        })
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let (kind, size, md5, url) = kind_columns(&item.kind);
     let parents: Vec<&str> = item.parents.iter().map(DriveItemId::as_str).collect();
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO index_items
+        "INSERT INTO index_items
          (account_id, item_id, name, kind, size, md5, url, modified, parents,
           can_edit, can_trash, can_remove)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -191,7 +177,7 @@ fn insert_item(tx: &Transaction<'_>, account: &str, item: &DriveItem) -> rusqlit
         item.capabilities.remove_from_my_drive,
     ])?;
     let mut parent = tx.prepare_cached(
-        "INSERT OR IGNORE INTO index_parents (account_id, parent_id, item_id) VALUES (?1, ?2, ?3)",
+        "INSERT INTO index_parents (account_id, parent_id, item_id) VALUES (?1, ?2, ?3)",
     )?;
     for id in &parents {
         parent.execute(params![account, id, item.id.as_str()])?;
@@ -208,7 +194,7 @@ fn delete_item(tx: &Transaction<'_>, account: &str, id: &DriveItemId) -> rusqlit
 }
 
 fn get_item(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     account: &str,
     id: &DriveItemId,
 ) -> rusqlite::Result<Option<DriveItem>> {
@@ -224,7 +210,11 @@ fn write_drives(tx: &Transaction<'_>, account: &str, drives: &[Drive]) -> rusqli
         "DELETE FROM index_drives WHERE account_id = ?1",
         params![account],
     )?;
+    let mut roots = std::collections::HashSet::new();
     for (position, drive) in drives.iter().enumerate() {
+        if drive.root.as_str().is_empty() || !roots.insert(&drive.root) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let name = match &drive.kind {
             DriveKind::MyDrive => None,
             DriveKind::Shared { name } => Some(name.as_str()),
@@ -258,6 +248,67 @@ fn delete_account(tx: &Transaction<'_>, account: &str) -> rusqlite::Result<()> {
 }
 
 impl DriveIndex for SqliteDriveIndex {
+    fn publish_creation(&self, account: &AccountId, item: &DriveItem) -> Result<(), PortError> {
+        self.write(|tx| {
+            let owner = account.as_str();
+            if tx
+                .prepare(
+                    "SELECT 1 FROM index_drives WHERE account_id=?1 AND root_id=?2
+                UNION ALL SELECT 1 FROM index_parents WHERE account_id=?1 AND parent_id=?2",
+                )?
+                .exists(params![owner, item.id.as_str()])?
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            match get_item(&tx, owner, &item.id)? {
+                Some(current) if &current != item => return Err(rusqlite::Error::InvalidQuery),
+                Some(_) => {}
+                None => insert_item(&tx, owner, item)?,
+            }
+            crate::schema::validate_graph(&tx, Some(owner))?;
+            self.authority
+                .check_dispatch()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.commit()
+        })
+    }
+    fn known_ids(
+        &self,
+        account: &AccountId,
+    ) -> Result<std::collections::HashSet<DriveItemId>, PortError> {
+        let mut known: std::collections::HashSet<DriveItemId> = self.read(|c| {
+            c.prepare(
+                "SELECT item_id FROM index_items WHERE account_id=?1
+            UNION ALL SELECT parent_id FROM index_parents WHERE account_id=?1
+            UNION ALL SELECT root_id FROM index_drives WHERE account_id=?1",
+            )?
+            .query_map([account.as_str()], |row| {
+                Ok(DriveItemId::new(row.get::<_, String>(0)?))
+            })?
+            .collect()
+        })?;
+        self.authority.with(|c| {
+            let mut query =
+                c.prepare("SELECT folder_id,item_id FROM stream_names WHERE account_id=?1")?;
+            let mut rows = query.query([account.as_str()])?;
+            while let Some(row) = rows.next()? {
+                known.insert(DriveItemId::new(row.get::<_, String>(0)?));
+                known.insert(DriveItemId::new(row.get::<_, String>(1)?));
+            }
+            Ok(())
+        })?;
+        Ok(known)
+    }
+    fn projected(
+        &self,
+        account: &AccountId,
+        id: &DriveItemId,
+    ) -> Result<Option<DriveItem>, PortError> {
+        self.read(|c| get_item(c, account.as_str(), id))
+    }
+    fn journal(&self) -> Option<&dyn revolution_drive_application::ports::Journal> {
+        Some(&self.authority)
+    }
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError> {
         self.read(|c| {
             c.query_row(
@@ -284,6 +335,9 @@ impl DriveIndex for SqliteDriveIndex {
     ) -> Result<(), PortError> {
         let account = account.as_str();
         self.write(|tx| {
+            if account.is_empty() || cursor.trim().is_empty() || drives.is_empty() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             delete_account(&tx, account)?;
             write_drives(&tx, account, drives)?;
             for item in items {
@@ -293,24 +347,45 @@ impl DriveIndex for SqliteDriveIndex {
                 "INSERT INTO index_status (account_id, cursor, built) VALUES (?1, ?2, ?3)",
                 params![account, cursor, to_nanos(built)],
             )?;
+            // Readers keep the previous generation until the new membership,
+            // cursor, schema and ownership have been checked together.
+            crate::schema::validate(
+                &tx,
+                crate::schema::Kind::Stream,
+                &self.authority.lease.owner,
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            self.authority
+                .check_dispatch()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.commit()
         })
     }
 
-    fn apply(
+    fn apply_batch(
         &self,
         account: &AccountId,
         changes: &[ItemChange],
         cursor: Option<&str>,
+        drives: Option<&[Drive]>,
     ) -> Result<Vec<DriveItemId>, PortError> {
         let account = account.as_str();
         self.write(|tx| {
+            if let Some(drives) = drives {
+                if drives.is_empty() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                write_drives(&tx, account, drives)?;
+            }
             let mut folders = Vec::new();
             for change in changes {
                 let (id, new) = match change {
                     ItemChange::Changed(item) => (&item.id, Some(item)),
                     ItemChange::Removed(id) => (id, None),
                 };
+                if id.as_str().is_empty() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 let old = get_item(&tx, account, id)?;
                 if old.as_ref() == new {
                     continue;
@@ -322,22 +397,27 @@ impl DriveIndex for SqliteDriveIndex {
                 }
             }
             if let Some(cursor) = cursor {
-                tx.execute(
+                if cursor.trim().is_empty() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                if tx.execute(
                     "UPDATE index_status SET cursor = ?2 WHERE account_id = ?1",
                     params![account, cursor],
-                )?;
+                )? != 1
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
             }
+            if !changes.is_empty() || drives.is_some() {
+                crate::schema::validate_graph(&tx, Some(account))?;
+            }
+            self.authority
+                .check_dispatch()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.commit()?;
             folders.sort();
             folders.dedup();
             Ok(folders)
-        })
-    }
-
-    fn set_drives(&self, account: &AccountId, drives: &[Drive]) -> Result<(), PortError> {
-        self.write(|tx| {
-            write_drives(&tx, account.as_str(), drives)?;
-            tx.commit()
         })
     }
 
@@ -378,9 +458,9 @@ impl DriveIndex for SqliteDriveIndex {
         account: &AccountId,
         folder: &DriveItemId,
     ) -> Result<HashMap<DriveItemId, String>, PortError> {
-        self.read(|c| {
+        self.authority.with(|c| {
             c.prepare_cached(
-                "SELECT item_id, name FROM index_local_names
+                "SELECT item_id, name FROM stream_names
                  WHERE account_id = ?1 AND folder_id = ?2",
             )?
             .query_map(params![account.as_str(), folder.as_str()], |row| {
@@ -390,39 +470,58 @@ impl DriveIndex for SqliteDriveIndex {
         })
     }
 
-    fn set_local_names(
+    fn compare_local_names(
         &self,
         account: &AccountId,
         folder: &DriveItemId,
+        expected: &HashMap<DriveItemId, String>,
         names: &HashMap<DriveItemId, String>,
     ) -> Result<(), PortError> {
         let (account, folder) = (account.as_str(), folder.as_str());
-        self.try_write(|tx| {
+        self.authority.change(|tx| {
+            let current: HashMap<_, _> = tx
+                .prepare_cached(
+                    "SELECT item_id,name FROM stream_names WHERE account_id=?1 AND folder_id=?2",
+                )?
+                .query_map(params![account, folder], |row| {
+                    Ok((
+                        DriveItemId::new(row.get::<_, String>(0)?),
+                        row.get::<_, String>(1)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if current != *expected {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             tx.execute(
-                "DELETE FROM index_local_names WHERE account_id = ?1 AND folder_id = ?2",
+                "DELETE FROM stream_names WHERE account_id = ?1 AND folder_id = ?2",
                 params![account, folder],
             )?;
             {
                 let mut insert = tx.prepare_cached(
-                    "INSERT INTO index_local_names (account_id, folder_id, item_id, name)
+                    "INSERT INTO stream_names (account_id, folder_id, item_id, name)
                      VALUES (?1, ?2, ?3, ?4)",
                 )?;
                 for (id, name) in names {
                     insert.execute(params![account, folder, id.as_str(), name])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {
         self.write(|tx| {
             delete_account(&tx, account.as_str())?;
-            tx.execute(
-                "DELETE FROM index_local_names WHERE account_id = ?1",
-                params![account.as_str()],
-            )?;
             tx.commit()
+        })?;
+        self.authority.change(|tx| {
+            tx.execute(
+                "DELETE FROM stream_names WHERE account_id=?1 AND NOT EXISTS
+                (SELECT 1 FROM operations WHERE account_id=?1 AND phase!='confirmed')",
+                [account.as_str()],
+            )?;
+            Ok(())
         })
     }
 }
@@ -435,7 +534,7 @@ mod tests {
 
     fn open() -> (tempfile::TempDir, SqliteDriveIndex) {
         let dir = tempfile::tempdir().unwrap();
-        let index = SqliteDriveIndex::open(&dir.path().join("index.sqlite3")).unwrap();
+        let index = crate::Profile::initialize(dir.path()).unwrap().1;
         (dir, index)
     }
 
@@ -467,6 +566,93 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn invalid_projection_cannot_replace_the_last_complete_index() {
+        let (dir, index) = open();
+        let account = AccountId::new("ana");
+        let parent = DriveItemId::new("docs");
+        let first = item("a", "docs", ItemKind::Folder);
+        let mut second = first.clone();
+        second.parents = vec![DriveItemId::new("other")];
+        let now = SystemTime::now();
+        index
+            .rebuild(
+                &account,
+                &drives(),
+                std::slice::from_ref(&first),
+                "stable",
+                now,
+            )
+            .unwrap();
+        assert!(
+            index
+                .rebuild(
+                    &account,
+                    &drives(),
+                    &[first.clone(), second],
+                    "duplicate",
+                    now
+                )
+                .is_err()
+        );
+        for broken in [
+            vec![
+                item("x", "y", ItemKind::Folder),
+                item("y", "x", ItemKind::Folder),
+            ],
+            vec![
+                item("x", "docs", ItemKind::File { size: 1, md5: None }),
+                item("y", "x", ItemKind::Folder),
+            ],
+        ] {
+            assert!(
+                index
+                    .rebuild(&account, &drives(), &broken, "bad", now)
+                    .is_err()
+            );
+            let batch: Vec<_> = broken.into_iter().map(ItemChange::Changed).collect();
+            assert!(index.apply(&account, &batch, Some("bad")).is_err());
+            assert_eq!(index.status(&account).unwrap().unwrap().cursor, "stable");
+            assert!(
+                index
+                    .projected(&account, &DriveItemId::new("x"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(index.rebuild(&account, &drives(), &[], "", now).is_err());
+        assert!(
+            index
+                .apply(&account, &[ItemChange::Removed(first.id.clone())], Some(""))
+                .is_err()
+        );
+        assert!(
+            index
+                .apply_batch(
+                    &account,
+                    &[ItemChange::Removed(first.id.clone())],
+                    Some(""),
+                    Some(&drives()[..1])
+                )
+                .is_err()
+        );
+        assert_eq!(index.drives(&account).unwrap(), drives());
+        assert_eq!(index.children(&account, &parent).unwrap(), [first]);
+        assert_eq!(index.status(&account).unwrap().unwrap().cursor, "stable");
+        drop(index);
+        let (_, index) = crate::Profile::open(dir.path()).unwrap();
+        let c = index.writer.lock().unwrap();
+        c.execute("DELETE FROM index_parents", []).unwrap();
+        assert!(
+            crate::schema::validate(
+                &c,
+                crate::schema::Kind::Stream,
+                &index.authority.lease.owner
+            )
+            .is_err()
+        );
     }
 
     #[test]

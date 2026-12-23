@@ -243,6 +243,15 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
             "recovery-paused",
             "recovery-keep",
             "recovery-approve",
+            "recovery-blocked",
+            "profile-create",
+            "profile-needed",
+            "backup-create",
+            "backup-failed",
+            "analysis-run",
+            "analysis-incomplete",
+            "reconstruct-start",
+            "reconstruct-needed",
             "history-privacy",
             "history-restore",
             "history-copy",
@@ -251,6 +260,36 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
             let text = locale.tr(id);
             assert!(!text.is_empty() && text != id);
         }
+        let prompt = locale.tr("analysis-prompt");
+        assert_eq!(prompt.matches("APPROVE").count(), 1);
+        let date = locale.date_time(std::time::UNIX_EPOCH);
+        assert_eq!(signature["analysis-report"][&None].args.len(), 7);
+        for count in ["0", "42"] {
+            let report = locale.tr_args(
+                "analysis-report",
+                [
+                    ("incident", "incident-X".into()),
+                    ("revision", "revision-Y".into()),
+                    ("date", date.clone().into()),
+                    ("rejected", "r1".into()),
+                    ("accounts", "a2".into()),
+                    ("verified", "v3".into()),
+                    ("differences", count.into()),
+                ],
+            );
+            for value in [
+                "incident-X",
+                "revision-Y",
+                date.as_str(),
+                "r1",
+                "a2",
+                "v3",
+                count,
+            ] {
+                assert!(report.contains(value));
+            }
+        }
+        assert_ne!(locale.tr("recovery-keep"), locale.tr("recovery-approve"));
         let shortage = locale.tr_args(
             "space-shortfall",
             [

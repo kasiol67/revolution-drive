@@ -9,7 +9,7 @@
 //! name it is shown under while that name still fits (`assign_names_keeping`),
 //! so siblings joining or leaving never give a path to another file: a
 //! program saving by path would otherwise write into that other file. The
-//! names numbering alone would not tell are recorded in the index
+//! full set of assignments is persisted before showing a listing
 //! (`DriveService::set_local_names`), so they stay after a restart and
 //! `Offline` resolves paths the same way.
 
@@ -24,7 +24,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use revolution_drive_domain::local_name::{assign_names_keeping, google_doc_shortcut, local_name};
+use revolution_drive_domain::local_name::{
+    assign_names_keeping, google_doc_shortcut, is_variant, local_name,
+};
 use revolution_drive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
 
 use crate::ports::{
@@ -142,7 +144,7 @@ enum Content {
     TrashInfo(Vec<u8>),
     /// Something moved to the desktop trash, i.e. to the Drive trash.
     Trashed {
-        id: DriveItemId,
+        selected: Box<revolution_drive_domain::TrashedItem>,
         dir: bool,
     },
 }
@@ -187,6 +189,7 @@ impl Staging {
 #[derive(Default)]
 struct Table {
     nodes: HashMap<NodeId, Node>,
+    observed: HashMap<NodeId, DriveItem>,
     /// (parent, what the child is) → node, so a node keeps its id when its
     /// folder is listed again, even if it was renamed.
     by_key: HashMap<(NodeId, String), NodeId>,
@@ -202,6 +205,8 @@ struct Table {
     epoch: u64,
     /// Where the last read of each file ended, to recognize sequential reads.
     read_ends: HashMap<NodeId, u64>,
+    /// Reserved until the provider returns or the request is cancelled.
+    retiring: std::collections::HashSet<DriveItemId>,
     staged: HashMap<String, Staging>,
     /// Drive files being edited → their staging key.
     staged_by_drive: HashMap<DriveItemId, String>,
@@ -224,6 +229,16 @@ struct Listing {
 }
 
 impl Table {
+    fn check_stage(&self, key: &str) -> Result<(), StreamError> {
+        if self.staged.get(key).is_some_and(|s| match &s.file.target {
+            StagedTarget::Existing { id, .. } => self.retiring.contains(id),
+            StagedTarget::New { parent } => self.retiring.contains(parent),
+        }) {
+            return Err(StreamError::NotPermitted);
+        }
+        Ok(())
+    }
+
     fn attr(&self, id: NodeId) -> Option<NodeAttr> {
         let node = self.nodes.get(&id)?;
         let private = matches!(node.content, Content::Local(_));
@@ -441,13 +456,9 @@ where
                 Some(children) => children,
                 None => {
                     let fetched = self.fetch_children(dir).await?;
-                    let (children, record) = {
-                        let mut table = self.state.table();
-                        let record = self.store_listing(&mut table, dir, fetched);
-                        (table.shown_listing(dir, ttl).unwrap_or_default(), record)
-                    };
-                    self.record_names(record);
-                    children
+                    let mut table = self.state.table();
+                    self.store_listing(&mut table, dir, fetched)?;
+                    table.shown_listing(dir, ttl).unwrap_or_default()
                 }
             }
         };
@@ -541,7 +552,12 @@ where
     }
 
     pub async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
-        Ok(self.list(dir).await?.into_iter().find(|e| e.name == name))
+        let mut matches = self.list(dir).await?.into_iter().filter(|e| e.name == name);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(StreamError::NotPermitted);
+        }
+        Ok(first)
     }
 
     /// Up to `size` bytes from `offset`, fetching only the blocks not cached yet.
@@ -692,22 +708,19 @@ where
             (dir, table.epoch)
         };
         let fetched = self.fetch_children(dir).await;
-        let record = {
-            let mut table = self.state.table();
-            match fetched {
-                Ok(fetched) if table.epoch == epoch => self.store_listing(&mut table, dir, fetched),
-                // Something changed here meanwhile; the next request lists it again.
-                Ok(_) => None,
-                Err(_) => {
-                    if let Some(listing) = table.listings.get_mut(&dir) {
-                        listing.at = Instant::now();
-                    }
-                    None
-                }
+        let mut table = self.state.table();
+        match fetched {
+            Ok(fetched) if table.epoch == epoch => {
+                self.store_listing(&mut table, dir, fetched).is_ok()
             }
-        };
-        self.record_names(record);
-        true
+            Ok(_) => true,
+            Err(_) => {
+                if let Some(listing) = table.listings.get_mut(&dir) {
+                    listing.at = Instant::now();
+                }
+                true
+            }
+        }
     }
 
     /// Whether folders are waiting to be listed in the background.
@@ -750,7 +763,38 @@ where
                 }
             }
             Content::SharedDrives => {
-                let drives = self.drives().await?;
+                let names_at = DriveItemId::new(SHARED_DRIVES_NAMES);
+                let recorded = self
+                    .drive
+                    .local_names(&names_at)
+                    .map_err(AppError::Storage)?;
+                let mut drives = self.drives().await?;
+                let renamed=drives.iter().any(|drive|matches!(&drive.kind,DriveKind::Shared{name}
+                    if recorded.get(&drive.root).is_some_and(|prior|!is_variant(prior,&local_name(name,&ItemKind::Folder)))));
+                let present: std::collections::HashSet<_> =
+                    drives.iter().map(|d| &d.root).collect();
+                let mut authoritative = false;
+                if renamed || recorded.keys().any(|id| !present.contains(id)) {
+                    let live = async {
+                        let token = self.tokens.access_token(self.account).await?;
+                        let drives = self
+                            .drive
+                            .fresh_drives(&token)
+                            .await
+                            .map_err(AppError::Drive)?;
+                        token.check().await.map_err(AppError::Auth)?;
+                        Ok::<_, AppError>(drives)
+                    }
+                    .await;
+                    match live {
+                        Ok(list) => {
+                            drives = list;
+                            authoritative = true;
+                        }
+                        Err(e) if renamed => return Err(e.into()),
+                        Err(_) => {}
+                    }
+                }
                 let shared: Vec<(DriveItemId, String)> = drives
                     .into_iter()
                     .filter_map(|d| match d.kind {
@@ -766,30 +810,79 @@ where
                         self.state.mounted_at,
                     ));
                 }
-                let names_at = DriveItemId::new(SHARED_DRIVES_NAMES);
                 return Ok(Fetched {
                     children,
-                    recorded: self.drive.local_names(&names_at),
+                    evidence: HashMap::new(),
+                    recorded,
+                    authoritative,
                     names_at: Some(names_at),
                 });
             }
             Content::Folder(folder) => {
-                let items = match self.drive.known_children(&folder) {
-                    Some(items) => items,
+                let recorded = self.drive.local_names(&folder).map_err(AppError::Storage)?;
+                let (items, authoritative) = match self.drive.known_children(&folder) {
+                    Some(cached) => {
+                        // A feed rename or one missing ID needs evidence for that
+                        // item, not a second read of every child in the folder.
+                        let indexed: HashMap<_, _> = cached.iter().map(|i| (&i.id, i)).collect();
+                        if indexed.len() != cached.len() {
+                            return Err(StreamError::NotPermitted);
+                        }
+                        let mut verified = true;
+                        for (id, prior) in &recorded {
+                            let shown = indexed.get(id).copied();
+                            if shown.is_some_and(|item| {
+                                content_of(item).is_none()
+                                    || is_variant(prior, &local_name(&item.name, &item.kind))
+                            }) {
+                                continue;
+                            }
+                            let token = match self.tokens.access_token(self.account).await {
+                                Ok(t) => t,
+                                Err(e) if shown.is_some() => return Err(e.into()),
+                                Err(_) => {
+                                    verified = false;
+                                    continue;
+                                }
+                            };
+                            let live = self.drive.item(&token, id).await.ok();
+                            if let Some(item)=shown {
+                                if live.as_ref()!=Some(item) || item.parents.as_slice()!=std::slice::from_ref(&folder){
+                                    return Err(StreamError::NotPermitted);
+                                }
+                            } else if !live.as_ref().is_some_and(|item|item.id==*id && matches!(item.parents.as_slice(),[p] if !p.as_str().is_empty() && *p!=folder))
+                                && !self.drive.trash_entry(&token,id).await.is_ok_and(|entry|entry.item.parents.as_slice()==std::slice::from_ref(&folder)
+                                && is_variant(prior,&local_name(&entry.item.name,&entry.item.kind))){
+                                verified=false;
+                            }
+                            token.check().await.map_err(AppError::Auth)?;
+                        }
+                        (cached, verified)
+                    }
                     None => {
                         let token = self.tokens.access_token(self.account).await?;
-                        self.drive
-                            .children(&token, &folder)
+                        let items = self
+                            .drive
+                            .fresh_children(&token, &folder)
                             .await
-                            .map_err(AppError::Drive)?
+                            .map_err(AppError::Drive)?;
+                        token.check().await.map_err(AppError::Auth)?;
+                        (items, true)
                     }
                 };
-                let shown: Vec<DriveItem> = items
-                    .into_iter()
-                    .filter(|i| content_of(i).is_some())
-                    .collect();
-                for item in shown {
-                    let content = content_of(&item).expect("filtered above");
+                // Keep undisplayed IDs in the evidence. Losing download
+                // access does not release a previously assigned name.
+                let mut evidence = HashMap::with_capacity(items.len());
+                for item in items {
+                    if item.id.as_str().is_empty()
+                        || !item.parents.contains(&folder)
+                        || evidence.insert(item.id.to_string(), item.clone()).is_some()
+                    {
+                        return Err(StreamError::NotPermitted);
+                    }
+                    let Some(content) = content_of(&item) else {
+                        continue;
+                    };
                     children.push((
                         item.id.to_string(),
                         local_name(&item.name, &item.kind),
@@ -799,7 +892,9 @@ where
                 }
                 return Ok(Fetched {
                     children,
-                    recorded: self.drive.local_names(&folder),
+                    evidence,
+                    recorded,
+                    authoritative,
                     names_at: Some(folder),
                 });
             }
@@ -808,16 +903,11 @@ where
         // The account folder: its two entries are never numbered.
         Ok(Fetched {
             children,
+            evidence: HashMap::new(),
             names_at: None,
+            authoritative: false,
             recorded: HashMap::new(),
         })
-    }
-
-    /// Records the names `store_listing` says are not recorded yet.
-    fn record_names(&self, record: Option<(DriveItemId, HashMap<DriveItemId, String>)>) {
-        if let Some((folder, names)) = record {
-            self.drive.set_local_names(&folder, &names);
-        }
     }
 
     /// Known ones (from the index) need no token: they are shown offline
@@ -830,49 +920,92 @@ where
         Ok(self.drive.drives(&token).await.map_err(AppError::Drive)?)
     }
 
-    /// Records `dir`'s children, keeping the nodes of those listed before
-    /// and the names they were shown under. Returns the names to record in
-    /// the index, when they differ from those recorded there.
+    /// Persist the complete assignment before publishing any nodes.
     fn store_listing(
         &self,
         table: &mut Table,
         dir: NodeId,
         fetched: Fetched,
-    ) -> Option<(DriveItemId, HashMap<DriveItemId, String>)> {
+    ) -> Result<(), StreamError> {
         let Fetched {
+            mut evidence,
             children,
             names_at,
+            authoritative,
             recorded,
         } = fetched;
         let folder_id = match table.content(dir) {
             Some(Content::Folder(folder)) => Some(folder),
             _ => None,
         };
-        let mut record = None;
         let mut names: Vec<String> = children.iter().map(|c| c.1.clone()).collect();
         if let Some(names_at) = names_at {
             let items: Vec<(DriveItemId, String)> = children
                 .iter()
                 .map(|(key, name, ..)| (DriveItemId::new(key.as_str()), name.clone()))
                 .collect();
-            let assigned =
-                assign_names_keeping(items.iter().map(|(id, n)| (id, n.clone())), |id| {
-                    table
-                        .by_key
-                        .get(&(dir, id.to_string()))
-                        .and_then(|node| table.shown.get(node))
-                        .or_else(|| recorded.get(id))
+            // The projection can predate an offline pin. Missing rows do not
+            // release paths. Reserve their names without showing phantom nodes.
+            let ids: std::collections::HashSet<_> = items.iter().map(|(id, _)| id).collect();
+            if ids.len() != items.len() || ids.iter().any(|id| id.as_str().is_empty()) {
+                table.listings.remove(&dir);
+                return Err(StreamError::NotPermitted);
+            }
+            let missing: Vec<_> = recorded
+                .iter()
+                .filter(|(id, _)| {
+                    (!authoritative || evidence.contains_key(id.as_str())) && !ids.contains(id)
+                })
+                .map(|(id, n)| (id, n.clone()))
+                .collect();
+            let expected_len = items.len() + missing.len();
+            // The mount may remember an earlier owner of a path that was
+            // subsequently assigned during a live pin. Durable claims win.
+            let reserved: std::collections::HashSet<_> = recorded.values().collect();
+            let assigned = assign_names_keeping(
+                items.iter().map(|(id, n)| (id, n.clone())).chain(missing),
+                |id| {
+                    recorded
+                        .get(id)
+                        .or_else(|| {
+                            table
+                                .by_key
+                                .get(&(dir, id.to_string()))
+                                .and_then(|node| table.shown.get(node))
+                                .filter(|name| !reserved.contains(name))
+                        })
                         .cloned()
-                });
+                },
+            );
+            if assigned.len() != expected_len {
+                table.listings.remove(&dir);
+                return Err(StreamError::NotPermitted);
+            }
             names = items.iter().map(|(id, _)| assigned[id].clone()).collect();
-            let wanted = names_to_record(&items, &assigned);
-            if wanted != recorded {
-                record = Some((names_at, wanted));
+            let wanted: HashMap<_, _> = assigned.into_iter().collect();
+            let published = if wanted != recorded {
+                self.drive.set_local_names(&names_at, &recorded, &wanted)
+            } else {
+                self.drive.local_names(&names_at).and_then(|current| {
+                    if current == recorded {
+                        Ok(())
+                    } else {
+                        Err(PortError::isolation())
+                    }
+                })
+            };
+            if let Err(error) = published {
+                table.listings.remove(&dir);
+                return Err(AppError::Storage(error).into());
             }
         }
         let mut listing = Vec::with_capacity(children.len());
         for ((key, _, mut content, modified), name) in children.into_iter().zip(names) {
+            let snapshot = evidence.remove(&key);
             let id = table.node_for(dir, key);
+            if let Some(item) = snapshot {
+                table.observed.insert(id, item);
+            }
             table.shown.insert(id, name.clone());
             // A file being edited shows its staged content, not Drive's.
             if let Content::File { id: drive_id, .. } = &content
@@ -913,7 +1046,7 @@ where
                 expanded: false,
             },
         );
-        record
+        Ok(())
     }
 }
 
@@ -924,31 +1057,20 @@ type Child = (String, String, Content, SystemTime);
 
 /// A folder's children, and where the names kept for them are recorded.
 struct Fetched {
+    evidence: HashMap<String, DriveItem>,
     children: Vec<Child>,
     /// `None` for the account folder, whose entries are never numbered.
     names_at: Option<DriveItemId>,
+    /// Live membership or positive item evidence is required to retire a binding.
+    authoritative: bool,
     /// The names recorded there.
     recorded: HashMap<DriveItemId, String>,
-}
-
-/// The names to record for a folder: those shown numbered. Any other item
-/// shows its local name as is, which is what it gets again from the recorded
-/// ones (the others of its name are all recorded, with numbered names).
-fn names_to_record(
-    items: &[(DriveItemId, String)],
-    assigned: &std::collections::BTreeMap<DriveItemId, String>,
-) -> HashMap<DriveItemId, String> {
-    items
-        .iter()
-        .filter(|(id, name)| assigned[id] != *name)
-        .map(|(id, _)| (id.clone(), assigned[id].clone()))
-        .collect()
 }
 
 /// Drive's version of a file's content: its MD5, or else its modification time.
 pub(crate) fn version_of(item: &DriveItem) -> String {
     match &item.kind {
-        ItemKind::File { md5: Some(md5), .. } => md5.clone(),
+        ItemKind::File { md5: Some(md5), .. } if !md5.is_empty() => md5.clone(),
         _ => {
             let nanos = item
                 .modified
@@ -957,6 +1079,17 @@ pub(crate) fn version_of(item: &DriveItem) -> String {
                 .as_nanos();
             format!("t{nanos}")
         }
+    }
+}
+
+/// A legacy offline cache key is insufficient evidence for a write.
+fn staged_version(item: &DriveItem) -> String {
+    let version = version_of(item);
+    match &item.kind {
+        ItemKind::File { size, md5 } if md5.as_deref().is_none_or(str::is_empty) => {
+            format!("{version}:{size}")
+        }
+        _ => version,
     }
 }
 

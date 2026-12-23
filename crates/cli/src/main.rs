@@ -47,6 +47,31 @@ fn main() -> ExitCode {
 async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
     let app_error = |e: AppError| i18n.app_error(&e);
     match command {
+        Command::Initialize => LocalServices::initialize(i18n)?,
+        Command::Backup => LocalServices::new(i18n)?
+            .state
+            .create_backup()
+            .map_err(|_| i18n.tr("backup-failed"))?,
+        Command::Reconstruct => {
+            revolution_drive_composition::recovery::Session::reconstruct(i18n)?;
+            println!("{}", i18n.tr("analysis-run"));
+        }
+        Command::Review => {
+            let mut session =
+                revolution_drive_composition::recovery::Session::analyze(i18n).await?;
+            println!("{}", session.details(i18n));
+            if session.ready() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+            {
+                println!("{}", i18n.tr("analysis-prompt"));
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_ok() && answer.trim_end() == "APPROVE"
+                {
+                    session.approve(i18n).await?;
+                    return Ok(());
+                }
+            }
+            println!("{}", i18n.tr("recovery-keep"));
+        }
         Command::Daemon => daemon(i18n).await?,
         Command::Offline(command) => offline(i18n, command).await?,
         Command::Cache(command) => cache(i18n, command).await?,
@@ -90,29 +115,36 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .await
                 .map_err(app_error)?
                 .into_iter()
-                .find(|e| e.item.id.as_str() == id);
+                .find(|e| e.item.id.as_str() == id)
+                .ok_or_else(|| {
+                    app_error(AppError::Drive(
+                        revolution_drive_application::ports::PortError::isolation(),
+                    ))
+                })?;
             let item = trash
-                .restore(&account, &DriveItemId::new(id))
+                .restore_entry(&account, &entry)
                 .await
                 .map_err(app_error)?;
-            println!(
-                "{}",
-                restored_message(i18n, &item.name, entry.and_then(|e| e.location))
-            );
+            println!("{}", restored_message(i18n, &item.name, entry.location));
         }
-        Command::Status => match Client::connect().await {
-            None => println!("{}", i18n.tr("cli-status-not-running")),
-            Some(client) => {
-                let status = client
-                    .status()
-                    .await
-                    .map_err(|e| i18n.tr_args("error-dbus", [("details", e.to_string().into())]))?;
-                println!("{}", host::describe(i18n, &status));
-                for (email, message) in status.errors.iter().skip(1) {
-                    println!("{email}: {message}");
+        Command::Status => {
+            if let Some(message) = LocalServices::pause_status(i18n) {
+                println!("{message}");
+                return Ok(());
+            }
+            match Client::connect().await {
+                None => println!("{}", i18n.tr("cli-status-not-running")),
+                Some(client) => {
+                    let status = client.status().await.map_err(|e| {
+                        i18n.tr_args("error-dbus", [("details", e.to_string().into())])
+                    })?;
+                    println!("{}", host::describe(i18n, &status));
+                    for (email, message) in status.errors.iter().skip(1) {
+                        println!("{email}: {message}");
+                    }
                 }
             }
-        },
+        }
         Command::Account(AccountCommand::List) => {
             let local = LocalServices::new(i18n)?;
             let list = local.list_accounts().execute().map_err(app_error)?;

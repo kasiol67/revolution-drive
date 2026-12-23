@@ -18,22 +18,61 @@ const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 /// Resumable uploads send content in pieces; Drive wants multiples of 256 KiB.
 const UPLOAD_CHUNK: usize = 32 * 256 * 1024;
 const ABOUT_FIELDS: &str = "user(displayName,emailAddress,permissionId),storageQuota(limit,usage)";
-const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,\
+const FILE_FIELDS: &str = "id,name,trashed,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,\
      capabilities(canDownload,canEdit,canTrash,canRemoveMyDriveParent)";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 /// Docs, Sheets, Slides, Forms, Drawings…: no downloadable content.
 const GOOGLE_APPS_MIME_PREFIX: &str = "application/vnd.google-apps.";
 
+#[derive(Debug, PartialEq, Eq)]
+enum TrashReceipt {
+    Acknowledged,
+    StatusOnly,
+}
+
 /// Google Drive API v3 client.
 #[derive(Clone)]
 pub struct GoogleDrive {
+    journal: Option<std::sync::Arc<dyn revolution_drive_application::ports::Journal>>,
     http: oauth2::reqwest::Client,
 }
 
 impl GoogleDrive {
     pub fn new(http: oauth2::reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            journal: None,
+        }
+    }
+    pub fn with_journal(
+        mut self,
+        journal: std::sync::Arc<dyn revolution_drive_application::ports::Journal>,
+    ) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+    fn check_dispatch(&self) -> Result<(), PortError> {
+        if let Some(journal) = &self.journal {
+            journal.check()?
+        }
+        Ok(())
+    }
+
+    async fn item_at(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        url: Url,
+    ) -> Result<DriveItem, PortError> {
+        let file: LiveFile = self
+            .get(
+                token,
+                url,
+                &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        file.matching(id)
     }
 
     async fn children_at(
@@ -62,7 +101,7 @@ impl GoogleDrive {
                 |page: FileList| (page.files, page.next_page_token),
             )
             .await?;
-        files.into_iter().map(file_to_item).collect()
+        files.into_iter().map(LiveFile::active).collect()
     }
 
     async fn trash_at(
@@ -70,7 +109,7 @@ impl GoogleDrive {
         token: &AccessToken,
         id: &DriveItemId,
         url: Url,
-    ) -> Result<(), PortError> {
+    ) -> Result<TrashReceipt, PortError> {
         if id.as_str().is_empty() {
             return Err(PortError::new("drive.identity_mismatch"));
         }
@@ -80,7 +119,7 @@ impl GoogleDrive {
             return Err(PortError::new("drive.identity_mismatch"));
         }
         if before.trashed {
-            return Ok(());
+            return Ok(TrashReceipt::StatusOnly);
         }
         let result = self
             .send::<TrashState>(
@@ -92,14 +131,17 @@ impl GoogleDrive {
             )
             .await;
         // An interrupted response may hide a successful mutation. Never replay here.
-        let after = match result {
-            Ok(state) => state,
-            Err(_) => self.get(token, url, &query).await?,
+        let (after, receipt) = match result {
+            Ok(state) => (state, TrashReceipt::Acknowledged),
+            Err(_) => (
+                self.get(token, url, &query).await?,
+                TrashReceipt::StatusOnly,
+            ),
         };
         if !after.confirmed(id) {
             return Err(PortError::new("drive.trash_unconfirmed"));
         }
-        Ok(())
+        Ok(receipt)
     }
 
     async fn get<T: DeserializeOwned>(
@@ -109,6 +151,7 @@ impl GoogleDrive {
         query: &[(&str, &str)],
     ) -> Result<T, PortError> {
         token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .get(url)
@@ -135,6 +178,7 @@ impl GoogleDrive {
         body: &serde_json::Value,
     ) -> Result<T, PortError> {
         token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .request(method, url)
@@ -160,7 +204,7 @@ impl GoogleDrive {
         session: &str,
         size: u64,
         content: &mut R,
-    ) -> Result<File, PortError> {
+    ) -> Result<LiveFile, PortError> {
         let location = Url::parse(session).map_err(|_| PortError::new("drive.invalid_session"))?;
         if location.scheme() != "https"
             || location.host_str() != Some("www.googleapis.com")
@@ -181,6 +225,7 @@ impl GoogleDrive {
                 n => format!("bytes {sent}-{}/{size}", sent + n as u64 - 1),
             };
             token.check().await?;
+            self.check_dispatch()?;
             let response = self
                 .http
                 .put(session)
@@ -292,6 +337,29 @@ struct Quota {
     usage: Option<String>,
 }
 
+/// Only ordinary reads and successful mutation receipts use this shape.
+/// Trash and change-feed entries have distinct membership semantics.
+#[derive(Deserialize)]
+struct LiveFile {
+    trashed: bool,
+    #[serde(flatten)]
+    file: File,
+}
+impl LiveFile {
+    fn active(self) -> Result<DriveItem, PortError> {
+        if self.trashed || self.file.id.is_empty() {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        file_to_item(self.file)
+    }
+    fn matching(self, id: &DriveItemId) -> Result<DriveItem, PortError> {
+        if self.file.id != id.as_str() {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        self.active()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct File {
@@ -319,6 +387,7 @@ struct FileCapabilities {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrashedFile {
+    trashed: bool,
     #[serde(flatten)]
     file: File,
     trashed_time: Option<String>,
@@ -360,7 +429,7 @@ struct FileList {
     _complete: (),
     next_page_token: Option<String>,
     #[serde(default)]
-    files: Vec<File>,
+    files: Vec<LiveFile>,
 }
 
 #[derive(Deserialize)]
@@ -418,7 +487,6 @@ struct Change {
 struct ChangedFile {
     #[serde(flatten)]
     file: File,
-    #[serde(default)]
     trashed: bool,
     /// Trashed itself, not along with a folder it is in.
     explicitly_trashed: Option<bool>,
@@ -437,6 +505,9 @@ impl TrashState {
 }
 
 impl DriveService for GoogleDrive {
+    fn journal(&self) -> Option<&dyn revolution_drive_application::ports::Journal> {
+        self.journal.as_deref()
+    }
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
         let about: About = self
             .get(token, endpoint(&["about"]), &[("fields", ABOUT_FIELDS)])
@@ -445,15 +516,19 @@ impl DriveService for GoogleDrive {
     }
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
-        let root: File = self
+        let root: LiveFile = self
             .get(
                 token,
                 endpoint(&["files", "root"]),
                 &[("fields", FILE_FIELDS)],
             )
             .await?;
+        let root = root.active()?;
+        if root.kind != ItemKind::Folder {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
         let mut drives = vec![Drive {
-            root: DriveItemId::new(root.id),
+            root: root.id,
             kind: DriveKind::MyDrive,
         }];
         let shared = self
@@ -483,14 +558,8 @@ impl DriveService for GoogleDrive {
     }
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        let file: File = self
-            .get(
-                token,
-                endpoint(&["files", id.as_str()]),
-                &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
-            )
-            .await?;
-        file_to_item(file)
+        self.item_at(token, id, endpoint(&["files", id.as_str()]))
+            .await
     }
 
     async fn changes_since(
@@ -503,12 +572,19 @@ impl DriveService for GoogleDrive {
             let start: StartPageToken = self
                 .get(token, endpoint(&["changes", "startPageToken"]), &all_drives)
                 .await?;
+            if start.start_page_token.trim().is_empty() {
+                return Err(PortError::new("drive.request_failed"));
+            }
             return Ok(Changes {
                 any: true,
                 cursor: start.start_page_token,
             });
         };
+        if cursor.trim().is_empty() {
+            return Err(PortError::new("drive.request_failed"));
+        }
         let mut page = cursor.to_owned();
+        let mut seen = std::collections::HashSet::from([page.clone()]);
         let mut any = false;
         loop {
             let list: ChangeList = self
@@ -526,12 +602,9 @@ impl DriveService for GoogleDrive {
                 )
                 .await?;
             any |= !list.changes.is_empty();
-            match (list.next_page_token, list.new_start_page_token) {
-                (Some(next), _) => page = next,
-                (None, Some(cursor)) => return Ok(Changes { any, cursor }),
-                (None, None) => {
-                    return Err(PortError::new("change feed page without continuation"));
-                }
+            match feed_position(&mut seen, list.next_page_token, list.new_start_page_token)? {
+                Position::More(next) => page = next,
+                Position::End(cursor) => return Ok(Changes { any, cursor }),
             }
         }
     }
@@ -543,9 +616,13 @@ impl DriveService for GoogleDrive {
     ) -> Result<ChangedItems, PortError> {
         let fields = format!(
             "nextPageToken,newStartPageToken,\
-             changes(changeType,fileId,removed,file({FILE_FIELDS},trashed,explicitlyTrashed))"
+             changes(changeType,fileId,removed,file({FILE_FIELDS},explicitlyTrashed))"
         );
+        if cursor.trim().is_empty() {
+            return Err(PortError::new("drive.request_failed"));
+        }
         let mut page = cursor.to_owned();
+        let mut seen = std::collections::HashSet::from([page.clone()]);
         let mut all = ChangedItems {
             changes: Vec::new(),
             drives_changed: false,
@@ -568,14 +645,11 @@ impl DriveService for GoogleDrive {
             let (changes, drives_changed) = changes_to_items(list.changes)?;
             all.changes.extend(changes);
             all.drives_changed |= drives_changed;
-            match (list.next_page_token, list.new_start_page_token) {
-                (Some(next), _) => page = next,
-                (None, Some(cursor)) => {
+            match feed_position(&mut seen, list.next_page_token, list.new_start_page_token)? {
+                Position::More(next) => page = next,
+                Position::End(cursor) => {
                     all.cursor = cursor;
                     return Ok(all);
-                }
-                (None, None) => {
-                    return Err(PortError::new("change feed page without continuation"));
                 }
             }
         }
@@ -607,7 +681,7 @@ impl DriveService for GoogleDrive {
                 (page.files, page.next_page_token)
             })
             .await?;
-        files.into_iter().map(file_to_item).collect()
+        files.into_iter().map(LiveFile::active).collect()
     }
 
     async fn create_folder(
@@ -618,10 +692,10 @@ impl DriveService for GoogleDrive {
     ) -> Result<DriveItem, PortError> {
         let body = serde_json::json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent.as_str()] });
         let query = [("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
-        let file: File = self
+        let file: LiveFile = self
             .send(token, Method::POST, endpoint(&["files"]), &query, &body)
             .await?;
-        file_to_item(file)
+        file.active()
     }
 
     async fn upload<R: FileReader>(
@@ -632,6 +706,21 @@ impl DriveService for GoogleDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
+        let parent = match target {
+            UploadTarget::New { parent, .. } => parent,
+            UploadTarget::Existing(prior) => {
+                let [parent] = prior.parents.as_slice() else {
+                    return Err(PortError::new("drive.identity_mismatch"));
+                };
+                parent
+            }
+        };
+        if parent.as_str().is_empty() || self.item(token, parent).await?.kind != ItemKind::Folder {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        if let UploadTarget::Existing(prior) = target {
+            target.check_existing(&self.item(token, &prior.id).await?)?;
+        }
         let modified = humantime::format_rfc3339_millis(modified).to_string();
         let (method, url, metadata) = match target {
             UploadTarget::New { parent, name } => (
@@ -639,9 +728,9 @@ impl DriveService for GoogleDrive {
                 upload_endpoint(&["files"]),
                 serde_json::json!({ "name": name, "parents": [parent.as_str()], "modifiedTime": modified }),
             ),
-            UploadTarget::Existing(id) => (
+            UploadTarget::Existing(prior) => (
                 Method::PATCH,
-                upload_endpoint(&["files", id.as_str()]),
+                upload_endpoint(&["files", prior.id.as_str()]),
                 serde_json::json!({ "modifiedTime": modified }),
             ),
         };
@@ -651,6 +740,7 @@ impl DriveService for GoogleDrive {
             ("supportsAllDrives", "true"),
         ];
         token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .request(method, url)
@@ -672,7 +762,11 @@ impl DriveService for GoogleDrive {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| PortError::new("upload session without location"))?
             .to_owned();
-        file_to_item(self.send_content(token, &session, size, content).await?)
+        let receipt = self.send_content(token, &session, size, content).await?;
+        match target {
+            UploadTarget::Existing(prior) => receipt.matching(&prior.id),
+            UploadTarget::New { .. } => receipt.active(),
+        }
     }
 
     async fn move_item(
@@ -691,7 +785,7 @@ impl DriveService for GoogleDrive {
             ]);
         }
         let body = serde_json::json!({ "name": name });
-        let file: File = self
+        let file: LiveFile = self
             .send(
                 token,
                 Method::PATCH,
@@ -700,12 +794,18 @@ impl DriveService for GoogleDrive {
                 &body,
             )
             .await?;
-        file_to_item(file)
+        file.matching(id)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        self.trash_at(token, id, endpoint(&["files", id.as_str()]))
-            .await
+        match self
+            .trash_at(token, id, endpoint(&["files", id.as_str()]))
+            .await?
+        {
+            TrashReceipt::Acknowledged => Ok(()),
+            // Let journal reconciliation verify the revision, name and parent.
+            TrashReceipt::StatusOnly => Err(PortError::new("drive.trash_unconfirmed")),
+        }
     }
 
     async fn download_range(
@@ -719,6 +819,7 @@ impl DriveService for GoogleDrive {
             return Ok(Vec::new());
         }
         token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -781,7 +882,7 @@ impl DriveService for GoogleDrive {
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         let body = serde_json::json!({ "trashed": false });
         let query = [("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
-        let file: File = self
+        let file: LiveFile = self
             .send(
                 token,
                 Method::PATCH,
@@ -790,7 +891,17 @@ impl DriveService for GoogleDrive {
                 &body,
             )
             .await?;
-        file_to_item(file)
+        let verified: TrashState = self
+            .get(
+                token,
+                endpoint(&["files", id.as_str()]),
+                &[("fields", "id,trashed"), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        if verified.id != id.as_str() || verified.trashed {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        file.matching(id)
     }
 
     async fn download<W: FileWriter>(
@@ -800,6 +911,7 @@ impl DriveService for GoogleDrive {
         out: &mut W,
     ) -> Result<(), PortError> {
         token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -846,6 +958,25 @@ fn number(value: Option<String>) -> Result<Option<u64>, PortError> {
         .transpose()
 }
 
+enum Position {
+    More(String),
+    End(String),
+}
+
+fn feed_position(
+    seen: &mut std::collections::HashSet<String>,
+    next: Option<String>,
+    end: Option<String>,
+) -> Result<Position, PortError> {
+    match (next, end) {
+        (Some(page), None) if !page.trim().is_empty() && seen.insert(page.clone()) => {
+            Ok(Position::More(page))
+        }
+        (None, Some(cursor)) if !cursor.trim().is_empty() => Ok(Position::End(cursor)),
+        _ => Err(PortError::new("drive.request_failed")),
+    }
+}
+
 /// Changes as items, and whether a shared drive changed. Trashed items count
 /// as removed.
 fn changes_to_items(changes: Vec<Change>) -> Result<(Vec<ItemChange>, bool), PortError> {
@@ -856,7 +987,18 @@ fn changes_to_items(changes: Vec<Change>) -> Result<(Vec<ItemChange>, bool), Por
             drives_changed = true;
             continue;
         }
-        let Some(id) = change.file_id else { continue };
+        let id = change
+            .file_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| PortError::new("drive.identity_mismatch"))?;
+        if change
+            .file
+            .as_ref()
+            .is_some_and(|entry| entry.file.id != id)
+            || (!change.removed && change.file.is_none())
+        {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
         // Trashing a folder reports everything in it as trashed too. Those
         // stay, under the folder that left: restoring the folder brings them
         // back at once, rather than an empty folder until they are reported
@@ -873,10 +1015,22 @@ fn changes_to_items(changes: Vec<Change>) -> Result<(Vec<ItemChange>, bool), Por
 }
 
 fn trashed_to_items(files: Vec<TrashedFile>) -> Result<Vec<TrashedItem>, PortError> {
+    // All pages have been collected. Check identity before filtering children
+    // whose parent was trashed, including contradictory explicit flags.
+    let mut ids = std::collections::HashSet::new();
+    if files
+        .iter()
+        .any(|entry| !entry.trashed || entry.file.id.is_empty() || !ids.insert(&entry.file.id))
+    {
+        return Err(PortError::new("drive.trash_unconfirmed"));
+    }
     files
         .into_iter()
-        .filter(|f| f.explicitly_trashed.unwrap_or(true))
+        .filter(|f| f.explicitly_trashed != Some(false))
         .map(|f| {
+            if f.explicitly_trashed != Some(true) {
+                return Err(PortError::new("drive.trash_unconfirmed"));
+            }
             let trashed_at = f
                 .trashed_time
                 .as_deref()
@@ -910,8 +1064,8 @@ fn file_to_item(file: File) -> Result<DriveItem, PortError> {
         },
         _ if !can_download => ItemKind::NotDownloadable,
         _ => ItemKind::File {
-            size: number(file.size)?.unwrap_or(0),
-            md5: file.md5_checksum,
+            size: number(file.size)?.ok_or_else(|| PortError::new("drive.missing_size"))?,
+            md5: file.md5_checksum.filter(|value| !value.is_empty()),
         },
     };
     let modified = match file.modified_time {
@@ -964,17 +1118,44 @@ mod tests {
     }
 
     #[test]
+    fn invalid_change_pages_never_advance_the_cursor() {
+        let mut seen = std::collections::HashSet::from(["old".to_owned()]);
+        for (next, end) in [
+            (Some("old"), None),
+            (Some(""), None),
+            (None, Some("  ")),
+            (Some("next"), Some("new")),
+            (None, None),
+        ] {
+            assert!(
+                feed_position(&mut seen, next.map(str::to_owned), end.map(str::to_owned)).is_err()
+            );
+        }
+        assert!(matches!(
+            feed_position(&mut seen, None, Some("old".into())),
+            Ok(Position::End(_))
+        ));
+        for body in [
+            r#"[{"fileId":"a","removed":false}]"#,
+            r#"[{"fileId":"","removed":true}]"#,
+            r#"[{"fileId":"a","file":{"id":"b","name":"B","mimeType":"text/plain","size":"1","trashed":false}}]"#,
+        ] {
+            assert!(changes_to_items(serde_json::from_str(body).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn reads_the_change_feed_item_by_item() {
         let changes: Vec<Change> = serde_json::from_str(
             r#"[{"changeType":"file","fileId":"1","removed":false,
-                 "file":{"id":"1","name":"a.txt","mimeType":"text/plain","size":"3","parents":["p"]}},
+                 "file":{"id":"1","name":"a.txt","trashed":false,"mimeType":"text/plain","size":"3","parents":["p"]}},
                 {"changeType":"file","fileId":"2","removed":false,
                  "file":{"id":"2","name":"b","mimeType":"text/plain","trashed":true}},
                 {"changeType":"file","fileId":"3","removed":true},
                 {"changeType":"file","fileId":"4","removed":false,
                  "file":{"id":"4","name":"c","mimeType":"text/plain","trashed":true,"explicitlyTrashed":true}},
                 {"changeType":"file","fileId":"5","removed":false,
-                 "file":{"id":"5","name":"in-folder.txt","mimeType":"text/plain","parents":["2"],
+                 "file":{"id":"5","name":"in-folder.txt","mimeType":"text/plain","size":"1","parents":["2"],
                          "trashed":true,"explicitlyTrashed":false}},
                 {"changeType":"drive","driveId":"d"}]"#,
         )
@@ -1049,13 +1230,13 @@ mod tests {
     #[test]
     fn reads_what_the_user_may_do() {
         let mine = item(
-            r#"{"id":"1","name":"a","mimeType":"text/plain",
+            r#"{"id":"1","name":"a","mimeType":"text/plain","size":"1",
                 "capabilities":{"canEdit":true,"canTrash":true,"canRemoveMyDriveParent":true}}"#,
         );
         assert_eq!(mine.capabilities, Capabilities::default());
 
         let theirs = item(
-            r#"{"id":"2","name":"b","mimeType":"text/plain",
+            r#"{"id":"2","name":"b","mimeType":"text/plain","size":"1",
                 "capabilities":{"canEdit":false,"canTrash":false,"canRemoveMyDriveParent":true}}"#,
         );
         assert_eq!(
@@ -1067,7 +1248,10 @@ mod tests {
             }
         );
         // Unknown means no: never attempt what Drive did not allow.
-        let unknown = item(r#"{"id":"3","name":"c","mimeType":"text/plain"}"#);
+        let missing: File =
+            serde_json::from_str(r#"{"id":"3","name":"c","mimeType":"text/plain"}"#).unwrap();
+        assert!(file_to_item(missing).is_err());
+        let unknown = item(r#"{"id":"3","name":"c","mimeType":"text/plain","size":"0"}"#);
         assert!(!unknown.capabilities.trash && !unknown.capabilities.edit);
     }
 
@@ -1075,11 +1259,23 @@ mod tests {
     fn lists_only_explicitly_trashed_items() {
         let page: TrashList = serde_json::from_str(
             r#"{"files":[
-                {"id":"1","name":"Docs","mimeType":"application/vnd.google-apps.folder",
+                {"trashed":true,"id":"1","name":"Docs","mimeType":"application/vnd.google-apps.folder",
                  "trashedTime":"2026-10-20T10:00:00Z","explicitlyTrashed":true},
-                {"id":"2","name":"inside.txt","mimeType":"text/plain","explicitlyTrashed":false}]}"#,
+                {"trashed":true,"id":"2","name":"inside.txt","mimeType":"text/plain","explicitlyTrashed":false}]}"#,
         )
         .unwrap();
+        let incomplete: TrashList = serde_json::from_str(
+            r#"{"files":[{"trashed":true,"id":"3","name":"Doc","mimeType":"text/plain","size":"1"}]}"#,
+        )
+        .unwrap();
+        assert!(trashed_to_items(incomplete.files).is_err());
+        let duplicates: TrashList = serde_json::from_str(
+            r#"{"files":[
+        {"trashed":true,"id":"1","name":"Doc","mimeType":"text/plain","size":"1","explicitlyTrashed":true},
+        {"trashed":true,"id":"1","name":"Doc","mimeType":"text/plain","size":"1","explicitlyTrashed":false}]}"#,
+        )
+        .unwrap();
+        assert!(trashed_to_items(duplicates.files).is_err());
         let items = trashed_to_items(page.files).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item.name, "Docs");
@@ -1129,6 +1325,54 @@ mod transport {
     };
 
     #[tokio::test]
+    async fn ordinary_metadata_and_receipts_require_positive_active_identity() {
+        let id = DriveItemId::new("leaf");
+        for (flag, valid) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let mut reply = serde_json::json!({"id":"leaf","name":"A","parents":["parent"],"mimeType":"text/plain","size":"1","md5Checksum":"abc","capabilities":{"canEdit":true}});
+            if let Some(value) = flag {
+                reply["trashed"] = value.into();
+            }
+            let body = reply.to_string();
+            let receipt = serde_json::from_str::<LiveFile>(&body);
+            assert_eq!(receipt.is_ok_and(|f| f.matching(&id).is_ok()), valid);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/drive/v3/files/leaf",
+                socket.local_addr().unwrap()
+            ))
+            .unwrap();
+            let server = async move {
+                let (conn, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(conn);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /drive/v3/files/leaf?"));
+                assert!(line.contains("trashed"));
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let message = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(message.as_bytes()).await.unwrap();
+            };
+            let drive = GoogleDrive::new(crate::http_client());
+            let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+            let (_, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, drive.item_at(&token, &id, url))
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), valid);
+        }
+    }
+
+    #[tokio::test]
     async fn incomplete_or_repeating_pages_never_publish_a_partial_folder() {
         for (last, complete) in [
             (r#"{"incompleteSearch":true,"files":[]}"#, false),
@@ -1142,7 +1386,7 @@ mod transport {
             ))
             .unwrap();
             let server = async move {
-                let first = r#"{"nextPageToken":"again","files":[{"id":"a","name":"A","mimeType":"application/vnd.google-apps.folder"}]}"#;
+                let first = r#"{"nextPageToken":"again","files":[{"id":"a","name":"A","trashed":false,"mimeType":"application/vnd.google-apps.folder"}]}"#;
                 for (i, body) in [first, last].into_iter().enumerate() {
                     let (conn, _) = socket.accept().await.unwrap();
                     let mut stream = BufReader::new(conn);
@@ -1275,6 +1519,9 @@ mod transport {
             .await
             .unwrap();
             assert_eq!(result.is_ok(), success, "{scenario}");
+            if let Ok(receipt) = result {
+                assert_eq!(receipt == TrashReceipt::Acknowledged, scenario == "allowed");
+            }
         }
     }
 }

@@ -121,6 +121,7 @@ def commands():
         "cargo test --workspace --locked --offline --no-fail-fast",
         "cargo test --locked --offline -p revolution-drive-adapter-dbus -- --ignored client_controls_the_served_host",
         "cargo build --workspace --locked --offline",
+        "cargo build --workspace --locked --offline --features revolution-drive-composition/isolated-fixtures",
     }
 
 

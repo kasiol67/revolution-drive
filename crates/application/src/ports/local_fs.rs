@@ -22,6 +22,12 @@ pub struct DirEntry {
 
 /// Content of a local file being uploaded.
 pub trait FileReader: Send {
+    fn stage_digest(&self) -> Option<&str> {
+        None
+    }
+    fn stage_key(&self) -> Option<&str> {
+        None
+    }
     /// Fills `buf` as far as possible; returns 0 at the end of the file.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, PortError>> + Send;
 }
@@ -29,6 +35,9 @@ pub trait FileReader: Send {
 /// A file being written. Its content only appears at the target path once
 /// [`LocalFileSystem::commit`] succeeds; dropping it discards the content.
 pub trait FileWriter: Send {
+    /// Count accepted bytes independently of provider checksum availability.
+    fn written(&self) -> u64;
+
     fn write(&mut self, chunk: &[u8]) -> impl Future<Output = Result<(), PortError>> + Send;
 
     /// MD5 of everything written so far, in lowercase hex (as Google Drive reports it).
@@ -56,6 +65,9 @@ pub trait LocalFileSystem: Sync {
 
     fn create_dir_all(&self, path: &Path) -> Result<(), PortError>;
 
+    /// Create only the leaf, rejecting an existing destination.
+    fn create_new_dir(&self, path: &Path) -> Result<(), PortError>;
+
     fn begin_write(
         &self,
         path: &Path,
@@ -67,6 +79,17 @@ pub trait LocalFileSystem: Sync {
         &self,
         writer: Self::Writer,
         modified: SystemTime,
+    ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
+        self.commit_checked(writer, modified, || Ok(()))
+    }
+
+    /// Revalidate the original bytes and dispatch permission after all slow
+    /// preparation, with no asynchronous gap between this check and rename.
+    fn commit_checked(
+        &self,
+        writer: Self::Writer,
+        modified: SystemTime,
+        check: impl FnOnce() -> Result<(), PortError> + Send,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send;
 
     /// Verify a local copy just before synchronous cleanup.

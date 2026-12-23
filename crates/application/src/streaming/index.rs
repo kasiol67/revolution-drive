@@ -9,8 +9,8 @@ use revolution_drive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId}
 
 use crate::ports::{
     AccessToken, AccountRepository, Authenticator, ChangedItems, Changes, CredentialStore,
-    DriveAccountInfo, DriveIndex, DriveService, FileReader, FileWriter, ItemChange, PortError,
-    UploadTarget,
+    DriveAccountInfo, DriveIndex, DriveService, FileReader, FileWriter, Intent, ItemChange,
+    PortError, UploadTarget,
 };
 use crate::{AppError, TokenProvider};
 
@@ -96,14 +96,14 @@ where
         };
         let _guard = linked_guard(self.accounts, &account.id).map_err(AppError::Storage)?;
         token.check().await.map_err(AppError::Auth)?;
-        if let Some(drives) = drives {
-            self.index
-                .set_drives(&account.id, &drives)
-                .map_err(AppError::Storage)?;
-        }
         let folders = self
             .index
-            .apply(&account.id, &changed.changes, Some(&changed.cursor))
+            .apply_batch(
+                &account.id,
+                &changed.changes,
+                Some(&changed.cursor),
+                drives.as_deref(),
+            )
             .map_err(AppError::Storage)?;
         Ok(IndexUpdate {
             rebuilt: false,
@@ -173,6 +173,68 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
         matches!(self.index.status(&self.account), Ok(Some(_)))
     }
 
+    async fn before_create(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<std::collections::HashSet<DriveItemId>, PortError> {
+        let mut known = self.index.known_ids(&self.account)?;
+        known.insert(parent.clone());
+        if self.index.journal().is_some() {
+            for root in self.drive.drives(token).await? {
+                known.insert(root.root);
+            }
+            for item in self.drive.fresh_children(token, parent).await? {
+                known.insert(item.id);
+            }
+        }
+        Ok(known)
+    }
+
+    async fn verify_create(
+        &self,
+        token: &AccessToken,
+        known: &std::collections::HashSet<DriveItemId>,
+        item: &DriveItem,
+    ) -> Result<(), PortError> {
+        if item.id.as_str().is_empty()
+            || known.contains(&item.id)
+            || self.drive.item(token, &item.id).await? != *item
+            || !self.index.children(&self.account, &item.id)?.is_empty()
+            || (item.parents.len() == 1
+                && self
+                    .index
+                    .local_names(&self.account, &item.parents[0])?
+                    .contains_key(&item.id)
+                && self.index.projected(&self.account, &item.id)?.as_ref() != Some(item))
+            || self
+                .index
+                .projected(&self.account, &item.id)?
+                .is_some_and(|current| current != *item)
+            || self
+                .index
+                .drives(&self.account)?
+                .iter()
+                .any(|root| root.root == item.id)
+        {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+
+    async fn publish_creation(
+        &self,
+        token: &AccessToken,
+        item: &DriveItem,
+    ) -> Result<(), PortError> {
+        let _guard = linked_guard(&*self.accounts, &self.account)?;
+        token.check().await?;
+        if self.ready() {
+            self.index.publish_creation(&self.account, item)?;
+        }
+        Ok(())
+    }
+
     /// Ahead of the change feed. If recording fails, the feed brings the
     /// change a little later.
     async fn record(&self, token: &AccessToken, change: ItemChange) {
@@ -186,6 +248,9 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
 }
 
 impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
+    fn journal(&self) -> Option<&dyn crate::ports::Journal> {
+        self.index.journal()
+    }
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
         self.drive.account_info(token).await
     }
@@ -203,17 +268,18 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     }
 
     /// Unlike listings, recorded before the index is built too.
-    fn local_names(&self, folder: &DriveItemId) -> HashMap<DriveItemId, String> {
-        self.index
-            .local_names(&self.account, folder)
-            .unwrap_or_default()
+    fn local_names(&self, folder: &DriveItemId) -> Result<HashMap<DriveItemId, String>, PortError> {
+        self.index.local_names(&self.account, folder)
     }
-
-    /// If recording fails, the mount records them with its next listing.
-    fn set_local_names(&self, folder: &DriveItemId, names: &HashMap<DriveItemId, String>) {
-        if let Ok(_guard) = linked_guard(&*self.accounts, &self.account) {
-            let _ = self.index.set_local_names(&self.account, folder, names);
-        }
+    fn set_local_names(
+        &self,
+        folder: &DriveItemId,
+        expected: &HashMap<DriveItemId, String>,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError> {
+        let _guard = linked_guard(&*self.accounts, &self.account)?;
+        self.index
+            .compare_local_names(&self.account, folder, expected, names)
     }
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
@@ -221,6 +287,18 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             Some(drives) => Ok(drives),
             None => self.drive.drives(token).await,
         }
+    }
+
+    async fn fresh_drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
+        self.drive.fresh_drives(token).await
+    }
+
+    async fn fresh_children(
+        &self,
+        token: &AccessToken,
+        folder: &DriveItemId,
+    ) -> Result<Vec<DriveItem>, PortError> {
+        self.drive.fresh_children(token, folder).await
     }
 
     async fn children(
@@ -278,8 +356,24 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        let item = self.drive.create_folder(token, parent, name).await?;
-        self.record(token, ItemChange::Changed(item.clone())).await;
+        let known = self.before_create(token, parent).await?;
+        let item = Intent::provider(&self.account, "stream-mkdir", None, Some(parent), name)
+            .send(
+                self.journal(),
+                async {
+                    let item = self.drive.create_folder(token, parent, name).await?;
+                    self.verify_create(token, &known, &item).await?;
+                    Ok(item)
+                },
+                |item| {
+                    if item.kind != revolution_drive_domain::ItemKind::Folder {
+                        return Err(PortError::isolation());
+                    }
+                    destination(item, parent, name)
+                },
+            )
+            .await?;
+        self.publish_creation(token, &item).await?;
         Ok(item)
     }
 
@@ -291,11 +385,77 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
-        let item = self
-            .drive
-            .upload(token, target, size, modified, content)
-            .await?;
-        self.record(token, ItemChange::Changed(item.clone())).await;
+        let mut intent = match target {
+            UploadTarget::Existing(source) => {
+                let id = &source.id;
+                target.check_existing(&self.drive.item(token, id).await?)?;
+                Intent::provider(
+                    &self.account,
+                    "stream-update",
+                    Some(id),
+                    source.parents.first(),
+                    "",
+                )
+            }
+            UploadTarget::New { parent, name } => {
+                Intent::provider(&self.account, "stream-create", None, Some(parent), name)
+            }
+        };
+        intent.stage = content.stage_key().map(str::to_owned);
+        intent.digest = content.stage_digest().map(str::to_owned);
+        let expected = intent.digest.clone();
+        if self.journal().is_some() && (expected.is_none() || intent.stage.is_none()) {
+            return Err(PortError::isolation());
+        }
+        intent.revision = format!(
+            "{}:{}",
+            size,
+            modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        if let UploadTarget::Existing(source) = target {
+            intent.provider_name = Some(source.name.clone());
+            intent.revision.push_str(&format!(
+                ":{:?}:{:?}:{}",
+                source.name,
+                source.modified,
+                super::staged_version(source)
+            ));
+        }
+        let known = match target {
+            UploadTarget::New { parent, .. } => Some(self.before_create(token, parent).await?),
+            UploadTarget::Existing(_) => None,
+        };
+        let upload = async {
+            if let UploadTarget::Existing(source) = target {
+                target.check_existing(&self.drive.item(token, &source.id).await?)?;
+            }
+            let item = self
+                .drive
+                .upload(token, target, size, modified, content)
+                .await?;
+            if let Some(ids) = &known {
+                self.verify_create(token, ids, &item).await?;
+            }
+            Ok(item)
+        };
+        let item=intent.send(self.journal(),upload,|item|{
+            if !matches!(&item.kind,revolution_drive_domain::ItemKind::File{size:n,md5:Some(hash)} if *n==size && expected.as_ref()==Some(hash)){return Err(PortError::isolation())}
+            match target{
+                UploadTarget::Existing(prior)=>{
+                    if item.id!=prior.id || item.parents!=prior.parents || item.name!=prior.name{return Err(PortError::isolation())}
+                    Ok(item.id.clone())
+                },
+                UploadTarget::New{parent,name}=>destination(item,parent,name)
+            }
+        }).await?;
+        if known.is_some() {
+            self.publish_creation(token, &item).await?
+        } else {
+            self.record(token, ItemChange::Changed(item.clone())).await;
+        }
         Ok(item)
     }
 
@@ -307,13 +467,169 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         to: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        let item = self.drive.move_item(token, id, from, to, name).await?;
+        let original = self.drive.item(token, id).await?;
+        if original.id != *id {
+            return Err(PortError::isolation());
+        }
+        self.move_observed(token, &original, from, to, name).await
+    }
+
+    async fn move_observed(
+        &self,
+        token: &AccessToken,
+        original: &DriveItem,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+    ) -> Result<DriveItem, PortError> {
+        if !crate::ports::revision_evidence(original)
+            || original.id.as_str().is_empty()
+            || !original.capabilities.edit
+            || original.parents.as_slice() != std::slice::from_ref(from)
+            || self.drive.item(token, &original.id).await? != *original
+        {
+            return Err(PortError::isolation());
+        }
+        let mut intent = Intent::provider(
+            &self.account,
+            "stream-move",
+            Some(&original.id),
+            Some(to),
+            name,
+        );
+        intent.revision = format!(
+            "{from}:{:?}:{:?}:{}",
+            original.name,
+            original.modified,
+            super::staged_version(original)
+        );
+        let item = intent
+            .send(
+                self.journal(),
+                self.drive.move_observed(token, original, from, to, name),
+                |item| moved_item(original, item, to, name),
+            )
+            .await?;
+        self.record(token, ItemChange::Changed(item.clone())).await;
+        Ok(item)
+    }
+
+    async fn replace_observed(
+        &self,
+        token: &AccessToken,
+        source: &DriveItem,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+        target: &DriveItem,
+    ) -> Result<DriveItem, PortError> {
+        if source.id == target.id
+            || !crate::ports::revision_evidence(source)
+            || !crate::ports::revision_evidence(target)
+            || source.parents.as_slice() != std::slice::from_ref(from)
+            || target.parents.as_slice() != std::slice::from_ref(to)
+            || !source.capabilities.edit
+            || !target.capabilities.trash
+            || target.name != name
+        {
+            return Err(PortError::isolation());
+        }
+        let mut intent = Intent::provider(
+            &self.account,
+            "stream-replace",
+            Some(&source.id),
+            Some(to),
+            name,
+        );
+        intent.replacement = Some(target.id.clone());
+        if target.kind == revolution_drive_domain::ItemKind::Folder {
+            intent.reserve_tree(std::slice::from_ref(&target.id))?;
+        }
+        intent.revision = format!(
+            "{from:?}:{:?}:{:?}:{}:{to:?}:{:?}:{:?}:{}",
+            source.name,
+            source.modified,
+            super::staged_version(source),
+            target.name,
+            target.modified,
+            super::staged_version(target)
+        );
+        let item = intent
+            .send(
+                self.journal(),
+                self.drive
+                    .replace_observed(token, source, from, to, name, target),
+                |item| moved_item(source, item, to, name),
+            )
+            .await?;
+        self.record(token, ItemChange::Removed(target.id.clone()))
+            .await;
         self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        self.drive.trash(token, id).await?;
+        let current = self.drive.item(token, id).await?;
+        let [parent] = current.parents.as_slice() else {
+            return Err(PortError::isolation());
+        };
+        if current.id != *id
+            || (self.journal().is_some()
+                && self
+                    .known_children(parent)
+                    .is_none_or(|entries| !entries.contains(&current)))
+        {
+            return Err(PortError::isolation());
+        }
+        self.trash_observed(token, &current, parent, crate::ports::TrashScope::Tree)
+            .await
+    }
+
+    async fn trash_protected(
+        &self,
+        token: &AccessToken,
+        item: &DriveItem,
+        parent: &DriveItemId,
+        scope: crate::ports::TrashScope,
+        guard: &crate::ports::TrashCheck<'_>,
+    ) -> Result<(), PortError> {
+        let members = crate::ports::verified_trash(&self.drive, token, item, parent, scope).await?;
+        guard(&members)?;
+        let id = &item.id;
+        let mut intent =
+            Intent::provider(&self.account, "stream-trash", Some(id), Some(parent), "");
+        intent.provider_name = Some(item.name.clone());
+        if item.kind == revolution_drive_domain::ItemKind::Folder {
+            intent.reserve_tree(&members)?;
+        }
+        intent.revision = format!(
+            "{scope:?}:{:?}:{}",
+            item.modified,
+            super::staged_version(item)
+        );
+        intent
+            .send(
+                self.journal(),
+                async {
+                    token.check().await?;
+                    if self.drive.item(token, id).await? != *item {
+                        return Err(PortError::isolation());
+                    }
+                    if let Some(journal) = self.journal() {
+                        journal.check()?;
+                        if journal.unresolved(&self.account)?.iter().any(|hold| {
+                            hold.item
+                                .as_ref()
+                                .is_some_and(|entry| members.binary_search(entry).is_ok())
+                        }) {
+                            return Err(PortError::isolation());
+                        }
+                    }
+                    self.drive.trash(token, id).await
+                },
+                |_| Ok(id.clone()),
+            )
+            .await?;
         self.record(token, ItemChange::Removed(id.clone())).await;
         Ok(())
     }
@@ -328,7 +644,22 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     /// What was inside a restored folder is still in the index: trashing
     /// removes only the trashed item from it.
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        let item = self.drive.restore(token, id).await?;
+        let entry = self.trash_entry(token, id).await?;
+        self.restore_observed(token, &self.account, &entry).await
+    }
+
+    async fn restore_observed(
+        &self,
+        token: &AccessToken,
+        account: &AccountId,
+        entry: &revolution_drive_domain::TrashedItem,
+    ) -> Result<DriveItem, PortError> {
+        if *account != self.account {
+            return Err(PortError::isolation());
+        }
+        let item =
+            crate::ports::restore_checked(&self.drive, self.journal(), token, account, entry)
+                .await?;
         self.record(token, ItemChange::Changed(item.clone())).await;
         Ok(item)
     }
@@ -342,4 +673,30 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     ) -> Result<Vec<u8>, PortError> {
         self.drive.download_range(token, id, offset, len).await
     }
+}
+
+fn moved_item(
+    original: &DriveItem,
+    item: &DriveItem,
+    parent: &DriveItemId,
+    name: &str,
+) -> Result<DriveItemId, PortError> {
+    if original.id != item.id || !crate::ports::same_move_content(original, item) {
+        return Err(PortError::isolation());
+    }
+    destination(item, parent, name)
+}
+
+fn destination(
+    item: &DriveItem,
+    parent: &DriveItemId,
+    name: &str,
+) -> Result<DriveItemId, PortError> {
+    if item.id.as_str().is_empty()
+        || item.name != name
+        || item.parents.as_slice() != std::slice::from_ref(parent)
+    {
+        return Err(PortError::isolation());
+    }
+    Ok(item.id.clone())
 }

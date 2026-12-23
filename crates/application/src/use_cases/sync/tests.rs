@@ -1154,3 +1154,21 @@ async fn denied_folder_retains_child_identity() {
     }
     assert!(w.drive.requests().is_empty());
 }
+
+#[tokio::test]
+async fn rejects_inconsistent_download_lengths_with_correct_digest() {
+    for size in [4, 6] {
+        let w = world();
+        w.drive.declare_size("a", size);
+        let report = w.try_sync(Deletions::Ask).await.unwrap();
+        assert_eq!(w.file("Docs/a.txt"), None);
+        assert!(
+            matches!(report.failures.as_slice(),[(path,AppError::Drive(_))] if path.ends_with("Docs/a.txt"))
+        );
+        assert_eq!(w.file("Docs/Sub/b.txt").as_deref(), Some("beta"));
+        w.drive.declare_size("a", 5);
+        assert_eq!(w.sync().await.downloaded, 1);
+        assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha"));
+        assert!(w.drive.requests().is_empty());
+    }
+}

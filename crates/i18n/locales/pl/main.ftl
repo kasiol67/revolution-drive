@@ -423,3 +423,18 @@ mass-count =
         [many] { $count } plików
        *[other] { $count } pliku
     }
+
+recovery-blocked = Synchronizacja jest wstrzymana. Sprawdź prywatną pamięć lokalną, zgodność baz danych i stan odzyskiwania. Zachowaj wszystkie pliki baz i dane oczekujące.
+
+profile-create = Utwórz nowy profil lokalny
+profile-needed = Przy pierwszej instalacji utwórz tutaj profil lokalny lub uruchom revolution-drive initialize. Jeśli ta instalacja była już używana, zatrzymaj się i sprawdź położenie danych.
+backup-create = Utwórz zweryfikowaną lokalną kopię bazy danych
+backup-failed = Nie udało się utworzyć kopii bazy danych. Zachowaj istniejące kopie i sprawdź pamięć lokalną.
+
+analysis-run = Uruchom analizę odzyskiwania
+analysis-incomplete = Analiza jest niepełna lub nieaktualna. Synchronizacja pozostaje wstrzymana. Sprawdź dostęp i ponów analizę.
+analysis-report = Zdarzenie { $incident }, wersja raportu { $revision }. Kopia z { $date }. Odrzucone kopie { $rejected }. Konta { $accounts }. Zweryfikowane wpisy plików { $verified }. Różnice lub nierozstrzygnięte kontrole { $differences }. Synchronizacja jest wstrzymana.
+analysis-prompt = Wpisz APPROVE, aby zatwierdzić raport i zezwolić na synchronizację po ponownej weryfikacji. Naciśnięcie Enter pozostawi synchronizację wstrzymaną.
+
+reconstruct-start = Rozpocznij odbudowę
+reconstruct-needed = Nie znaleziono prawidłowej kopii. Odbudowa przygotuje odizolowane porównanie. Część plików może pozostać niezidentyfikowana. Synchronizacja pozostanie wstrzymana do osobnego przeglądu i wyraźnego zatwierdzenia.

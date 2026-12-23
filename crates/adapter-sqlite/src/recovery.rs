@@ -1,0 +1,648 @@
+//! Preserve quiescent originals and prepare a verified candidate. Never dispatch here.
+use super::{
+    backup,
+    profile::{Installation, Result, id},
+    schema::{self, Kind},
+    storage,
+};
+use revolution_drive_application::{
+    TokenProvider,
+    ports::{
+        AccountRepository, Authenticator, CredentialStore, DriveService, LocalFileSystem,
+        PortError, SettingsRepository,
+    },
+    use_cases::{Survey, survey},
+};
+use revolution_drive_domain::{Account, Settings};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Incident {
+    pub incident: String,
+    pub profile: String,
+    pub phase: String,
+    pub revision: u64,
+    pub selected: Option<String>,
+    pub generation: Option<i64>,
+    pub rejected: Vec<String>,
+    pub missing: bool,
+    pub candidate_digest: Option<String>,
+    pub activation_digest: Option<String>,
+    previous_generation: i64,
+    previous_commit: Option<i64>,
+    previous_inode: Option<u64>,
+    pub captured_at: Option<u64>,
+}
+pub(crate) fn corrupt(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        e.downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    ) || matches!(
+        e.to_string().as_str(),
+        "schema.integrity" | "schema.occupancy"
+    )
+}
+fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        return io.kind() != std::io::ErrorKind::NotFound;
+    }
+    e.is::<rustix::io::Errno>()
+        || e.downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code())
+            .is_some_and(|_| !corrupt(e))
+}
+
+impl Incident {
+    fn save(&self, root: &Path) -> Result<()> {
+        storage::json(&root.join("recovery.json"), self, true)
+    }
+    fn path(&self, root: &Path) -> Result<PathBuf> {
+        self.incident.parse::<u128>()?;
+        Ok(root.join("recovery").join(&self.incident))
+    }
+    pub fn status(root: &Path) -> std::result::Result<Option<Self>, PortError> {
+        fn load(root: &Path) -> Result<Option<Incident>> {
+            if !root.try_exists()? || !storage::inspect(&root.join("recovery.json"))? {
+                return Ok(None);
+            }
+            let record = storage::read(&root.join("recovery.json"))?;
+            Ok(Some(record))
+        }
+        load(root).map_err(PortError::new)
+    }
+}
+
+pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
+    let installation: Installation = storage::read(&root.join("installation.json"))?;
+    let mut report = Incident {
+        previous_generation: installation.generation,
+        previous_commit: installation.committing,
+        previous_inode: installation.state_inode,
+        incident: id()?,
+        profile: owner.into(),
+        phase: "preserving".into(),
+        revision: 1,
+        selected: None,
+        generation: None,
+        rejected: vec![],
+        missing: !storage::inspect(&root.join(Kind::State.file()))?,
+        candidate_digest: None,
+        activation_digest: None,
+        captured_at: None,
+    };
+    // A previous attempt may have stopped while copying evidence or
+    // trying to open a transiently inaccessible snapshot. Preserve its record.
+    let marker = root.join("recovery.json");
+    let retry = storage::inspect(&marker)?;
+    if retry {
+        let prior: Incident = storage::read(&marker)?;
+        if prior.profile != owner || !matches!(prior.phase.as_str(), "preserving" | "selecting") {
+            return Err("recovery.phase".into());
+        }
+        let dir = prior.path(root)?;
+        storage::directory(&dir, true)?;
+        storage::json(
+            &dir.join(format!("incomplete-{}.json", id()?)),
+            &prior,
+            false,
+        )?;
+    }
+    storage::json(&marker, &report, retry)?;
+    let damaged = root.join("recovery/damaged").join(&report.incident);
+    let dir = storage::directory(&damaged, true)?;
+    for suffix in storage::SUFFIXES {
+        let name = format!("state.sqlite3{suffix}");
+        let path = root.join(&name);
+        if storage::inspect(&path)? {
+            storage::reserve(root, path.metadata()?.len())?;
+            let mut out = storage::fresh(&damaged.join(&name))?;
+            std::io::copy(&mut File::open(&path)?, &mut out)?;
+            out.flush()?;
+            out.sync_all()?;
+            if storage::digest(&path)? != storage::digest(&damaged.join(name))? {
+                return Err("recovery.evidence".into());
+            }
+        }
+    }
+    storage::json(&damaged.join("unverified.json"), &report, false)?;
+    dir.sync_all()?;
+    report.phase = "selecting".into();
+    report.save(root)?;
+    let mut candidates = vec![];
+    for path in backup::snapshots(
+        root,
+        &["hourly", "daily", "pre-migration", "pre-recovery", "manual"],
+    )? {
+        match backup::verified(&path, Kind::State, owner) {
+            Ok((meta, _)) => candidates.push((meta.generation, meta.utc, path)),
+            Err(error) if transient(&*error) => return Err(error),
+            Err(_) => report.rejected.push(format!(
+                "{}: invalid identity, digest or schema",
+                path.file_stem().unwrap_or_default().to_string_lossy()
+            )),
+        }
+    }
+    candidates.sort();
+    let Some((_, _, path)) = candidates.pop() else {
+        report.phase = "reconstruction-required".into();
+        return report.save(root);
+    };
+    let (meta, db) = backup::verified(&path, Kind::State, owner)?;
+    let folder = report.path(root)?.join("candidate");
+    let dir = storage::directory(&folder, true)?;
+    let path = folder.join(Kind::State.file());
+    backup::copy(&db, &path)?;
+    let mut candidate = storage::connect(&path, false, false)?;
+    if schema::validate(&candidate, Kind::State, owner)? == 0 {
+        schema::upgrade(&mut candidate, Kind::State, owner, false)?;
+    }
+    report.generation = Some(schema::generation(&candidate)?);
+    report.selected = Some(meta.snapshot);
+    report.captured_at = Some(meta.utc);
+    candidate.close().map_err(|(_, e)| e)?;
+    schema::validate(&storage::connect(&path, false, true)?, Kind::State, owner)?;
+    dir.sync_all()?;
+    report.candidate_digest = Some(storage::digest(&path)?);
+    report.phase = "comparison-required".into();
+    report.save(root)
+}
+
+/// Read-only inputs gathered for all accounts. Missing or ambiguous evidence blocks activation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    pub(crate) accounts: std::collections::BTreeSet<String>,
+    pub(crate) settings: Option<Settings>,
+    pub(crate) surveys: Vec<(Account, Survey)>,
+    pub(crate) candidate: Option<String>,
+    pub(crate) files: std::collections::BTreeMap<(String, String), super::SyncedItem>,
+    pub(crate) pending: std::collections::BTreeSet<String>,
+    pub(crate) complete: bool,
+}
+#[derive(Debug)]
+pub struct Review {
+    report: Incident,
+    inputs: Inventory,
+    differences: usize,
+    viewed: bool,
+}
+impl Inventory {
+    pub fn matches_settings(&self, settings: &Settings) -> bool {
+        self.settings.as_ref() == Some(settings)
+    }
+}
+impl Review {
+    pub fn coverage(&self) -> (usize, usize) {
+        (self.inputs.accounts.len(), self.inputs.files.len())
+    }
+    pub fn details(&mut self) -> (&Incident, usize) {
+        self.viewed = true;
+        (&self.report, self.differences)
+    }
+    pub fn ready(&self) -> bool {
+        self.viewed && self.differences == 0 && self.inputs.complete
+    }
+    /// The caller must take a second complete inventory for the deliberate approval action.
+    pub fn approve(self, root: &Path, current: Inventory) -> std::result::Result<(), PortError> {
+        self.activate(root, current).map_err(PortError::new)
+    }
+    fn activate(self, root: &Path, current: Inventory) -> Result<()> {
+        let dir = storage::directory(root, false)?;
+        dir.try_lock()?;
+        let mut incident: Incident = storage::read(&root.join("recovery.json"))?;
+        if !self.ready() || incident != self.report || current != self.inputs || has_staging(root)?
+        {
+            return Err("recovery.stale".into());
+        }
+        let mut profile: Installation = storage::read(&root.join("installation.json"))?;
+        if profile.id != incident.profile
+            || !profile.initialized
+            || profile.committing.is_some()
+            || incident.previous_commit.is_some()
+            || profile.generation != incident.previous_generation
+            || profile.state_inode != incident.previous_inode
+        {
+            return Err("recovery.identity".into());
+        }
+        let folder = incident.path(root)?;
+        let candidate = folder.join("candidate/state.sqlite3");
+        storage::standalone(&candidate)?;
+        if Some(storage::digest(&candidate)?) != incident.candidate_digest {
+            return Err("recovery.changed".into());
+        }
+        let original = storage::connect(&candidate, false, true)?;
+        schema::validate(&original, Kind::State, &profile.id)?;
+        let candidate = folder.join(format!("activation-{}.sqlite3", id()?));
+        backup::copy(&original, &candidate)?;
+        drop(original);
+        let c = storage::connect(&candidate, false, false)?;
+        schema::validate(&c, Kind::State, &profile.id)?;
+        // A restored cursor must never skip the comparison gap.
+        let tx = c.unchecked_transaction()?;
+        schema::occupancy(&tx)?;
+        tx.execute("DELETE FROM cursors", [])?;
+        schema::record_occupancy(&tx)?;
+        tx.execute(
+            "UPDATE identity SET generation=max(generation,?1)+1",
+            [profile.generation],
+        )?;
+        profile.generation = schema::generation(&tx)?;
+        tx.commit()?;
+        c.close().map_err(|(_, e)| e)?;
+        storage::standalone(&candidate)?;
+        incident.activation_digest = Some(storage::digest(&candidate)?);
+        incident.phase = "activating".into();
+        incident.save(root)?;
+        let old = folder.join("previous");
+        let previous = storage::directory(&old, true)?;
+        let damaged = root.join("recovery/damaged").join(&incident.incident);
+        for suffix in storage::SUFFIXES {
+            let name = format!("state.sqlite3{suffix}");
+            let path = root.join(&name);
+            let evidence = damaged.join(&name);
+            if storage::inspect(&old.join(&name))? {
+                return Err("recovery.previous".into());
+            }
+            if storage::inspect(&path)? != storage::inspect(&evidence)?
+                || (path.exists() && storage::digest(&path)? != storage::digest(&evidence)?)
+            {
+                return Err("recovery.original_changed".into());
+            }
+        }
+        for suffix in storage::SUFFIXES {
+            let name = format!("state.sqlite3{suffix}");
+            let path = root.join(&name);
+            if storage::inspect(&path)? {
+                fs::rename(path, old.join(name))?;
+            }
+        }
+        previous.sync_all()?;
+        dir.sync_all()?;
+        let active = root.join(Kind::State.file());
+        fs::rename(&candidate, &active)?;
+        dir.sync_all()?;
+        File::open(candidate.parent().unwrap())?.sync_all()?;
+        incident.phase = "verifying".into();
+        incident.save(root)?;
+        if Some(storage::digest(&active)?) != incident.activation_digest {
+            return Err("recovery.activation".into());
+        }
+        schema::validate(
+            &storage::connect(&active, false, true)?,
+            Kind::State,
+            &profile.id,
+        )?;
+        profile.state_inode = Some(storage::identity(&active)?.1);
+        profile.committing = None;
+        storage::json(&root.join("installation.json"), &profile, true)?;
+        incident.phase = "approved".into();
+        incident.save(root)?;
+        fs::rename(root.join("recovery.json"), folder.join("approved.json"))?;
+        File::open(folder)?.sync_all()?;
+        dir.sync_all()?;
+        Ok(())
+    }
+}
+pub fn compare(root: &Path, inputs: Inventory) -> std::result::Result<Review, PortError> {
+    analysis(root, inputs).map_err(PortError::new)
+}
+fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
+    let dir = storage::directory(root, false)?;
+    dir.try_lock()?;
+    let mut report: Incident = storage::read(&root.join("recovery.json"))?;
+    if report.phase != "comparison-required" {
+        return Err("recovery.phase".into());
+    }
+    report.revision = report.revision.checked_add(1).ok_or("recovery.revision")?;
+    report.save(root)?;
+    let path = report.path(root)?.join("candidate/state.sqlite3");
+    storage::standalone(&path)?;
+    if Some(storage::digest(&path)?) != report.candidate_digest {
+        return Err("recovery.changed".into());
+    }
+    let db = storage::connect(&path, false, true)?;
+    schema::validate(&db, Kind::State, &report.profile)?;
+    let profile: Installation = storage::read(&root.join("installation.json"))?;
+    if profile.id != report.profile
+        || !profile.initialized
+        || (inputs.settings.is_some() && inputs.candidate != report.candidate_digest)
+    {
+        return Err("recovery.identity".into());
+    }
+    let mut differences = usize::from(has_staging(root)?);
+    if report.selected.is_none() && !inputs.accounts.is_empty() {
+        // Without prior identity even a byte match cannot safely recreate
+        // links or approve the absence of unknown queued work.
+        differences += 1;
+    }
+    differences += inputs
+        .surveys
+        .iter()
+        .map(|(_, s)| s.unresolved)
+        .sum::<usize>();
+    for owner in db.prepare("SELECT account_id FROM cursors UNION SELECT account_id FROM operations UNION SELECT account_id FROM stream_names")?
+        .query_map([],|r|r.get::<_,String>(0))?{
+        if !inputs.accounts.contains(&owner?){differences+=1}
+    }
+    for name in db
+        .prepare("SELECT account_id,folder_id,item_id,name FROM stream_names")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+    {
+        let (account, parent, item, assigned) = name?;
+        if !inputs.surveys.iter().any(|(a, s)| {
+            use revolution_drive_domain::{
+                DriveKind, ItemKind,
+                local_name::{assign_names_keeping, local_name},
+            };
+            if a.id.as_str() != account {
+                return false;
+            }
+            let pair = if parent == ":shared-drives" {
+                s.roots.iter().find_map(|root| match &root.kind {
+                    DriveKind::Shared { name } if root.root.as_str() == item => {
+                        Some((&root.root, local_name(name, &ItemKind::Folder)))
+                    }
+                    _ => None,
+                })
+            } else {
+                s.metadata.iter().find_map(|(_, i)| {
+                    (i.id.as_str() == item
+                        && s.connected.contains(&i.id)
+                        && i.parents.iter().any(|v| v.as_str() == parent))
+                    .then(|| (&i.id, local_name(&i.name, &i.kind)))
+                })
+            };
+            pair.is_some_and(|(id, name)| {
+                assign_names_keeping([(id, name)], |_| Some(assigned.clone())).get(id)
+                    == Some(&assigned)
+            })
+        }) {
+            differences += 1;
+        }
+    }
+    if report.previous_commit.is_some()
+        || profile.committing.is_some()
+        || report.generation.is_none_or(|g| g < profile.generation)
+    {
+        // A missing generation can also contain a pending operation, a
+        // Stream name decision or conflict absent from every live listing.
+        differences += 1;
+    }
+    let mut files = inputs.files.clone();
+    let mut stmt = db.prepare("SELECT * FROM synced_items")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let account: String = row.get("account_id")?;
+        let item = super::row_to_item(row)?;
+        if !inputs.accounts.contains(&account)
+            || files.remove(&(account, item.id.to_string())).as_ref() != Some(&item)
+        {
+            differences += 1;
+        }
+    }
+    differences += files.len() + inputs.pending.len();
+    for sql in [
+        "SELECT count(*) FROM operations WHERE phase NOT IN ('confirmed','preserved')",
+        "SELECT count(*) FROM conflicts WHERE decision IS NULL",
+    ] {
+        differences += usize::try_from(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)?;
+    }
+    Ok(Review {
+        report,
+        inputs,
+        differences,
+        viewed: false,
+    })
+}
+
+/// Called only under the exclusive profile lock. A crash cancels consent.
+/// Return an activation attempt to the exact preserved generation for a new review.
+pub(crate) fn resume(root: &Path) -> Result<()> {
+    let mut report: Incident = storage::read(&root.join("recovery.json"))?;
+    let profile: Installation = storage::read(&root.join("installation.json"))?;
+    if report.profile != profile.id || !profile.initialized {
+        return Err("recovery.identity".into());
+    }
+    match report.phase.as_str() {
+        "preserving" | "selecting" => return isolate(root, &profile.id),
+        "activating" | "verifying" | "approved" => {}
+        _ => return Ok(()),
+    }
+    let folder = report.path(root)?;
+    let previous = folder.join("previous");
+    let old = storage::directory(&previous, true)?;
+    let original = root.join("recovery/damaged").join(&report.incident);
+    let active = root.join(Kind::State.file());
+    let dir = storage::directory(root, false)?;
+    if storage::inspect(&active)? && Some(storage::digest(&active)?) == report.activation_digest {
+        storage::standalone(&active)?;
+        fs::rename(
+            &active,
+            folder.join(format!("interrupted-{}.sqlite3", id()?)),
+        )?;
+        File::open(&folder)?.sync_all()?;
+        dir.sync_all()?;
+    }
+    for suffix in storage::SUFFIXES {
+        let name = format!("state.sqlite3{suffix}");
+        let before = original.join(&name);
+        let held = previous.join(&name);
+        let path = root.join(&name);
+        let exists = storage::inspect(&path)?;
+        if exists && storage::inspect(&held)? {
+            return Err("recovery.ambiguous".into());
+        }
+        let source = if exists { &path } else { &held };
+        if storage::inspect(source)? != storage::inspect(&before)?
+            || (storage::inspect(source)? && storage::digest(source)? != storage::digest(&before)?)
+        {
+            return Err("recovery.changed".into());
+        }
+        if !exists && storage::inspect(&held)? {
+            fs::rename(held, path)?;
+            old.sync_all()?;
+            dir.sync_all()?;
+        }
+    }
+    let candidate = folder.join("candidate/state.sqlite3");
+    storage::standalone(&candidate)?;
+    if Some(storage::digest(&candidate)?) != report.candidate_digest {
+        return Err("recovery.changed".into());
+    }
+    report.revision = report.revision.checked_add(1).ok_or("recovery.revision")?;
+    report.phase = "comparison-required".into();
+    let mut original_profile = profile;
+    original_profile.state_inode = report.previous_inode;
+    original_profile.generation = report.previous_generation;
+    original_profile.committing = report.previous_commit;
+    storage::json(&root.join("installation.json"), &original_profile, true)?;
+    report.activation_digest = None;
+    report.save(root)
+}
+
+/// Unrecognized, orphaned and unacknowledged staging records all need review.
+pub(crate) fn has_staging(root: &Path) -> Result<bool> {
+    for child in ["staging", "versioning/pending"] {
+        let path = root.join(child);
+        if matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        storage::directory(&path, false)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(true);
+            }
+            storage::directory(&entry.path(), false)?;
+            if fs::read_dir(entry.path())?.next().is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+type PriorMappings = Vec<(String, super::SyncedItem)>;
+fn prior(root: &Path) -> Result<(String, PriorMappings)> {
+    let dir = storage::directory(root, false)?;
+    dir.try_lock_shared()?;
+    let report: Incident = storage::read(&root.join("recovery.json"))?;
+    if report.phase != "comparison-required" {
+        return Err("recovery.phase".into());
+    }
+    let path = report.path(root)?.join("candidate/state.sqlite3");
+    storage::standalone(&path)?;
+    let digest = storage::digest(&path)?;
+    if Some(&digest) != report.candidate_digest.as_ref() {
+        return Err("recovery.changed".into());
+    }
+    let db = storage::connect(&path, false, true)?;
+    schema::validate(&db, Kind::State, &report.profile)?;
+    let items = db
+        .prepare("SELECT * FROM synced_items")?
+        .query_map([], |row| {
+            Ok((row.get("account_id")?, super::row_to_item(row)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((digest, items))
+}
+
+/// Collect fresh evidence using only read operations on the configured adapters.
+pub async fn inventory<A: Authenticator, C: CredentialStore>(
+    root: &Path,
+    accounts: &impl AccountRepository,
+    settings: &impl SettingsRepository,
+    tokens: &TokenProvider<A, C>,
+    drive: &impl DriveService,
+    fs: &impl LocalFileSystem,
+) -> std::result::Result<Inventory, PortError> {
+    let (digest, previous) = prior(root).map_err(PortError::new)?;
+    let revision = accounts.revision()?;
+    let options = settings.load()?;
+    if !settings.valid_root(&options.sync_root)
+        || root.starts_with(&options.sync_root)
+        || options.sync_root.starts_with(root)
+    {
+        return Err(PortError::isolation());
+    }
+    let mut inputs = Inventory {
+        accounts: Default::default(),
+        files: Default::default(),
+        pending: Default::default(),
+        settings: Some(options.clone()),
+        surveys: Vec::new(),
+        candidate: Some(digest),
+        complete: false,
+    };
+    for account in accounts.list()? {
+        let owner = account.id.as_str().to_owned();
+        if owner.is_empty() || !inputs.accounts.insert(owner.clone()) {
+            return Err(PortError::isolation());
+        }
+        let token = tokens
+            .access_token(&account)
+            .await
+            .map_err(|_| PortError::isolation())?;
+        let saved = previous
+            .iter()
+            .filter(|(id, _)| id == &owner)
+            .map(|(_, i)| i.clone())
+            .collect();
+        let data = survey(drive, fs, &token, &account, &options, saved)
+            .await
+            .map_err(|_| PortError::isolation())?;
+        for file in &data.verified {
+            if inputs
+                .files
+                .insert((owner.clone(), file.id.to_string()), file.clone())
+                .is_some()
+            {
+                return Err(PortError::isolation());
+            }
+        }
+        inputs.surveys.push((account, data));
+    }
+    inputs.surveys.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    inputs.complete = revision() && settings.load()? == options;
+    Ok(inputs)
+}
+
+/// Explicit reconstruction request. Prepare a separate comparison baseline.
+/// Never guess lost mappings or operation results from a filename or digest.
+pub fn reconstruct(root: &Path) -> std::result::Result<(), PortError> {
+    fn prepare(root: &Path) -> Result<()> {
+        let dir = storage::directory(root, false)?;
+        dir.try_lock()?;
+        let mut incident: Incident = storage::read(&root.join("recovery.json"))?;
+        let profile: Installation = storage::read(&root.join("installation.json"))?;
+        if incident.phase != "reconstruction-required"
+            || incident.profile != profile.id
+            || !profile.initialized
+            || incident.selected.is_some()
+            || incident.candidate_digest.is_some()
+        {
+            return Err("recovery.phase".into());
+        }
+        let folder = incident.path(root)?;
+        let candidate = folder.join("candidate");
+        if candidate.try_exists()? {
+            storage::directory(&candidate, false)?;
+            fs::rename(&candidate, folder.join(format!("incomplete-{}", id()?)))?;
+            File::open(&folder)?.sync_all()?;
+        }
+        let private = storage::directory(&candidate, true)?;
+        storage::reserve(root, 4 << 20)?;
+        let path = candidate.join(Kind::State.file());
+        let mut c = storage::connect(&path, true, false)?;
+        schema::upgrade(&mut c, Kind::State, &profile.id, true)?;
+        c.close().map_err(|(_, e)| e)?;
+        storage::standalone(&path)?;
+        schema::validate(
+            &storage::connect(&path, false, true)?,
+            Kind::State,
+            &profile.id,
+        )?;
+        File::open(&path)?.sync_all()?;
+        private.sync_all()?;
+        incident.generation = Some(0);
+        incident.candidate_digest = Some(storage::digest(&path)?);
+        incident.phase = "comparison-required".into();
+        incident.revision = incident
+            .revision
+            .checked_add(1)
+            .ok_or("recovery.revision")?;
+        incident.save(root)
+    }
+    prepare(root).map_err(PortError::new)
+}

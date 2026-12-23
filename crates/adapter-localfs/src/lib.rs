@@ -104,6 +104,15 @@ fn checked_metadata(path: &Path) -> io::Result<Option<LocalMetadata>> {
     }
 }
 
+fn change_stamp(path: &Path) -> io::Result<Option<(i64, i64)>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some((meta.ctime(), meta.ctime_nsec()))),
+        Ok(_) => Err(ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn open_input(path: &Path) -> io::Result<fs::File> {
     let (_parent, name) = entry(path)?;
     let file = fs::OpenOptions::new()
@@ -121,8 +130,10 @@ fn move_unique(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub struct Writer {
+    written: u64,
     parent: fs::File,
     original: Option<LocalMetadata>,
+    original_change: Option<(i64, i64)>,
     temporary_inode: u64,
     target: PathBuf,
     partial: PathBuf,
@@ -184,12 +195,21 @@ fn partial_path(target: &Path) -> PathBuf {
 }
 
 impl FileWriter for Writer {
+    fn written(&self) -> u64 {
+        self.written
+    }
     async fn write(&mut self, chunk: &[u8]) -> Result<(), PortError> {
-        self.hasher.update(chunk);
+        let written = self
+            .written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(PortError::isolation)?;
         let file = self.file.as_mut().expect("writer used after commit");
         file.write_all(chunk)
             .await
-            .map_err(|e| error(&self.partial, e))
+            .map_err(|e| error(&self.partial, e))?;
+        self.hasher.update(chunk);
+        self.written = written;
+        Ok(())
     }
 
     fn md5_hex(&self) -> String {
@@ -312,11 +332,23 @@ impl LocalFileSystem for Filesystem {
             .map_err(|e| error(path, e))
     }
 
+    fn create_new_dir(&self, path: &Path) -> Result<(), PortError> {
+        let parent = directory(path.parent().ok_or_else(PortError::isolation)?, true)
+            .map_err(|e| error(path, e))?;
+        let name = path.file_name().ok_or_else(PortError::isolation)?;
+        mkdirat(&parent, name, Mode::RWXU).map_err(|e| error(path, e.into()))?;
+        fs::File::open(pinned(&parent))
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| error(path, e))
+    }
+
     async fn begin_write(&self, path: &Path) -> Result<Writer, PortError> {
         let (parent, name) = entry(path).map_err(|e| error(path, e))?;
         let original = checked_metadata(&name).map_err(|e| error(path, e))?;
+        let original_change = change_stamp(&name).map_err(|e| error(path, e))?;
         let partial = partial_path(&name);
         let file = tokio::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&partial)
@@ -324,8 +356,10 @@ impl LocalFileSystem for Filesystem {
             .map_err(|e| error(&partial, e))?;
         let temporary_inode = file.metadata().await.map_err(|e| error(path, e))?.ino();
         Ok(Writer {
+            written: 0,
             parent,
             original,
+            original_change,
             temporary_inode,
             target: path.to_owned(),
             partial,
@@ -334,25 +368,58 @@ impl LocalFileSystem for Filesystem {
         })
     }
 
-    async fn commit(
+    async fn commit_checked(
         &self,
         mut writer: Writer,
         modified: SystemTime,
+        check: impl FnOnce() -> Result<(), PortError> + Send,
     ) -> Result<LocalMetadata, PortError> {
         let mut file = writer.file.take().expect("writer committed twice");
         let partial = writer.partial.clone();
         let result = async {
             file.flush().await?;
             let file = file.into_inner();
-            // Durable before it replaces anything.
+            // Verify the exact descriptor that will replace the previous copy.
+            use tokio::io::AsyncSeekExt;
             file.sync_all().await?;
+            if file.metadata().await?.len() != writer.written {
+                return Err(io::Error::other("local.length"));
+            }
             let file = file.into_std().await;
             file.set_modified(modified)?;
+            file.sync_all()?;
+            let mut file = tokio::fs::File::from_std(file);
+            file.rewind().await?;
+            let initial = file.metadata().await?;
+            let mut verified = Md5::new();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let got = file.read(&mut buffer).await?;
+                if got == 0 {
+                    break;
+                }
+                verified.update(&buffer[..got]);
+            }
+            let after = file.metadata().await?;
+            if (initial.ctime(), initial.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+                || hex(&verified.finalize()) != writer.md5_hex()
+            {
+                return Err(io::Error::other("local.changed"));
+            }
+            let file = file.into_std().await;
+            let prepared = initial;
+            check().map_err(|_| io::Error::other("local.commit_blocked"))?;
+            let final_meta = file.metadata()?;
             let (now, dest) = entry(&writer.target)?;
             let a = now.metadata()?;
             let b = writer.parent.metadata()?;
             if (a.dev(), a.ino()) != (b.dev(), b.ino())
                 || checked_metadata(&dest)? != writer.original
+                || change_stamp(&dest)? != writer.original_change
+                || (prepared.ctime(), prepared.ctime_nsec())
+                    != (final_meta.ctime(), final_meta.ctime_nsec())
+                || final_meta.len() != writer.written
+                || file.metadata()?.nlink() != 1
                 || fs::symlink_metadata(&partial)?.ino() != writer.temporary_inode
             {
                 return Err(io::Error::other("local.replaced"));
@@ -362,6 +429,7 @@ impl LocalFileSystem for Filesystem {
             } else {
                 fs::rename(&partial, &dest)?;
             }
+            fs::File::open(pinned(&writer.parent))?.sync_all()?;
             to_metadata(&file.metadata()?)
         }
         .await;

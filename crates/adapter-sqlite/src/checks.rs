@@ -1,0 +1,1221 @@
+use super::*;
+use crate::schema::Kind;
+use revolution_drive_application::ports::DriveIndex;
+use std::collections::BTreeMap;
+use std::fs;
+use tempfile::tempdir;
+
+fn empty() -> recovery::Inventory {
+    recovery::Inventory {
+        accounts: Default::default(),
+        settings: None,
+        surveys: Vec::new(),
+        candidate: None,
+        files: BTreeMap::new(),
+        pending: Default::default(),
+        complete: true,
+    }
+}
+
+#[test]
+fn existing_profile_never_reinitializes_missing_state() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    assert!(Profile::open(path).is_err());
+    assert!(!path.join("state.sqlite3").exists());
+    drop(Profile::initialize(path).unwrap());
+    fs::remove_file(path.join("state.sqlite3")).unwrap();
+    assert!(Profile::initialize(path).is_err());
+    assert!(!path.join("state.sqlite3").exists());
+    let incident = recovery::Incident::status(path).unwrap().unwrap();
+    assert!(incident.missing);
+    assert_eq!(incident.phase, "comparison-required");
+    assert!(Profile::open(path).is_err());
+    let mut stale = recovery::compare(path, empty()).unwrap();
+    assert!(!stale.ready());
+    assert_eq!(stale.details().1, 0);
+    assert!(stale.ready());
+    let mut current = recovery::compare(path, empty()).unwrap();
+    assert!(stale.approve(path, empty()).is_err());
+    current.details();
+    let mut changed = empty();
+    changed.pending.insert("new".into());
+    assert!(current.approve(path, changed).is_err());
+    assert!(Profile::open(path).is_err());
+    let mut latest = recovery::compare(path, empty()).unwrap();
+    latest.details();
+    latest.approve(path, empty()).unwrap();
+    assert!(recovery::Incident::status(path).unwrap().is_none());
+    Profile::open(path).unwrap();
+}
+
+#[test]
+fn incompatible_or_foreign_layout_is_untouched() {
+    for sql in [
+        "PRAGMA user_version=54",
+        "CREATE INDEX unexpected ON synced_items(path)",
+        "CREATE TRIGGER synced_items AFTER INSERT ON synced_items BEGIN SELECT 1; END",
+        "ALTER TABLE synced_items RENAME COLUMN remote_md5 TO remote_md5TEXT",
+        "UPDATE identity SET profile='other'",
+        "DROP TABLE cursors",
+        "INSERT INTO cursors VALUES ('','invalid')",
+        "INSERT INTO cursors VALUES ('external','unrecorded')",
+        "DELETE FROM occupancy",
+    ] {
+        let dir = tempdir().unwrap();
+        drop(Profile::initialize(dir.path()).unwrap());
+        let path = dir.path().join("state.sqlite3");
+        storage::connect(&path, false, false)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let before = storage::digest(&path).unwrap();
+        assert!(Profile::open(dir.path()).is_err());
+        assert_eq!(storage::digest(&path).unwrap(), before);
+        assert!(recovery::Incident::status(dir.path()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    storage::directory(root, true).unwrap();
+    let mut state = storage::connect(&root.join("state.sqlite3"), true, false).unwrap();
+    state.execute_batch(SCHEMA).unwrap();
+    state
+        .execute_batch("INSERT INTO cursors VALUES('a','hello');")
+        .unwrap();
+    state.pragma_update(None, "query_only", true).unwrap();
+    assert!(schema::upgrade(&mut state, Kind::State, "test", false).is_err());
+    assert_eq!(schema::validate(&state, Kind::State, "test").unwrap(), 0);
+    drop(state);
+    let path = root.join("drive-index.sqlite3");
+    let stream = storage::connect(&path, true, false).unwrap();
+    stream.execute_batch(drive_index::SCHEMA).unwrap();
+    stream.execute_batch("INSERT INTO index_local_names VALUES('a','root','a1','copy (2)'),('b','root','a1','copy')").unwrap();
+    stream
+        .execute_batch(
+            "INSERT INTO index_status VALUES('a','cursor',1);
+        INSERT INTO index_items VALUES('a','a1','copy','file',1,NULL,NULL,1,'root',1,1,1),
+            ('a','z9','copy','file',1,NULL,NULL,1,'root',1,1,1),
+            ('a','sheet','report','google_doc',NULL,NULL,'link',1,'root',1,1,1);
+        INSERT INTO index_parents VALUES('a','root','a1'),('a','root','z9'),('a','root','sheet');
+        INSERT INTO index_drives VALUES('a',1,'shared','Team');",
+        )
+        .unwrap();
+    drop(stream);
+    let (state, index) = Profile::open(root).unwrap();
+    let a = AccountId::new("a");
+    assert_eq!(state.cursor(&a).unwrap().as_deref(), Some("hello"));
+    assert_eq!(
+        schema::version(&state.connection.lock().unwrap()).unwrap(),
+        1
+    );
+    assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 1);
+    assert_eq!(
+        backup::snapshots(root, &["pre-migration"]).unwrap().len(),
+        3
+    );
+    drop((state, index));
+    fs::remove_file(path).unwrap();
+    // A disconnected projection must never adopt this detached generation.
+    let orphan = root.join("drive-index.sqlite3-journal");
+    fs::write(&orphan, b"detached").unwrap();
+    let (_, index) = Profile::open(root).unwrap();
+    assert!(
+        fs::read_dir(root.join("recovery/damaged"))
+            .unwrap()
+            .flatten()
+            .any(
+                |entry| fs::read(entry.path().join("drive-index.sqlite3-journal"))
+                    .is_ok_and(|bytes| bytes == b"detached")
+            )
+    );
+    let root_folder = DriveItemId::new("root");
+    let stored = index.local_names(&a, &root_folder).unwrap();
+    assert_eq!(stored[&DriveItemId::new("z9")], "copy");
+    assert_eq!(stored[&DriveItemId::new("sheet")], "report.html");
+    assert_eq!(
+        index
+            .local_names(&a, &DriveItemId::new(":shared-drives"))
+            .unwrap()[&DriveItemId::new("shared")],
+        "Team"
+    );
+    assert!(
+        index
+            .compare_local_names(&a, &root_folder, &Default::default(), &Default::default())
+            .is_err()
+    );
+    assert_eq!(stored, index.local_names(&a, &root_folder).unwrap());
+    for (account, name) in [("a", "copy (2)"), ("b", "copy")] {
+        let names = index
+            .local_names(&AccountId::new(account), &DriveItemId::new("root"))
+            .unwrap();
+        assert_eq!(names[&DriveItemId::new("a1")], name);
+    }
+}
+
+#[test]
+fn live_wal_backup_and_fallback_keep_originals() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let (state, index) = Profile::initialize(root).unwrap();
+    let owner = state.lease.owner.clone();
+    let account = AccountId::new("synthetic");
+    state.set_cursor(&account, "first").unwrap();
+    assert!(root.join("state.sqlite3-wal").exists());
+    state.create_backup().unwrap();
+    let path = backup::snapshots(root, &["manual"]).unwrap().pop().unwrap();
+    let (m, c) = backup::verified(&path, Kind::State, &owner).unwrap();
+    assert_eq!(
+        c.query_row("SELECT cursor FROM cursors", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "first"
+    );
+    drop(c);
+    state.set_cursor(&account, "second").unwrap();
+    state.create_backup().unwrap();
+    let last = backup::snapshots(root, &["manual"])
+        .unwrap()
+        .into_iter()
+        .find(|p| p != &path)
+        .unwrap();
+    fs::write(last.with_extension("sqlite3"), b"incomplete").unwrap();
+    drop((index, state));
+    let live = root.join("state.sqlite3");
+    fs::write(&live, b"malformed database").unwrap();
+    assert!(Profile::open(root).is_err());
+    let incident = recovery::Incident::status(root).unwrap().unwrap();
+    assert_eq!(incident.selected, Some(m.snapshot));
+    assert_eq!(incident.rejected.len(), 1);
+    assert_eq!(fs::read(live).unwrap(), b"malformed database");
+    assert_eq!(
+        fs::read(
+            root.join("recovery/damaged")
+                .join(incident.incident)
+                .join("state.sqlite3")
+        )
+        .unwrap(),
+        b"malformed database"
+    );
+}
+
+#[test]
+fn unseen_report_and_independent_pause_block_resume() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    drop(Profile::initialize(root).unwrap());
+    fs::write(root.join("state.sqlite3"), []).unwrap();
+    assert!(Profile::open(root).is_err());
+    assert!(
+        recovery::compare(root, empty())
+            .unwrap()
+            .approve(root, empty())
+            .is_err()
+    );
+    let marker = root.join("installation.json");
+    let mut profile: profile::Installation = storage::read(&marker).unwrap();
+    profile.mass_paused = true;
+    profile.manual_paused = true;
+    storage::json(&marker, &profile, true).unwrap();
+    let mut review = recovery::compare(root, empty()).unwrap();
+    review.details();
+    review.approve(root, empty()).unwrap();
+    assert!(Profile::open(root).is_err());
+    let checked: profile::Installation = storage::read(&marker).unwrap();
+    assert!(checked.mass_paused && checked.manual_paused);
+}
+
+#[test]
+fn journal_transactions_survive_reopen_and_reject_stale_acknowledgements() {
+    use revolution_drive_application::ports::{Intent, Journal, Mapping};
+    let dir = tempdir().unwrap();
+    let owner = AccountId::new("owner");
+    let id = DriveItemId::new("local");
+    let intent = Intent {
+        account: owner.clone(),
+        drive: "shared".into(),
+        item: Some(id.clone()),
+        parent: None,
+        replacement: None,
+        provider_name: None,
+        path: "root/name".into(),
+        action: "update".into(),
+        revision: String::new(),
+        digest: Some("proof".into()),
+        stage: None,
+        version: None,
+    };
+    let row = SyncedItem {
+        id: id.clone(),
+        selection: DriveItemId::new("root"),
+        path: intent.path.clone(),
+        kind: SyncedKind::File,
+        remote_modified: SystemTime::UNIX_EPOCH,
+        remote_md5: Some("proof".into()),
+        local_size: 5,
+        local_modified: SystemTime::UNIX_EPOCH,
+        local_inode: 123,
+    };
+    let state = Profile::initialize(dir.path()).unwrap().0;
+    let first = state.enqueue(intent.clone()).unwrap();
+    state.defer(&first).unwrap();
+    let retry = state.enqueue(intent.clone()).unwrap();
+    assert_eq!(first.id, retry.id);
+    assert!(state.dispatch(&first).is_err());
+    assert!(state.dispatch(&retry).is_err());
+    state
+        .change(|tx| tx.execute("UPDATE operations SET retry_at=0", []))
+        .unwrap();
+    state.dispatch(&retry).unwrap();
+    assert!(state.dispatch(&retry).is_err());
+    assert!(state.set_cursor(&owner, "too-early").is_err());
+    state
+        .conflict(&owner, Some(&id), &intent.path, "local-version", "one")
+        .unwrap();
+    drop(state);
+    let state = Profile::open(dir.path()).unwrap().0;
+    let op = state.pending(&owner).unwrap().pop().unwrap();
+    assert_eq!(op.phase, "uncertain");
+    assert!(state.enqueue(intent).is_err());
+    assert!(state.pending(&AccountId::new("other")).unwrap().is_empty());
+    assert!(state.confirm(&retry, &id, &[]).is_err());
+    let mut invalid = op.clone();
+    invalid.intent.account = AccountId::new("other");
+    assert!(state.confirm(&invalid, &id, &[]).is_err());
+    assert!(
+        state
+            .confirm(
+                &op,
+                &id,
+                &[
+                    Mapping::Save(row.clone()),
+                    Mapping::Remove(DriveItemId::new("wrong"))
+                ]
+            )
+            .is_err()
+    );
+    assert!(state.items(&owner).unwrap().is_empty());
+    assert_eq!(state.pending(&owner).unwrap(), std::slice::from_ref(&op));
+    state
+        .confirm(&op, &id, &[Mapping::Save(row.clone())])
+        .unwrap();
+    state.confirm(&op, &id, &[]).unwrap();
+    assert_eq!(state.items(&owner).unwrap(), [row]);
+    assert!(state.pending(&owner).unwrap().is_empty());
+    assert!(state.set_cursor(&owner, "unresolved").is_err());
+    assert!(state.with(|c|c.prepare("SELECT 1 FROM conflicts WHERE account_id='owner' AND item_id='local' AND decision IS NULL")?.exists([])).unwrap());
+    state
+        .set_cursor(&AccountId::new("other"), "independent")
+        .unwrap();
+    // Simulate an explicit decision only after checking the original unresolved row.
+    assert_eq!(state.change(|c|c.execute("UPDATE conflicts SET decision='verified' WHERE account_id='owner' AND item_id='local' AND reason='local-version' AND decision IS NULL",[])).unwrap(),1);
+    state.set_cursor(&owner, "complete").unwrap();
+    assert_eq!(state.cursor(&owner).unwrap().as_deref(), Some("complete"));
+}
+
+#[test]
+fn replaced_file_stops_dispatch_and_interrupted_upgrade_resumes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    storage::directory(root, true).unwrap();
+    let state_path = root.join("state.sqlite3");
+    let source = storage::connect(&state_path, true, false).unwrap();
+    source.execute_batch(SCHEMA).unwrap();
+    source
+        .execute_batch("INSERT INTO cursors VALUES('ana','original')")
+        .unwrap();
+    drop(source);
+    let marker = root.join("installation.json");
+    let in_progress = profile::Installation {
+        id: profile::id().unwrap(),
+        initialized: false,
+        fresh: false,
+        had_index: false,
+        mass_paused: false,
+        observations: Vec::new(),
+        incident: None,
+        manual_paused: false,
+        storage_paused: false,
+        generation: 0,
+        committing: None,
+        state_inode: None,
+    };
+    storage::json(&marker, &in_progress, false).unwrap();
+    let (state, index) = Profile::open(root).unwrap();
+    let account = AccountId::new("ana");
+    assert_eq!(state.cursor(&account).unwrap().as_deref(), Some("original"));
+    fs::rename(&state_path, root.join("disconnected")).unwrap();
+    fs::write(&state_path, vec![0; 4096]).unwrap();
+    assert!(state.check_dispatch().is_err());
+    assert!(state.set_cursor(&account, "invalid").is_err());
+    drop((index, state));
+}
+
+#[test]
+fn approval_refuses_an_unreviewed_candidate_sidecar() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    drop(Profile::initialize(root).unwrap());
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    let incident = review.details().0.incident.clone();
+    let evidence = root
+        .join("recovery")
+        .join(incident)
+        .join("candidate/state.sqlite3-wal");
+    fs::write(&evidence, b"unknown").unwrap();
+    assert!(review.approve(root, empty()).is_err());
+    assert!(!root.join("state.sqlite3").exists());
+    assert_eq!(fs::read(evidence).unwrap(), b"unknown");
+    assert!(Profile::open(root).is_err());
+}
+
+#[test]
+fn interrupted_activation_restores_the_original_set_and_invalidates_consent() {
+    for step in ["before-marker", "verifying", "approved"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        drop(Profile::initialize(root).unwrap());
+        let main = root.join("state.sqlite3");
+        fs::write(&main, b"damaged").unwrap();
+        assert!(Profile::open(root).is_err());
+        let mut review = recovery::compare(root, empty()).unwrap();
+        let mut report: recovery::Incident = storage::read(&root.join("recovery.json")).unwrap();
+        review.details();
+        let folder = root.join("recovery").join(&report.incident);
+        let old = folder.join("previous");
+        storage::directory(&old, true).unwrap();
+        fs::rename(&main, old.join("state.sqlite3")).unwrap();
+        fs::copy(folder.join("candidate/state.sqlite3"), &main).unwrap();
+        report.activation_digest = Some(storage::digest(&main).unwrap());
+        report.phase = if step == "before-marker" {
+            "verifying"
+        } else {
+            step
+        }
+        .into();
+        if step != "before-marker" {
+            let marker = root.join("installation.json");
+            let mut profile: profile::Installation = storage::read(&marker).unwrap();
+            profile.state_inode = Some(storage::identity(&main).unwrap().1);
+            profile.generation += 1;
+            storage::json(&marker, &profile, true).unwrap();
+        }
+        storage::json(&root.join("recovery.json"), &report, true).unwrap();
+        assert!(Profile::open(root).is_err());
+        assert_eq!(fs::read(&main).unwrap(), b"damaged");
+        assert!(review.approve(root, empty()).is_err());
+        let mut current = recovery::compare(root, empty()).unwrap();
+        current.details();
+        current.approve(root, empty()).unwrap();
+        Profile::open(root).unwrap();
+    }
+}
+
+#[test]
+fn observed_thresholds_survive_restart_and_stop_every_account() {
+    use revolution_drive_application::ports::{Change, Journal, mass_limit};
+    for (kind, count, window) in [
+        (Change::Deletion, 50, 30),
+        (Change::Replacement, 100, 30),
+        (Change::Rename, 100, 30),
+        (Change::Extension, 30, 30),
+        (Change::Addition, 200, 60),
+    ] {
+        let mut entries: Vec<_> = (0..count)
+            .map(|id| (id.to_string(), kind as u8, 1))
+            .collect();
+        assert!(!mass_limit(&entries[1..], window + 1));
+        assert!(mass_limit(&entries, window + 1));
+        assert!(!mass_limit(&entries, window + 2));
+        entries[0] = entries[1].clone();
+        assert!(!mass_limit(&entries, window + 1));
+    }
+    let dir = tempdir().unwrap();
+    let state = Profile::initialize(dir.path()).unwrap().0;
+    let burst: Vec<_> = (0..49)
+        .map(|id| (id.to_string(), Change::Deletion))
+        .collect();
+    state.observe(&AccountId::new("one"), &burst).unwrap();
+    state.observe(&AccountId::new("one"), &burst).unwrap();
+    drop(state);
+    let state = Profile::open(dir.path()).unwrap().0;
+    assert!(state.observe(&AccountId::new("two"), &burst[..1]).is_err());
+    assert!(
+        state
+            .set_cursor(&AccountId::new("one"), "forbidden")
+            .is_err()
+    );
+    drop(state);
+    assert!(Profile::open(dir.path()).is_err());
+    assert!(Profile::paused(dir.path()).unwrap());
+}
+
+#[test]
+fn unfinished_marker_is_resolved_on_both_sides_of_commit() {
+    for committed in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let state = Profile::initialize(root).unwrap().0;
+        let marker = root.join("installation.json");
+        let mut installation: profile::Installation = storage::read(&marker).unwrap();
+        installation.committing = Some(installation.generation + 1);
+        storage::json(&marker, &installation, true).unwrap();
+        assert!(state.check_dispatch().is_err());
+        if committed {
+            state
+                .with(|c| c.execute("UPDATE identity SET generation=generation+1", []))
+                .unwrap();
+        }
+        drop(state);
+        let state = Profile::open(root).unwrap().0;
+        let installed: profile::Installation = storage::read(&marker).unwrap();
+        assert!(installed.committing.is_none());
+        assert_eq!(installed.generation, i64::from(committed));
+        state.check_dispatch().unwrap();
+    }
+}
+
+#[test]
+fn missing_state_during_provisional_commit_cannot_approve_an_older_snapshot() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let marker = root.join("installation.json");
+    let mut profile: profile::Installation = storage::read(&marker).unwrap();
+    profile.committing = Some(1);
+    storage::json(&marker, &profile, true).unwrap();
+    state.with(|c|c.execute_batch("BEGIN; INSERT INTO conflicts VALUES('ana','id','file','unresolved','v1',NULL);UPDATE identity SET generation=1;COMMIT;")).unwrap();
+    drop(state);
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    assert!(review.details().1 > 0);
+    assert!(review.approve(root, empty()).is_err());
+    assert!(!root.join("state.sqlite3").exists());
+}
+
+#[test]
+fn manual_pause_survives_restart_and_a_recovery_approval() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let competing = Profile::open(root).unwrap().0;
+    let writer = storage::lock(&root.join("locks/authority")).unwrap();
+    writer.try_lock().unwrap();
+    state.manual_pause(true).unwrap();
+    assert!(competing.check_dispatch().is_err());
+    assert!(Profile::paused(root).unwrap());
+    assert!(state.manual_pause(false).is_err());
+    drop(writer);
+    assert!(
+        competing
+            .set_cursor(&AccountId::new("other"), "blocked")
+            .is_err()
+    );
+    assert!(state.check_dispatch().is_err());
+    drop(competing);
+    drop(state);
+    let state = Profile::open(root).unwrap().0;
+    assert!(state.check_dispatch().is_err());
+    drop(state);
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    review.details();
+    review.approve(root, empty()).unwrap();
+    let state = Profile::open(root).unwrap().0;
+    assert!(state.check_dispatch().is_err());
+    state.manual_pause(false).unwrap();
+    state.check_dispatch().unwrap();
+}
+
+#[test]
+fn no_backup_requires_deliberate_reconstruction_and_a_separate_review() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.set_cursor(&AccountId::new("ana"), "newer").unwrap();
+    drop(state);
+    assert!(recovery::reconstruct(root).is_err());
+    fs::rename(root.join("backups"), root.join("detached")).unwrap();
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    assert_eq!(
+        recovery::Incident::status(root).unwrap().unwrap().phase,
+        "reconstruction-required"
+    );
+    assert!(recovery::compare(root, empty()).is_err());
+    recovery::reconstruct(root).unwrap();
+    assert!(recovery::reconstruct(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    assert!(review.details().1 > 0);
+    assert!(review.approve(root, empty()).is_err());
+    assert!(!root.join("state.sqlite3").exists());
+    assert!(Profile::open(root).is_err());
+}
+
+#[test]
+fn verified_rotation_keeps_daily_hourly_and_manual_generations_separate() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let owner = &state.lease.owner;
+    state.create_backup().unwrap();
+    let first = profile::now().unwrap();
+    let count = |class| backup::snapshots(root, &[class]).unwrap().len();
+    backup::due(&state.connection.lock().unwrap(), root, owner, first + 3601).unwrap();
+    assert_eq!(count("hourly"), 1);
+    for day in 1..=9 {
+        state
+            .set_cursor(&AccountId::new("ana"), &day.to_string())
+            .unwrap();
+        backup::due(
+            &state.connection.lock().unwrap(),
+            root,
+            owner,
+            first + day * 86400,
+        )
+        .unwrap();
+    }
+    assert_eq!(count("hourly"), 6);
+    assert_eq!(count("daily"), 7);
+    assert_eq!(count("manual"), 1);
+    for path in backup::snapshots(root, &["hourly", "daily", "manual"]).unwrap() {
+        backup::verified(&path, Kind::State, owner).unwrap();
+    }
+}
+
+#[test]
+fn failed_maintenance_stops_other_clients_until_exclusive_validation() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let second = Profile::open(root).unwrap().0;
+    state
+        .with(|c| c.execute_batch("CREATE INDEX unexpected ON synced_items(path)"))
+        .unwrap();
+    assert!(state.maintain().is_err());
+    assert!(
+        second
+            .set_cursor(&AccountId::new("ana"), "forbidden")
+            .is_err()
+    );
+    assert!(second.manual_pause(false).is_err());
+    assert!(Profile::open(root).is_err());
+    state
+        .with(|c| c.execute_batch("DROP INDEX unexpected"))
+        .unwrap();
+    drop((state, second));
+    let state = Profile::open(root).unwrap().0;
+    state.check_dispatch().unwrap();
+    assert!(!root.join("maintenance.json").exists());
+}
+
+#[test]
+fn busy_maintenance_preserves_newer_state_and_previous_backup() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let owner = AccountId::new("ana");
+    state.set_cursor(&owner, "older").unwrap();
+    state.create_backup().unwrap();
+    let copies = backup::snapshots(root, &["manual"]).unwrap();
+    state.set_cursor(&owner, "newer").unwrap();
+    let guard = storage::lock(&state.lock_dir.join("maintenance")).unwrap();
+    guard.try_lock().unwrap();
+    assert!(state.maintain().is_err());
+    assert!(state.create_backup().is_err());
+    drop((guard, state));
+    let state = Profile::open(root).unwrap().0;
+    assert_eq!(state.cursor(&owner).unwrap().as_deref(), Some("newer"));
+    assert_eq!(backup::snapshots(root, &["manual"]).unwrap(), copies);
+    assert!(recovery::Incident::status(root).unwrap().is_none());
+}
+
+#[test]
+fn legacy_upgrade_preserves_stream_evidence_before_creating_an_index() {
+    for mode in 0..3 {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        storage::directory(root, true).unwrap();
+        let path = root.join("state.sqlite3");
+        storage::connect(&path, true, false)
+            .unwrap()
+            .execute_batch(SCHEMA)
+            .unwrap();
+        let before = storage::digest(&path).unwrap();
+        if mode == 1 {
+            let staging = root.join("staging/ana");
+            storage::directory(&staging, true).unwrap();
+            fs::write(staging.join("pending.data"), "pending").unwrap();
+        }
+        if mode == 2 {
+            fs::write(root.join("drive-index.sqlite3-wal"), "pending").unwrap();
+        }
+        assert!(Profile::open_configured(root, mode == 0).is_err());
+        assert_eq!(storage::digest(&path).unwrap(), before);
+        assert!(!root.join("installation.json").exists());
+        assert!(!root.join("drive-index.sqlite3").exists());
+    }
+}
+
+#[test]
+fn premature_capacity_checks_cannot_consume_the_retry_budget() {
+    use revolution_drive_application::ports::{Intent, Journal};
+    let temp = tempdir().unwrap();
+    let owner = AccountId::new("ana");
+    let intent = Intent::provider(
+        &owner,
+        "stream-create",
+        None,
+        Some(&DriveItemId::new("parent")),
+        "name",
+    );
+    let state = Profile::initialize(temp.path()).unwrap().0;
+    let op = state.enqueue(intent.clone()).unwrap();
+    state.defer(&op).unwrap();
+    let deadline = i64::MAX;
+    state
+        .change(|tx| tx.execute("UPDATE operations SET retry_at=?1", [deadline]))
+        .unwrap();
+    drop(state);
+    let state = Profile::open(temp.path()).unwrap().0;
+    for _ in 0..10 {
+        let retry = state.enqueue(intent.clone()).unwrap();
+        assert_eq!(retry.phase, "retry");
+        assert_eq!(retry.attempts, 1);
+        assert!(state.defer(&retry).is_err());
+        assert!(state.dispatch(&retry).is_err());
+        assert_eq!(
+            state
+                .with(
+                    |c| c.query_row("SELECT retry_at FROM operations", [], |row| row
+                        .get::<_, i64>(0))
+                )
+                .unwrap(),
+            deadline
+        );
+    }
+    state
+        .change(|tx| tx.execute("UPDATE operations SET retry_at=0", []))
+        .unwrap();
+    let retry = state.enqueue(intent).unwrap();
+    state.dispatch(&retry).unwrap();
+    assert_eq!(state.pending(&owner).unwrap()[0].attempts, 2);
+}
+
+#[test]
+fn uncertain_stream_item_keeps_sibling_ids_independent_and_named_destinations_reserved() {
+    use revolution_drive_application::ports::{Intent, Journal};
+    for action in ["stream-update", "stream-trash"] {
+        let dir = tempdir().unwrap();
+        let state = Profile::initialize(dir.path()).unwrap().0;
+        let owner = AccountId::new("ana");
+        let parent = DriveItemId::new("parent");
+        let a = DriveItemId::new("A");
+        let b = DriveItemId::new("B");
+        let first = Intent::provider(&owner, action, Some(&a), Some(&parent), "");
+        let op = state.enqueue(first.clone()).unwrap();
+        state.dispatch(&op).unwrap();
+        state.uncertain(&op).unwrap();
+        drop(state);
+        let state = Profile::open(dir.path()).unwrap().0;
+        assert!(state.enqueue(first).is_err());
+        let next = state
+            .enqueue(Intent::provider(
+                &owner,
+                action,
+                Some(&b),
+                Some(&parent),
+                "",
+            ))
+            .unwrap();
+        state.dispatch(&next).unwrap();
+        state.confirm(&next, &b, &[]).unwrap();
+        let create = state
+            .enqueue(Intent::provider(
+                &owner,
+                "stream-create",
+                None,
+                Some(&parent),
+                "same",
+            ))
+            .unwrap();
+        state.dispatch(&create).unwrap();
+        state.uncertain(&create).unwrap();
+        assert!(
+            state
+                .enqueue(Intent::provider(
+                    &owner,
+                    "stream-move",
+                    Some(&b),
+                    Some(&parent),
+                    "same"
+                ))
+                .is_err()
+        );
+        assert_eq!(state.pending(&owner).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn logical_loss_cannot_be_adopted_as_a_first_sync() {
+    for pending in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let owner = AccountId::new("one");
+        let state = Profile::initialize(root).unwrap().0;
+        state.set_cursor(&owner, "saved").unwrap();
+        state.create_backup().unwrap();
+        let path = root.join("state.sqlite3");
+        let db = storage::connect(&path, false, false).unwrap();
+        let generation = schema::generation(&db).unwrap();
+        db.execute_batch("DELETE FROM cursors; DELETE FROM synced_items; DELETE FROM stream_names; DELETE FROM conflicts; DELETE FROM operations;").unwrap();
+        assert!(state.set_cursor(&owner, "unsafe").is_err());
+        assert!(state.create_backup().is_err());
+        assert_eq!(schema::generation(&db).unwrap(), generation);
+        drop(db);
+        drop(state);
+        if pending {
+            let marker = root.join("installation.json");
+            let mut profile: profile::Installation = storage::read(&marker).unwrap();
+            profile.committing = Some(generation + 1);
+            storage::json(&marker, &profile, true).unwrap();
+        }
+        assert!(Profile::initialize(root).is_err());
+        let report = recovery::Incident::status(root).unwrap().unwrap();
+        assert_eq!(report.phase, "comparison-required");
+        assert_eq!(report.generation, Some(generation));
+        assert!(path.exists());
+        assert!(Profile::open(root).is_err());
+    }
+}
+
+#[test]
+fn mass_pause_predating_loss_survives_candidate_and_approval() {
+    use revolution_drive_application::ports::{Change, Journal};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.create_backup().unwrap();
+    let burst: Vec<_> = (0..50)
+        .map(|id| (id.to_string(), Change::Deletion))
+        .collect();
+    assert!(state.observe(&AccountId::new("one"), &burst).is_err());
+    drop(state);
+    let marker = root.join("installation.json");
+    let previous: profile::Installation = storage::read(&marker).unwrap();
+    assert!(previous.mass_paused && previous.incident.is_some());
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    assert_eq!(review.details().1, 0);
+    review.approve(root, empty()).unwrap();
+    assert!(root.join("state.sqlite3").exists());
+    assert!(Profile::open(root).is_err());
+    let current: profile::Installation = storage::read(&marker).unwrap();
+    assert!(current.mass_paused);
+    assert_eq!(current.incident, previous.incident);
+    assert_eq!(current.observations, previous.observations);
+}
+
+#[test]
+fn resolved_prompts_survive_reuse_of_an_identical_revision() {
+    use revolution_drive_application::ports::Journal;
+    let dir = tempdir().unwrap();
+    let account = AccountId::new("one");
+    let id = DriveItemId::new("child");
+    let path = std::path::Path::new("root/child");
+    let state = Profile::initialize(dir.path()).unwrap().0;
+    for _ in 0..2 {
+        state
+            .conflict(&account, Some(&id), path, "deletion-unconfirmed", "v1")
+            .unwrap();
+        state
+            .conflict(&account, Some(&id), path, "deletion-unconfirmed", "v1")
+            .unwrap();
+        assert_eq!(state.change(|c|c.execute("UPDATE conflicts SET decision='restored' WHERE account_id='one' AND item_id='child' AND path='root/child' AND revision='v1' AND reason='deletion-unconfirmed' AND decision IS NULL",[])).unwrap(),1);
+    }
+    drop(state);
+    let state = Profile::open(dir.path()).unwrap().0;
+    state
+        .conflict(&account, Some(&id), path, "deletion-unconfirmed", "v1")
+        .unwrap();
+    let counts: (u32, u32) = state
+        .with(|c| {
+            c.query_row(
+                "SELECT sum(decision='restored'), sum(decision IS NULL) FROM conflicts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(counts, (2, 1));
+}
+
+#[test]
+fn mixed_occupancy_changes_never_select_a_backup() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let owner = AccountId::new("one");
+    let state = Profile::initialize(root).unwrap().0;
+    state.set_cursor(&owner, "saved").unwrap();
+    state.create_backup().unwrap();
+    drop(state);
+    let path = root.join("state.sqlite3");
+    storage::connect(&path,false,false).unwrap().execute_batch(
+        "BEGIN; DELETE FROM cursors; INSERT INTO stream_names VALUES('one','root','other','unrecorded'); COMMIT;"
+    ).unwrap();
+    let before = storage::digest(&path).unwrap();
+    assert!(Profile::open(root).is_err());
+    assert!(Profile::initialize(root).is_err());
+    assert_eq!(storage::digest(&path).unwrap(), before);
+    assert!(recovery::Incident::status(root).unwrap().is_none());
+}
+
+#[test]
+fn interrupted_move_preserves_the_original_prompt_until_verified() {
+    use revolution_drive_application::ports::{Intent, Journal, Mapping};
+    let dir = tempdir().unwrap();
+    let owner = AccountId::new("one");
+    let row = SyncedItem {
+        id: DriveItemId::new("child"),
+        selection: DriveItemId::new("root"),
+        path: "old/child".into(),
+        kind: SyncedKind::File,
+        remote_modified: SystemTime::UNIX_EPOCH,
+        remote_md5: Some("proof".into()),
+        local_size: 5,
+        local_modified: SystemTime::UNIX_EPOCH,
+        local_inode: 123,
+    };
+    let mut moved = row.clone();
+    moved.path = "new/child".into();
+    let state = Profile::initialize(dir.path()).unwrap().0;
+    state.upsert(&owner, &row).unwrap();
+    state
+        .conflict(
+            &owner,
+            Some(&row.id),
+            &row.path,
+            "deletion-unconfirmed",
+            &row.revision(),
+        )
+        .unwrap();
+    let mut intent = Intent::provider(&owner, "move-local", Some(&row.id), None, "");
+    intent.path = moved.path.clone();
+    intent.revision = row.revision();
+    let operation = state.enqueue(intent).unwrap();
+    state.dispatch(&operation).unwrap();
+    drop(state);
+    let state = Profile::open(dir.path()).unwrap().0;
+    let prompt = || {
+        state
+            .with(|c| {
+                c.query_row(
+                    "SELECT path,revision FROM conflicts WHERE decision IS NULL",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(prompt(), ("old/child".into(), row.revision()));
+    assert_eq!(
+        state.items(&owner).unwrap().as_slice(),
+        std::slice::from_ref(&row)
+    );
+    let pending = state.pending(&owner).unwrap();
+    assert_eq!(pending[0].phase, "uncertain");
+    state
+        .confirm(&pending[0], &row.id, &[Mapping::Save(moved.clone())])
+        .unwrap();
+    assert_eq!(prompt(), ("new/child".into(), moved.revision()));
+    assert_eq!(state.items(&owner).unwrap(), [moved]);
+}
+
+#[test]
+fn legacy_column_boundaries_and_same_name_objects_are_not_ignored() {
+    for ddl in [
+        SCHEMA.replace("remote_md5      TEXT", "remote_md5TEXT"),
+        format!(
+            "{SCHEMA} CREATE TRIGGER synced_items AFTER INSERT ON synced_items BEGIN SELECT 1; END"
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        storage::directory(root, true).unwrap();
+        let path = root.join("state.sqlite3");
+        storage::connect(&path, true, false)
+            .unwrap()
+            .execute_batch(&ddl)
+            .unwrap();
+        let before = storage::digest(&path).unwrap();
+        assert!(Profile::open(root).is_err());
+        assert_eq!(storage::digest(&path).unwrap(), before);
+        assert_eq!(
+            schema::version(&storage::connect(&path, false, true).unwrap()).unwrap(),
+            0
+        );
+        for name in [
+            "installation.json",
+            "recovery.json",
+            "drive-index.sqlite3",
+            "backups",
+        ] {
+            assert!(!root.join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn previous_alter_table_upgrade_still_migrates_with_its_cursor() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    storage::directory(root, true).unwrap();
+    let path = root.join("state.sqlite3");
+    let old = SCHEMA.replace("    local_inode     INTEGER NOT NULL DEFAULT 0,", "");
+    storage::connect(&path, true, false)
+        .unwrap()
+        .execute_batch(&format!(
+            "{old}
+        INSERT INTO synced_items VALUES('owner','item','root','file','file',1,'digest',17,2);
+        INSERT INTO cursors VALUES('owner','original');
+        ALTER TABLE synced_items ADD COLUMN local_inode INTEGER NOT NULL DEFAULT 0;"
+        ))
+        .unwrap();
+    let account = AccountId::new("owner");
+    let state = Profile::open(root).unwrap().0;
+    assert_eq!(state.cursor(&account).unwrap().as_deref(), Some("original"));
+    let items = state.items(&account).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].remote_md5.as_deref(), Some("digest"));
+    assert_eq!(items[0].local_inode, 0);
+    drop(state);
+    assert_eq!(
+        Profile::open(root).unwrap().0.items(&account).unwrap(),
+        items
+    );
+}
+
+#[test]
+fn live_clients_stop_on_each_schema_or_version_change() {
+    for (kind, sql) in [
+        (Kind::State, "PRAGMA user_version=54"),
+        (Kind::State, "CREATE INDEX unexpected ON synced_items(path)"),
+        (Kind::Stream, "PRAGMA user_version=54"),
+        (Kind::Stream, "CREATE INDEX unexpected ON index_items(name)"),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let first = Profile::initialize(root).unwrap();
+        let second = Profile::open(root).unwrap();
+        let owner = AccountId::new("one");
+        let row = SyncedItem {
+            id: DriveItemId::new("child"),
+            selection: DriveItemId::new("root"),
+            path: "old/child".into(),
+            kind: SyncedKind::File,
+            remote_modified: SystemTime::UNIX_EPOCH,
+            remote_md5: Some("proof".into()),
+            local_size: 5,
+            local_modified: SystemTime::UNIX_EPOCH,
+            local_inode: 123,
+        };
+        first.0.set_cursor(&owner, "saved").unwrap();
+        first.0.upsert(&owner, &row).unwrap();
+        let generation = || {
+            schema::generation(
+                &storage::connect(&root.join(Kind::State.file()), false, true).unwrap(),
+            )
+            .unwrap()
+        };
+        let before = generation();
+        storage::connect(&root.join(kind.file()), false, false)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        for (state, index) in [&first, &second] {
+            assert!(state.check_dispatch().is_err());
+            assert!(state.set_cursor(&owner, "forbidden").is_err());
+            assert!(state.remove(&owner, &row.id).is_err());
+            assert!(
+                index
+                    .rebuild(&owner, &[], &[], "forbidden", SystemTime::now())
+                    .is_err()
+            );
+            assert!(state.create_backup().is_err());
+            assert_eq!(state.cursor(&owner).unwrap().as_deref(), Some("saved"));
+            assert_eq!(
+                state.items(&owner).unwrap().as_slice(),
+                std::slice::from_ref(&row)
+            );
+            assert!(index.status(&owner).unwrap().is_none());
+        }
+        assert_eq!(generation(), before);
+        drop((first, second));
+        assert!(Profile::open(root).is_err());
+        assert!(recovery::Incident::status(root).unwrap().is_none());
+    }
+}
+
+#[test]
+fn maintenance_preserves_a_stop_marker_after_invalid_record_detection() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let second = Profile::open(root).unwrap().0;
+    let owner = AccountId::new("one");
+    state.set_cursor(&owner, "known").unwrap();
+    state
+        .with(|c| c.execute("UPDATE cursors SET cursor=''", []))
+        .unwrap();
+    assert!(state.maintain().is_err());
+    assert!(root.join("maintenance.json").exists());
+    assert!(second.set_cursor(&owner, "forbidden").is_err());
+    state
+        .with(|c| c.execute("UPDATE cursors SET cursor='known'", []))
+        .unwrap();
+    assert!(second.check_dispatch().is_err());
+    drop((state, second));
+    Profile::open(root).unwrap().0.check_dispatch().unwrap();
+    assert!(!root.join("maintenance.json").exists());
+}
+
+#[test]
+fn ambiguous_legacy_names_roll_back_the_entire_transfer() {
+    let dir = tempdir().unwrap();
+    let (state, _index) = Profile::initialize(dir.path()).unwrap();
+    let mut conn = state.connection.lock().unwrap();
+    let legacy = Connection::open_in_memory().unwrap();
+    legacy.execute_batch(drive_index::SCHEMA).unwrap();
+    legacy
+        .execute_batch(
+            "INSERT INTO index_status VALUES('a','next',1);
+        INSERT INTO index_local_names VALUES('a','root','kept','copy (3)');
+        INSERT INTO index_items VALUES('a','a','copy','file',1,NULL,NULL,1,'root',1,1,1),
+            ('a','b','copy','file',1,NULL,NULL,1,'root',1,1,1);
+        INSERT INTO index_parents VALUES('a','root','a'),('a','root','b');",
+        )
+        .unwrap();
+    assert!(schema::transfer_names(&mut conn, &legacy).is_err());
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM stream_names")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert_eq!(schema::version(&legacy).unwrap(), 0);
+    legacy
+        .execute(
+            "INSERT INTO index_local_names VALUES('a','root','a','copy (2)')",
+            [],
+        )
+        .unwrap();
+    schema::transfer_names(&mut conn, &legacy).unwrap();
+    assert!(
+        conn.prepare("SELECT 1 FROM stream_names WHERE item_id='b' AND name='copy'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client() {
+    let dir = tempdir().unwrap();
+    let (state, _) = Profile::initialize(dir.path()).unwrap();
+    let (second, _) = Profile::open(dir.path()).unwrap();
+    let reader = storage::lock(&dir.path().join("locks/manual")).unwrap();
+    reader.try_lock_shared().unwrap();
+    let sender = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        sender.manual_pause(true)
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    assert!(!job.is_finished());
+    assert!(state.check_dispatch().is_err());
+    drop(reader);
+    job.join().unwrap().unwrap();
+    assert!(second.check_dispatch().is_err());
+    second.manual_pause(false).unwrap();
+    state.check_dispatch().unwrap();
+}
+
+#[test]
+fn empty_cursors_cannot_invalidate_a_reopenable_profile() {
+    let dir = tempdir().unwrap();
+    let owner = AccountId::new("one");
+    let state = Profile::initialize(dir.path()).unwrap().0;
+    state.set_cursor(&owner, "saved").unwrap();
+    for invalid in ["", "  "] {
+        assert!(state.set_cursor(&owner, invalid).is_err());
+        assert!(state.set_cursor(&AccountId::new(invalid), "bad").is_err());
+    }
+    drop(state);
+    let state = Profile::open(dir.path()).unwrap().0;
+    assert_eq!(state.cursor(&owner).unwrap().as_deref(), Some("saved"));
+}
+
+#[test]
+fn prior_tree_claims_prevent_stream_creation_even_after_index_loss() {
+    use revolution_drive_application::ports::{Intent, Journal};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let account = AccountId::new("owner");
+    let state = Profile::initialize(root).unwrap().0;
+    let folder = DriveItemId::new("folder");
+    let mut trash = Intent::provider(
+        &account,
+        "stream-trash",
+        Some(&folder),
+        Some(&DriveItemId::new("root")),
+        "old",
+    );
+    trash.digest = Some("tree\nfolder\nnew-1".into());
+    let op = state.enqueue(trash).unwrap();
+    state.dispatch(&op).unwrap();
+    state.uncertain(&op).unwrap();
+    drop(state);
+    fs::remove_file(root.join("drive-index.sqlite3")).unwrap();
+    let state = Profile::open(root).unwrap().0;
+    for action in ["stream-create", "stream-mkdir"] {
+        let intent = Intent::provider(
+            &account,
+            action,
+            None,
+            Some(&DriveItemId::new("docs")),
+            action,
+        );
+        let create = state.enqueue(intent).unwrap();
+        state.dispatch(&create).unwrap();
+        assert!(
+            state
+                .confirm(&create, &DriveItemId::new("new-1"), &[])
+                .is_err()
+        );
+        state.uncertain(&create).unwrap();
+    }
+    let distinct = Intent::provider(
+        &account,
+        "stream-mkdir",
+        None,
+        Some(&DriveItemId::new("docs")),
+        "near",
+    );
+    let create = state.enqueue(distinct).unwrap();
+    state.dispatch(&create).unwrap();
+    state
+        .confirm(&create, &DriveItemId::new("new-10"), &[])
+        .unwrap();
+    assert_eq!(state.pending(&account).unwrap().len(), 3);
+}
