@@ -315,6 +315,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_failure_after_disconnect_invalidates_pending_sign_in() {
+        interrupted_disconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn index_failure_after_disconnect_invalidates_verified_sign_in() {
+        interrupted_disconnect(true).await;
+    }
+
+    async fn interrupted_disconnect(already_verified: bool) {
+        use crate::use_cases::RemoveAccount;
+        use crate::use_cases::fakes::{InMemoryIndex, InMemorySyncState};
+        use std::sync::atomic::Ordering;
+        let w = world();
+        let add = AddAccount::new(&w.tokens, &w.drive, &w.accounts, &w.settings, &w.fs);
+        let ana = w.add().await.info.account;
+        let b = account("2", "other@example.invalid");
+        w.accounts.save(&b).unwrap();
+        let credentials = w.tokens.credentials();
+        let other = RefreshToken::new("other-session");
+        credentials.store(&b.id, &other).await.unwrap();
+        let pending = add.start().await.unwrap();
+        let verified = add.verify(add.start().await.unwrap()).await.unwrap();
+        let index = InMemoryIndex::default();
+        let state = InMemorySyncState::default();
+        let remove = RemoveAccount::new(&w.tokens, &w.accounts, &w.settings, &index, &state);
+        index.fail.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            remove.disconnect(&ana).await,
+            Err(AppError::Storage(_))
+        ));
+        assert!(credentials.token("1").is_none());
+        let accounts = w.accounts.list().unwrap();
+        assert_eq!(accounts, [ana.clone(), b.clone()]);
+        let settings = w.settings.load().unwrap();
+        let stale = if already_verified {
+            add.commit(verified).await
+        } else {
+            add.finish(pending).await
+        };
+        assert!(matches!(stale, Err(AppError::Auth(_))));
+        assert!(credentials.token("1").is_none());
+        assert_eq!(w.accounts.list().unwrap(), accounts);
+        assert_eq!(w.settings.load().unwrap(), settings);
+        index.fail.store(false, Ordering::Relaxed);
+        remove.disconnect(&ana).await.unwrap();
+        assert_eq!(w.accounts.list().unwrap(), [b]);
+        assert_eq!(w.add().await.info.account, ana);
+        assert!(w.tokens.access_token(&ana).await.is_ok());
+        assert_eq!(credentials.token("2"), Some(other));
+        assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn links_account_after_sign_in() {
         let w = world();
 

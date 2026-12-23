@@ -79,8 +79,14 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
-        // Credentials go first: if removing the account then fails, it can be
-        // re-added, whereas the opposite order would leave an orphan secret.
+        // Publish the same list with a new revision before deleting any grant.
+        // This also invalidates older sign-ins if settings or index cleanup
+        // fails after the credential transaction has committed. Keep the row
+        // available for a retry until all cleanup succeeds.
+        self.accounts.save(&account).map_err(AppError::Storage)?;
+        if revision() {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         let deletion = self.tokens.credentials().delete(&account.id).await;
         let warning = match deletion {
             Err(e) if e.is_committed() => Some(e),

@@ -18,6 +18,7 @@ pub trait AccountRepository: Sync {
     fn find_by_email(&self, email: &Email) -> Result<Option<Account>, PortError>;
 
     /// Inserts the account, or replaces the stored account with the same id.
+    /// Even a same-value save must invalidate all prior revisions.
     fn save(&self, account: &Account) -> Result<(), PortError>;
 
     /// Removes the account with the given id. Removing a missing account is not an error.

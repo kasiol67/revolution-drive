@@ -250,7 +250,9 @@
       "revolution_drive_adapter_google/auth::tests::fake_browser_exchange_checks_pkce_and_consumes_callback_once",
       "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
       "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding",
-      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant"
+      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant",
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_pending_sign_in",
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in"
     ]
   },
   "AU03": {
@@ -311,7 +313,9 @@
       "revolution_drive_application/use_cases::sync_mode::tests::same_identity_relink_invalidates_old_mode_and_disconnect_dialogs",
       "revolution_drive_adapter_config/accounts::tests::same_identity_relink_invalidates_a_pending_confirmation",
       "revolution_drive_application/use_cases::offline::tests::responses_for_the_previous_mode_cannot_restore_selections_or_pins",
-      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant"
+      "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant",
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_pending_sign_in",
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in"
     ]
   },
   "AU06": {

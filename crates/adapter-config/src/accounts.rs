@@ -160,6 +160,10 @@ mod tests {
         assert!(!empty());
         let current = repo.revision().unwrap();
         assert!(current());
+        repo.save(&a).unwrap();
+        assert!(!current());
+        let current = repo.revision().unwrap();
+        assert!(current());
         repo.remove(&a.id).unwrap();
         assert!(!empty());
         repo.save(&a).unwrap();
