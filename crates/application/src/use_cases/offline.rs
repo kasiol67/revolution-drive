@@ -91,6 +91,7 @@ where
     pub async fn add(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
         let token = self.tokens.access_token(account).await?;
         let item = self.resolve(&token, account, path).await?;
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings
             .offline
@@ -111,6 +112,7 @@ where
 
     /// Its blocks become ordinary cache entries again.
     pub fn remove(&self, account: &Account, id: &DriveItemId) -> Result<(), AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if let Some(items) = settings.offline.get_mut(&account.id) {
             items.remove(id);
@@ -139,9 +141,7 @@ where
         files: &[OfflineFile],
     ) -> Result<u64, AppError> {
         if files.iter().any(|file| file.account != account.id) {
-            return Err(AppError::Storage(PortError::new(
-                "offline account mismatch",
-            )));
+            return Err(AppError::Storage(PortError::isolation()));
         }
         let token = self.tokens.access_token(account).await?;
         let mut downloaded = 0;
@@ -199,9 +199,7 @@ where
             .keys()
             .any(|id| !accounts.iter().any(|account| &account.id == id))
         {
-            return Err(AppError::Storage(PortError::new(
-                "incomplete offline account list",
-            )));
+            return Err(AppError::Storage(PortError::isolation()));
         }
         let mut keep = Vec::new();
         for account in accounts {
@@ -212,10 +210,9 @@ where
                     .map(|f| (f.account, f.id, f.version)),
             );
         }
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         if self.settings.load().map_err(AppError::Storage)?.offline != settings.offline {
-            return Err(AppError::Storage(PortError::new(
-                "offline selection changed",
-            )));
+            return Err(AppError::Storage(PortError::isolation()));
         }
         self.cache.clear_except(&keep).map_err(AppError::Storage)
     }
@@ -274,7 +271,7 @@ where
                 .await
                 .map_err(AppError::Drive)?;
             if item.id != id {
-                return Err(AppError::Drive(PortError::new("offline item mismatch")));
+                return Err(AppError::Drive(PortError::isolation()));
             }
             let files = self.files_under(&token, &account.id, &item).await?;
             items.push(OfflineItem {

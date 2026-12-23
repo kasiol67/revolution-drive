@@ -52,3 +52,16 @@ pub fn credentials_dir() -> Option<PathBuf> {
         Some(data_dir()?.join("credentials"))
     }
 }
+
+/// Accounts and settings live together. Serialize all read-modify-write
+/// cycles on the stable parent descriptor, not a replaced TOML inode.
+fn config_lock(
+    path: &std::path::Path,
+) -> Result<std::fs::File, revolution_drive_application::ports::PortError> {
+    use revolution_drive_application::ports::PortError;
+    let dir = path.parent().ok_or_else(PortError::isolation)?;
+    std::fs::create_dir_all(dir).map_err(PortError::new)?;
+    let guard = std::fs::File::open(dir).map_err(PortError::new)?;
+    guard.try_lock().map_err(|_| PortError::isolation())?;
+    Ok(guard)
+}

@@ -25,7 +25,7 @@ RULES = {
     "credential-json": rb'(?i)"(?:client_id|client_secret|api_key|refresh_token|access_token|password|private_key)"\s*:\s*"[^"]{8,}"',
 }
 PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqlite3",
-           "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials"}
+           "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials", "vault.v1"}
 
 
 def scan(root):
@@ -159,14 +159,16 @@ def workflows():
                 else:
                     raise AssertionError("undetected workflow injection")
                 path.unlink()
-        profile = root / ".github/actions/target/credentials.json"
-        profile.write_text("{}")
-        try:
-            scan(root)
-        except ValueError as error:
-            assert str(error) == f"{profile}: profile"
-        else:
-            raise AssertionError("unscanned nested profile")
+        for name in ("credentials.json", "vault.v1"):
+            profile = root / ".github/actions/target" / name
+            profile.write_text("{}")
+            try:
+                scan(root)
+            except ValueError as error:
+                assert str(error) == f"{profile}: profile"
+            else:
+                raise AssertionError("unscanned nested profile")
+            profile.unlink()
     for document in (injected,{"jobs":{"build":injected}},{"runs":{"steps":[injected]}},
                      {"env":{"LABEL":"${{ secrets.BUILD_VALUE }}"}}):
         try:

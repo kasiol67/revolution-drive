@@ -30,6 +30,7 @@ impl<'a, S: SettingsRepository> SetNotifications<'a, S> {
     }
 
     pub fn execute(&self, enabled: bool) -> Result<(), AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.notifications = enabled;
         self.settings.save(&settings).map_err(AppError::Storage)
@@ -48,6 +49,7 @@ impl<'a, S: SettingsRepository> SetCacheLimit<'a, S> {
     }
 
     pub fn execute(&self, limit: u64) -> Result<u64, AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.cache_limit = limit.max(Settings::MIN_CACHE_LIMIT);
         self.settings.save(&settings).map_err(AppError::Storage)?;
@@ -84,6 +86,7 @@ where
         if !self.settings.valid_root(&root) {
             return Err(AppError::InvalidSyncRoot(root));
         }
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.sync_root == root {
             return Ok(());

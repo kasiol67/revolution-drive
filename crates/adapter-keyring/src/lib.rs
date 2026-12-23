@@ -116,6 +116,8 @@ pub struct KeyringCredentialStore {
     home: PathBuf,
     path: PathBuf,
     #[cfg(test)]
+    fail_directory_sync: bool,
+    #[cfg(test)]
     portal: Option<zbus::Connection>,
     #[cfg(test)]
     fake: Option<Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
@@ -127,6 +129,8 @@ impl KeyringCredentialStore {
         Ok(Self {
             home,
             path,
+            #[cfg(test)]
+            fail_directory_sync: false,
             #[cfg(test)]
             portal: None,
             #[cfg(test)]
@@ -273,7 +277,13 @@ impl KeyringCredentialStore {
                 .and_then(|()| out.as_file().sync_all())
                 .map_err(|_| unavailable())?;
             out.persist(pinned.join(FILE)).map_err(|_| unavailable())?;
-            dir.sync_all().map_err(|_| unavailable())?;
+            // Rename is the commit point. Never roll back the account
+            // metadata as if this grant were still the old one.
+            #[cfg(test)]
+            if self.fail_directory_sync {
+                return Err(PortError::durability());
+            }
+            dir.sync_all().map_err(|_| PortError::durability())?;
         }
         Ok(result)
     }
@@ -411,6 +421,8 @@ mod tests {
         let store = KeyringCredentialStore {
             home: home.path().into(),
             path: home.path().join("data/credentials"),
+            fail_directory_sync: false,
+            #[cfg(test)]
             portal: None,
             fake: Some(Arc::new(std::sync::Mutex::new(Some(
                 random::<32>().unwrap().to_vec(),
@@ -421,6 +433,24 @@ mod tests {
     fn marker() -> String {
         format!("{:032x}", u128::from_be_bytes(random().unwrap()))
     }
+    #[tokio::test]
+    async fn directory_sync_failure_reports_the_live_grant_as_committed() {
+        let (_home, reopened) = fixture();
+        let name = reopened.add_profile(marker(), marker()).await.unwrap();
+        let account = AccountId::new("account-A");
+        let mut s = reopened.clone();
+        s.fail_directory_sync = true;
+        for _ in 0..2 {
+            let grant = RefreshToken::new(marker()).bind(name.clone());
+            assert!(s.store(&account, &grant).await.unwrap_err().is_committed());
+            let live = reopened.load(&account).await.unwrap().unwrap();
+            assert!(live.secret() == grant.secret());
+            assert_eq!(live.profile(), grant.profile());
+        }
+        assert!(s.delete(&account).await.unwrap_err().is_committed());
+        assert!(reopened.load(&account).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn protected_profiles_reopen_lock_and_reject_tampering() {
         let (_home, s) = fixture();
@@ -639,6 +669,7 @@ mod portal_tests {
             home: home.path().into(),
             path: home.path().join("data/credentials"),
             fake: None,
+            fail_directory_sync: false,
             portal: Some(
                 Builder::address(address.trim())
                     .unwrap()

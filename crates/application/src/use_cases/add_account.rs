@@ -108,21 +108,29 @@ where
         let previous = accounts.iter().find(|a| a.id == info.account.id);
         let linked = previous.is_some();
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
-        let original = settings.clone();
+        let original = settings.mode(&info.account.id);
         let folder = settings.account_dir(&info.account);
         // A folder left from an earlier link stays mirrored: a mount would
         // hide what is in it (and refuses a folder that is not empty).
         if !linked && self.is_empty_or_missing(&folder) {
             settings.set_mode(&info.account.id, SyncMode::Stream);
         }
-        let changed = settings != original;
+        let changed = settings.mode(&info.account.id) != original;
+        let restore_mode = || -> Result<(), AppError> {
+            if changed {
+                let mut latest = self.settings.load().map_err(AppError::Storage)?;
+                if latest.mode(&info.account.id) == SyncMode::Stream {
+                    latest.set_mode(&info.account.id, original);
+                    self.settings.save(&latest).map_err(AppError::Storage)?;
+                }
+            }
+            Ok(())
+        };
         if changed {
             self.settings.save(&settings).map_err(AppError::Storage)?;
         }
         if let Err(e) = self.accounts.save(&info.account) {
-            if changed {
-                self.settings.save(&original).map_err(AppError::Storage)?;
-            }
+            restore_mode()?;
             return Err(AppError::Storage(e));
         }
 
@@ -134,14 +142,16 @@ where
             .store(&info.account.id, &refresh)
             .await
         {
+            if e.is_committed() {
+                self.tokens.forget(&info.account);
+                return Err(AppError::Credentials(e));
+            }
             match previous {
                 Some(old) => self.accounts.save(old),
                 None => self.accounts.remove(&info.account.id),
             }
             .map_err(AppError::Storage)?;
-            if changed {
-                self.settings.save(&original).map_err(AppError::Storage)?;
-            }
+            restore_mode()?;
             return Err(AppError::Credentials(e));
         }
         self.tokens.forget(&info.account);
@@ -262,8 +272,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_verified_sign_in_or_losing_storage_preserves_metadata() {
-        struct Locked;
-        impl CredentialStore for Locked {
+        struct Locked<'a>(&'a InMemorySettings, bool);
+        impl CredentialStore for Locked<'_> {
             async fn load(
                 &self,
                 _: &revolution_drive_domain::AccountId,
@@ -275,6 +285,15 @@ mod tests {
                 _: &revolution_drive_domain::AccountId,
                 _: &RefreshToken,
             ) -> Result<(), crate::ports::PortError> {
+                if self.1 {
+                    return Err(crate::ports::PortError::durability());
+                }
+                self.0.update(|settings| {
+                    settings.select(
+                        &account("2", "b@example.invalid").id,
+                        revolution_drive_domain::DriveItemId::new("kept"),
+                    );
+                });
                 Err(crate::ports::PortError::locked())
             }
             async fn delete(
@@ -285,7 +304,7 @@ mod tests {
             }
         }
         let w = world();
-        let tokens = TokenProvider::new(FakeAuth::default(), Locked);
+        let tokens = TokenProvider::new(FakeAuth::default(), Locked(&w.settings, false));
         let add = AddAccount::new(&tokens, &w.drive, &w.accounts, &w.settings, &w.fs);
         let before = w.settings.load().unwrap();
         let verified = add.verify(add.start().await.unwrap()).await.unwrap();
@@ -297,7 +316,19 @@ mod tests {
             Err(AppError::Credentials(_))
         ));
         assert!(w.accounts.list().unwrap().is_empty());
-        assert_eq!(w.settings.load().unwrap(), before);
+        let mut expected = before;
+        expected.select(
+            &account("2", "b@example.invalid").id,
+            revolution_drive_domain::DriveItemId::new("kept"),
+        );
+        assert_eq!(w.settings.load().unwrap(), expected);
+        let tokens = TokenProvider::new(FakeAuth::default(), Locked(&w.settings, true));
+        let add = AddAccount::new(&tokens, &w.drive, &w.accounts, &w.settings, &w.fs);
+        assert!(
+            matches!(add.finish(add.start().await.unwrap()).await, Err(AppError::Credentials(e)) if e.is_committed())
+        );
+        assert_eq!(w.accounts.list().unwrap(), [account("1", "ana@x.com")]);
+        assert_eq!(w.mode(), SyncMode::Stream);
         assert!(w.drive.requests().is_empty());
     }
 }

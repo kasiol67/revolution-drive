@@ -84,14 +84,7 @@ impl TomlAccountRepository {
 
 impl AccountRepository for TomlAccountRepository {
     fn begin_change(&self) -> Result<Option<fs::File>, PortError> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| self.error("account.path"))?;
-        fs::create_dir_all(dir).map_err(|e| self.error(e))?;
-        let guard = fs::File::open(dir).map_err(|e| self.error(e))?;
-        guard.try_lock().map_err(|_| self.error("account.busy"))?;
-        Ok(Some(guard))
+        crate::config_lock(&self.path).map(Some)
     }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         self.load()

@@ -56,11 +56,12 @@ where
             .ok_or_else(|| AppError::AccountNotFound(expected.email.clone()))?;
         // Credentials go first: if removing the account then fails, it can be
         // re-added, whereas the opposite order would leave an orphan secret.
-        self.tokens
-            .credentials()
-            .delete(&account.id)
-            .await
-            .map_err(AppError::Credentials)?;
+        let deletion = self.tokens.credentials().delete(&account.id).await;
+        let warning = match deletion {
+            Err(e) if e.is_committed() => Some(e),
+            Err(e) => return Err(AppError::Credentials(e)),
+            Ok(()) => None,
+        };
         self.tokens.forget(&account);
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         let selected = settings.selections.remove(&account.id).is_some();
@@ -73,6 +74,9 @@ where
         self.accounts
             .remove(&account.id)
             .map_err(AppError::Storage)?;
+        if let Some(e) = warning {
+            return Err(AppError::Credentials(e));
+        }
         Ok(account)
     }
 }

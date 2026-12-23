@@ -36,3 +36,28 @@ impl PortError {
         self.0.is::<Unavailable>()
     }
 }
+
+#[derive(Debug, Error)]
+#[error("storage.isolation")]
+struct Isolation;
+
+#[derive(Debug, Error)]
+#[error("storage.durability")]
+struct Durability;
+
+impl PortError {
+    pub fn isolation() -> Self {
+        Self::new(Isolation)
+    }
+    pub fn is_isolation(&self) -> bool {
+        self.0.is::<Isolation>()
+    }
+
+    /// The new file is live after rename. Only crash durability is uncertain.
+    pub fn durability() -> Self {
+        Self::new(Durability)
+    }
+    pub fn is_committed(&self) -> bool {
+        self.0.is::<Durability>()
+    }
+}

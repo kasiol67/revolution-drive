@@ -67,6 +67,10 @@ impl TomlSettingsRepository {
 }
 
 impl SettingsRepository for TomlSettingsRepository {
+    fn begin_change(&self) -> Result<Option<fs::File>, PortError> {
+        crate::config_lock(&self.path).map(Some)
+    }
+
     fn load(&self) -> Result<Settings, PortError> {
         let file: SettingsFile = match fs::read_to_string(&self.path) {
             Ok(text) => toml::from_str(&text).map_err(|e| self.error(e))?,
@@ -174,6 +178,20 @@ mod tests {
     }
 
     #[test]
+    fn settings_and_account_updates_share_a_cross_process_lock() {
+        use revolution_drive_application::ports::AccountRepository;
+        let temp = tempfile::tempdir().unwrap();
+        let settings = TomlSettingsRepository::new(temp.path().join("settings.toml"), defaults());
+        let accounts = crate::TomlAccountRepository::new(temp.path().join("accounts.toml"));
+        let held = accounts.begin_change().unwrap();
+        assert!(settings.begin_change().is_err());
+        drop(held);
+        let _held = settings.begin_change().unwrap();
+        assert!(accounts.begin_change().is_err());
+        assert!(settings.begin_change().is_err());
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let repo = TomlSettingsRepository::new(dir.path().join("settings.toml"), defaults());
@@ -241,7 +259,7 @@ impl TomlSettingsRepository {
                 .chain(s.offline.keys())
                 .any(|id| !id.valid())
         {
-            return Err(PortError::new("storage.unsafe_root"));
+            return Err(PortError::isolation());
         }
         Ok(())
     }
