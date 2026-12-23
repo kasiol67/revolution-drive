@@ -13,5 +13,5 @@ workspace = true
 revolution-drive-application = { path = "../application" }
 revolution-drive-domain = { path = "../domain" }
 
-[dev-dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 tempfile = "3.27.0"

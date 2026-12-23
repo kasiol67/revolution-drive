@@ -246,7 +246,7 @@ impl StreamBackend for AccountStream {
 pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, String> {
     let dir = revolution_drive_adapter_config::cache_dir()
         .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
-    DiskBlockCache::open(dir.join("blocks"), limit)
+    DiskBlockCache::open(dir.join("blocks-v2"), limit)
         .map(Arc::new)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
@@ -388,7 +388,7 @@ pub fn mount(
 pub fn open_staging(i18n: &Localizer, account: &Account) -> Result<DiskStaging, String> {
     let data = revolution_drive_adapter_config::data_dir()
         .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
-    DiskStaging::open(data.join("staging").join(account.id.as_str()))
+    DiskStaging::open(&data.join("staging"), &account.id)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
 

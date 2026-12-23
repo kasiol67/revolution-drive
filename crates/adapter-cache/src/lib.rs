@@ -1,95 +1,109 @@
-//! Block cache for streamed files, on disk under the XDG cache directory.
-//!
-//! Layout: `<root>/<file id>/<version>/<block index>`. Reading a block
-//! refreshes its modification time, which eviction uses to drop what was
-//! used least recently once the cache grows past its limit.
+//! Account-scoped Stream blocks. Only completed blocks in this layout are
+//! counted or evicted. Older unscoped blocks are left in their original root.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use revolution_drive_application::ports::{BlockCache, BlockKey, PortError};
-use revolution_drive_domain::DriveItemId;
+use revolution_drive_domain::{AccountId, DriveItemId};
+use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+type Pin = (AccountId, DriveItemId, String);
 
 pub struct DiskBlockCache {
-    root: PathBuf,
+    root: File,
     limit: AtomicU64,
-    /// Bytes on disk, kept up to date without rescanning.
     used: AtomicU64,
-    /// Only one eviction at a time.
-    evicting: Mutex<()>,
-    /// `<file>/<version>` folders of files available offline: never evicted.
-    pinned: Mutex<HashSet<PathBuf>>,
-    /// Bytes of pinned blocks, as of the last eviction scan. They do not
-    /// count toward the limit.
+    // None protects all existing blocks while a restarted or offline host
+    // cannot reconstruct the full set of pinned versions.
+    pinned: Mutex<Option<HashSet<PathBuf>>>,
     pinned_bytes: AtomicU64,
 }
 
-/// File ids and versions become path components: keep only safe characters.
 fn component(value: &str) -> String {
-    let safe: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() { "_".into() } else { safe }
-}
-
-fn error(path: &Path, e: io::Error) -> PortError {
-    PortError::new(format!("{}: {e}", path.display()))
-}
-
-/// Every block file under `root`, with its size and last use.
-fn blocks(root: &Path) -> Vec<(SystemTime, u64, PathBuf)> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                pending.push(entry.path());
-            } else if meta.is_file() {
-                let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((used, meta.len(), entry.path()));
-            }
-        }
+    use std::fmt::Write;
+    let mut name = String::from("x");
+    for byte in value.bytes() {
+        write!(name, "{byte:02x}").expect("writing to a string");
     }
-    found
+    name
+}
+
+fn version_dir(account: &AccountId, file: &DriveItemId, version: &str) -> PathBuf {
+    PathBuf::from(component(account.as_str()))
+        .join(component(file.as_str()))
+        .join(component(version))
+}
+
+fn versions(files: &[Pin]) -> HashSet<PathBuf> {
+    files.iter().map(|(a, f, v)| version_dir(a, f, v)).collect()
+}
+
+fn directory(mut dir: File, path: &Path, create: bool) -> io::Result<File> {
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::PATH | OFlags::CLOEXEC;
+        let mut next = openat(&dir, name, flags, Mode::empty());
+        if create && matches!(next, Err(rustix::io::Errno::NOENT)) {
+            match mkdirat(&dir, name, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            next = openat(&dir, name, flags, Mode::empty());
+        }
+        dir = next?.into();
+    }
+    Ok(dir)
+}
+
+fn pinned_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn open_block(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 impl DiskBlockCache {
-    /// `limit` is in bytes; the cache is trimmed to 90% of it when exceeded.
     pub fn open(root: impl Into<PathBuf>, limit: u64) -> Result<Self, PortError> {
         let root = root.into();
-        fs::create_dir_all(&root).map_err(|e| error(&root, e))?;
-        let used = blocks(&root).iter().map(|(_, size, _)| size).sum();
-        Ok(Self {
+        let relative = root.strip_prefix("/").map_err(PortError::new)?;
+        let root = directory(File::open("/").map_err(PortError::new)?, relative, true)
+            .map_err(PortError::new)?;
+        let cache = Self {
             root,
             limit: AtomicU64::new(limit),
-            used: AtomicU64::new(used),
-            evicting: Mutex::new(()),
-            pinned: Mutex::default(),
+            used: AtomicU64::new(0),
+            pinned: Mutex::new(None),
             pinned_bytes: AtomicU64::new(0),
-        })
+        };
+        if cache.usage() == 0 {
+            cache.pin(&[]);
+        }
+        Ok(cache)
     }
 
     pub fn limit(&self) -> u64 {
         self.limit.load(Ordering::Relaxed)
     }
 
-    /// Takes effect at once: lowering it evicts right away.
     pub fn set_limit(&self, limit: u64) {
         self.limit.store(limit, Ordering::Relaxed);
         self.evict();
@@ -99,40 +113,102 @@ impl DiskBlockCache {
         self.used.load(Ordering::Relaxed)
     }
 
+    pub fn protect_until_refresh(&self) {
+        if let Ok(mut pinned) = self.pinned.lock() {
+            *pinned = None;
+        }
+    }
+
     fn path(&self, key: &BlockKey) -> PathBuf {
-        self.version_dir(&key.file, &key.version)
-            .join(key.index.to_string())
+        version_dir(&key.account, &key.file, &key.version).join(key.index.to_string())
     }
 
-    fn version_dir(&self, file: &DriveItemId, version: &str) -> PathBuf {
-        self.root
-            .join(component(file.as_str()))
-            .join(component(version))
+    fn parent(&self, path: &Path, create: bool) -> io::Result<(File, PathBuf)> {
+        let dir = directory(
+            self.root.try_clone()?,
+            path.parent().ok_or(ErrorKind::InvalidInput)?,
+            create,
+        )?;
+        let leaf = pinned_path(&dir).join(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+        Ok((dir, leaf))
     }
 
-    /// Bytes that count toward the limit.
+    fn block(&self, key: &BlockKey) -> io::Result<File> {
+        let (_dir, path) = self.parent(&self.path(key), false)?;
+        open_block(&path)
+    }
+
+    fn blocks(&self) -> Vec<(SystemTime, u64, PathBuf)> {
+        let mut found = Vec::new();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(path) = pending.pop() {
+            let Ok(dir) = self
+                .root
+                .try_clone()
+                .and_then(|root| directory(root, &path, false))
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(pinned_path(&dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if path.components().count() < 3 {
+                    if meta.is_dir()
+                        && name.strip_prefix('x').is_some_and(|s| {
+                            s.len().is_multiple_of(2)
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        })
+                    {
+                        pending.push(path.join(name));
+                    }
+                } else if meta.is_file()
+                    && meta.nlink() == 1
+                    && name.parse::<u64>().is_ok_and(|n| n.to_string() == name)
+                {
+                    found.push((
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        meta.len(),
+                        path.join(name),
+                    ));
+                }
+            }
+        }
+        found
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        let (_dir, leaf) = self.parent(path, false)?;
+        let _block = open_block(&leaf)?;
+        fs::remove_file(leaf)
+    }
+
     fn evictable(&self) -> u64 {
         self.used()
             .saturating_sub(self.pinned_bytes.load(Ordering::Relaxed))
     }
 
     fn evict(&self) {
-        let Ok(_guard) = self.evicting.try_lock() else {
+        let Ok(guard) = self.pinned.lock() else {
             return;
         };
-        let pinned = self.pinned.lock().map(|p| p.clone()).unwrap_or_default();
+        let Some(pinned) = guard.as_ref() else { return };
         let is_pinned = |path: &Path| path.parent().is_some_and(|dir| pinned.contains(dir));
-        let mut all = blocks(&self.root);
-        // Recounted: another handle (e.g. clearing from the app) may have
-        // removed blocks meanwhile.
+        let mut all = self.blocks();
         self.used
             .store(all.iter().map(|(_, size, _)| size).sum(), Ordering::Relaxed);
-        let pinned_bytes = all
-            .iter()
-            .filter(|(_, _, p)| is_pinned(p))
-            .map(|(_, size, _)| size)
-            .sum();
-        self.pinned_bytes.store(pinned_bytes, Ordering::Relaxed);
+        self.pinned_bytes.store(
+            all.iter()
+                .filter(|(_, _, p)| is_pinned(p))
+                .map(|(_, size, _)| size)
+                .sum(),
+            Ordering::Relaxed,
+        );
         if self.evictable() <= self.limit() {
             return;
         }
@@ -143,97 +219,89 @@ impl DiskBlockCache {
             if self.evictable() <= target {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
-                self.used.fetch_sub(size, Ordering::Relaxed);
-                // Drop now-empty version and file folders; failure just means not empty.
-                for dir in path.ancestors().skip(1).take(2) {
-                    let _ = fs::remove_dir(dir);
-                }
+            if self.remove(&path).is_ok() {
+                self.adjust(size, 0);
             }
         }
+    }
+
+    fn adjust(&self, removed: u64, added: u64) {
+        let _ = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+                Some(size.saturating_sub(removed).saturating_add(added))
+            });
+    }
+
+    fn store(&self, key: &BlockKey, data: &[u8]) -> io::Result<u64> {
+        let (dir, path) = self.parent(&self.path(key), true)?;
+        let previous = match open_block(&path) {
+            Ok(file) => file.metadata()?.len(),
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        let mut tmp = tempfile::NamedTempFile::new_in(pinned_path(&dir))?;
+        tmp.write_all(data)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(previous)
     }
 }
 
 impl BlockCache for DiskBlockCache {
     fn get(&self, key: &BlockKey) -> Result<Option<Vec<u8>>, PortError> {
-        let path = self.path(key);
-        match fs::read(&path) {
-            Ok(data) => {
-                // Mark as recently used; a failure only makes eviction less precise.
-                if let Ok(file) = fs::File::options().write(true).open(&path) {
-                    let _ = file.set_modified(SystemTime::now());
-                }
+        match self.block(key) {
+            Ok(mut file) => {
+                let mut data = Vec::new();
+                file.read_to_end(&mut data).map_err(PortError::new)?;
+                let _ = file.set_modified(SystemTime::now());
                 Ok(Some(data))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(error(&path, e)),
+            Err(e) => Err(PortError::new(e)),
         }
     }
 
     fn put(&self, key: &BlockKey, data: &[u8]) -> Result<(), PortError> {
-        let path = self.path(key);
-        let dir = path.parent().expect("block paths have a parent");
-        fs::create_dir_all(dir).map_err(|e| error(dir, e))?;
-        let previous = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        // Written aside, then renamed: a crash never leaves a cut-off block.
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, data).map_err(|e| error(&tmp, e))?;
-        fs::rename(&tmp, &path).map_err(|e| error(&path, e))?;
-        self.used
-            .fetch_sub(previous.min(self.used()), Ordering::Relaxed);
-        self.used.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let previous = self.store(key, data).map_err(PortError::new)?;
+        self.adjust(previous, data.len() as u64);
         if self.evictable() > self.limit() {
-            self.evict();
+            self.evict()
         }
         Ok(())
     }
 
     fn usage(&self) -> u64 {
-        let used = blocks(&self.root).iter().map(|(_, size, _)| size).sum();
+        let used = self.blocks().iter().map(|(_, size, _)| size).sum();
         self.used.store(used, Ordering::Relaxed);
         used
     }
 
-    fn clear_except(&self, keep: &[(DriveItemId, String)]) -> Result<u64, PortError> {
-        let keep: HashSet<PathBuf> = keep
-            .iter()
-            .map(|(file, version)| self.version_dir(file, version))
-            .collect();
+    fn clear_except(&self, keep: &[Pin]) -> Result<u64, PortError> {
+        let keep = versions(keep);
         let mut freed = 0;
-        for (_, size, path) in blocks(&self.root) {
+        for (_, size, path) in self.blocks() {
             if path.parent().is_some_and(|dir| keep.contains(dir)) {
                 continue;
             }
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    freed += size;
-                    for dir in path.ancestors().skip(1).take(2) {
-                        let _ = fs::remove_dir(dir);
-                    }
-                }
-                // Gone already (evicted meanwhile): fine.
+            match self.remove(&path) {
+                Ok(()) => freed += size,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(error(&path, e)),
+                Err(e) => return Err(PortError::new(e)),
             }
         }
-        self.used
-            .fetch_sub(freed.min(self.used()), Ordering::Relaxed);
+        self.adjust(freed, 0);
         Ok(freed)
     }
 
     fn contains(&self, key: &BlockKey) -> bool {
-        self.path(key).is_file()
+        self.block(key).is_ok()
     }
 
-    fn pin(&self, files: &[(DriveItemId, String)]) {
-        let dirs = files
-            .iter()
-            .map(|(file, version)| self.version_dir(file, version))
-            .collect();
+    fn pin(&self, files: &[Pin]) {
         if let Ok(mut pinned) = self.pinned.lock() {
-            *pinned = dirs;
+            *pinned = Some(versions(files));
         }
-        // Recount what is pinned, and trim if unpinning left too much.
         self.evict();
     }
 }
@@ -248,6 +316,7 @@ mod tests {
 
     fn key(file: &str, index: u64) -> BlockKey {
         BlockKey {
+            account: AccountId::new("one"),
             file: DriveItemId::new(file),
             version: "md5".into(),
             index,
@@ -296,7 +365,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path(), 100).unwrap();
         cache.put(&key("offline", 0), &[0; 80]).unwrap();
-        cache.pin(&[(DriveItemId::new("offline"), "md5".into())]);
+        cache.pin(&[(
+            AccountId::new("one"),
+            DriveItemId::new("offline"),
+            "md5".into(),
+        )]);
         std::thread::sleep(Duration::from_millis(20));
 
         // 80 pinned + 90 more is past the limit only if pinned counted.
@@ -323,7 +396,11 @@ mod tests {
         assert_eq!(cache.usage(), 60);
 
         let freed = cache
-            .clear_except(&[(DriveItemId::new("keep"), "md5".into())])
+            .clear_except(&[(
+                AccountId::new("one"),
+                DriveItemId::new("keep"),
+                "md5".into(),
+            )])
             .unwrap();
 
         assert_eq!(freed, 50);
@@ -340,12 +417,77 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path().join("cache"), 1 << 20).unwrap();
         let evil = BlockKey {
+            account: AccountId::new("one"),
             file: DriveItemId::new("../../etc"),
             version: "../x".into(),
             index: 0,
         };
         cache.put(&evil, b"x").unwrap();
-        assert!(cache.path(&evil).starts_with(dir.path().join("cache")));
+        assert!(
+            cache
+                .path(&evil)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        );
+        assert_eq!(cache.get(&evil).unwrap().unwrap(), b"x");
         assert!(!dir.path().join("etc").exists());
+    }
+
+    #[test]
+    fn account_pins_survive_restart_pressure_and_incomplete_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = key("same", 0);
+        let b = BlockKey {
+            account: AccountId::new("other"),
+            ..a.clone()
+        };
+        let pin = (a.account.clone(), a.file.clone(), a.version.clone());
+        let cache = DiskBlockCache::open(dir.path(), 100).unwrap();
+        cache.put(&a, b"first").unwrap();
+        assert_eq!(cache.get(&b).unwrap(), None);
+        cache.put(&b, b"second").unwrap();
+        cache.pin(std::slice::from_ref(&pin));
+        drop(cache);
+        let cache = DiskBlockCache::open(dir.path(), 0).unwrap();
+        cache.set_limit(0);
+        assert_eq!(cache.get(&a).unwrap().unwrap(), b"first");
+        assert_eq!(cache.get(&b).unwrap().unwrap(), b"second");
+        cache.pin(std::slice::from_ref(&pin));
+        assert!(cache.contains(&a));
+        assert!(!cache.contains(&b));
+        cache.protect_until_refresh();
+        cache.put(&b, b"second").unwrap();
+        assert_eq!(cache.clear_except(&[pin]).unwrap(), 6);
+        assert_eq!(cache.get(&a).unwrap().unwrap(), b"first");
+        assert_eq!(cache.usage(), 5);
+    }
+
+    #[test]
+    fn cache_paths_do_not_alias_or_follow_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cache = DiskBlockCache::open(dir.path(), 100).unwrap();
+        let a = key("a/b", 0);
+        let b = key("a_b", 0);
+        cache.put(&a, b"first").unwrap();
+        assert!(!cache.contains(&b));
+        let path = dir.path().join(cache.path(&a));
+        let sentinel = outside.path().join("sentinel");
+        fs::write(&sentinel, b"protected").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&sentinel, &path).unwrap();
+        assert!(cache.get(&a).is_err());
+        assert!(cache.put(&a, b"unsafe").is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&sentinel, &path).unwrap();
+        assert!(cache.get(&a).is_err());
+        assert!(cache.put(&a, b"unsafe").is_err());
+        let alias = dir.path().join("alias");
+        symlink(outside.path(), &alias).unwrap();
+        assert!(DiskBlockCache::open(alias.join("nested"), 100).is_err());
+        assert!(!outside.path().join("nested").exists());
+        assert_eq!(cache.clear_except(&[]).unwrap(), 0);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"protected");
     }
 }

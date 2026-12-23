@@ -381,19 +381,44 @@ impl Mounts {
         let (services, reporter, i18n) = (services.clone(), reporter.clone(), i18n.clone());
         self.offline = Some(tokio::spawn(async move {
             let offline = services.offline(&cache);
+            let Ok(initial) = services.local.get_settings().execute() else {
+                cache.protect_until_refresh();
+                return;
+            };
+            let mut complete = initial
+                .offline
+                .keys()
+                .all(|id| accounts.iter().any(|a| &a.id == id));
             let mut pinned = Vec::new();
             let mut wanted = Vec::new();
             for account in accounts {
                 match offline.files(&account).await {
                     Ok(files) => {
-                        pinned.extend(files.iter().map(|f| (f.id.clone(), f.version.clone())));
+                        pinned.extend(
+                            files
+                                .iter()
+                                .map(|f| (f.account.clone(), f.id.clone(), f.version.clone())),
+                        );
                         wanted.push((account, files));
                     }
-                    Err(e) => (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e))),
+                    Err(e) => {
+                        complete = false;
+                        (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e)));
+                    }
                 }
             }
-            // Pinned first: what is about to be downloaded is never evicted.
-            revolution_drive_application::ports::BlockCache::pin(&*cache, &pinned);
+            // Failed or changing listings cannot release any previous pin.
+            if complete
+                && services
+                    .local
+                    .get_settings()
+                    .execute()
+                    .is_ok_and(|s| s.offline == initial.offline)
+            {
+                revolution_drive_application::ports::BlockCache::pin(&*cache, &pinned);
+            } else {
+                cache.protect_until_refresh();
+            }
             for (account, files) in wanted {
                 if let Err(e) = offline.download(&account, &files).await {
                     (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e)));

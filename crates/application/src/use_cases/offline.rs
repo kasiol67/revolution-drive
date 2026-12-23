@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path};
 
 use revolution_drive_domain::local_name::{assign_names_keeping, local_name};
-use revolution_drive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
+use revolution_drive_domain::{Account, AccountId, DriveItem, DriveItemId, DriveKind, ItemKind};
 
 use crate::ports::{
     AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveIndex, DriveService,
@@ -20,6 +20,7 @@ const BLOCKS_PER_REQUEST: u64 = 8;
 /// A file to keep in the cache, at its current version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineFile {
+    pub account: AccountId,
     pub id: DriveItemId,
     pub version: String,
     pub size: u64,
@@ -137,6 +138,11 @@ where
         account: &Account,
         files: &[OfflineFile],
     ) -> Result<u64, AppError> {
+        if files.iter().any(|file| file.account != account.id) {
+            return Err(AppError::Storage(PortError::new(
+                "offline account mismatch",
+            )));
+        }
         let token = self.tokens.access_token(account).await?;
         let mut downloaded = 0;
         for file in files {
@@ -187,14 +193,29 @@ where
     /// offline. Nothing in Drive is touched; removed content is downloaded
     /// again when opened. Returns the bytes freed.
     pub async fn clear_cache(&self, accounts: &[Account]) -> Result<u64, AppError> {
+        let settings = self.settings.load().map_err(AppError::Storage)?;
+        if settings
+            .offline
+            .keys()
+            .any(|id| !accounts.iter().any(|account| &account.id == id))
+        {
+            return Err(AppError::Storage(PortError::new(
+                "incomplete offline account list",
+            )));
+        }
         let mut keep = Vec::new();
         for account in accounts {
             keep.extend(
                 self.files(account)
                     .await?
                     .into_iter()
-                    .map(|f| (f.id, f.version)),
+                    .map(|f| (f.account, f.id, f.version)),
             );
+        }
+        if self.settings.load().map_err(AppError::Storage)?.offline != settings.offline {
+            return Err(AppError::Storage(PortError::new(
+                "offline selection changed",
+            )));
         }
         self.cache.clear_except(&keep).map_err(AppError::Storage)
     }
@@ -218,6 +239,7 @@ where
 
     fn key(&self, file: &OfflineFile, index: u64) -> BlockKey {
         BlockKey {
+            account: file.account.clone(),
             file: file.id.clone(),
             version: file.version.clone(),
             index,
@@ -245,11 +267,16 @@ where
         let mut all = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
-            // An item deleted in Drive since is just skipped.
-            let Ok(item) = self.drive.item(&token, &id).await else {
-                continue;
-            };
-            let files = self.files_under(&token, &item).await?;
+            // Missing metadata can be a transient failure. Never interpret it as an unpin.
+            let item = self
+                .drive
+                .item(&token, &id)
+                .await
+                .map_err(AppError::Drive)?;
+            if item.id != id {
+                return Err(AppError::Drive(PortError::new("offline item mismatch")));
+            }
+            let files = self.files_under(&token, &account.id, &item).await?;
             items.push(OfflineItem {
                 files: files.len(),
                 bytes_total: files.iter().map(|f| f.size).sum(),
@@ -264,6 +291,7 @@ where
     async fn files_under(
         &self,
         token: &AccessToken,
+        account: &AccountId,
         item: &DriveItem,
     ) -> Result<Vec<OfflineFile>, AppError> {
         let mut files = Vec::new();
@@ -271,6 +299,7 @@ where
         while let Some(item) = queue.pop_front() {
             match &item.kind {
                 ItemKind::File { size, .. } => files.push(OfflineFile {
+                    account: account.clone(),
                     version: version_of(&item),
                     size: *size,
                     id: item.id,
@@ -605,6 +634,46 @@ mod tests {
         assert!(
             w.offline().status(&w.ana).await.unwrap()[0].complete(),
             "offline item untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_offline_batch_is_rejected_before_fetching_any_block() {
+        let w = world();
+        let offline = w.offline();
+        offline
+            .add(&w.ana, Path::new("My Drive/Docs"))
+            .await
+            .unwrap();
+        let mut files = offline.files(&w.ana).await.unwrap();
+        assert_eq!(files.len(), 2);
+        files[1].account = AccountId::new("other");
+        assert!(offline.download(&w.ana, &files).await.is_err());
+        assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(w.cache.usage(), 0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_pin_listing_does_not_clear_saved_blocks() {
+        let w = world();
+        let offline = w.offline();
+        offline
+            .add(&w.ana, Path::new("My Drive/c.txt"))
+            .await
+            .unwrap();
+        let files = offline.files(&w.ana).await.unwrap();
+        offline.download(&w.ana, &files).await.unwrap();
+        assert!(offline.clear_cache(&[]).await.is_err());
+        w.drive.remove("c");
+        assert!(
+            offline
+                .clear_cache(std::slice::from_ref(&w.ana))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            w.cache.get(&offline.key(&files[0], 0)).unwrap().unwrap(),
+            b"gamma"
         );
     }
 

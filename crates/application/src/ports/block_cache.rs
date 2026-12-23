@@ -1,10 +1,11 @@
-use revolution_drive_domain::DriveItemId;
+use revolution_drive_domain::{AccountId, DriveItemId};
 
 use super::PortError;
 
 /// One block of a file's content, as it was at one version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlockKey {
+    pub account: AccountId,
     pub file: DriveItemId,
     /// Changes whenever the content does (Drive's MD5), so a stale block is
     /// never served for a newer version.
@@ -25,11 +26,11 @@ pub trait BlockCache: Sync {
     /// Files (at these versions) made available offline: their blocks are
     /// never evicted, and do not count toward the cache limit. Replaces the
     /// previous set.
-    fn pin(&self, files: &[(DriveItemId, String)]);
+    fn pin(&self, files: &[(AccountId, DriveItemId, String)]);
 
     /// Bytes the cache holds now, offline items included.
     fn usage(&self) -> u64;
 
     /// Removes every block except those of `keep`. Returns the bytes freed.
-    fn clear_except(&self, keep: &[(DriveItemId, String)]) -> Result<u64, PortError>;
+    fn clear_except(&self, keep: &[(AccountId, DriveItemId, String)]) -> Result<u64, PortError>;
 }

@@ -632,6 +632,7 @@ where
     ) -> Result<Vec<u8>, AppError> {
         let block_size = self.state.config.block_size;
         let key = |index| BlockKey {
+            account: self.account.id.clone(),
             file: id.clone(),
             version: version.to_owned(),
             index,

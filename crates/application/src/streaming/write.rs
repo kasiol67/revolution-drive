@@ -826,6 +826,7 @@ where
                 return;
             };
             let block = BlockKey {
+                account: self.account.id.clone(),
                 file: item.id.clone(),
                 version: version.clone(),
                 index,
