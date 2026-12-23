@@ -34,8 +34,9 @@ impl fmt::Display for AccountId {
 
 /// A normalized (lowercase) email address.
 ///
-/// Besides basic shape, it rejects characters that cannot appear in a
-/// file name, because the email is used as the account's folder name.
+/// Validation rejects whitespace, slash and NUL. The email supplies a
+/// human-readable label. Account directories use the stable ID encoded
+/// by `Account::storage_name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Email(String);
 
