@@ -17,4 +17,6 @@ Consult the relevant rules in docs/synchronization.md. Reuse the Rust engine. Tr
 Require a confirmed user deletion before requesting Trash. Exclusion, missing storage and cache eviction must never change Drive.
 Protect unuploaded changes and both versions on conflict. Cover interruption, retry, duplicate names and account switching.
 Keep actions, conflict choices and export policies independent of translated text. Emit stable message IDs and safe arguments. Verify LC07 preserves mappings and queued work across locale changes and restarts.
+For affected paths only, read the matching rules and sections in docs/versioning.md (history), docs/mass-change-protection.md (dispatch and review), docs/sqlite-recovery.md (state and recovery) and docs/storage-management.md (space and cleanup). Never use a real NAS. Treat uncertain data as protected and observe independent pauses.
+Gate complete plans and each dispatch in Mirror and Stream, tracking distinct observations, delays and separate pauses. Journal intent before writes, reconcile uncertainty by ID and revision and guard required captures. Verify restart, stale approvals, bounded retries, no duplicate writes and independent Trash evidence.
 """

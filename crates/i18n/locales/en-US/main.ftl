@@ -377,3 +377,22 @@ error-oauth-input = Invalid desktop client. Check the JSON file or enter both cl
 oauth-input-guidance = Import a desktop OAuth client or enter its details. Enter your Google password only on Google’s website in your browser.
 error-isolation = Check the account, folder mounts and offline selection. Retry when other changes have finished.
 error-vault-durability = The credential change is active. Its survival after a crash is uncertain. Check the saved profile and account before retrying.
+
+# Safety review actions. Keep the desktop notification free of private details.
+mass-notification = Unusual file activity detected. Synchronization is paused for all accounts.
+mass-details = Show change details
+mass-close = Close application
+mass-approve = I have this under control
+recovery-paused = Database restored. Synchronization stays paused until you review and approve the current report, even if there are no differences.
+recovery-keep = Keep paused
+recovery-approve = Approve and resume synchronization
+history-privacy = The archive stores file contents and metadata without encryption by Revolution Drive.
+history-restore = Restore as a new version and synchronize
+history-copy = Restore as a separate file. A copy in a synchronized folder will upload.
+history-save = Save as. Saving in a synchronized folder will upload the file.
+space-shortfall = This operation needs { $required }. Available space is { $available }. Free another { $missing }. Your current file is unchanged.
+mass-count =
+    { $count ->
+        [one] { $count } file
+       *[other] { $count } files
+    }

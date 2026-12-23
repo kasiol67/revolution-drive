@@ -1,6 +1,6 @@
 # Revolution Drive · Localization
 
-**Required for 0.1.0.** Ship complete US English (`en-US`) and Polish (`pl`) translations. Preserve the existing Spanish (`es`) and Brazilian Portuguese (`pt-BR`) catalogs. Users can select a language before signing in. Contributors can add a language with a single Fluent catalog. Verify implementation against the current Revolution Drive checkout.
+**Required for 0.1.0.** Ship complete US English (`en-US`) and Polish (`pl`) translations. Preserve the existing Spanish (`es`) and Brazilian Portuguese (`pt-BR`) catalogs. Users must be able to select a language before signing in. Contributors can add a language with a single Fluent catalog. Verify implementation against the current Revolution Drive checkout.
 
 ## Repository language
 
@@ -18,7 +18,7 @@ Keep translated strings in Fluent resources. Use English comments in every catal
 | `crates/i18n/src/lib.rs` | Share locale selection, lookup, fallback and formatting across the GUI, CLI and notification service. |
 | [Interface guide](interface.md) and [sync rules](synchronization.md) | Define what each action does and what the user must understand before choosing it. A translation cannot change an operation. |
 
-The initial 1.0.3 import includes a Fluent loader, a handwritten `SUPPORTED` list and a message parity test. Reuse that loader and extend the test. Work from Revolution Drive's own checkout. Record the actual module and test locations in the architecture and test maps.
+The shared loader discovers embedded catalogs. Extend the [catalog contract](../crates/i18n/tests/catalogs.rs) with each new safety message. Work from Revolution Drive's own checkout. Record the actual module and test locations in the architecture and test maps.
 
 ### Using the documentation examples
 
@@ -65,6 +65,19 @@ Follow [language preferences](interface.md#7-language-preferences). Use one sett
 2. Translate the values in UTF-8. Keep IDs, attribute names, references and named arguments intact. Adapt plural branches to the target language and keep one default branch marked with `*`. Preserve technical date directives. Add English context notes only where needed.
 3. Check long labels, keyboard access and the meaning of sign-in, exclusion, conflict, Trash and overwrite warnings. Check that the **System default** option is understandable before a user connects an account.
 4. Open a PR targeting `dev` with the catalog. Review the CI report for the exact ID and locale of any issue. Maintainers handle any required integration and generated metadata. Adding a translation requires no Rust edit, workflow edit, Google account or local Flatpak build.
+
+## Safety message contract
+
+All four shipped catalogs include initial copy for the [planned views](interface.md#8-required-protection-and-recovery-views). Keep stable IDs independent of approval tokens. Render numeric counts with Fluent plural rules and format byte arguments with binary units. Keep paths, account details and document contents out of notifications.
+
+| Message group | Acceptance |
+| --- | --- |
+| mass-* | Preserve [approved actions](mass-change-protection.md#alert-and-actions), including the exact Polish labels, distinct-file count and elapsed time. The notification takes no private arguments. |
+| recovery-* | Explain [paused recovery](sqlite-recovery.md#review-and-resume) even at zero differences. Keep approval separate from ordinary Resume. |
+| history-* | Explain [plaintext storage and restore effects](versioning.md), including watched destinations. |
+| space-* | Display [required, available and missing capacity](storage-management.md#settings-and-notifications), preserving the current file. |
+
+LC01 and the catalog rendering fixture cover resources only. Verify truncation, assistive labels, dismissal, re-rendering after restart and no operation replay in the actual clients before closing the UI and localization gaps.
 
 ## Verification
 

@@ -12,9 +12,15 @@ BUS = "revolution_drive_adapter_dbus/tests::client_controls_the_served_host"
 CASES = "scripts/cases.json"
 RUST = "scripts/rust-baseline.txt"
 STAGE_TWO = "5b14ea863cb38a4c05c2ae2ff91c0ce49c5ecd70b6a1a6b76516ae7f665ed291"
-REQUIRED = {f"{prefix}{number:02}" for prefix, total in
+LEGACY = {f"{prefix}{number:02}" for prefix, total in
             dict(FS=9, TR=5, EX=5, CF=3, GD=5, RC=3, AU=6, UI=2, ST=2, PK=1, DC=1, LC=8, CI=8).items()
             for number in range(1, total+1)}
+PROTECTION = {"VE": 13, "MC": 14, "DB": 16, "DS": 15}
+REQUIRED = LEGACY | {f"{prefix}{number:02}" for prefix, total in PROTECTION.items()
+                     for number in range(1, total+1)}
+# The only two inventory revisions under the old contract. Never accept a
+# reduced current or later historical map just because it has the old shape.
+LEGACY_REVISIONS = {STAGE_TWO, "756072118d7c13ebefc979ee6b528a0627e148cf24cd86c90af8de9904fd2ffb"}
 
 
 def require(condition, message):
@@ -50,9 +56,10 @@ def names(items):
     return set(items)
 
 
-def inventory(raw_cases, raw_rust):
+def inventory(raw_cases, raw_rust, revision=None):
     cases = parse(raw_cases)
-    require(isinstance(cases, dict) and set(cases) == REQUIRED, "case inventory mismatch")
+    required = LEGACY if revision in LEGACY_REVISIONS else REQUIRED
+    require(isinstance(cases, dict) and set(cases) == required, "case inventory mismatch")
     for key, row in cases.items():
         require(isinstance(row, dict) and set(row) in ({"tests"}, {"tests", "gap"}), key + " fields")
         tests = names(row["tests"])
@@ -96,7 +103,7 @@ def baseline(git):
     for commit in commits:
         if commit != STAGE_TWO and not git("ls-tree", commit, "--", "scripts/evidence.py"):
             continue
-        old = inventory(git("show", commit + ":" + CASES), git("show", commit + ":" + RUST).decode())
+        old = inventory(git("show", commit + ":" + CASES), git("show", commit + ":" + RUST).decode(), commit)
         issues.update(losses(current, old))
     return current, sorted(issues)
 

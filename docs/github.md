@@ -61,6 +61,12 @@ For every PR, update all affected documentation in the same PR. Verify paths and
 
 On a PR, record the contributor head and verify the parents of the tested merge commit. The tested SHA is the checkout at `github.sha`. A push must match the event's new SHA. A dispatch must match the requested SHA. The report binds these identities to the repository, workflow, event, ref, input digest, run ID and attempt. The receipt contains the run ID, attempt, SHA-256 of the JSON bytes and the verified process code. Rerun **all jobs** for new evidence. A partial retry cannot borrow a previous attempt's successful checks.
 
+### Protection and recovery evidence
+
+On every revision retain the original case inventory and the [protection matrix](tests.md#data-protection-and-recovery). Check assignments against both sides of merge history. Only documented functional gaps allow Regression Tests to pass while Release Readiness stays blocked. Full regression still requires both successes. Compare local and hosted evidence on the actual inputs. Separate simulated Drive, clock, capacity and archive checks from installed, hardware and CIFS evidence.
+
+Changes to shipped Fluent catalogs and SQLite dependency features qualify for preview selection on a successful trusted dev push. Documentation or test-only edits still require full regression. Never place profile databases, incident evidence or archive files in CI artifacts.
+
 ## Workflow selection
 
 Implement all three workflows under `.github/workflows/` in the [first development PR](../AGENTS.md#first-development-pr). This table governs trigger selection. The [Flatpak guide](flatpak.md) governs packaging, naming and verification. Every row that builds a package requires a full automated pass on the same revision.

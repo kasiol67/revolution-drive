@@ -413,7 +413,8 @@
     "tests": [
       "catalogs/lc01_catalog_contract",
       "revolution_drive_i18n/tests::all_locales_define_the_same_messages",
-      "locale_tests.lc01_report"
+      "locale_tests.lc01_report",
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
     ]
   },
   "LC02": {
@@ -432,7 +433,8 @@
       "revolution_drive_i18n/tests::formats_files_left",
       "revolution_drive_i18n/tests::renders_names_and_formats_literally",
       "revolution_drive_i18n/tests::formats_dates_per_locale",
-      "revolution_drive_i18n/tests::formats_sizes_per_locale"
+      "revolution_drive_i18n/tests::formats_sizes_per_locale",
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
     ],
     "gap": "GTK markup and accessible rendering"
   },
@@ -447,7 +449,8 @@
     "tests": [
       "locale_tests.startup",
       "locale_tests.authentication",
-      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure"
+      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure",
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
@@ -503,5 +506,243 @@
     "tests": [
       "workflow_tests.ci08"
     ]
+  },
+  "VE01": {
+    "tests": [],
+    "gap": "Same content, renamed file, repeated event, timestamp-only change. Stable history and no duplicate object."
+  },
+  "VE02": {
+    "tests": [],
+    "gap": "A → B → A, identical files under different IDs, identical bytes across accounts. Match the worked example. Restoring one item leaves its sibling untouched."
+  },
+  "VE03": {
+    "tests": [],
+    "gap": "Empty file, large file, same size but changed bytes, source modified while reading. Bounded memory. Preserve empty files, detect real changes and never publish a mixed snapshot."
+  },
+  "VE04": {
+    "tests": [],
+    "gap": "Matching digest key with deliberately incorrect stored bytes. Stop, preserve staged bytes and report the mismatch. Use a fixture with an incorrect object at the expected path."
+  },
+  "VE05": {
+    "tests": [],
+    "gap": "Second writer, different installation, foreign marker or wrong mount at the same path. No archive writes or pruning. Preserve the local queue."
+  },
+  "VE06": {
+    "tests": [],
+    "gap": "Remote XDG home, network bind mount, symlink to CIFS or unknown backing store. Refuse unsafe SQLite opens before file creation. No database or sidecar reaches the share."
+  },
+  "VE07": {
+    "tests": [],
+    "gap": "CIFS unavailable, process killed, correct share remounted. Queue survives restart. Publish each version once, then release only unneeded local bytes."
+  },
+  "VE08": {
+    "tests": [],
+    "gap": "Disconnect after object or manifest publication, failed flush or readback, mismatched manifest. No premature local deletion or duplicate event. Reconcile the original operation ID."
+  },
+  "VE09": {
+    "tests": [],
+    "gap": "Local disk full, archive full, permission revoked or Flatpak access lost. Preserve pending versions and last complete user files. Report the affected scope."
+  },
+  "VE10": {
+    "tests": [],
+    "gap": "Index lost or damaged, partial scan, interrupted retention, two versions sharing an object. Rebuild locally from verified records. Suspend unsafe cleanup. Keep bytes until the last reference is gone."
+  },
+  "VE11": {
+    "tests": [],
+    "gap": "Interval expires without further writes, restart during interval, capture disabled. Honor the per-file policy. Preserve protected content and existing history."
+  },
+  "VE12": {
+    "tests": [],
+    "gap": "Three restore commands, changed target, cancellation, concurrent edit and account switch. Correct identity and bytes, no unintended overwrite, cross-account write or duplicate upload."
+  },
+  "VE13": {
+    "tests": [],
+    "gap": "Exclusion, cache eviction, account disconnection and pruning. Zero Drive mutations caused by archive maintenance. Preserve pending work and the Trash-only rule."
+  },
+  "MC01": {
+    "tests": [],
+    "gap": "All five rule boundaries. Check one below, exactly at and above each limit, at the exact time boundary and just outside it. Crossing any one rule pauses all accounts."
+  },
+  "MC02": {
+    "tests": [],
+    "gap": "Settings. Verify defaults, custom counts, windows and delay, invalid input, cancel, reset, persistence and updates during an active pause."
+  },
+  "MC03": {
+    "tests": [],
+    "gap": "Delay. A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch."
+  },
+  "MC04": {
+    "tests": [],
+    "gap": "Burst and timer race. Simulate the 50-file example. Also deliver the triggering event exactly as a timer expires. The blocked batch causes no new writes."
+  },
+  "MC05": {
+    "tests": [],
+    "gap": "Combined rule. Spread 200 distinct additions and moves across folders and accounts within 60 seconds. Confirm a single incident and an accurate unique total."
+  },
+  "MC06": {
+    "tests": [],
+    "gap": "Event identity. Repeated saves, duplicate notifications, echoes, changed extensions, atomic replacements and duplicate names across accounts produce correct counts."
+  },
+  "MC07": {
+    "tests": [],
+    "gap": "Existing protections. Exercise folder deletion, missing roots, incomplete scans, lost mappings and exclusion. Approval never substitutes for item-level deletion evidence."
+  },
+  "MC08": {
+    "tests": [],
+    "gap": "Both directions and all clients. Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause."
+  },
+  "MC09": {
+    "tests": [],
+    "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work."
+  },
+  "MC10": {
+    "tests": [],
+    "gap": "Close application. No worker continues to synchronize. Restart displays the incident before writes. Preserve queued data and reconcile uncertain requests."
+  },
+  "MC11": {
+    "tests": [],
+    "gap": "Review and resume. Reject stale or repeated approval. Accept the unchanged batch once. Detect a new burst immediately and preserve independent manual pauses."
+  },
+  "MC12": {
+    "tests": [],
+    "gap": "Expected activity. Initial population and an explicit restore do not create false alarms for their verified scope. Concurrent unrelated changes remain protected."
+  },
+  "MC13": {
+    "tests": [],
+    "gap": "Versioning and recovery. Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause."
+  },
+  "MC14": {
+    "tests": [
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+    ],
+    "gap": "Verify actual alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback."
+  },
+  "DB01": {
+    "tests": [],
+    "gap": "New profile, legacy profile, missing database, empty database and missing marker. Only a verified first-time setup creates empty authoritative state. Existing profiles cannot start an accidental initial sync."
+  },
+  "DB02": {
+    "tests": [],
+    "gap": "Live WAL and interrupted backup. A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run."
+  },
+  "DB03": {
+    "tests": [],
+    "gap": "Clock, retention and storage. Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, configuration, local-only storage and unresolved cases older than 30 days."
+  },
+  "DB04": {
+    "tests": [],
+    "gap": "Resource failures. Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot."
+  },
+  "DB05": {
+    "tests": [],
+    "gap": "Physical and logical corruption. Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient."
+  },
+  "DB06": {
+    "tests": [],
+    "gap": "Migration failure. Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts."
+  },
+  "DB07": {
+    "tests": [],
+    "gap": "Latest backup invalid. Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection."
+  },
+  "DB08": {
+    "tests": [],
+    "gap": "Snapshot predates later changes. Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay."
+  },
+  "DB09": {
+    "tests": [],
+    "gap": "Lost response and restart. Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action."
+  },
+  "DB10": {
+    "tests": [],
+    "gap": "No valid backup. Keep all data. Require explicit reconstruction, then an independent review and approval."
+  },
+  "DB11": {
+    "tests": [],
+    "gap": "Drive and version indexes. Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation."
+  },
+  "DB12": {
+    "tests": [],
+    "gap": "Zero differences. Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report."
+  },
+  "DB13": {
+    "tests": [],
+    "gap": "Dismissal, stale approval and headless startup. Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval."
+  },
+  "DB14": {
+    "tests": [],
+    "gap": "Independent pauses. Restore a backup predating a mass-change alert. Approve recovery first and then repeat in reverse order. Each remaining pause still blocks sync."
+  },
+  "DB15": {
+    "tests": [],
+    "gap": "Crash during recovery. Terminate at each durable phase, including candidate activation and the gap before clearing the pause. Restart into a consistent, recoverable state."
+  },
+  "DB16": {
+    "tests": [
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+    ],
+    "gap": "Verify recovery progress, report details, keyboard defaults, activation and client redaction."
+  },
+  "DS01": {
+    "tests": [],
+    "gap": "Defaults and upgrades. Preserve explicit old settings, apply missing defaults, reject invalid thresholds and persist changes across restart."
+  },
+  "DS02": {
+    "tests": [],
+    "gap": "Shared cache and offline use. Two accounts share 5 GiB. Repeat reads reuse valid ranges. Overflow trims eligible least recently used blocks toward 90%. Offline pins remain readable without a connection."
+  },
+  "DS03": {
+    "tests": [],
+    "gap": "Eviction races. Simulate incomplete pin discovery, a pin added during cleanup, active reads, conflicting account IDs and a restart without the full snapshot. Preserve every uncertain entry."
+  },
+  "DS04": {
+    "tests": [],
+    "gap": "Warning and recovery boundaries. Exercise one byte below, exactly at and one byte above 2, 3 and 5 GiB. Verify notification suppression, critical pause and automatic resume only when eligible."
+  },
+  "DS05": {
+    "tests": [],
+    "gap": "Large replacement. With 9 GiB free, an 8 GiB replacement and a 2 GiB reserve, show at least 1 GiB missing. Recheck with extra capture costs. Preserve the original and concurrent edits."
+  },
+  "DS06": {
+    "tests": [],
+    "gap": "Concurrency and isolation. Compete for space across accounts, processes and paths sharing a filesystem. Prevent double allocation. Continue independent work on another volume. Reconcile reservations after a crash."
+  },
+  "DS07": {
+    "tests": [],
+    "gap": "Interrupted I/O. Inject another writer consuming space, short writes, failed flushes, quota errors and lost permissions during download, staging, upload acknowledgement and conversion. Preserve unsent bytes and reconcile uncertain remote outcomes before retry."
+  },
+  "DS08": {
+    "tests": [],
+    "gap": "Queue pressure. Exercise 5 GiB warning, 20 GiB limit, a single oversized capture, lowering and disabling the limit, duplicate references and a full local disk. Preserve pending content and the reserve."
+  },
+  "DS09": {
+    "tests": [],
+    "gap": "Archive reconnect. Simulate unavailable, full, wrong and returning CIFS mounts. Interrupt each publication step. Verify one committed version and no premature local removal."
+  },
+  "DS10": {
+    "tests": [],
+    "gap": "Cleanup eligibility. Exercise startup, daily and manual passes, expiration, log rotation, fake suffixes, abandoned downloads, resumable work, hidden cleanup entries and links to sentinel files. Only proven disposable data disappears."
+  },
+  "DS11": {
+    "tests": [],
+    "gap": "Crash during cleanup. Terminate between selection and removal, restart and repeat. Recheck changed identities and new pins. No protected bytes disappear and no deletion propagates."
+  },
+  "DS12": {
+    "tests": [],
+    "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore."
+  },
+  "DS13": {
+    "tests": [],
+    "gap": "Independent pauses. Restore capacity during a global mass change pause, a manual pause and SQLite recovery. Restart. No blocked operation resumes until its own conditions and required approvals are satisfied."
+  },
+  "DS14": {
+    "tests": [],
+    "gap": "Cache move. Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files."
+  },
+  "DS15": {
+    "tests": [
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+    ],
+    "gap": "Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings and recovery actions."
   }
 }

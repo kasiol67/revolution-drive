@@ -17,3 +17,9 @@ The [storage notes](docs/database.md) explain the new account directories, old s
 Start with [architecture and provenance](docs/architecture.md), [storage](docs/database.md), [requirements](docs/requirements.md) and [test setup](docs/tests.md#reproduce-the-foundation-checks). After preparing locked dependencies run `bash scripts/test-regression.sh` after every change. **Regression Tests** checks implemented coverage. **Release Readiness** lists remaining functional gaps. Both must pass on the same revision for **Full regression** to allow integration or packaging. See the [development workflow](docs/github.md) and [changelog](CHANGELOG.md).
 
 Licensed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Approved data protection scope for 0.1.0
+
+Review the [implementation sequence](docs/architecture.md#release-gaps-and-proposed-sequence) before testing. The draft does not yet deliver [per-account file history](docs/versioning.md), [global mass change protection](docs/mass-change-protection.md), the full [SQLite recovery workflow](docs/sqlite-recovery.md) or [disk space controls](docs/storage-management.md). The existing deletion check and Stream cache limit cover narrower situations.
+
+Keep private application data local and separate from sync and archives. Preserve the entire profile, sidecars and pending files on failure. Stop workers before diagnosis. Never substitute an empty database or delete staging to free space. [Acceptance gaps](scripts/cases.json) block release.

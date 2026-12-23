@@ -196,6 +196,90 @@ Run every case below in the full suite after every edit, including changes to do
 | CI07 | One preview with two architectures, a retry, a second preview and a separate RC. | Both architectures and retries share the build label. The next new preview advances its counter once. RC numbering is independent. Local diagnostics never advance either counter. |
 | CI08 | A missing architecture, stale commit, wrong branch, invalid checksum, credential marker or failed clean startup. | Reject the affected output and block delivery of the set. Redact findings. A passing regression run cannot override failed bundle verification. |
 
+## Data protection and recovery
+
+Each numbered group follows the complete source table in order. Apply its fixtures and fault points to every row. Use disposable files and SQLite profiles, injected clocks, capacities, mounts and failures, fake authorization and Drive. Inspect attempted requests, final bytes, identities and journal state after interruption and restart. Never fill the host disk or access a real NAS. For maintenance require zero Drive mutations and queued sync events. During recovery require zero new Drive, synchronized-file or archive mutations. Separate installed Flatpak, real FUSE and CIFS checks.
+
+Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. Exercise the new requirements alongside these original cases. Preserve the exact historical 58-case inventory for 5b14ea8 and 7560721. Require both the original and new groups on subsequent inventory revisions. See the [map](../scripts/cases.json) for remaining assertions and the verified report for results. Catalog tests alone cannot certify interaction, keyboard defaults or safety behavior.
+
+### VE · [Versioning](versioning.md#minimum-automated-acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| VE01 | Same content, renamed file, repeated event, timestamp-only change | Stable history and no duplicate object. |
+| VE02 | A → B → A, identical files under different IDs, identical bytes across accounts | Match the worked example. Restoring one item leaves its sibling untouched. |
+| VE03 | Empty file, large file, same size but changed bytes, source modified while reading | Bounded memory. Preserve empty files, detect real changes and never publish a mixed snapshot. |
+| VE04 | Matching digest key with deliberately incorrect stored bytes | Stop, preserve staged bytes and report the mismatch. Use a fixture with an incorrect object at the expected path. |
+| VE05 | Second writer, different installation, foreign marker or wrong mount at the same path | No archive writes or pruning. Preserve the local queue. |
+| VE06 | Remote XDG home, network bind mount, symlink to CIFS or unknown backing store | Refuse unsafe SQLite opens before file creation. No database or sidecar reaches the share. |
+| VE07 | CIFS unavailable, process killed, correct share remounted | Queue survives restart. Publish each version once, then release only unneeded local bytes. |
+| VE08 | Disconnect after object or manifest publication, failed flush or readback, mismatched manifest | No premature local deletion or duplicate event. Reconcile the original operation ID. |
+| VE09 | Local disk full, archive full, permission revoked or Flatpak access lost | Preserve pending versions and last complete user files. Report the affected scope. |
+| VE10 | Index lost or damaged, partial scan, interrupted retention, two versions sharing an object | Rebuild locally from verified records. Suspend unsafe cleanup. Keep bytes until the last reference is gone. |
+| VE11 | Interval expires without further writes, restart during interval, capture disabled | Honor the per-file policy. Preserve protected content and existing history. |
+| VE12 | Three restore commands, changed target, cancellation, concurrent edit and account switch | Correct identity and bytes, no unintended overwrite, cross-account write or duplicate upload. |
+| VE13 | Exclusion, cache eviction, account disconnection and pruning | Zero Drive mutations caused by archive maintenance. Preserve pending work and the Trash-only rule. |
+
+### MC · [Mass change protection](mass-change-protection.md#required-verification)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| MC01 | All five rule boundaries | Check one below, exactly at and above each limit, at the exact time boundary and just outside it. Crossing any one rule pauses all accounts. |
+| MC02 | Settings | Verify defaults, custom counts, windows and delay, invalid input, cancel, reset, persistence and updates during an active pause. |
+| MC03 | Delay | A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch. |
+| MC04 | Burst and timer race | Simulate the 50-file example. Also deliver the triggering event exactly as a timer expires. The blocked batch causes no new writes. |
+| MC05 | Combined rule | Spread 200 distinct additions and moves across folders and accounts within 60 seconds. Confirm a single incident and an accurate unique total. |
+| MC06 | Event identity | Repeated saves, duplicate notifications, echoes, changed extensions, atomic replacements and duplicate names across accounts produce correct counts. |
+| MC07 | Existing protections | Exercise folder deletion, missing roots, incomplete scans, lost mappings and exclusion. Approval never substitutes for item-level deletion evidence. |
+| MC08 | Both directions and all clients | Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause. |
+| MC09 | Unattended operation | No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work. |
+| MC10 | Close application | No worker continues to synchronize. Restart displays the incident before writes. Preserve queued data and reconcile uncertain requests. |
+| MC11 | Review and resume | Reject stale or repeated approval. Accept the unchanged batch once. Detect a new burst immediately and preserve independent manual pauses. |
+| MC12 | Expected activity | Initial population and an explicit restore do not create false alarms for their verified scope. Concurrent unrelated changes remain protected. |
+| MC13 | Versioning and recovery | Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause. |
+| MC14 | User interface | Check all shipped locales, pluralization, the exact Polish labels, keyboard behavior, notification privacy and access without a tray. |
+
+### DB · [Sqlite recovery](sqlite-recovery.md#acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| DB01 | New profile, legacy profile, missing database, empty database and missing marker | Only a verified first-time setup creates empty authoritative state. Existing profiles cannot start an accidental initial sync. |
+| DB02 | Live WAL and interrupted backup | A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run. |
+| DB03 | Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, configuration, local-only storage and unresolved cases older than 30 days. |
+| DB04 | Resource failures | Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot. |
+| DB05 | Physical and logical corruption | Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient. |
+| DB06 | Migration failure | Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts. |
+| DB07 | Latest backup invalid | Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection. |
+| DB08 | Snapshot predates later changes | Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay. |
+| DB09 | Lost response and restart | Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action. |
+| DB10 | No valid backup | Keep all data. Require explicit reconstruction, then an independent review and approval. |
+| DB11 | Drive and version indexes | Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation. |
+| DB12 | Zero differences | Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report. |
+| DB13 | Dismissal, stale approval and headless startup | Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval. |
+| DB14 | Independent pauses | Restore a backup predating a mass-change alert. Approve recovery first and then repeat in reverse order. Each remaining pause still blocks sync. |
+| DB15 | Crash during recovery | Terminate at each durable phase, including candidate activation and the gap before clearing the pause. Restart into a consistent, recoverable state. |
+| DB16 | UI and privacy | Verify progress, report details, keyboard defaults, all shipped locales and redaction. No real credentials or user files. |
+
+### DS · [Storage management](storage-management.md#acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| DS01 | Defaults and upgrades | Preserve explicit old settings, apply missing defaults, reject invalid thresholds and persist changes across restart. |
+| DS02 | Shared cache and offline use | Two accounts share 5 GiB. Repeat reads reuse valid ranges. Overflow trims eligible least recently used blocks toward 90%. Offline pins remain readable without a connection. |
+| DS03 | Eviction races | Simulate incomplete pin discovery, a pin added during cleanup, active reads, conflicting account IDs and a restart without the full snapshot. Preserve every uncertain entry. |
+| DS04 | Warning and recovery boundaries | Exercise one byte below, exactly at and one byte above 2, 3 and 5 GiB. Verify notification suppression, critical pause and automatic resume only when eligible. |
+| DS05 | Large replacement | With 9 GiB free, an 8 GiB replacement and a 2 GiB reserve, show at least 1 GiB missing. Recheck with extra capture costs. Preserve the original and concurrent edits. |
+| DS06 | Concurrency and isolation | Compete for space across accounts, processes and paths sharing a filesystem. Prevent double allocation. Continue independent work on another volume. Reconcile reservations after a crash. |
+| DS07 | Interrupted I/O | Inject another writer consuming space, short writes, failed flushes, quota errors and lost permissions during download, staging, upload acknowledgement and conversion. Preserve unsent bytes and reconcile uncertain remote outcomes before retry. |
+| DS08 | Queue pressure | Exercise 5 GiB warning, 20 GiB limit, a single oversized capture, lowering and disabling the limit, duplicate references and a full local disk. Preserve pending content and the reserve. |
+| DS09 | Archive reconnect | Simulate unavailable, full, wrong and returning CIFS mounts. Interrupt each publication step. Verify one committed version and no premature local removal. |
+| DS10 | Cleanup eligibility | Exercise startup, daily and manual passes, expiration, log rotation, fake suffixes, abandoned downloads, resumable work, hidden cleanup entries and links to sentinel files. Only proven disposable data disappears. |
+| DS11 | Crash during cleanup | Terminate between selection and removal, restart and repeat. Recheck changed identities and new pins. No protected bytes disappear and no deletion propagates. |
+| DS12 | SQLite pressure | Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore. |
+| DS13 | Independent pauses | Restore capacity during a global mass change pause, a manual pause and SQLite recovery. Restart. No blocked operation resumes until its own conditions and required approvals are satisfied. |
+| DS14 | Cache move | Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files. |
+| DS15 | UI and localization | Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings, recovery actions and English and Polish messages. |
+
 ## Additional checks for built packages
 
 Keep `PK01`, `LC01` through `LC08` and all workflow policy cases mandatory even when no package is due. Apply this additional section whenever an actual bundle exists. For every preview, beta, RC and stable bundle, run the [Flatpak checks](flatpak.md#credential-checks-before-distribution) against the actual exported contents before publishing or sharing it. Check the commit, architecture, digest, manifest, executable, resources and build report. Verify launch from an empty disposable profile and run the [installed language checks](flatpak.md#language-checks-for-installed-bundles) on both architectures. A credential finding or an unverified package blocks distribution. Inspect any local diagnostic output in isolation and keep it private.

@@ -42,7 +42,7 @@ Show consequences before the user commits. For two different edits to a regular 
 | Action and explanation | Information the user needs |
 | --- | --- |
 | `gui-conflict-both` and `gui-conflict-both-body` | The Drive version keeps its current name. The local version receives a new name and uploads to Drive. Both versions will be available locally and in the cloud. |
-| `gui-conflict-later` and `gui-conflict-later-body` | Preserve both versions. Pause only the affected file until the user decides. Continue syncing unrelated files. |
+| `gui-conflict-later` and `gui-conflict-later-body` | Preserve both versions. Pause only the affected file until the user decides. Continue syncing unrelated files when independent pauses permit. |
 
 Show the actual new filename and destination before creating a copy. Warn if uploading the copy will expose it to other people in a shared folder (`gui-conflict-shared`). If the file has changed since the comparison, refresh the comparison. A failed operation stays visible.
 
@@ -93,8 +93,17 @@ Default to the system language. Show a short explanation (`gui-language-scope`) 
 
 Apply the [locale matching and fallback rules](localization.md#selection-and-fallback) to the first-run wizard, normal screens, accessible names, errors and notifications. Show `gui-warning-unavailable` and disable the affected action when its required warning cannot be shown safely.
 
+## 8. Required protection and recovery views
+
+These screens are approved targets. The existing account deletion prompt, Drive quota meter and Stream limit do not deliver these flows. The catalogs include initial warnings and actions. Verify the actual controls separately.
+
+- **Security → Mass change protection**. Expose [defaults and delay](mass-change-protection.md#settings-and-defaults) separately. Show the persistent all-account pause before alerting, a private desktop message and a detailed read-only breakdown with unique totals, overlapping categories and transfer outcomes. Use the three [approved actions](mass-change-protection.md#alert-and-actions). Close stops workers. Escape, Enter, hiding the window and notifications never approve.
+- **Advanced → Databases**. Show [health, checks, backup lists, schedules and rebuilds](sqlite-recovery.md#diagnostics-and-configuration). Present the [report](sqlite-recovery.md#review-and-resume) automatically, including rejected copies and unresolved work. Default to Keep paused. Support details and reanalysis. Enable explicit approval only for the current complete reviewed report. Offer explicit reconstruction when no backup qualifies. Expose pauses in the CLI and reopen pending reviews on launch.
+- **Disk space**. Separate Drive quota from [per-volume usage](storage-management.md#settings-and-notifications). Show protected bytes, shortfall, queue limits, pause reasons and retry. Preview cleanup, require confirmation, support cancellation and report skipped entries and actual savings. Show cache move progress and the last usable location.
+- **Version history**. Explain plaintext archives before per-account opt-in. Show capture policy, exclusions, pending and unavailable content, search, timeline, thumbnails and photo comparison. Distinguish all [restore choices](versioning.md#recovery-retention-and-restore), upload consequences, ZIP export and retention costs.
+
 ## Design review
 
-Sections 5 through 7 cover settings introduced after the four mockups were drawn. Optional single-version conflict actions remain proposals. The owner will review the Stream experience after the first build.
+Sections 5 through 8 cover settings introduced after the four mockups were drawn. Optional single-version conflict actions remain proposals. The owner will review the Stream experience after the first build.
 
 When a PR changes a screen or action, update the affected description, localized messages, consequences and any misleading mockup in the same PR. Check them against the [synchronization rules](synchronization.md) and [acceptance scenarios](requirements.md).

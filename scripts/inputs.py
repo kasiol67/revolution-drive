@@ -267,7 +267,26 @@ def test_instructions(text):
         raise ValueError("test map")
 
 
+def protection_sources():
+    import tomllib
+    agents = Path("AGENTS.md")
+    rules = agents.read_text()
+    config = tomllib.loads(Path(".codex/config.toml").read_text())
+    assert agents.stat().st_size <= config["project_doc_max_bytes"]
+    sources, mandatory = rules.split("\n## Mandatory Rules\n")
+    roles = {p.stem: tomllib.loads(p.read_text()) for p in Path(".codex/agents").glob("*.toml")}
+    assert set(roles) == set("impact_analysis contract_review database filesystem sync_engine "
+                             "google_drive_api gui security integration_tests flatpak github_ci".split())
+    for name in ("versioning", "mass-change-protection", "sqlite-recovery", "storage-management"):
+        path = f"docs/{name}.md"
+        assert Path(path).is_file()
+        assert all(f"]({path})" in section for section in (sources, mandatory))
+        for role, definition in roles.items():
+            assert definition["name"] == role and path in definition["developer_instructions"]
+
+
 def docs():
+    protection_sources()
     for path in [*Path(".").glob("*.md"), *Path("docs").rglob("*.md")]:
         for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
             target = link.split("#")[0]

@@ -402,3 +402,24 @@ error-oauth-input = Nieprawidłowe dane klienta. Sprawdź plik JSON lub wpisz ob
 oauth-input-guidance = Zaimportuj klienta OAuth dla aplikacji komputerowej lub podaj jego dane. Hasło Google wpisuj tylko w witrynie Google w przeglądarce.
 error-isolation = Sprawdź konto, zamontowane foldery i wybór plików offline. Spróbuj ponownie po zakończeniu innych zmian.
 error-vault-durability = Zmiana danych logowania jest aktywna. Po awarii może zostać utracona. Przed kolejną próbą sprawdź zapisany profil i konto.
+
+# Safety review actions. Keep the desktop notification free of private details.
+mass-notification = Wykryto nietypową aktywność plików. Synchronizacja wszystkich kont została wstrzymana.
+mass-details = Pokaż szczegóły zmian
+mass-close = Zamknij aplikację
+mass-approve = Panuję nad sytuacją
+recovery-paused = Przywrócono bazę danych. Synchronizacja pozostanie wstrzymana do czasu przejrzenia i zatwierdzenia bieżącego raportu, nawet jeśli nie ma różnic.
+recovery-keep = Pozostaw synchronizację wstrzymaną
+recovery-approve = Zatwierdź i wznów synchronizację
+history-privacy = Revolution Drive zapisuje zawartość plików i metadane w archiwum bez szyfrowania.
+history-restore = Przywróć jako nową wersję i zsynchronizuj
+history-copy = Przywróć jako osobny plik. Kopia w synchronizowanym folderze zostanie przesłana.
+history-save = Zapisz jako. Plik zapisany w synchronizowanym folderze zostanie przesłany.
+space-shortfall = Operacja wymaga { $required }. Dostępne miejsce to { $available }. Zwolnij jeszcze { $missing }. Bieżący plik pozostaje bez zmian.
+mass-count =
+    { $count ->
+        [one] { $count } plik
+        [few] { $count } pliki
+        [many] { $count } plików
+       *[other] { $count } pliku
+    }

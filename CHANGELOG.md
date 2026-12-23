@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Record the approved 0.1.0 history, mass change, database recovery and storage requirements. Extend regression tracking and safety message catalogs. The complete workflows remain pending.
+
 - Show regression and release readiness separately from one verified run. Keep Full regression as the required combined check. Preserve case and test coverage across revisions and require fresh complete evidence before packaging.
 - Establish the independent development identity and separate local state. The draft remains unsuitable for personal data.
 - Support runtime-only OAuth desktop profiles in GTK and CLI, browser PKCE, encrypted local storage with the Secret portal in Flatpak and desktop Secret Service otherwise. Pause on lock, revocation or network failure. Disconnect by verified identity once Mirror releases its lock. Reject stale mode changes and keep legacy exclusion controls disabled.

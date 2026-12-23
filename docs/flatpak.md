@@ -246,6 +246,12 @@ flatpak run --user --branch="$EXPECTED_BRANCH" "$EXPECTED_APP_ID"
 - Exercise the FUSE helper on a suitable disposable desktop with a simulated backend. Keep the actual mount result separate from the mandatory Stream simulations. Report any unavailable hardware.
 - Record run URL, SHA, bundle name, architecture, digest, installation result and remaining checks. Only a human developer may perform [real Google sign-in](tests.md#developer-only-manual-google-sign-in) on a separate machine or user profile after installing the verified bundle. Mark it pending until a developer supplies the result.
 
+### Installed data protection checks
+
+Use an isolated installation on each delivery architecture. The current manifest grants access to ~/RevolutionDrive and host FUSE support. Verify explicit access to any other selected archive or cache without widening sandbox grants. Lost access must preserve pending versions and the last usable cache. Verify [local storage](sqlite-recovery.md#recovery-rules) inside the sandbox under the runtime XDG data prefix, normally ~/.var/app/io.github.kasiol67.RevolutionDrive/data/revolution-drive/. Check the backing filesystem even through portal paths, aliases and bind mounts. Reject network SQLite and sidecars. Keep private pending files outside cache relocation. Verify bundled SQLite Online Backup support when enabled.
+
+Check revoked permissions, reconnect to the wrong [archive](versioning.md), [cache relocation](storage-management.md#cache-relocation), restart and headless [incident handling](mass-change-protection.md#incident-handling). Preserve staged content and offline pins. Never broaden permissions, mount shares or supply NAS credentials. Exercise translated warnings in all shipped catalogs. Report installed FUSE, real CIFS and desktop portal observations separately from simulations. These checks are pending until an eligible bundle is tested.
+
 ## 5. Release and troubleshooting
 
 Only the repository owner promotes `dev` to `main`, selects the full release SHA and stable version, and authorizes `flatpak-release.yml` for that revision. Pushing a tag or merging to `main` alone never publishes anything. Confirm owner authorization, version, tag availability and the exact source SHA. Reject prerelease labels. Review all differences from the tested RC. Run the full regression suite again and use the [shared build procedure](#shared-build-procedure) with the `stable` branch.

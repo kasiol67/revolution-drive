@@ -37,6 +37,47 @@ sys.exit(int(sys.argv[2]))
         deny(collect, data, code)
 
 
+def inventory_history(rows, rust):
+    """Both PR parents and the pre-classifier floor contribute assignment checks."""
+    legacy = {key: rows[key] for key in ev.LEGACY}
+    previous = next(iter(ev.LEGACY_REVISIONS - {ev.STAGE_TWO}))
+    revisions = {ev.STAGE_TWO: deepcopy(legacy), previous: deepcopy(legacy),
+                 "first-parent": deepcopy(rows), "second-parent": deepcopy(rows)}
+    revisions[ev.STAGE_TWO]["FS01"]["tests"].append("original")
+    revisions[previous]["RC02"]["tests"].append("legacy")
+    revisions["first-parent"]["DB02"]["tests"].append("wal")
+    revisions["second-parent"]["DS07"]["tests"].append("short-write")
+    inventory = "\n".join(sorted(rust))
+
+    def git(command, *args):
+        if command == "rev-parse":
+            return b"false"
+        if command == "rev-list":
+            assert args == ("--full-history", "HEAD", "--", ev.CASES, ev.RUST)
+            return "\n".join(revisions).encode()
+        if command == "ls-tree":
+            return b"evidence"
+        assert command == "show"
+        revision, path = args[0].split(":")
+        return (inventory if path == ev.RUST else json.dumps(revisions[revision])).encode()
+
+    with patch.object(Path, "read_bytes", return_value=json.dumps(rows).encode()), \
+            patch.object(Path, "read_text", return_value=inventory):
+        _, losses = ev.baseline(git)
+        assert set(losses) == {"FS01 lost original", "RC02 lost legacy",
+                               "DB02 lost wal", "DS07 lost short-write"}
+    deny(ev.inventory, json.dumps(legacy), inventory)
+    deny(ev.inventory, json.dumps(legacy), inventory, "later")
+    for current, revision in ((legacy, previous), (rows, "later")):
+        wrong = current.copy()
+        wrong["XX01"] = wrong.pop("FS01")
+        deny(ev.inventory, json.dumps(wrong), inventory, revision)
+    for prefix in ("VE", "MC", "DB", "DS"):
+        missing = rows.copy()
+        missing.pop(prefix + "01")
+        deny(ev.inventory, json.dumps(missing), inventory)
+
+
 def verdicts(run_check):
     check_transport()
     source = dict(sha="a"*64, head="b"*64, run="42", attempt="1", digest="c"*64,
@@ -45,6 +86,7 @@ def verdicts(run_check):
     rows["FS02"]["gap"] = "untested duplicate event"
     rows["GD02"] = {"tests": [], "gap": "unimplemented export"}
     rust = {ev.BUS, "unit/first", "unit/second"}
+    inventory_history(rows, rust)
     expected = rows, rust
     floor = expected, []
     passed = sorted(rust | {name for row in rows.values() for name in row["tests"]})

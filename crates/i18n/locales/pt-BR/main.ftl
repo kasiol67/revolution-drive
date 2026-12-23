@@ -377,3 +377,22 @@ error-oauth-input = Cliente inválido. Verifique o arquivo JSON ou digite os doi
 oauth-input-guidance = Importe um cliente OAuth para computador ou insira os dados dele. Digite sua senha do Google somente no site do Google no navegador.
 error-isolation = Confira a conta, as pastas montadas e a seleção off-line. Tente novamente quando as outras alterações terminarem.
 error-vault-durability = A alteração das credenciais está ativa. Ela pode ser perdida se ocorrer uma falha. Confira o perfil e a conta antes de tentar novamente.
+
+# Safety review actions. Keep the desktop notification free of private details.
+mass-notification = Atividade incomum em arquivos detectada. A sincronização de todas as contas está pausada.
+mass-details = Mostrar detalhes das alterações
+mass-close = Fechar aplicativo
+mass-approve = Tenho a situação sob controle
+recovery-paused = Banco de dados restaurado. A sincronização ficará pausada até você analisar e aprovar o relatório atual, mesmo sem diferenças.
+recovery-keep = Manter em pausa
+recovery-approve = Aprovar e retomar a sincronização
+history-privacy = O Revolution Drive armazena o conteúdo dos arquivos e os metadados no histórico sem criptografá-los.
+history-restore = Restaurar como uma nova versão e sincronizar
+history-copy = Restaurar como arquivo separado. A cópia será enviada se estiver em uma pasta sincronizada.
+history-save = Salvar como. O arquivo será enviado se você o salvar em uma pasta sincronizada.
+space-shortfall = São necessários { $required }. Há { $available } disponíveis. Libere mais { $missing }. O arquivo atual permanece inalterado.
+mass-count =
+    { $count ->
+        [one] { $count } arquivo
+       *[other] { $count } arquivos
+    }

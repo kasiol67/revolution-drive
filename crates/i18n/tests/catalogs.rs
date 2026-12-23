@@ -227,3 +227,48 @@ fn lc01_catalog_contract() {
         assert!(error.starts_with("zz/main.ftl "));
     }
 }
+
+#[test]
+fn protection_messages_preserve_review_choices_and_private_notifications() {
+    use revolution_drive_i18n::Localizer;
+
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let locale = Localizer::new(tag);
+        let source = fs::read_to_string(format!("locales/{tag}/main.ftl")).unwrap();
+        let signature = inspect(&source).unwrap();
+        let notification = &signature["mass-notification"][&None];
+        assert!(notification.args.is_empty() && notification.refs.is_empty());
+        for id in [
+            "mass-notification",
+            "recovery-paused",
+            "recovery-keep",
+            "recovery-approve",
+            "history-privacy",
+            "history-restore",
+            "history-copy",
+            "history-save",
+        ] {
+            let text = locale.tr(id);
+            assert!(!text.is_empty() && text != id);
+        }
+        let shortage = locale.tr_args(
+            "space-shortfall",
+            [
+                ("required", "10 GiB".into()),
+                ("available", "9 GiB".into()),
+                ("missing", "1 GiB".into()),
+            ],
+        );
+        for value in ["10 GiB", "9 GiB", "1 GiB"] {
+            assert!(shortage.contains(value));
+        }
+    }
+    let pl = Localizer::new("pl");
+    assert_eq!(pl.tr("mass-details"), "Pokaż szczegóły zmian");
+    assert_eq!(pl.tr("mass-close"), "Zamknij aplikację");
+    assert_eq!(pl.tr("mass-approve"), "Panuję nad sytuacją");
+    for (count, noun) in [(1, "plik"), (2, "pliki"), (5, "plików"), (22, "pliki")] {
+        let text = pl.tr_args("mass-count", [("count", count.into())]);
+        assert_eq!(text, format!("{count} {noun}"));
+    }
+}
