@@ -16,15 +16,16 @@ struct Cached {
 }
 enum State {
     Valid(AccessToken, Instant, bool),
-    Offline(Instant),
+    Offline(Instant, bool),
     AfterRejection,
     Revoked,
 }
 
 impl State {
     fn revoked(&self) -> bool {
+        // The early refresh deadline controls reuse, not a confirmed 401.
         matches!(self, Self::Revoked)
-            || matches!(self, Self::Valid(token, until, true) if token.rejected() && Instant::now() < *until)
+            || matches!(self, Self::Valid(token, _, true) if token.rejected())
     }
 }
 #[derive(Default)]
@@ -138,11 +139,11 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                 match &record.state {
                     State::Revoked => return Err(missing()),
                     State::AfterRejection => after_rejection = true,
-                    State::Offline(until) if Instant::now() < *until => {
+                    State::Offline(until, _) if Instant::now() < *until => {
                         return Err(AppError::Auth(PortError::new("auth.offline")));
                     }
-                    State::Valid(token, until, had_rejection) if token.rejected() => {
-                        if *had_rejection && Instant::now() < *until {
+                    State::Valid(token, _, had_rejection) if token.rejected() => {
+                        if *had_rejection {
                             record.state = State::Revoked;
                             return Err(missing());
                         }
@@ -157,7 +158,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                         token.reject();
                         *cached = None;
                     }
-                    State::Offline(_) => {}
+                    State::Offline(_, prior) => after_rejection = *prior,
                 }
             }
         }
@@ -171,7 +172,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                 let state = if e.is_revoked() {
                     State::Revoked
                 } else {
-                    State::Offline(Instant::now() + Duration::from_secs(30))
+                    State::Offline(Instant::now() + Duration::from_secs(30), after_rejection)
                 };
                 *session.cached.lock().unwrap() = Some(Cached {
                     source: source.clone(),
@@ -201,7 +202,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
         else {
             *session.cached.lock().unwrap() = Some(Cached {
                 source,
-                state: State::Offline(Instant::now() + Duration::from_secs(30)),
+                state: State::Offline(Instant::now() + Duration::from_secs(30), after_rejection),
             });
             return Err(AppError::Auth(PortError::new("auth.invalid_response")));
         };
@@ -307,7 +308,8 @@ mod tests {
         assert_eq!(tokens.auth().0.load(Ordering::Relaxed), 2);
         assert!(first.check().await.is_err());
         let session = tokens.session(&a.id);
-        session.cached.lock().unwrap().as_mut().unwrap().state = State::Offline(Instant::now());
+        session.cached.lock().unwrap().as_mut().unwrap().state =
+            State::Offline(Instant::now(), false);
         let recovered = tokens.access_token(&a).await.unwrap();
         assert_ne!(first, recovered);
         recovered.reject();
@@ -354,6 +356,96 @@ mod tests {
         }
         async fn delete(&self, id: &AccountId) -> Result<(), PortError> {
             self.1.delete(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline() {
+        use crate::ports::{AccessGrant, AuthorizedTokens};
+        use crate::use_cases::fakes::FakePending;
+        use std::sync::atomic::AtomicUsize;
+        struct Short(AtomicUsize, u64, bool);
+        impl Authenticator for Short {
+            type Pending = FakePending;
+            async fn start(&self) -> Result<FakePending, PortError> {
+                unreachable!()
+            }
+            async fn finish(&self, _: FakePending) -> Result<AuthorizedTokens, PortError> {
+                unreachable!()
+            }
+            async fn refresh(&self, _: &RefreshToken) -> Result<AccessGrant, PortError> {
+                let n = self.0.fetch_add(1, Ordering::Relaxed);
+                if self.2 && n == 1 {
+                    return Err(PortError::new("network"));
+                }
+                Ok(AccessGrant {
+                    token: AccessToken::new(format!("synthetic-{n}")),
+                    expires_in: Duration::from_secs(self.1),
+                    rotated: None,
+                })
+            }
+        }
+        let a = account("a", "a@example.invalid");
+        for (seconds, local_first, outage) in
+            [(1, true, false), (60, false, false), (1, false, true)]
+        {
+            let tokens = TokenProvider::new(
+                Short(AtomicUsize::new(0), seconds, outage),
+                Store(
+                    AtomicBool::new(false),
+                    InMemoryCredentials::with_token("a", "original"),
+                ),
+            );
+            tokens.access_token(&a).await.unwrap().reject();
+            if outage {
+                assert!(matches!(
+                    tokens.access_token(&a).await,
+                    Err(AppError::Auth(_))
+                ));
+                let session = tokens.session(&a.id);
+                let mut saved = session.cached.lock().unwrap();
+                let State::Offline(until, ..) = &mut saved.as_mut().unwrap().state else {
+                    panic!("expected backoff")
+                };
+                *until = Instant::now();
+            }
+            tokens.access_token(&a).await.unwrap().reject();
+            let attempts = 2 + usize::from(outage);
+            if local_first {
+                assert!(matches!(
+                    tokens.check_local_session(&a).await,
+                    Err(AppError::MissingCredentials(_))
+                ));
+            }
+            for _ in 0..3 {
+                assert!(matches!(
+                    tokens.access_token(&a).await,
+                    Err(AppError::MissingCredentials(_))
+                ));
+            }
+            tokens.credentials().0.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                tokens.access_token(&a).await,
+                Err(AppError::Credentials(_))
+            ));
+            tokens.credentials().0.store(false, Ordering::SeqCst);
+            assert!(tokens.check_local_session(&a).await.is_err());
+            assert!(matches!(
+                tokens.access_token(&a).await,
+                Err(AppError::MissingCredentials(_))
+            ));
+            assert_eq!(tokens.auth().0.load(Ordering::Relaxed), attempts);
+            tokens
+                .credentials()
+                .store(
+                    &a.id,
+                    &RefreshToken::new("original").with_session(Some([3; 16])),
+                )
+                .await
+                .unwrap();
+            tokens.check_local_session(&a).await.unwrap();
+            tokens.access_token(&a).await.unwrap();
+            assert_eq!(tokens.auth().0.load(Ordering::Relaxed), attempts + 1);
         }
     }
 

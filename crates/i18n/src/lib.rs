@@ -133,13 +133,19 @@ impl Localizer {
                 self.tr_args("error-not-a-folder", [("id", id.to_string().into())])
             }
             AppError::Credentials(e) if e.is_committed() => self.tr("error-vault-durability"),
-            AppError::Storage(e) | AppError::Drive(e) if e.is_isolation() => {
+            AppError::Storage(e)
+            | AppError::Drive(e)
+            | AppError::Auth(e)
+            | AppError::Credentials(e)
+                if e.is_isolation() =>
+            {
                 self.tr("error-isolation")
             }
             AppError::Storage(e) => details("error-storage", e),
-            AppError::Auth(e) | AppError::Drive(e) if e.is_locked() => self.tr("gui-keyring-body"),
-            AppError::Auth(_) => self.tr("error-auth"),
-            AppError::Credentials(_) => self.tr("gui-keyring-body"),
+            AppError::Auth(e) | AppError::Drive(e) | AppError::Credentials(e) if e.is_locked() => {
+                self.tr("gui-keyring-body")
+            }
+            AppError::Auth(_) | AppError::Credentials(_) => self.tr("error-auth"),
             AppError::Drive(e) if e.is_revoked() => self.tr("error-auth"),
             AppError::Drive(e) => details("error-drive", e),
         }

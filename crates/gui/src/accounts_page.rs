@@ -30,7 +30,7 @@ impl LinkOutcome {
             Err(AppError::Credentials(e)) if e.is_committed() => {
                 Self::CommittedWarning(AppError::Credentials(e))
             }
-            Err(AppError::Credentials(_)) => Self::Unlock,
+            Err(AppError::Credentials(e)) if e.is_locked() => Self::Unlock,
             Err(e) => Self::Failed(e),
         }
     }
@@ -56,6 +56,8 @@ fn active_grant_warns_and_refreshes_instead_of_prompting_for_unlock() {
     let locked = LinkOutcome::from_commit(Err(AppError::Credentials(PortError::locked())));
     assert!(!locked.changed());
     assert!(matches!(locked, LinkOutcome::Unlock));
+    let unavailable = LinkOutcome::from_commit(Err(AppError::Credentials(PortError::isolation())));
+    assert!(matches!(unavailable, LinkOutcome::Failed(_)));
 }
 
 /// Lists linked accounts with their storage usage, and lets the user link and
@@ -260,7 +262,13 @@ impl AccountsPage {
                 let Some(page) = weak.upgrade() else { return };
                 match result {
                     Ok(names) => page.setup(&button, names),
-                    Err(_) => page.retry(&button),
+                    Err(e) if e.is_locked() => page.retry(&button),
+                    Err(e) => page.ctx.toast(
+                        &page
+                            .ctx
+                            .i18n
+                            .app_error(&revolution_drive_application::AppError::Credentials(e)),
+                    ),
                 }
             },
         );
@@ -399,9 +407,18 @@ impl AccountsPage {
                         button.set_sensitive(true);
                         page.ctx.toast(&page.ctx.i18n.tr("error-vault-durability"));
                     }
-                    Err(_) => {
+                    Err(e) => {
                         button.set_sensitive(true);
-                        page.retry(&button);
+                        if e.is_locked() {
+                            page.retry(&button);
+                        } else {
+                            page.ctx.toast(
+                                &page
+                                    .ctx
+                                    .i18n
+                                    .app_error(&revolution_drive_application::AppError::Auth(e)),
+                            );
+                        }
                     }
                 }
             },

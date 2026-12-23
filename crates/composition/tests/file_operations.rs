@@ -1454,3 +1454,55 @@ async fn au05_disconnect_is_busy_until_mirror_finishes_local_effects() {
     assert_eq!(f.state().items(&f.owner.id).unwrap(), mappings);
     assert!(f.drive.requests().is_empty());
 }
+
+#[tokio::test]
+async fn au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure() {
+    use revolution_drive_adapter_config::TomlAccountRepository;
+    use revolution_drive_application::{
+        AppError,
+        ports::{AccountRepository, PortError},
+        use_cases::AddAccount,
+    };
+    let f = Fixture::new();
+    let accounts = TomlAccountRepository::new(f.tmp.path().join("accounts.toml"));
+    let tokens = f.tokens();
+    let add = AddAccount::new(&tokens, &f.drive, &accounts, &f.settings, &Filesystem);
+    let lock = accounts.begin_change().unwrap();
+    let busy = add
+        .start_with(async { panic!("busy settings must prevent client setup") })
+        .await
+        .err()
+        .unwrap();
+    assert!(busy.is_isolation());
+    drop(lock);
+    let locked = add
+        .start_with(async { Err(PortError::locked()) })
+        .await
+        .err()
+        .unwrap();
+    let listener = add
+        .start_with(async { Err(PortError::new("synthetic-listener")) })
+        .await
+        .err()
+        .unwrap();
+    for (error, key) in [
+        (busy, "error-isolation"),
+        (locked, "gui-keyring-body"),
+        (listener, "error-auth"),
+    ] {
+        let auth = AppError::Auth(error);
+        for lang in ["en-US", "pl", "es", "pt-BR"] {
+            let loc = revolution_drive_i18n::Localizer::new(lang);
+            let message = loc.app_error(&auth);
+            assert_eq!(message, loc.tr(key));
+            assert!(!message.contains("synthetic-listener"));
+            assert_eq!(
+                key == "gui-keyring-body",
+                message == loc.tr("gui-keyring-body")
+            );
+        }
+    }
+    assert!(accounts.list().unwrap().is_empty());
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(tokens.auth().refresh_count(), 0);
+}

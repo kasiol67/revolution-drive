@@ -252,7 +252,8 @@
       "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding",
       "revolution_drive_application/use_cases::add_account::tests::pending_and_verified_sign_ins_cannot_undo_disconnect_or_replace_a_new_grant",
       "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_pending_sign_in",
-      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in"
+      "revolution_drive_application/use_cases::add_account::tests::index_failure_after_disconnect_invalidates_verified_sign_in",
+      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure"
     ]
   },
   "AU03": {
@@ -270,7 +271,8 @@
       "revolution_drive_application/tokens::tests::lock_preserves_revocation_until_a_new_session",
       "revolution_drive_application/tokens::tests::storage_lock_does_not_reset_network_backoff",
       "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply",
-      "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant"
+      "revolution_drive_application/tokens::tests::a_waiter_on_a_forgotten_session_cannot_refresh_the_new_grant",
+      "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline"
     ]
   },
   "AU04": {
@@ -286,7 +288,9 @@
       "revolution_drive_gui/accounts_page::active_grant_warns_and_refreshes_instead_of_prompting_for_unlock",
       "revolution_drive_application/tokens::tests::lock_preserves_revocation_until_a_new_session",
       "revolution_drive_application/tokens::tests::storage_lock_does_not_reset_network_backoff",
-      "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply"
+      "revolution_drive_application/tokens::tests::revocation_survives_a_lock_during_the_refresh_reply",
+      "revolution_drive_application/tokens::tests::repeated_rejection_pauses_short_grants_even_after_the_refresh_deadline",
+      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure"
     ]
   },
   "AU05": {
@@ -434,7 +438,8 @@
   "LC06": {
     "tests": [
       "locale_tests.startup",
-      "locale_tests.authentication"
+      "locale_tests.authentication",
+      "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },

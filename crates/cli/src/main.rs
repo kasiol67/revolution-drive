@@ -134,7 +134,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .credentials()
                 .profiles()
                 .await
-                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
             if profiles.is_empty() {
                 println!("{}", i18n.tr("error-oauth-client-missing"));
             }
@@ -150,8 +150,8 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .remove_profile(&profile)
                 .await
                 .map_err(|e| {
-                    if e.is_committed() {
-                        i18n.tr("error-vault-durability")
+                    if e.is_committed() || e.is_locked() {
+                        i18n.app_error(&AppError::Credentials(e))
                     } else {
                         i18n.tr("error-oauth-remove")
                     }
@@ -186,7 +186,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .credentials()
                 .profiles()
                 .await
-                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
             let profile = match profile {
                 Some(p) if profiles.contains(&p) => p,
                 None if profiles.len() == 1 => profiles[0].clone(),
@@ -196,7 +196,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             let pending = add
                 .start_with(services.tokens.auth().start_profile(profile))
                 .await
-                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+                .map_err(|e| i18n.app_error(&AppError::Auth(e)))?;
             open_in_browser(pending.url())
                 .await
                 .map_err(|_| i18n.tr("auth-callback-failure"))?;
