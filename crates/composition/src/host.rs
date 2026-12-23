@@ -23,6 +23,7 @@ use crate::Services;
 #[derive(Debug)]
 enum Command {
     SyncNow,
+    Reconcile,
     Pause,
     Resume,
     /// Trash the many local deletions of this account (by email).
@@ -86,6 +87,10 @@ impl HostControl for Control {
 
     fn sync_now(&self) {
         let _ = self.commands.send(Command::SyncNow);
+    }
+
+    fn reconcile(&self) {
+        let _ = self.commands.send(Command::Reconcile);
     }
 
     fn pause(&self) {
@@ -199,6 +204,7 @@ async fn run(
 ) {
     let background = services.background_sync();
     let mut paused = false;
+    let mut reconcile_only = false;
     let mut force = false;
     let mut confirmed: HashSet<AccountId> = HashSet::new();
     // Local changes, reported by the file watcher.
@@ -222,12 +228,17 @@ async fn run(
             // Mounts first: a folder switched back to mirroring must be
             // unmounted before it is watched, or the recursive watch walks the
             // whole streamed Drive (and, answered on this runtime, can hang it).
-            mounts.reconcile(&services, &settings, &accounts, &i18n, &reporter);
+            mounts.reconcile(&services, &settings, &accounts, &i18n, &reporter, paused);
             let mirrored: Vec<PathBuf> = accounts
                 .iter()
                 .filter(|a| settings.mode(&a.id) == SyncMode::Mirror)
                 .map(|a| settings.account_dir(a))
-                .filter(|dir| !mounts.is_mounted(dir) && dir.is_dir())
+                .filter(|dir| {
+                    use revolution_drive_application::ports::LocalFileSystem;
+                    !mounts.is_mounted(dir)
+                        && services.local.fs.ensure_unmounted(dir).is_ok()
+                        && dir.is_dir()
+                })
                 .collect();
             watched.retain(|dir, _| mirrored.contains(dir));
             for dir in mirrored {
@@ -242,7 +253,10 @@ async fn run(
                 }
             }
         }
-        if !paused {
+        if std::mem::take(&mut reconcile_only) {
+            // Publish completion without changing state or starting a tick.
+            status.send_modify(|_| {});
+        } else if !paused {
             let errors = Mutex::new(Vec::new());
             let finished = {
                 let on_event =
@@ -269,6 +283,7 @@ async fn run(
                                 break None;
                             }
                             Some(Command::SyncNow) => force = true,
+                            Some(Command::Reconcile) => reconcile_only = true,
                             Some(Command::ConfirmDeletions(email)) => confirmed.extend(account_id(&email)),
                             Some(Command::Resume) => {}
                             Some(Command::Shutdown(done)) => {
@@ -301,6 +316,9 @@ async fn run(
             .map(|s| s.poll_interval_secs)
             .unwrap_or(revolution_drive_domain::Settings::DEFAULT_POLL_INTERVAL_SECS);
         // A forced sync requested during the last one runs right away.
+        if reconcile_only {
+            continue;
+        }
         if (force || local_changes) && !paused {
             settle(&mut local_rx).await;
             continue;
@@ -313,6 +331,7 @@ async fn run(
             }
             command = commands.recv() => match command {
                 None => return,
+                Some(Command::Reconcile) => reconcile_only = true,
                 Some(Command::SyncNow) => {
                     force = true;
                     if paused {
@@ -461,6 +480,7 @@ impl Mounts {
         accounts: &[Account],
         i18n: &Localizer,
         reporter: &Arc<Reporter>,
+        paused: bool,
     ) {
         // ENOTCONN alone does not establish ownership. Leave an unknown
         // dead mount in place for review instead of unmounting by path.
@@ -485,6 +505,9 @@ impl Mounts {
             if let Some(mount) = self.mounted.remove(&id) {
                 tokio::task::spawn_blocking(move || drop(mount));
             }
+        }
+        if paused {
+            return;
         }
         // Changed in Preferences or from the CLI.
         if let Some(cache) = &self.cache
@@ -785,6 +808,85 @@ mod tests {
             title: String::new(),
             body: body.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_reconciliation_keeps_other_accounts_paused() {
+        use revolution_drive_adapter_dbus::Client;
+        use revolution_drive_application::ports::SettingsRepository;
+        use revolution_drive_domain::DriveItemId;
+        if std::env::var_os("RD_ISOLATED_PAUSE_PROBE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let marker = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+            let result = std::process::Command::new("dbus-run-session")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home.path())
+                .env("RD_ISOLATED_PAUSE_PROBE", marker.path())
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+                ])
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let marker = PathBuf::from(std::env::var_os("RD_ISOLATED_PAUSE_PROBE").unwrap());
+        assert!(marker.is_file() && marker.parent() == std::env::home_dir().as_deref());
+        assert!(std::env::var_os("XDG_CONFIG_HOME").is_none());
+        assert!(std::env::var_os("XDG_DATA_HOME").is_none());
+        let i18n = Localizer::from_system();
+        let services = Arc::new(Services::new(&i18n).await.unwrap());
+        let make = |id: &str| Account {
+            id: AccountId::new(id),
+            email: Email::parse(&format!("{id}@example.invalid")).unwrap(),
+            display_name: None,
+        };
+        let (a, b) = (make("a"), make("b"));
+        let local = &services.local;
+        local.accounts.save(&a).unwrap();
+        local.accounts.save(&b).unwrap();
+        let host = SyncHost::start(services.clone(), i18n, Box::new(|_| {}), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let mut status = host.status();
+        let client = Client::connect().await.unwrap();
+        client.pause().await.unwrap();
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, status.wait_for(|s| s.state == STATE_PAUSED))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut settings = local.settings.load().unwrap();
+        settings.select(&b.id, DriveItemId::new("folder"));
+        local.settings.save(&settings).unwrap();
+        let dir = settings.account_dir(&b);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edit");
+        std::fs::write(&path, "pending").unwrap();
+        local.accounts.remove(&a.id).unwrap();
+        let before = status.borrow_and_update().clone();
+        client.reconcile().await.unwrap();
+        tokio::time::timeout(timeout, status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*status.borrow(), before);
+        assert_eq!(client.status().await.unwrap().state, STATE_PAUSED);
+        assert_eq!(std::fs::read(&path).unwrap(), b"pending");
+        client.resume().await.unwrap();
+        tokio::time::timeout(
+            timeout,
+            status.wait_for(|s| s.state == STATE_IDLE && !s.errors.is_empty()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        host.shutdown().await;
     }
 
     #[test]

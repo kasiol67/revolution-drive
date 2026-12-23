@@ -97,11 +97,10 @@ pub fn spawn<T: Send + 'static>(
     abort
 }
 
-/// Makes the background process start a round now, to pick up a change in
-/// the settings (offline items, cache limit).
+/// Reconcile mounts and settings without resuming paused accounts.
 pub async fn wake_host() {
     if let Some(client) = revolution_drive_adapter_dbus::Client::connect().await {
-        let _ = client.sync_now().await;
+        let _ = client.reconcile().await;
     }
 }
 

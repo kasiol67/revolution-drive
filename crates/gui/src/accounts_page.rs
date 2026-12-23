@@ -240,7 +240,7 @@ impl AccountsPage {
         let t = &self.ctx.i18n;
         let dialog = adw::AlertDialog::new(
             Some(&t.tr("gui-oauth-setup-title")),
-            Some(&t.tr("gui-oauth-setup-body")),
+            Some(&t.tr("oauth-input-guidance")),
         );
         let list = gtk::ListBox::builder()
             .css_classes(["boxed-list"])
@@ -344,6 +344,10 @@ impl AccountsPage {
                 let Some(page) = weak.upgrade() else { return };
                 match result {
                     Ok(pending) => page.wait_for_sign_in(&button, pending),
+                    Err(e) if e.is_committed() => {
+                        button.set_sensitive(true);
+                        page.ctx.toast(&page.ctx.i18n.tr("error-vault-durability"));
+                    }
                     Err(_) => {
                         button.set_sensitive(true);
                         page.retry(&button);
@@ -468,7 +472,9 @@ impl AccountsPage {
             spawn(
                 async move {
                     let result = services.remove_account().disconnect(&expected).await;
-                    crate::ctx::wake_host().await;
+                    if result.is_ok() || matches!(&result, Err(revolution_drive_application::AppError::Credentials(e)) if e.is_committed()) {
+                        crate::ctx::wake_host().await;
+                    }
                     result
                 },
                 move |result| {

@@ -149,7 +149,13 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .credentials()
                 .remove_profile(&profile)
                 .await
-                .map_err(|_| i18n.tr("error-oauth-remove"))?;
+                .map_err(|e| {
+                    if e.is_committed() {
+                        i18n.tr("error-vault-durability")
+                    } else {
+                        i18n.tr("error-oauth-remove")
+                    }
+                })?;
         }
         Command::Account(AccountCommand::Import(path)) => {
             use revolution_drive_composition::ClientConfig;
@@ -157,7 +163,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             let config = match path {
                 Some(path) => ClientConfig::import(&path),
                 None => {
-                    eprintln!("{}", i18n.tr("gui-oauth-setup-body"));
+                    eprintln!("{}", i18n.tr("oauth-input-guidance"));
                     ClientConfig::manual(
                         hidden(i18n, "gui-oauth-client-id")?,
                         hidden(i18n, "gui-oauth-client-secret")?,
@@ -170,7 +176,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .credentials()
                 .add_profile(config.client_id, config.client_secret)
                 .await
-                .map_err(|_| i18n.tr("gui-keyring-body"))?;
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
             println!("{name}");
         }
         Command::Account(AccountCommand::Add(profile)) => {
@@ -217,7 +223,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 );
                 // The background process mounts it on its next round.
                 if let Some(client) = Client::connect().await {
-                    let _ = client.sync_now().await;
+                    let _ = client.reconcile().await;
                 }
             }
         }
@@ -253,14 +259,14 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         Command::Account(AccountCommand::Remove { email }) => {
             let email = Email::parse(&email).map_err(|e| i18n.domain_error(&e))?;
             let services = Services::new(i18n).await?;
-            let removed = services
-                .remove_account()
-                .execute(&email)
-                .await
-                .map_err(app_error)?;
-            if let Some(client) = Client::connect().await {
-                let _ = client.sync_now().await;
+            let result = services.remove_account().execute(&email).await;
+            if (result.is_ok()
+                || matches!(&result, Err(revolution_drive_application::AppError::Credentials(e)) if e.is_committed()))
+                && let Some(client) = Client::connect().await
+            {
+                let _ = client.reconcile().await;
             }
+            let removed = result.map_err(app_error)?;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -326,7 +332,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             );
             // The background process mounts or unmounts on its next round.
             if let Some(client) = Client::connect().await {
-                let _ = client.sync_now().await;
+                let _ = client.reconcile().await;
             }
         }
         Command::Config(ConfigCommand::SyncRoot { path }) => {
@@ -680,7 +686,7 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
     let wake = || async {
         // The background process downloads (or releases) on its next round.
         if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
+            let _ = client.reconcile().await;
         }
     };
     match command {
@@ -756,7 +762,7 @@ async fn cache(i18n: &Localizer, command: CacheCommand) -> Result<(), String> {
         );
         // The background process applies it on its next round.
         if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
+            let _ = client.reconcile().await;
         }
         return Ok(());
     }

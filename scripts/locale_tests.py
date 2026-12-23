@@ -158,6 +158,7 @@ def authentication():
                             os.write(master, value + b"\n")
                         out, err = child.communicate(timeout=10)
                         clean(output + out + err)
+                        assert message("oauth-input-guidance") in output and b"+" not in output
                         assert message("gui-keyring-body") in err and child.returncode != 0
                         assert not select.select([master], [], [], 0)[0]
                     finally:
@@ -166,8 +167,8 @@ def authentication():
             finally:
                 os.close(master)
                 os.close(slave)
-            run("config", "sync-root", home)
-            run("config", "sync-root", home / "data/revolution-drive/credentials")
+            for root in (home, home / "data/revolution-drive/credentials"):
+                assert message("error-invalid-sync-root").split(b"{")[0].strip() in run("config", "sync-root", root)
             assert not list(home.rglob("accounts.toml"))
             assert not list(home.rglob("vault.v1"))
             assert not list(home.rglob("settings.toml"))

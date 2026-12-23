@@ -290,7 +290,7 @@ impl AccountPage {
                     .map_err(|e| i18n.app_error(&e))?;
                 // The background process mounts or unmounts on its next round.
                 if let Some(client) = revolution_drive_adapter_dbus::Client::connect().await {
-                    let _ = client.sync_now().await;
+                    let _ = client.reconcile().await;
                 }
                 Ok::<_, String>(change)
             },
