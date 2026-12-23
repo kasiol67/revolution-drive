@@ -95,6 +95,10 @@ where
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
         let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        // A stale event is not permission to clean up a retained mapping.
+        if !settings.is_selected(&account.id, folder) {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         settings.deselect(&account.id, folder);
         let dir = settings.account_dir(account);
         if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
@@ -251,6 +255,25 @@ mod tests {
 
         let result = w.change().select(&w.ana, &DriveItemId::new("f")).await;
         assert!(matches!(result, Err(AppError::NotAFolder(_))));
+    }
+
+    #[tokio::test]
+    async fn stale_deselection_cannot_clean_up_a_retained_mapping() {
+        let w = world();
+        w.select_and_sync().await;
+        let folder = DriveItemId::new("docs");
+        w.settings.update(|s| s.deselect(&w.ana.id, &folder));
+        let files = w.fs.files_under(DIR);
+        let mappings = w.state.items(&w.ana.id).unwrap();
+        assert!(!files.is_empty());
+        assert!(
+            w.change()
+                .deselect(&w.ana, &folder, LocalCopies::Remove)
+                .is_err()
+        );
+        assert_eq!(files, w.fs.files_under(DIR));
+        assert_eq!(mappings, w.state.items(&w.ana.id).unwrap());
+        assert!(w.drive.requests().is_empty());
     }
 
     #[tokio::test]

@@ -81,7 +81,13 @@ impl LocalServices {
         Filesystem,
         revolution_drive_adapter_localfs::DiskStaging,
     > {
-        SetSyncMode::new(&self.settings, &self.state, &self.fs, staging)
+        SetSyncMode::new(
+            &self.settings,
+            &self.state,
+            &self.fs,
+            staging,
+            &self.accounts,
+        )
     }
 
     pub fn set_notifications(&self) -> SetNotifications<'_, TomlSettingsRepository> {
@@ -176,12 +182,14 @@ impl Services {
         TomlAccountRepository,
         TomlSettingsRepository,
         Arc<SqliteDriveIndex>,
+        SqliteSyncState,
     > {
         RemoveAccount::new(
             &self.tokens,
             &self.local.accounts,
             &self.local.settings,
             &self.local.index,
+            &self.local.state,
         )
     }
 

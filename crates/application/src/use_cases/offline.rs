@@ -668,10 +668,16 @@ mod tests {
             };
             let disconnect = async {
                 barrier.wait().await;
-                RemoveAccount::new(&w.tokens, &accounts, &w.settings, &w.index)
-                    .disconnect(&w.ana)
-                    .await
-                    .unwrap();
+                RemoveAccount::new(
+                    &w.tokens,
+                    &accounts,
+                    &w.settings,
+                    &w.index,
+                    &InMemorySyncState::default(),
+                )
+                .disconnect(&w.ana)
+                .await
+                .unwrap();
                 barrier.wait().await;
             };
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {

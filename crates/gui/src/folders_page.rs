@@ -3,11 +3,23 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use revolution_drive_application::AppError;
-use revolution_drive_application::use_cases::LocalCopies;
 use revolution_drive_domain::{Account, DriveItemId, DriveKind};
-use revolution_drive_i18n::FluentValue;
 
 use crate::ctx::{Ctx, keep_alive, navigation_page, spawn};
+
+// Selecting is available. The old exclusion flow does not protect
+// nested selections or provide the approved Apply summary.
+fn can_select(selected: bool, inherited: bool) -> bool {
+    !selected && !inherited
+}
+
+#[test]
+fn exclusion_is_unavailable_for_selected_and_inherited_folders() {
+    assert!(can_select(false, false));
+    assert!(!can_select(true, false));
+    assert!(!can_select(true, true));
+    assert!(!can_select(false, true));
+}
 
 /// A folder the user can select and open.
 struct Entry {
@@ -166,7 +178,7 @@ impl FoldersPage {
     fn row(self: &Rc<Self>, entry: Entry) -> adw::ActionRow {
         let check = gtk::CheckButton::builder()
             .active(entry.selected || self.inherited)
-            .sensitive(!self.inherited)
+            .sensitive(can_select(entry.selected, self.inherited))
             .valign(gtk::Align::Center)
             .build();
         let row = adw::ActionRow::builder()
@@ -175,19 +187,26 @@ impl FoldersPage {
             .use_markup(false)
             .activatable(true)
             .build();
+        if entry.selected && !self.inherited {
+            check.set_tooltip_text(Some(&self.ctx.i18n.tr("gui-deselect-body")));
+        }
         row.add_prefix(&check);
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
 
         // Set while undoing a failed change, so the undo is not sent again.
         let reverting = Rc::new(Cell::new(false));
         let weak = Rc::downgrade(self);
-        let (id, name) = (entry.id.clone(), entry.name.clone());
+        let id = entry.id.clone();
         check.connect_toggled(move |check| {
             if reverting.get() {
                 return;
             }
             if let Some(page) = weak.upgrade() {
-                page.toggled(check, &id, &name, reverting.clone());
+                if check.is_active() && check.is_sensitive() {
+                    page.select(check, &id, reverting.clone());
+                } else {
+                    revert(check, &reverting);
+                }
             }
         });
 
@@ -207,20 +226,6 @@ impl FoldersPage {
         row
     }
 
-    fn toggled(
-        self: &Rc<Self>,
-        check: &gtk::CheckButton,
-        id: &DriveItemId,
-        name: &str,
-        reverting: Rc<Cell<bool>>,
-    ) {
-        if check.is_active() {
-            self.select(check, id, reverting);
-        } else {
-            self.ask_deselect(check, id, name, reverting);
-        }
-    }
-
     fn select(
         self: &Rc<Self>,
         check: &gtk::CheckButton,
@@ -235,96 +240,14 @@ impl FoldersPage {
             async move { services.change_selection().select(&account, &id).await },
             move |result| {
                 let Some(check) = check.upgrade() else { return };
-                check.set_sensitive(true);
                 if let Err(e) = result {
+                    check.set_sensitive(true);
                     revert(&check, &reverting);
                     if let Some(page) = weak.upgrade() {
                         page.ctx.toast(&page.ctx.i18n.app_error(&e));
                     }
-                }
-            },
-        );
-    }
-
-    /// Asks what to do with the downloaded files before deselecting.
-    fn ask_deselect(
-        self: &Rc<Self>,
-        check: &gtk::CheckButton,
-        id: &DriveItemId,
-        name: &str,
-        reverting: Rc<Cell<bool>>,
-    ) {
-        let i18n = &self.ctx.i18n;
-        let dialog = adw::AlertDialog::new(
-            Some(&i18n.tr_args("gui-deselect-title", [("name", name.to_owned().into())])),
-            Some(&i18n.tr("gui-deselect-body")),
-        );
-        dialog.add_responses(&[
-            ("cancel", &i18n.tr("gui-cancel")),
-            ("keep", &i18n.tr("gui-deselect-keep")),
-            ("remove", &i18n.tr("gui-deselect-remove")),
-        ]);
-        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-
-        let (weak, check_ref, id) = (Rc::downgrade(self), check.downgrade(), id.clone());
-        dialog.connect_response(None, move |_, response| {
-            let Some(check) = check_ref.upgrade() else {
-                return;
-            };
-            let copies = match response {
-                "keep" => LocalCopies::Keep,
-                "remove" => LocalCopies::Remove,
-                _ => return revert(&check, &reverting),
-            };
-            if let Some(page) = weak.upgrade() {
-                page.deselect(&check, &id, copies, reverting.clone());
-            }
-        });
-        dialog.present(Some(check));
-    }
-
-    fn deselect(
-        self: &Rc<Self>,
-        check: &gtk::CheckButton,
-        id: &DriveItemId,
-        copies: LocalCopies,
-        reverting: Rc<Cell<bool>>,
-    ) {
-        let services = self.ctx.services.clone();
-        let (account, id) = (self.account.clone(), id.clone());
-        let (weak, check) = (Rc::downgrade(self), check.downgrade());
-        check.upgrade().inspect(|c| c.set_sensitive(false));
-        spawn(
-            async move { services.change_selection().deselect(&account, &id, copies) },
-            move |result| {
-                let Some(check) = check.upgrade() else { return };
-                check.set_sensitive(true);
-                let Some(page) = weak.upgrade() else { return };
-                let i18n = &page.ctx.i18n;
-                match result {
-                    Ok(_) if copies == LocalCopies::Keep => {
-                        page.ctx.toast(&i18n.tr("gui-deselect-kept-files"))
-                    }
-                    Ok(report) => {
-                        let mut message = i18n.tr_args(
-                            "gui-deselect-removed",
-                            [("removed", FluentValue::from(report.removed))],
-                        );
-                        if !report.kept.is_empty() {
-                            let kept = i18n.tr_args(
-                                "gui-deselect-kept",
-                                [("count", FluentValue::from(report.kept.len()))],
-                            );
-                            message = format!("{message}. {kept}");
-                        }
-                        page.ctx.toast(&message);
-                    }
-                    Err(e) => {
-                        revert(&check, &reverting);
-                        page.ctx.toast(&i18n.app_error(&e));
-                    }
+                } else if let Some(page) = weak.upgrade() {
+                    check.set_tooltip_text(Some(&page.ctx.i18n.tr("gui-deselect-body")));
                 }
             },
         );

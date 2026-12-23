@@ -63,6 +63,8 @@ The compact view gives fast access to the current account, quota, pause and rece
 
 ## 5. Folder selection in Mirror mode
 
+The current development build disables deselection in GTK and rejects legacy CLI attempts before opening the profile. The approved flow below remains pending. Keep the existing exclusion engine tests active.
+
 When the user deselects a folder, show its path and account in the pending selection summary. Apply the same behavior to folders and nested exclusions. Use the existing Apply and Cancel controls (`gui-apply` and `gui-cancel`). There is no separate choice to keep the synchronized copies.
 
 - Use `gui-deselect-title` with the actual folder name in `$name`.

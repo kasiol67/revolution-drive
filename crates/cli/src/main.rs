@@ -11,7 +11,7 @@ use revolution_drive_adapter_dbus::Client;
 use revolution_drive_application::AppError;
 use revolution_drive_application::ports::{AccountRepository, PendingAuthorization};
 use revolution_drive_application::use_cases::{
-    Deletions, LocalCopies, SkipReason, SyncOptions, SyncProgress, SyncReport,
+    Deletions, SkipReason, SyncOptions, SyncProgress, SyncReport,
 };
 use revolution_drive_composition::host::{self, StartError, SyncHost};
 use revolution_drive_composition::stream::StreamEvent;
@@ -468,52 +468,13 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .map_err(app_error)?;
             println!("{}", i18n.tr("cli-folder-selected"));
         }
+        // Preserve parsing for old scripts, but neither legacy choice may
+        // access a profile or remove files in this development build.
         Command::Sync(SyncCommand::Deselect {
-            email,
-            folder,
-            remove_local,
-        }) => {
-            let services = Services::new(i18n).await?;
-            let account = find_account(&services.local, &email, i18n)?;
-            let copies = if remove_local {
-                LocalCopies::Remove
-            } else {
-                LocalCopies::Keep
-            };
-            let report = services
-                .change_selection()
-                .deselect(&account, &DriveItemId::new(folder), copies)
-                .map_err(app_error)?;
-            let path = |p: &std::path::Path| FluentValue::from(p.display().to_string());
-            for kept in &report.kept {
-                eprintln!("{}", i18n.tr_args("sync-conflict", [("path", path(kept))]));
-            }
-            for (failed, error) in &report.failures {
-                eprintln!(
-                    "{}",
-                    i18n.tr_args(
-                        "sync-failed",
-                        [
-                            ("path", path(failed)),
-                            ("error", i18n.app_error(error).into())
-                        ]
-                    )
-                );
-            }
-            match copies {
-                LocalCopies::Keep => println!("{}", i18n.tr("cli-folder-deselected")),
-                LocalCopies::Remove => println!(
-                    "{}",
-                    i18n.tr_args(
-                        "cli-folder-deselected-removed",
-                        [("removed", FluentValue::from(report.removed))]
-                    )
-                ),
-            }
-            if !report.failures.is_empty() {
-                return Err(String::new());
-            }
-        }
+            email: _email,
+            folder: _folder,
+            remove_local: _remove_local,
+        }) => return Err(i18n.tr("gui-deselect-body")),
     }
     Ok(())
 }

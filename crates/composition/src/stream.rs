@@ -327,7 +327,7 @@ pub fn mount(
     events: EventSink,
 ) -> Result<StreamMount, String> {
     use revolution_drive_application::ports::{
-        LocalFileSystem, SettingsRepository, SyncStateStore,
+        AccountRepository, LocalFileSystem, SettingsRepository, SyncStateStore,
     };
     // Also serialize custom mount setup across different accounts and
     // against sync-root moves. Check ancestors before any mkdir or traversal.
@@ -338,6 +338,20 @@ pub fn mount(
         .fs
         .ensure_unmounted(mountpoint)
         .map_err(storage)?;
+    if !services
+        .local
+        .accounts
+        .list()
+        .map_err(storage)?
+        .iter()
+        .any(|a| a.id == account.id && a.email == account.email)
+    {
+        return Err(
+            i18n.app_error(&revolution_drive_application::AppError::AccountNotFound(
+                account.email.clone(),
+            )),
+        );
+    }
     let _guard = services
         .local
         .state

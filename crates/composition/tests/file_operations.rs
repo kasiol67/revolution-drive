@@ -1353,7 +1353,8 @@ async fn au05_disconnect_cannot_retarget_pending_edit() {
     f.settings.save(&settings).unwrap();
     let active = &b;
     let index = fakes::InMemoryIndex::default();
-    let remove = RemoveAccount::new(&tokens, &accounts, &f.settings, &index);
+    let disconnect_state = f.state();
+    let remove = RemoveAccount::new(&tokens, &accounts, &f.settings, &index, &disconnect_state);
     remove.disconnect(&queued.0).await.unwrap();
     assert!(grant.rejected());
     assert!(tokens.access_token(&queued.0).await.is_err());
@@ -1396,4 +1397,60 @@ async fn au05_disconnect_cannot_retarget_pending_edit() {
     assert!(f.drive.requests().is_empty() && drive_b.requests().is_empty());
     assert_eq!(f.drive.raw("sample"), b"first");
     assert_eq!(drive_b.raw("sample"), b"other");
+}
+
+#[tokio::test]
+async fn au05_disconnect_is_busy_until_mirror_finishes_local_effects() {
+    use ports::AccountRepository;
+    use revolution_drive_application::{AppError, use_cases::RemoveAccount};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = Fixture::new();
+    f.pass().await;
+    let path = f.mapped("sample");
+    f.drive.remove("sample");
+    let b = account("B", "b@example.invalid");
+    let repo = fakes::InMemoryAccounts::with([f.owner.clone(), b.clone()]);
+    let credentials = f.tokens();
+    let access = credentials.access_token(&f.owner).await.unwrap();
+    let index = fakes::InMemoryIndex::default();
+    let disconnect_state = f.state();
+    let remove = RemoveAccount::new(&credentials, &repo, &f.settings, &index, &disconnect_state);
+    let tried = AtomicBool::new(false);
+    let before = f.settings.load().unwrap();
+    let progress = |_: &revolution_drive_application::use_cases::SyncProgress| {
+        if tried.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                assert!(matches!(
+                    rt.block_on(remove.disconnect(&f.owner)),
+                    Err(AppError::SyncInProgress(_))
+                ));
+            })
+            .join()
+            .unwrap();
+        });
+        assert!(!access.rejected());
+        assert_eq!(f.settings.load().unwrap(), before);
+        assert_eq!(repo.list().unwrap().len(), 2);
+    };
+    let report = SyncAccount::new(&credentials, &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &progress)
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty() && tried.load(Ordering::Relaxed));
+    let retained = f.mapped("child");
+    let bytes = fs::read(&retained).unwrap();
+    let mappings = f.state().items(&f.owner.id).unwrap();
+    remove.disconnect(&f.owner).await.unwrap();
+    assert!(access.rejected());
+    assert_eq!(repo.list().unwrap(), [b]);
+    assert_eq!(fs::read(retained).unwrap(), bytes);
+    assert_eq!(f.state().items(&f.owner.id).unwrap(), mappings);
+    assert!(f.drive.requests().is_empty());
 }

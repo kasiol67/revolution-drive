@@ -134,6 +134,8 @@ def authentication():
 
             assert message("error-oauth-client-missing") in run("account", "profiles", ok=True)
             assert not list(home.rglob("credentials"))
+            for legacy in ("--remove-local", "--keep-local"):
+                assert message("gui-deselect-body") in run("sync", "deselect", "a@example.invalid", "docs", legacy)
             source.write_bytes(markers[0])
             assert message("error-oauth-input") in run("account", "import", source)
             content = json.dumps({"installed": dict(zip(("client_id", "client_secret"),

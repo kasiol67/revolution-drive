@@ -122,7 +122,9 @@
       "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only",
       "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content",
       "file_operations/ex01_replaced_entries_survive_cleanup",
-      "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline"
+      "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline",
+      "revolution_drive_gui/folders_page::exclusion_is_unavailable_for_selected_and_inherited_folders",
+      "locale_tests.authentication"
     ],
     "gap": "Nested deselection and protected exports"
   },
@@ -295,7 +297,10 @@
       "revolution_drive_application/use_cases::sync_mode::tests::stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations",
       "revolution_drive_adapter_localfs/detects_nested_and_escaped_mountpoints",
       "revolution_drive_application/use_cases::offline::tests::delayed_metadata_cannot_restore_disconnected_selections_or_pins",
-      "revolution_drive_application/use_cases::settings::tests::rejects_a_root_inside_another_stream_before_creating_directories"
+      "revolution_drive_application/use_cases::settings::tests::rejects_a_root_inside_another_stream_before_creating_directories",
+      "file_operations/au05_disconnect_is_busy_until_mirror_finishes_local_effects",
+      "revolution_drive_application/use_cases::sync_mode::tests::disconnected_mode_dialog_cannot_remove_mirrored_files",
+      "revolution_drive_application/use_cases::change_selection::tests::stale_deselection_cannot_clean_up_a_retained_mapping"
     ]
   },
   "AU06": {

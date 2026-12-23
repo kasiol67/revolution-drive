@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 - Establish the independent development identity and separate local state. The draft remains unsuitable for personal data.
-- Support runtime-only OAuth desktop profiles in GTK and CLI, browser PKCE, encrypted local storage with the Secret portal in Flatpak and desktop Secret Service otherwise. Pause on lock, revocation or network failure. Disconnect by verified identity.
+- Support runtime-only OAuth desktop profiles in GTK and CLI, browser PKCE, encrypted local storage with the Secret portal in Flatpak and desktop Secret Service otherwise. Pause on lock, revocation or network failure. Disconnect by verified identity once Mirror releases its lock. Reject stale mode changes and keep legacy exclusion controls disabled.
 - Use ID-based account directories, account-scoped cache keys, protected staging records and exclusive Stream mounts. Retain prior email-named folders, legacy cache and unverified pending data for review. Avoid forcibly detaching an unverified stale mount.
 - Extend the isolated regression suite with a private Secret portal, simulated browser and token server, hidden CLI input and account isolation checks. Raise the project instruction budget to 65,536 bytes.
 - Remove credential embedding and parent detachment on Trash denial. Check the returned item ID and Trash state. Refuse existing partial files during downloads.

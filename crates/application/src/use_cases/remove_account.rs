@@ -2,37 +2,42 @@ use revolution_drive_domain::{Account, Email};
 
 use crate::ports::{
     AccountRepository, Authenticator, CredentialStore, DriveIndex, SettingsRepository,
+    SyncStateStore,
 };
 use crate::{AppError, TokenProvider};
 
 /// Unlinks an account from Revolution Drive: forgets its credentials, folder
 /// selection and Drive index. Local files are left untouched.
-pub struct RemoveAccount<'a, A, C, R, S, I> {
+pub struct RemoveAccount<'a, A, C, R, S, I, T> {
     tokens: &'a TokenProvider<A, C>,
     accounts: &'a R,
     settings: &'a S,
     index: &'a I,
+    state: &'a T,
 }
 
-impl<'a, A, C, R, S, I> RemoveAccount<'a, A, C, R, S, I>
+impl<'a, A, C, R, S, I, T> RemoveAccount<'a, A, C, R, S, I, T>
 where
     A: Authenticator,
     C: CredentialStore,
     R: AccountRepository,
     S: SettingsRepository,
     I: DriveIndex,
+    T: SyncStateStore,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
         accounts: &'a R,
         settings: &'a S,
         index: &'a I,
+        state: &'a T,
     ) -> Self {
         Self {
             tokens,
             accounts,
             settings,
             index,
+            state,
         }
     }
 
@@ -54,6 +59,13 @@ where
             .into_iter()
             .find(|a| a.id == expected.id && a.email == expected.email)
             .ok_or_else(|| AppError::AccountNotFound(expected.email.clone()))?;
+        // A Mirror worker holds this through planning and local effects.
+        // Return busy before changing either credentials or account metadata.
+        let _sync = self
+            .state
+            .try_lock(&account.id)
+            .map_err(AppError::Storage)?
+            .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
         // Credentials go first: if removing the account then fails, it can be
         // re-added, whereas the opposite order would leave an orphan secret.
         let deletion = self.tokens.credentials().delete(&account.id).await;
@@ -85,7 +97,8 @@ where
 mod tests {
     use super::*;
     use crate::use_cases::fakes::{
-        FakeAuth, InMemoryAccounts, InMemoryCredentials, InMemoryIndex, InMemorySettings, account,
+        FakeAuth, InMemoryAccounts, InMemoryCredentials, InMemoryIndex, InMemorySettings,
+        InMemorySyncState, account,
     };
     use revolution_drive_domain::{AccountId, DriveItemId};
 
@@ -109,10 +122,16 @@ mod tests {
             )
             .unwrap();
 
-        let removed = RemoveAccount::new(&tokens, &repo, &settings, &index)
-            .execute(&Email::parse("ana@x.com").unwrap())
-            .await
-            .unwrap();
+        let removed = RemoveAccount::new(
+            &tokens,
+            &repo,
+            &settings,
+            &index,
+            &InMemorySyncState::default(),
+        )
+        .execute(&Email::parse("ana@x.com").unwrap())
+        .await
+        .unwrap();
 
         assert_eq!(removed.id.as_str(), "1");
         assert_eq!(repo.list().unwrap(), [account("2", "zoe@x.com")]);
@@ -126,9 +145,15 @@ mod tests {
         let tokens = TokenProvider::new(FakeAuth::default(), InMemoryCredentials::default());
         let (repo, settings) = (InMemoryAccounts::default(), InMemorySettings::default());
 
-        let result = RemoveAccount::new(&tokens, &repo, &settings, &InMemoryIndex::default())
-            .execute(&Email::parse("ana@x.com").unwrap())
-            .await;
+        let result = RemoveAccount::new(
+            &tokens,
+            &repo,
+            &settings,
+            &InMemoryIndex::default(),
+            &InMemorySyncState::default(),
+        )
+        .execute(&Email::parse("ana@x.com").unwrap())
+        .await;
 
         assert!(matches!(result, Err(AppError::AccountNotFound(e)) if e.as_str() == "ana@x.com"));
     }

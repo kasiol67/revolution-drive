@@ -224,6 +224,7 @@ fn command(i18n: &Localizer) -> clap::Command {
                 )
                 .subcommand(
                     clap::Command::new("deselect")
+                        .hide(true)
                         .about(i18n.tr("cli-sync-deselect-about"))
                         .arg(email("cli-account-email"))
                         .arg(folder())
@@ -239,7 +240,7 @@ fn command(i18n: &Localizer) -> clap::Command {
                                 .action(ArgAction::SetTrue)
                                 .help(i18n.tr("cli-sync-remove-local")),
                         )
-                        // The user must choose explicitly what happens to downloaded files.
+                        // Validate legacy syntax before rejecting the unavailable operation.
                         .group(
                             ArgGroup::new("local-copies")
                                 .args(["keep-local", "remove-local"])
