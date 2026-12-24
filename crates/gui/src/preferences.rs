@@ -137,6 +137,23 @@ pub fn present(ctx: &Rc<Ctx>) {
     let advanced = adw::PreferencesGroup::builder()
         .title(i18n.tr("diag-advanced"))
         .build();
+    if let Ok(settings) = ctx.services.local.get_settings().execute() {
+        let context = ctx.clone();
+        let (switch, editor) = temporary_editor(i18n, settings.temporary, move |previous, next| {
+            if context
+                .services
+                .local
+                .set_temporary_files(previous, next)
+                .is_err()
+            {
+                return false;
+            }
+            spawn(wake_host(), move |()| {});
+            true
+        });
+        group.add(&switch);
+        advanced.add(&editor);
+    }
     advanced.add(&crate::diagnostics::button(i18n));
     page.add(&advanced);
     let dialog = adw::PreferencesDialog::new();
@@ -342,4 +359,181 @@ fn clear_cache(
             }
         },
     );
+}
+
+use revolution_drive_domain::local_name::TemporaryFiles;
+use revolution_drive_i18n::Localizer;
+
+fn temporary_editor(
+    lang: &Localizer,
+    initial: TemporaryFiles,
+    save: impl Fn(&TemporaryFiles, TemporaryFiles) -> bool + 'static,
+) -> (adw::SwitchRow, gtk::Box) {
+    let switch = adw::SwitchRow::builder()
+        .title(lang.tr("temporary-title"))
+        .subtitle(lang.tr("temporary-help"))
+        .active(initial.enabled)
+        .build();
+    let editor = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let label = gtk::Label::new(Some(&lang.tr("temporary-patterns")));
+    label.set_xalign(0.);
+    label.set_wrap(true);
+    editor.append(&label);
+    let text = gtk::TextView::builder()
+        .monospace(true)
+        .accepts_tab(false)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(10)
+        .right_margin(10)
+        .build();
+    text.update_property(&[gtk::accessible::Property::Label(
+        &lang.tr("temporary-patterns"),
+    )]);
+    label.set_mnemonic_widget(Some(&text));
+    let buffer = text.buffer();
+    buffer.set_text(&initial.patterns().join("\n"));
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&text)
+        .min_content_height(128)
+        .has_frame(true)
+        .build();
+    editor.append(&scroll);
+    let status = gtk::Label::new(None);
+    status.set_wrap(true);
+    status.set_xalign(0.);
+    editor.append(&status);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let reset = gtk::Button::with_label(&lang.tr("temporary-reset"));
+    let cancel = gtk::Button::with_label(&lang.tr("gui-cancel"));
+    let apply = gtk::Button::with_label(&lang.tr("gui-apply"));
+    apply.add_css_class("suggested-action");
+    for button in [&reset, &cancel, &apply] {
+        actions.append(button)
+    }
+    editor.append(&actions);
+    let saved = Rc::new(std::cell::RefCell::new(initial));
+    let reset_buffer = buffer.clone();
+    reset.connect_clicked(move |_| {
+        reset_buffer.set_text(&TemporaryFiles::default().patterns().join("\n"))
+    });
+    let last = saved.clone();
+    let cancel_buffer = buffer.clone();
+    let old = switch.clone();
+    let clear = status.clone();
+    cancel.connect_clicked(move |_| {
+        let last = last.borrow();
+        old.set_active(last.enabled);
+        cancel_buffer.set_text(&last.patterns().join("\n"));
+        clear.set_text("");
+    });
+    let draft = switch.clone();
+    let parse = |b: &gtk::TextBuffer, enabled| {
+        let value = b.text(&b.start_iter(), &b.end_iter(), false);
+        TemporaryFiles::new(enabled, value.lines().map(String::from).collect())
+    };
+    let invalid = lang.tr("temporary-invalid");
+    let submit = apply.downgrade();
+    let message = status.clone();
+    buffer.connect_changed(move |b| {
+        let valid = parse(b, false).is_some();
+        if let Some(submit) = submit.upgrade() {
+            submit.set_sensitive(valid)
+        }
+        message.set_text(if valid { "" } else { &invalid });
+    });
+    let language = lang.clone();
+    apply.connect_clicked(move |_| {
+        let Some(next) = parse(&buffer, draft.is_active()) else {
+            return;
+        };
+        if save(&saved.borrow(), next.clone()) {
+            buffer.set_text(&next.patterns().join("\n"));
+            saved.replace(next);
+            status.set_text(&language.tr("temporary-saved"));
+        } else {
+            status.set_text(&language.tr("temporary-failed"))
+        }
+    });
+    (switch, editor)
+}
+
+#[test]
+fn t01_temporary_preferences_are_a_keyboard_accessible_draft() {
+    if std::env::var_os("RD_TEMPORARY_GUI").is_none() {
+        let child = std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+                "--nocapture",
+            ])
+            .env("RD_TEMPORARY_GUI", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    adw::init().unwrap();
+    let saved = Rc::new(std::cell::RefCell::new(TemporaryFiles::default()));
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let lang = Localizer::new(tag);
+        let capture = saved.clone();
+        let (switch, editor) =
+            temporary_editor(&lang, saved.borrow().clone(), move |prior, next| {
+                assert_eq!(prior, &*capture.borrow());
+                capture.replace(next);
+                true
+            });
+        assert!(!switch.is_active());
+        assert_eq!(switch.title().as_str(), lang.tr("temporary-title"));
+        let scroll = editor
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let text = scroll.child().unwrap().downcast::<gtk::TextView>().unwrap();
+        assert!(!text.accepts_tab() && text.is_editable());
+        let buffer = text.buffer();
+        let actions = editor.last_child().unwrap();
+        let apply = actions
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let cancel = apply
+            .prev_sibling()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let reset = actions
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(apply.is_focusable() && cancel.is_focusable() && reset.is_focusable());
+        switch.set_active(true);
+        buffer.set_text("**?");
+        assert!(!apply.is_sensitive());
+        assert_eq!(*saved.borrow(), TemporaryFiles::default());
+        cancel.emit_clicked();
+        assert!(!switch.is_active());
+        buffer.set_text("żółć?.tmp\nżółć?.tmp");
+        switch.set_active(true);
+        apply.emit_clicked();
+        assert_eq!(saved.borrow().patterns(), ["żółć?.tmp"]);
+        assert!(saved.borrow().enabled);
+        reset.emit_clicked();
+        assert_eq!(saved.borrow().patterns().len(), 1);
+        switch.set_active(false);
+        apply.emit_clicked();
+        assert_eq!(*saved.borrow(), TemporaryFiles::default());
+    }
 }

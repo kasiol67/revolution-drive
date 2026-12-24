@@ -2,13 +2,20 @@
   "FS01": {
     "tests": [
       "file_operations/fs01_real_bytes_and_mappings",
-      "file_operations/divergent_mirror_uploads_preserve_existing_identities"
+      "file_operations/divergent_mirror_uploads_preserve_existing_identities",
+      "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
+      "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save"
     ]
   },
   "FS02": {
     "tests": [
       "file_operations/fs02_remote_replay",
-      "revolution_drive_application/use_cases::sync::tests::updates_files_changed_in_drive"
+      "revolution_drive_application/use_cases::sync::tests::updates_files_changed_in_drive",
+      "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
+      "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save",
+      "file_operations/queued_edit::t03_protected_directory_move_holds_the_mapped_subtree",
+      "file_operations/queued_edit::t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy",
+      "file_operations/queued_edit::t03_suppressed_folder_move_never_publishes_to_the_previous_parent"
     ],
     "gap": "Duplicate event delivery to the worker"
   },
@@ -30,7 +37,11 @@
       "file_operations/parent_repath_carries_the_exact_child_prompt_to_restore",
       "file_operations/stream_move_holds_divergent_responses_without_changing_the_index",
       "file_operations/mirror_reconciliation_requires_the_raw_name_and_sole_parent",
-      "file_operations/stream_moves_without_digests_require_the_original_timestamp"
+      "file_operations/stream_moves_without_digests_require_the_original_timestamp",
+      "file_operations/queued_edit::b03_ambiguous_pairs_never_authorize_writes",
+      "file_operations/queued_edit::b03_duplicate_after_approval_invalidates_the_pair",
+      "file_operations/queued_edit::b03_selection_replaced_above_a_preserved_parent",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
     ],
     "gap": "Move nested folders between parents in both directions"
   },
@@ -41,7 +52,46 @@
       "file_operations/fs04_equal_metadata_replacement_verifies_bytes_before_rebinding",
       "revolution_drive_application/streaming::tests::saving_through_a_temporary_file_keeps_the_files_identity",
       "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause",
-      "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart"
+      "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b01_verified_refresh_requires_review",
+      "file_operations/queued_edit::b02_replacement_at_each_review_boundary",
+      "revolution_drive_domain/local_name::t02_whole_basename_wildcards_and_protection",
+      "file_operations/queued_edit::t02_filtered_files_and_user_companions_are_independent",
+      "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
+      "file_operations/queued_edit::t06_replacement_before_session_sends_no_bytes",
+      "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
+      "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
+      "file_operations/queued_edit::t02_custom_names_extensions_and_an_external_sentinel",
+      "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts",
+      "file_operations/queued_edit::b06_long_copy_names_fit_the_destination_and_private_writer",
+      "file_operations/queued_edit::b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies",
+      "file_operations/queued_edit::t03_suppressed_folder_move_never_publishes_to_the_previous_parent"
     ]
   },
   "FS05": {
@@ -55,7 +105,15 @@
       "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
       "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts",
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
-      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream"
+      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
+      "file_operations/queued_edit::t04_filter_changes_hold_work_and_never_grant_trash",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck",
+      "file_operations/queued_edit::t04_rule_change_precedes_disappearance_of_a_numbered_mapping",
+      "file_operations/queued_edit::t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy",
+      "file_operations/queued_edit::t04_filtered_generated_shortcut_can_only_return_with_verified_bytes"
     ],
     "gap": "Durable offline Mirror edits and conflict after pause"
   },
@@ -68,7 +126,11 @@
       "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
       "file_operations/filtered_mirror_identity_does_not_authorize_deletion_or_path_reuse",
       "file_operations/overlapping_mirror_selections_require_complete_stable_membership",
-      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest"
+      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest",
+      "file_operations/queued_edit::t06_replacement_before_session_sends_no_bytes",
+      "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
+      "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
     ],
     "gap": "Disk full, denied writes and user edits during recovery"
   },
@@ -91,22 +153,60 @@
       "revolution_drive_adapter_cache/tests::cache_paths_do_not_alias_or_follow_links",
       "revolution_drive_adapter_localfs/staging::tests::staging_rejects_traversal_and_linked_data",
       "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow",
-      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
-    ],
-    "gap": "User-defined filename and extension filters"
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
+      "file_operations/queued_edit::b03_ambiguous_pairs_never_authorize_writes",
+      "revolution_drive_gui/preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+      "revolution_drive_adapter_config/settings::tests::t01_upgrade_and_restart_preserve_literal_patterns",
+      "revolution_drive_domain/local_name::t02_whole_basename_wildcards_and_protection",
+      "file_operations/queued_edit::t02_filtered_files_and_user_companions_are_independent",
+      "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
+      "file_operations/queued_edit::t04_filter_changes_hold_work_and_never_grant_trash",
+      "file_operations/queued_edit::t05_stream_retains_dirty_bytes_and_pins_across_restart",
+      "file_operations/queued_edit::b03_duplicate_after_approval_invalidates_the_pair",
+      "file_operations/queued_edit::t02_custom_names_extensions_and_an_external_sentinel",
+      "file_operations/queued_edit::b03_selection_replaced_above_a_preserved_parent",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t05_numbered_stream_edit_stays_filtered_across_remount",
+      "revolution_drive_application/use_cases::offline::tests::t05_protected_ancestors_and_long_names_never_fetch_content",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts",
+      "revolution_drive_application/streaming::tests::t05_working_copy_receipt_racing_a_save_never_trashes_either_id",
+      "file_operations/queued_edit::t05_protected_parent_holds_recovered_stages_and_open_handles",
+      "file_operations/queued_edit::t03_protected_directory_move_holds_the_mapped_subtree",
+      "file_operations/queued_edit::t02_selected_descendant_cannot_bypass_a_truncated_protected_ancestor",
+      "file_operations/queued_edit::t04_rule_change_precedes_disappearance_of_a_numbered_mapping",
+      "file_operations/queued_edit::b06_long_copy_names_fit_the_destination_and_private_writer",
+      "file_operations/queued_edit::b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies",
+      "file_operations/queued_edit::t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy",
+      "file_operations/queued_edit::t04_filtered_generated_shortcut_can_only_return_with_verified_bytes",
+      "file_operations/queued_edit::t03_suppressed_folder_move_never_publishes_to_the_previous_parent"
+    ]
   },
   "FS09": {
     "tests": [
       "file_operations/fs09_duplicate_survivors_and_other_account",
       "file_operations/au05_disconnect_cannot_retarget_pending_edit",
-      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval"
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
+      "file_operations/queued_edit::b03_ambiguous_pairs_never_authorize_writes",
+      "file_operations/queued_edit::b03_duplicate_after_approval_invalidates_the_pair",
+      "file_operations/queued_edit::b03_selection_replaced_above_a_preserved_parent",
+      "file_operations/queued_edit::t04_rule_change_precedes_disappearance_of_a_numbered_mapping"
     ],
     "gap": "Repeat deletion and replacement for duplicate folders and queued view changes"
   },
   "TR01": {
     "tests": [
       "file_operations/tr01_trash_then_restore",
-      "revolution_drive_adapter_google/drive::transport::trash_http_contract"
+      "revolution_drive_adapter_google/drive::transport::trash_http_contract",
+      "file_operations/queued_edit::t04_filter_changes_hold_work_and_never_grant_trash",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck"
     ]
   },
   "TR02": {
@@ -185,7 +285,28 @@
       "revolution_drive_application/streaming::tests::rmdir_checks_hidden_and_new_children_beyond_the_index",
       "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
-      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims"
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+      "file_operations/queued_edit::b03_ambiguous_pairs_never_authorize_writes",
+      "revolution_drive_domain/local_name::t02_whole_basename_wildcards_and_protection",
+      "file_operations/queued_edit::t02_filtered_files_and_user_companions_are_independent",
+      "file_operations/queued_edit::t04_filter_changes_hold_work_and_never_grant_trash",
+      "file_operations/queued_edit::b03_duplicate_after_approval_invalidates_the_pair",
+      "file_operations/queued_edit::t02_custom_names_extensions_and_an_external_sentinel",
+      "file_operations/queued_edit::b03_selection_replaced_above_a_preserved_parent",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t05_numbered_stream_edit_stays_filtered_across_remount",
+      "revolution_drive_application/use_cases::offline::tests::t05_protected_ancestors_and_long_names_never_fetch_content",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck",
+      "revolution_drive_application/streaming::tests::t05_working_copy_receipt_racing_a_save_never_trashes_either_id",
+      "file_operations/queued_edit::t03_protected_directory_move_holds_the_mapped_subtree",
+      "file_operations/queued_edit::t02_selected_descendant_cannot_bypass_a_truncated_protected_ancestor",
+      "file_operations/queued_edit::t04_rule_change_precedes_disappearance_of_a_numbered_mapping",
+      "file_operations/queued_edit::t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy",
+      "file_operations/queued_edit::t04_filtered_generated_shortcut_can_only_return_with_verified_bytes",
+      "file_operations/queued_edit::t03_suppressed_folder_move_never_publishes_to_the_previous_parent"
     ],
     "gap": "Missing DB, disconnection and access loss"
   },
@@ -198,7 +319,14 @@
       "file_operations/ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline",
       "revolution_drive_gui/folders_page::exclusion_is_unavailable_for_selected_and_inherited_folders",
       "locale_tests.authentication",
-      "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict"
+      "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict",
+      "file_operations/queued_edit::t04_filter_changes_hold_work_and_never_grant_trash",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t04_interruption_before_enqueue_preserves_the_digest_recheck",
+      "file_operations/queued_edit::t04_rule_change_precedes_disappearance_of_a_numbered_mapping",
+      "file_operations/queued_edit::t04_filtered_generated_shortcut_can_only_return_with_verified_bytes"
     ],
     "gap": "Nested deselection and protected exports"
   },
@@ -235,7 +363,11 @@
       "revolution_drive_application/use_cases::remove_account::tests::removes_account_credentials_selection_and_index",
       "file_operations/au05_disconnect_cannot_retarget_pending_edit",
       "revolution_drive_adapter_cache/tests::account_pins_survive_restart_pressure_and_incomplete_refresh",
-      "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks"
+      "revolution_drive_application/use_cases::offline::tests::incomplete_pin_listing_does_not_clear_saved_blocks",
+      "revolution_drive_domain/local_name::t02_whole_basename_wildcards_and_protection",
+      "file_operations/queued_edit::t02_filtered_files_and_user_companions_are_independent",
+      "file_operations/queued_edit::t02_custom_names_extensions_and_an_external_sentinel",
+      "file_operations/queued_edit::t02_selected_descendant_cannot_bypass_a_truncated_protected_ancestor"
     ],
     "gap": "Trace pause, unpin, eviction and unmount"
   },
@@ -254,7 +386,33 @@
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
       "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes",
       "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
-      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation"
+      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b04_concurrent_edit_needs_a_fresh_choice",
+      "file_operations/queued_edit::b04_converged_versions_refresh_the_verified_mapping"
     ],
     "gap": "Durable file choices and protected copies have synthetic coverage. Verify installed multi-account selection, conflict previews, late edits and interruption during replacement."
   },
@@ -263,7 +421,33 @@
       "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
-      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims"
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b04_concurrent_edit_needs_a_fresh_choice",
+      "file_operations/queued_edit::b04_converged_versions_refresh_the_verified_mapping"
     ],
     "gap": "User selection and timeout after creating copy"
   },
@@ -321,7 +505,14 @@
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
-      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "file_operations/queued_edit::t06_replacement_before_session_sends_no_bytes",
+      "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
+      "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
+      "file_operations/queued_edit::t04_unchanged_filtered_mapping_survives_recovery",
+      "file_operations/queued_edit::t04_filtered_uncertain_create_still_protects_the_moved_source",
+      "file_operations/queued_edit::t04_manual_retry_requires_the_exact_bound_source",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
     ],
     "gap": "Verify interrupted live sessions, provider throttling through transport and offline transitions in both mounted and Mirror workers. Controlled journal claims and workers cover initial metadata rejection, deadlines, uncertainty, permanent refusal and manual coalescing."
   },
@@ -363,7 +554,32 @@
       "file_operations/queued_edit::r4_mirror_edit_choices",
       "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
       "file_operations/queued_edit::r4_rechecks_after_approval",
-      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b02_replacement_at_each_review_boundary"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -384,7 +600,9 @@
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
-      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "file_operations/queued_edit::b05_legacy_updates_cannot_guess_replacements",
+      "revolution_drive_adapter_sqlite/journal::mirror_source_envelopes_fail_closed"
     ],
     "gap": "Version upgrades and pending upload evidence are covered separately. Exercise a crash across an upgrade during active offline staging and verify the restored queue."
   },
@@ -526,7 +744,11 @@
       "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
       "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json",
-      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview",
+      "revolution_drive_adapter_sqlite/checks::b07_mixed_groups_keep_blockers_across_restart",
+      "revolution_drive_gui/b07_hidden_rows_invalidate_keyboard_selection",
+      "locale_tests.recovery",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races"
     ],
     "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes. U1, U2, U4 and U5 require accessible review, six sections and local export preview."
   },
@@ -545,7 +767,9 @@
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
       "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
-      "locale_tests.recovery"
+      "locale_tests.recovery",
+      "revolution_drive_gui/preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+      "revolution_drive_adapter_config/settings::tests::t01_upgrade_and_restart_preserve_literal_patterns"
     ],
     "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets. U3, U4 and U7 require recovery access without a daemon or tray and service-side enforcement."
   },
@@ -569,7 +793,12 @@
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
       "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts",
-      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "file_operations/queued_edit::t05_stream_retains_dirty_bytes_and_pins_across_restart",
+      "file_operations/queued_edit::t05_numbered_stream_edit_stays_filtered_across_remount",
+      "revolution_drive_application/use_cases::offline::tests::t05_protected_ancestors_and_long_names_never_fetch_content",
+      "revolution_drive_application/streaming::tests::t05_working_copy_receipt_racing_a_save_never_trashes_either_id",
+      "file_operations/queued_edit::t05_protected_parent_holds_recovered_stages_and_open_handles"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -619,9 +848,14 @@
       "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
-      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "file_operations/queued_edit::t05_stream_retains_dirty_bytes_and_pins_across_restart",
+      "file_operations/queued_edit::t05_numbered_stream_edit_stays_filtered_across_remount",
+      "revolution_drive_application/use_cases::offline::tests::t05_protected_ancestors_and_long_names_never_fetch_content",
+      "revolution_drive_application/streaming::tests::t05_working_copy_receipt_racing_a_save_never_trashes_either_id",
+      "file_operations/queued_edit::t05_protected_parent_holds_recovered_stages_and_open_handles"
     ],
-    "gap": "Remount under pressure with dirty content"
+    "gap": "Disk staging, a pinned block, cache pressure and restart are covered in isolation. Verify a mounted FUSE remount under pressure with dirty content."
   },
   "PK01": {
     "tests": [
@@ -640,7 +874,9 @@
       "revolution_drive_i18n/tests::all_locales_define_the_same_messages",
       "locale_tests.lc01_report",
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
-      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "revolution_drive_gui/preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+      "revolution_drive_adapter_config/settings::tests::t01_upgrade_and_restart_preserve_literal_patterns"
     ]
   },
   "LC02": {
@@ -687,16 +923,29 @@
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
       "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
-      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview",
+      "revolution_drive_gui/preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+      "revolution_drive_adapter_config/settings::tests::t01_upgrade_and_restart_preserve_literal_patterns",
+      "revolution_drive_adapter_sqlite/checks::b07_mixed_groups_keep_blockers_across_restart",
+      "revolution_drive_gui/b07_hidden_rows_invalidate_keyboard_selection",
+      "locale_tests.recovery",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races"
     ],
-    "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
+    "gap": "Isolated GTK covers temporary preferences, selection and preview in four languages. Verify installed setup, focus order and assistive technology through the complete dialogs."
   },
   "LC07": {
     "tests": [
       "file_operations/lc07_replay_actions_under_two_languages",
       "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
-      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "revolution_drive_gui/preferences::t01_temporary_preferences_are_a_keyboard_accessible_draft",
+      "revolution_drive_adapter_config/settings::tests::t01_upgrade_and_restart_preserve_literal_patterns",
+      "revolution_drive_adapter_sqlite/checks::b07_mixed_groups_keep_blockers_across_restart",
+      "revolution_drive_gui/b07_hidden_rows_invalidate_keyboard_selection",
+      "locale_tests.recovery",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
     ],
     "gap": "Saved override, two paused accounts, queue and export policies"
   },
@@ -832,7 +1081,13 @@
   "MC06": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
-      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause"
+      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause",
+      "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
+      "file_operations/queued_edit::t06_replacement_before_session_sends_no_bytes",
+      "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
+      "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
+      "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
     ],
     "gap": "Exercise atomic replacements, duplicate names across accounts, verified echoes and extension changes through all clients."
   },
@@ -964,7 +1219,9 @@
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
       "revolution_drive_adapter_sqlite/segments::tests::j1_fixed_format_rejects_bad_frames",
-      "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented"
+      "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented",
+      "file_operations/queued_edit::b05_legacy_updates_cannot_guess_replacements",
+      "revolution_drive_adapter_sqlite/journal::mirror_source_envelopes_fail_closed"
     ],
     "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer. J1 and J6 require proof of format compatibility and interruption during migration."
   },
@@ -997,7 +1254,35 @@
       "file_operations/queued_edit::r4_mirror_edit_choices",
       "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
       "file_operations/queued_edit::r4_rechecks_after_approval",
-      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b01_verified_refresh_requires_review",
+      "file_operations/queued_edit::b05_legacy_updates_cannot_guess_replacements",
+      "revolution_drive_adapter_sqlite/journal::mirror_source_envelopes_fail_closed",
+      "file_operations/queued_edit::t04_filtered_generated_shortcut_can_only_return_with_verified_bytes"
     ],
     "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files. R3 and R4 must distinguish cursor-only work from queued operations. R5 to R8 and J7 require verified gap reconciliation without replay."
   },
@@ -1046,7 +1331,34 @@
       "file_operations/queued_edit::r4_mirror_edit_choices",
       "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
       "file_operations/queued_edit::r4_rechecks_after_approval",
-      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b02_replacement_at_each_review_boundary",
+      "file_operations/queued_edit::b04_concurrent_edit_needs_a_fresh_choice",
+      "file_operations/queued_edit::b04_converged_versions_refresh_the_verified_mapping"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results. R4, R6, R7 and J2 require reconciliation of journal attempts across an unknown external result."
   },
@@ -1079,7 +1391,11 @@
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
       "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes",
-      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "file_operations/queued_edit::b03_ambiguous_pairs_never_authorize_writes",
+      "file_operations/queued_edit::b03_duplicate_after_approval_invalidates_the_pair",
+      "file_operations/queued_edit::b03_selection_replaced_above_a_preserved_parent",
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
     ],
     "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },
@@ -1106,7 +1422,32 @@
       "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
       "locale_tests.recovery",
-      "file_operations/queued_edit::r4_mirror_edit_choices"
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b01_verified_refresh_requires_review"
     ],
     "gap": "Verify full real client comparison and approval across all worker paths. R1, R3, U1 and U3 require explicit review even at zero differences. Reading status cannot acknowledge a report."
   },
@@ -1132,7 +1473,40 @@
       "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation",
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
       "locale_tests.recovery",
-      "file_operations/queued_edit::r4_mirror_edit_choices"
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/queued_edit::a01_atomic",
+      "file_operations/queued_edit::a01_in_place",
+      "file_operations/queued_edit::a02_atomic",
+      "file_operations/queued_edit::a02_in_place",
+      "file_operations/queued_edit::a03_atomic",
+      "file_operations/queued_edit::a03_in_place",
+      "file_operations/queued_edit::a04_atomic",
+      "file_operations/queued_edit::a04_in_place",
+      "file_operations/queued_edit::a05_atomic",
+      "file_operations/queued_edit::a05_in_place",
+      "file_operations/queued_edit::a06_atomic",
+      "file_operations/queued_edit::a06_in_place",
+      "file_operations/queued_edit::a07_atomic",
+      "file_operations/queued_edit::a07_in_place",
+      "file_operations/queued_edit::a08_atomic",
+      "file_operations/queued_edit::a08_in_place",
+      "file_operations/queued_edit::a09_atomic",
+      "file_operations/queued_edit::a09_in_place",
+      "file_operations/queued_edit::a10_atomic",
+      "file_operations/queued_edit::a10_in_place",
+      "file_operations/queued_edit::a11_atomic",
+      "file_operations/queued_edit::a11_in_place",
+      "file_operations/queued_edit::a12_atomic",
+      "file_operations/queued_edit::a12_in_place",
+      "file_operations/queued_edit::b04_concurrent_edit_needs_a_fresh_choice",
+      "file_operations/queued_edit::b06_occupied_preview_and_private_failure_preserve_both",
+      "revolution_drive_adapter_sqlite/checks::b06_low_space_cannot_record_a_displaced_version",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview",
+      "file_operations/queued_edit::b04_converged_versions_refresh_the_verified_mapping",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy",
+      "file_operations/queued_edit::b06_long_copy_names_fit_the_destination_and_private_writer",
+      "file_operations/queued_edit::b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes. R5, R8, J8 and U1 to U3 require invalidation and a shared decision gate across client and worker paths."
   },
@@ -1145,7 +1519,12 @@
       "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
       "file_operations/r8_incomplete_root_blocks_until_rechecked",
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
-      "locale_tests.recovery"
+      "locale_tests.recovery",
+      "file_operations/queued_edit::b06_occupied_preview_and_private_failure_preserve_both",
+      "revolution_drive_adapter_sqlite/checks::b06_low_space_cannot_record_a_displaced_version",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy",
+      "file_operations/queued_edit::b06_long_copy_names_fit_the_destination_and_private_writer",
+      "file_operations/queued_edit::b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies"
     ],
     "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts. R8 and U3 require independent hold behavior in both approval orders."
   },
@@ -1163,7 +1542,14 @@
       "revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut",
       "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented",
       "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls",
-      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant"
+      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant",
+      "file_operations/queued_edit::b05_legacy_updates_cannot_guess_replacements",
+      "file_operations/queued_edit::b06_occupied_preview_and_private_failure_preserve_both",
+      "revolution_drive_adapter_sqlite/journal::mirror_source_envelopes_fail_closed",
+      "revolution_drive_adapter_sqlite/checks::b06_low_space_cannot_record_a_displaced_version",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy",
+      "file_operations/queued_edit::b06_long_copy_names_fit_the_destination_and_private_writer",
+      "file_operations/queued_edit::b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies"
     ],
     "gap": "Extend real process death checks to every file and sidecar during initial preservation, marker publication and interrupted setup. R3 and J2, J3, J6 to J8 require fault tests for journal durability, activation and restart."
   },
@@ -1181,9 +1567,11 @@
       "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
       "locale_tests.recovery",
       "file_operations/queued_edit::r4_mirror_edit_choices",
-      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview",
+      "revolution_drive_adapter_sqlite/checks::b07_mixed_groups_keep_blockers_across_restart",
+      "revolution_drive_gui/b07_hidden_rows_invalidate_keyboard_selection"
     ],
-    "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction. U1 to U7 require GUI-first diagnostics, all-file review, local ZIP privacy and limited startup."
+    "gap": "Isolated GTK selection and preview, persisted mixed decisions and export redaction are covered. Verify the installed review window, progress, keyboard navigation, activation and client redaction across desktop sessions."
   },
   "DS01": {
     "tests": [
@@ -1204,7 +1592,11 @@
       "revolution_drive_application/streaming::tests::legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit",
       "revolution_drive_application/streaming::tests::refreshed_versions_cannot_adopt_an_old_prefill_or_a_competing_truncation",
       "revolution_drive_application/streaming::tests::desktop_trash_retains_nested_stages_even_after_restart",
-      "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation"
+      "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation",
+      "file_operations/queued_edit::t05_stream_retains_dirty_bytes_and_pins_across_restart",
+      "file_operations/queued_edit::t05_numbered_stream_edit_stays_filtered_across_remount",
+      "revolution_drive_application/use_cases::offline::tests::t05_protected_ancestors_and_long_names_never_fetch_content",
+      "file_operations/queued_edit::t05_protected_parent_holds_recovered_stages_and_open_handles"
     ],
     "gap": "Eviction races. Simulate incomplete pin discovery, a pin added during cleanup, active reads, conflicting account IDs and a restart without the full snapshot. Preserve every uncertain entry."
   },
@@ -1234,7 +1626,10 @@
       "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget",
       "file_operations/incomplete_digestless_download_preserves_the_previous_mapping_and_bytes",
       "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
-      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch",
+      "file_operations/queued_edit::b06_occupied_preview_and_private_failure_preserve_both",
+      "revolution_drive_adapter_sqlite/checks::b06_low_space_cannot_record_a_displaced_version",
+      "file_operations/queued_edit::b06_approved_copy_rechecks_policy_and_cloud_occupancy"
     ],
     "gap": "Inject short writes, failed flushes and changing quotas on every affected volume."
   },

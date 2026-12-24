@@ -4,6 +4,8 @@
 
 It defines required behavior and acceptance tests. Check the current implementation before reporting support.
 
+The [temporary file switch](temporary-files.md) affects sync eligibility only. It never grants cleanup permission. Preserve excluded dirty stages, unresolved edits and required recovery copies. A user filename pattern cannot make client staging, history or private state eligible for synchronization.
+
 > **Preserve the last complete copy and every unsent change.** If the application cannot prove that data is disposable, keep it and explain why the operation is waiting. Storage maintenance must never cause a Google Drive mutation.
 
 Start with [Safety rules](#safety-rules). Read the sections relevant to the change.

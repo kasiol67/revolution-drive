@@ -75,6 +75,7 @@ impl Default for InMemorySettings {
             shared_drives_folder: "Shared drives".into(),
             poll_interval_secs: Settings::DEFAULT_POLL_INTERVAL_SECS,
             notifications: true,
+            temporary: Default::default(),
             streamed: std::collections::BTreeSet::new(),
             offline: BTreeMap::new(),
             cache_limit: Settings::DEFAULT_CACHE_LIMIT,
@@ -831,7 +832,13 @@ impl DriveService for FakeDrive {
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
         match target {
-            UploadTarget::New { parent, .. } => self.record("create", parent),
+            UploadTarget::New { parent, .. } => {
+                if let Some(hook) = self.before_session.lock().unwrap().take() {
+                    hook()
+                }
+                content.check_source().map_err(PortError::before_upload)?;
+                self.record("create", parent)
+            }
             UploadTarget::Existing(prior, _) => {
                 if self.bump_before_session.swap(false, Ordering::Relaxed) {
                     self.recovery_version.fetch_add(1, Ordering::Relaxed);
@@ -1200,6 +1207,7 @@ impl FakeFileSystem {
 fn meta(node: &Node) -> LocalMetadata {
     match node {
         Node::Dir { inode } => LocalMetadata {
+            device: 1,
             is_dir: true,
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
@@ -1210,6 +1218,7 @@ fn meta(node: &Node) -> LocalMetadata {
             modified,
             inode,
         } => LocalMetadata {
+            device: 1,
             is_dir: false,
             size: content.len() as u64,
             modified: *modified,

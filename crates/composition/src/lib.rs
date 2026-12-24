@@ -233,6 +233,42 @@ impl LocalServices {
         )
     }
 
+    /// Mark every affected identity before publishing the new policy. A
+    /// failed settings write leaves a conservative recheck, never a deletion.
+    pub fn set_temporary_files(
+        &self,
+        previous: &revolution_drive_domain::local_name::TemporaryFiles,
+        next: revolution_drive_domain::local_name::TemporaryFiles,
+    ) -> Result<(), revolution_drive_application::ports::PortError> {
+        use revolution_drive_application::ports::{
+            AccountRepository, PortError, SyncStateStore, SyncedKind,
+        };
+        let _lock = self.settings.begin_change()?;
+        let mut settings = self.settings.load()?;
+        if settings.temporary != *previous {
+            return Err(PortError::isolation());
+        }
+        let mut leases = Vec::new();
+        for account in self.accounts.list()? {
+            if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+                continue;
+            }
+            leases.push(
+                self.state
+                    .try_lock(&account.id)?
+                    .ok_or_else(PortError::isolation)?,
+            );
+            for item in self.state.items(&account.id)? {
+                if item.kind != SyncedKind::Folder && previous.recheck_assignment(&next, &item.path)
+                {
+                    self.state.filter_boundary(&account.id, &item, true)?;
+                }
+            }
+        }
+        settings.temporary = next;
+        self.settings.save(&settings)
+    }
+
     pub fn set_notifications(&self) -> SetNotifications<'_, TomlSettingsRepository> {
         SetNotifications::new(&self.settings)
     }
@@ -468,6 +504,7 @@ fn default_settings(i18n: &Localizer) -> Result<Settings, String> {
         shared_drives_folder: "Shared drives".into(),
         poll_interval_secs: Settings::DEFAULT_POLL_INTERVAL_SECS,
         notifications: true,
+        temporary: Default::default(),
         streamed: std::collections::BTreeSet::new(),
         offline: BTreeMap::new(),
         cache_limit: Settings::DEFAULT_CACHE_LIMIT,

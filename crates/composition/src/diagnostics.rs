@@ -432,7 +432,7 @@ mod tests {
             utc: v.checked - 5,
             position: 1,
             account: "alice-private@example.invalid".into(),
-            path: "/private/location/cloud-id-177".into(),
+            path: "/private/location/cloud-id-177/mirror-source/1/9/7/2/*.customer-tmp".into(),
             kind: "https://private.invalid/oauth",
             result: "private-error-42",
         });
@@ -536,6 +536,8 @@ mod tests {
             "cloud-id-177",
             "private.invalid",
             "private-error",
+            "mirror-source/",
+            "customer-tmp",
             "oauth",
         ] {
             assert!(!report.text().contains(marker));

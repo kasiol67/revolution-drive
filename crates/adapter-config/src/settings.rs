@@ -26,6 +26,8 @@ struct SettingsFile {
     shared_drives_folder: Option<String>,
     poll_interval_secs: Option<u64>,
     notifications: Option<bool>,
+    sync_temporary_files: Option<bool>,
+    temporary_patterns: Option<Vec<String>>,
     cache_limit_bytes: Option<u64>,
     /// Keyed by account id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -139,7 +141,17 @@ impl SettingsRepository for TomlSettingsRepository {
             }
         }
         let defaults = self.defaults.clone();
+        let temporary = revolution_drive_domain::local_name::TemporaryFiles::new(
+            file.sync_temporary_files.unwrap_or(false),
+            file.temporary_patterns.unwrap_or_else(|| {
+                revolution_drive_domain::local_name::TemporaryFiles::default()
+                    .patterns()
+                    .to_vec()
+            }),
+        )
+        .ok_or_else(PortError::isolation)?;
         let settings = Settings {
+            temporary,
             sync_root: file.sync_root.unwrap_or(defaults.sync_root),
             my_drive_folder: file.my_drive_folder.unwrap_or(defaults.my_drive_folder),
             shared_drives_folder: file
@@ -230,6 +242,8 @@ impl SettingsRepository for TomlSettingsRepository {
             shared_drives_folder: Some(settings.shared_drives_folder.clone()),
             poll_interval_secs: Some(settings.poll_interval_secs),
             notifications: Some(settings.notifications),
+            sync_temporary_files: Some(settings.temporary.enabled),
+            temporary_patterns: Some(settings.temporary.patterns().to_vec()),
             cache_limit_bytes: Some(settings.cache_limit),
             accounts: BTreeMap::new(),
         };
@@ -264,6 +278,7 @@ mod tests {
             shared_drives_folder: "Drives compartilhados".into(),
             poll_interval_secs: 60,
             notifications: true,
+            temporary: Default::default(),
             streamed: BTreeSet::new(),
             offline: BTreeMap::new(),
             cache_limit: Settings::DEFAULT_CACHE_LIMIT,
@@ -283,6 +298,34 @@ mod tests {
         let _held = settings.begin_change().unwrap();
         assert!(accounts.begin_change().is_err());
         assert!(settings.begin_change().is_err());
+    }
+
+    #[test]
+    fn t01_upgrade_and_restart_preserve_literal_patterns() {
+        use revolution_drive_domain::local_name::TemporaryFiles;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let open = || TomlSettingsRepository::new(&path, defaults());
+        assert_eq!(open().load().unwrap().temporary, TemporaryFiles::default());
+        fs::write(&path, "notifications = false\n").unwrap();
+        let mut settings = open().load().unwrap();
+        assert_eq!(settings.temporary, TemporaryFiles::default());
+        for id in ["A", "B"] {
+            settings.select(&AccountId::new(id), DriveItemId::new("root"))
+        }
+        for patterns in [
+            vec!["żółć?.tmp".into(), "żółć?.tmp".into(), "[a]".into()],
+            vec![],
+        ] {
+            settings.temporary = TemporaryFiles::new(true, patterns).unwrap();
+            open().save(&settings).unwrap();
+            let saved = fs::read(&path).unwrap();
+            assert!(TemporaryFiles::new(false, vec!["../*".into()]).is_none());
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            assert_eq!(open().load().unwrap(), settings);
+            assert_eq!(settings.selections.len(), 2);
+        }
+        assert!(settings.temporary.patterns().is_empty());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::PortError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalMetadata {
+    pub device: u64,
     pub is_dir: bool,
     pub size: u64,
     pub modified: SystemTime,

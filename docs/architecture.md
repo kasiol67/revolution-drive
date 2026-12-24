@@ -83,6 +83,12 @@ Composition must establish a verified local profile and check [recovery state](s
 4. Implement limited startup, the six [Diagnostics sections](diagnostics.md#six-sections), accessible review, local ZIP preview and CLI parity. Keep the redacted report model independent of private journal decoding and display.
 5. Register executable evidence for the [phase 3.2 scenarios](recovery-tests.md), report remaining gaps and update actual implementation notes and the unreleased changelog. Each preceding change also requires the full regression run.
 
+## Phase 3.2.2 boundaries
+
+1. Reproduce the replacement case in the existing Mirror and SQLite fixture. Extend [recovery](atomic-save-recovery.md) in the shared service. Reuse the journal, review and approval path. Document the smallest necessary evidence extension and its migration.
+2. Share [temporary file classification](temporary-files.md) through existing settings, watcher, scan, planner and Stream paths. Retain the current quiet period and separate dispatch safeguards. Keep the existing desktop and CLI behavior aligned.
+3. Link [actual executable evidence](phase-3.2.2-tests.md) and record remaining gaps. This phase covers these specific filters and recovery changes. Broader folder selection, performance work and phase 4 remain separate.
+
 ## Release gaps and proposed sequence
 
 [Release requirements](requirements.md) and the [case map](../scripts/cases.json) govern completion. Phase 3.2 is approved for the journal, verified recovery, mandatory review and GUI diagnostics. Phase 4 requires separate approval. Later sequencing is proposed. All items remain in scope for 0.1.0.
@@ -103,3 +109,5 @@ State publication in [the SQLite adapter](../crates/adapter-sqlite/src/lib.rs) w
 [GTK Diagnostics](../crates/gui/src/diagnostics.rs) and CLI use the [same inspection and report builder](../crates/composition/src/diagnostics.rs). Read-only diagnostics use no worker or authorization flow. Revealing local activity names is a separate access check. The export projection has no path, account, error-text or identifier fields. Both ZIP entries come from one immutable preview. Publication rechecks source, settings, mount, directory identity and available space before linking an anonymous private file without replacement.
 
 The Google recovery GET requests driveId and version. The current item must match its expected root and live ID. A binary file needs positive download capability. Each Mirror item and each pinned Stream item contributes a provider revision to the comparison. A saved Mirror choice includes that revision in its evidence. The planner rechecks it against Drive before admitting the reviewed operation. Simulated providers without a monotonic revision use structural equality of the complete item.
+
+The [shared classifier](../crates/domain/src/local_name.rs) separates protected and excluded names from optional temporary matches. Mirror retains unfiltered facts for rename detection and limits planning to eligible entries. A durable filter marker keeps disappearance across a policy change separate from verified deletion. Stream evaluates the policy when listing and publishing staged data. A confirmed transfer keeps its receipt. [Recovery](atomic-save-recovery.md#implementation-and-limits) reuses the same services, journal and GTK review.

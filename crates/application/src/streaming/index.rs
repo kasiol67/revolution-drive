@@ -614,8 +614,9 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         scope: crate::ports::TrashScope,
         guard: &crate::ports::TrashCheck<'_>,
     ) -> Result<(), PortError> {
-        let members = crate::ports::verified_trash(&self.drive, token, item, parent, scope).await?;
-        guard(&members)?;
+        let entries = crate::ports::verified_trash(&self.drive, token, item, parent, scope).await?;
+        guard(&entries)?;
+        let members: Vec<_> = entries.iter().map(|item| item.id.clone()).collect();
         let id = &item.id;
         let mut intent =
             Intent::provider(&self.account, "stream-trash", Some(id), Some(parent), "");

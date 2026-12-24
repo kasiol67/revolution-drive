@@ -14,6 +14,10 @@ At revision `a99c8cb9` two paths changed the installed generation from 6 to 7, w
 
 Reproduce the setup before changing it. Then add permanent tests for the desired results below. Derive generation values from the fixture. Current generation numbers, row ordering, translated labels and a fixed count of journal records are not product requirements. Never preserve a dead end as a success condition. Retain the protection against unproven gaps and provisional commits.
 
+## R4 extension for replaced files
+
+Run [the 3.2.2 cases](phase-3.2.2-tests.md) in addition to the earlier R4 tests. Replace before enqueue to exercise the new verified path. Replace after enqueue to prove that a stale operation stays blocked. Replacing a file after review also invalidates the old decision. Record both positive and negative evidence separately.
+
 ## Recovery outcomes
 
 | Check | Existing cases | Arrangement and required observations |
@@ -73,7 +77,7 @@ These are executable checks in the development tree. The right column describes 
 | R3 | `file_operations/r3_background_cursor_restores_existing_root` | Background poll with manual and automatic sources, missing and corrupt state, idle restart |
 | R4 | `file_operations/r4_queued_is_not_a_poll` | Unsent exact update with intact budget. An opaque synthetic revision and an already claimed update stay paused |
 | R4 | `file_operations/queued_edit::r4_mirror_edit_choices` | Kill Mirror between enqueue and dispatch. Check both kinds of state loss, all three choices, cancellation, restart, rescan, independent pause, approval, original operation and budget, displaced bytes and exact mutations through an idle pass. |
-| R4 | `file_operations/queued_edit::r4_changed_evidence_holds_the_upload`, `file_operations/queued_edit::r4_unproven_updates_remain_blocked`, `file_operations/queued_edit::r4_rechecks_after_approval` | Reject changed bytes, inode, provider version, permissions, parent, identity, missing coordinates, outstanding conflicts and attempted transfers. Repeat provider version drift after approval. |
+| R4 | `file_operations/queued_edit::r4_changed_evidence_holds_the_upload`, `file_operations/queued_edit::r4_unproven_updates_remain_blocked`, `file_operations/queued_edit::r4_rechecks_after_approval` | Reject changes to the queued source bytes or inode after enqueue, changed provider version, permissions, parent or identity, missing coordinates, outstanding conflicts and attempted transfers. Repeat provider version drift after approval. |
 | R4, U4 | `revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview` | Click GTK choice buttons for a mixed synthetic selection in all four languages. Check the copy name, excluded rows and Save after failed inspection. The SQLite service tests exercise the real decisions separately. |
 | R5 | `file_operations/r5_returned_copy_expires_prior_review` | Returned newer copy with and without restart, expiration of the old grant |
 | R6 | `revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims` | Two owners, 100 updates and 30 moves in one mixed commit. Missing owners keep their holds without exposing coordinates. Full provider combinations remain open |
@@ -98,3 +102,7 @@ These are executable checks in the development tree. The right column describes 
 The supplementary `locale_tests.recovery` check uses the isolated binary on an empty account set. It compares healthy and limited CLI JSON, damages the synthetic state, exercises desktop diagnostic and notification actions over a private session bus, rejects an approval flag and redirected confirmation, and drives the two foreground confirmations through a pseudoterminal. A repeated backup search must preserve one set of originals. This supplements R1, R5, U3, U4 and U5. Live identity and installed portal tests remain separate.
 
 The existing `file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate` check now repeats each choice with a provider version, changes just the version after approval and again at the adapter’s final pre-session read, and reopens a second incident before the first approved effect. It checks the current choice, preserved copy, final bytes and absence of stale effects. The fake changes local bytes at equal length before a session and after the first part, and changes only the provider version between parts. After a partial transfer it requires one attempted part, an uncertain claim and unchanged remote content.
+
+## Replacement regression coverage
+
+The [executable matrix](phase-3.2.2-tests.md#executable-evidence) distinguishes editing the mapped inode, replacing it before enqueue and replacing the observed source again. A choice can cover only one verified pair and its exact unclaimed operation. Tests inspect the queued revision, operation counters and final bytes. A manual pause survives activation. Group and visibility tests keep unverified and deferred items outstanding across restart.

@@ -2025,3 +2025,45 @@ async fn file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncati
     assert!(open.is_err());
     assert!(w.staging.list().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn t05_working_copy_receipt_racing_a_save_never_trashes_either_id() {
+    let w = world(Duration::from_secs(60));
+    w.settings.update(|s| s.temporary.enabled = true);
+    let docs = w.docs().await;
+    let temp = w.fs().create(docs, "draft.tmp").await.unwrap();
+    w.fs().write(temp.attr.id, 0, b"new version").unwrap();
+
+    // Its upload as a new file starts, then it is renamed over a.txt.
+    let fs = w.fs();
+    let (results, renamed) = tokio::join!(
+        fs.upload_pending(),
+        fs.rename(docs, "draft.tmp", docs, "a.txt")
+    );
+    renamed.unwrap();
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    let working = w.drive.find("docs", "draft.tmp").unwrap();
+    assert_eq!(
+        w.drive.content(working.id.as_str()).as_deref(),
+        Some("new version")
+    );
+    assert_eq!(w.staging.count(), 1);
+    let results = w.fs().upload_pending().await;
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("new version"));
+
+    assert!(fs.upload_pending().await.is_empty());
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.drive.find("docs", "draft.tmp").unwrap().id, working.id);
+    assert!(w.drive.trashed().is_empty());
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        w.drive
+            .requests()
+            .iter()
+            .map(|(_, op, id)| (*op, id.as_str()))
+            .collect::<Vec<_>>(),
+        [("create", "docs"), ("update", "a")]
+    );
+}

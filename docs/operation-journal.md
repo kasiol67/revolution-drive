@@ -89,8 +89,24 @@ Manual copies can pin old history. Show space usage and the reason in Diagnostic
 
 If a gap cannot be closed by reliable independent evidence, keep the incident open. Show which operation or interval prevents verification, which inputs can be checked again and the latest check result. Never present an unexplained interval as a file the user can dismiss. Do not make a working backup useless solely because it is older.
 
+## Replacement source evidence
+
+For [an unsent Mirror replacement](atomic-save-recovery.md#keep-the-queue-verifiable), the source identity observed at enqueue can differ from the mapped revision. Retain both roles across the verified journal interval. Cover any new evidence with the same validation, durability, size and crash rules as its intent. Document actual format changes and prove old segments remain readable. Preserve old semantics if new fields are absent. A replay cannot obtain missing historical facts from today's filesystem. Refuse stale or unproven updates and keep the original operation and counters.
+
 ## Upgrade and interruption
 
 Before upgrading a healthy legacy profile, make and verify a pre-migration backup, rehearse on a copy, then establish a new journal epoch and a fresh verified snapshot with a known boundary. Preserve historical copies and independent pause state. Detect interrupted upgrades on both sides of publication. Refuse unknown newer formats without modifying originals. Enforce compatible writer access across GUI, CLI and background services. An older client must never silently write unjournaled changes.
 
 For pre-journal snapshots use existing reliable evidence and full read-only comparison. Never assign invented positions or assume an unexplained historical gap contained only cursor changes. An intact legacy snapshot with no gap can still be reviewed. If an earlier gap is unprovable, allow a new search and keep the original safe. Do not promise to reconstruct evidence lost before this feature existed.
+
+## Stored Mirror update revision
+
+New regular Mirror updates store the following envelope in the existing TEXT cell `operations.revision`. The final field consumes the entire remainder, including any slashes.
+
+```text
+mirror-source/1/<device>/<inode>/<length>/<original mapped revision>
+```
+
+Device, inode and byte length are canonical unsigned decimal values. The inode must be nonzero. The [SQLite adapter](../crates/adapter-sqlite/src/journal.rs) decodes them into `Intent.source` and returns the exact mapped revision separately. The existing digest cell describes the queued bytes. The coordinate fields, budget, operation ID and provider version retain their meanings. Unsupported versions, truncated or nested envelopes and malformed numbers fail closed. No old rows are rewritten.
+
+State v4 and binary format 1 already preserve the entire cell in transaction images, including its preimage. Restore uses the same backup boundary and verified replay. A legacy plain update has no independent source field. Reuse requires the exact recorded in-place identity, digest and mapped revision. Never fill in missing evidence during replay. A different inode on a legacy update requires a hold. Stream revisions and create intents have separate formats.

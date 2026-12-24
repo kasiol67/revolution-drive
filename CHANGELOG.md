@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Recover a verified Mirror edit after an editor replaces a file at the same path. Review the two versions once, even with an exact unsent update. A second replacement invalidates the old source. An identical save needs report approval but no file choice or transfer.
+- Add **Sync temporary files** and an editable list of filename patterns shared by all accounts. The default skips working files and still processes the final document. Preserve filtered mappings, pending data and local Stream edits. An authorized Drive deletion still goes to Trash.
+
 - Fix a recovery deadlock after Mirror queued a local edit but stopped before sending it. One reviewed file choice now covers the verified pending update. The preview explains which version will be uploaded and which copy will be protected.
 
 - Store independent binary transaction evidence with separate bookkeeping and sync counters. Bind verified backups to committed positions and preserve unresolved attempts during recovery.

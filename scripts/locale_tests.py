@@ -252,6 +252,7 @@ def recovery():
             run("journal")
             run("review", "--approve", expected=2)
             run("sync", "run", expected=1)
+            run("daemon", expected=1)
             assert marker.read_bytes() == initial
             assert db.read_bytes() == b"synthetic-damage"
         run("redetect")

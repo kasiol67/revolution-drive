@@ -2,7 +2,8 @@
 use crate::LocalServices;
 pub use revolution_drive_adapter_sqlite::problems::{Category, Issue, Request, View};
 use revolution_drive_application::ports::{
-    AccountRepository, AccountRevision, LocalFileSystem, PortError, SettingsRepository, StagingArea,
+    AccountRepository, AccountRevision, DriveIndex, LocalFileSystem, PortError, SettingsRepository,
+    StagingArea, SyncStateStore,
 };
 use revolution_drive_domain::{Account, SyncMode};
 use revolution_drive_i18n::Localizer;
@@ -161,6 +162,35 @@ impl LocalServices {
         if !(snapshot.valid)() {
             return Err(PortError::isolation());
         }
+        let policy = self.settings.load()?.temporary;
+        if op
+            .intent
+            .provider_name
+            .as_ref()
+            .is_some_and(|name| !policy.permits(name, false))
+            || (op.intent.stage.is_none() && !policy.path(&op.intent.path, false))
+        {
+            return Err(PortError::isolation());
+        }
+        if let (Some(_), Some(parent), Some(id)) =
+            (&op.intent.stage, &op.intent.parent, &op.intent.item)
+            && self
+                .index
+                .local_names(&account.id, parent)?
+                .get(id)
+                .is_some_and(|name| !policy.permits(name, false))
+        {
+            return Err(PortError::isolation());
+        }
+        let _worker = if op.intent.stage.is_none() {
+            Some(
+                self.state
+                    .try_lock(&account.id)?
+                    .ok_or_else(PortError::isolation)?,
+            )
+        } else {
+            None
+        };
         let path = if let Some(key) = &op.intent.stage {
             if self.settings.load()?.mode(&account.id) != SyncMode::Stream {
                 return Err(PortError::isolation());
@@ -184,7 +214,25 @@ impl LocalServices {
             self.problem_path(snapshot, issue)
                 .ok_or_else(PortError::isolation)?
         };
-        if op.intent.digest.as_ref() != Some(&self.fs.cleanup_digest(&path)?) || !(snapshot.valid)()
+        let meta = self.fs.metadata(&path)?.ok_or_else(PortError::isolation)?;
+        if op.intent.stage.is_none() {
+            let valid = match op.intent.action.as_str() {
+                "create" => op.intent.local_source() == Some(meta.inode),
+                "update" => self.state.items(&account.id)?.iter().any(|saved| {
+                    Some(&saved.id) == op.intent.item.as_ref()
+                        && saved.path == op.intent.path
+                        && op.intent.revision == saved.revision()
+                        && op.intent.matches_source(saved, &meta)
+                }),
+                _ => false,
+            };
+            if !valid || meta.is_dir || op.intent.path != std::path::Path::new(&issue.path) {
+                return Err(PortError::isolation());
+            }
+        }
+        if op.intent.digest.as_ref() != Some(&self.fs.cleanup_digest(&path)?)
+            || self.fs.metadata(&path)? != Some(meta)
+            || !(snapshot.valid)()
         {
             return Err(PortError::isolation());
         }

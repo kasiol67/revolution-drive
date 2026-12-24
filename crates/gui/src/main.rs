@@ -785,6 +785,53 @@ fn preview_button(
     button
 }
 
+type ReviewRow = (usize, gtk::CheckButton, gtk::Label, gtk::ListBoxRow, String);
+type PendingGroup = std::rc::Rc<std::cell::RefCell<Option<(Choice, Vec<usize>)>>>;
+
+fn show_matches(
+    rows: &[ReviewRow],
+    facets: &[(u32, u32, bool)],
+    account: u32,
+    category: u32,
+    query: &str,
+) {
+    for (i, check, _, row, title) in rows {
+        let (owner, kind, queued) = facets[*i];
+        let visible = title.contains(query)
+            && (account == 0 || account == owner)
+            && (category == 0 || category == kind || (queued && category == 4));
+        row.set_visible(visible);
+        if !visible {
+            check.set_active(false)
+        }
+    }
+}
+
+fn select_visible(rows: &[ReviewRow], active: bool) {
+    for (_, c, _, r, _) in rows {
+        c.set_active(r.is_visible() && c.is_sensitive() && active)
+    }
+}
+
+fn invalidate_preview(
+    rows: &[ReviewRow],
+    confirm: &gtk::Button,
+    preview: &gtk::Label,
+) -> PendingGroup {
+    let pending = PendingGroup::default();
+    for (_, check, _, _, _) in rows {
+        let confirm = confirm.clone();
+        let pending = pending.clone();
+        let clear = preview.clone();
+        check.connect_toggled(move |_| {
+            clear.set_text("");
+            confirm.set_sensitive(false);
+            pending.take();
+        });
+    }
+    pending
+}
+
 fn review_rows(
     actions: &gtk::Box,
     lang: &Localizer,
@@ -796,6 +843,8 @@ fn review_rows(
 ) {
     let summary = gtk::Label::new(None);
     let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some(&lang.tr("review-search")));
+    search.update_property(&[gtk::accessible::Property::Label(&lang.tr("review-search"))]);
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
     let mut facets = Vec::new();
@@ -876,6 +925,10 @@ fn review_rows(
     .map(|k| lang.tr(k));
     let types = gtk::DropDown::from_strings(&types.iter().map(String::as_str).collect::<Vec<_>>());
     let fields = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    owners.update_property(&[gtk::accessible::Property::Label(
+        &lang.tr("review-accounts"),
+    )]);
+    types.update_property(&[gtk::accessible::Property::Label(&lang.tr("review-types"))]);
     fields.append(&owners);
     fields.append(&types);
     let account = owners.downgrade();
@@ -887,17 +940,7 @@ fn review_rows(
             return;
         };
         let query = q.text().to_lowercase();
-        for (i, check, _, row, title) in filter.iter() {
-            let (owner, kind, queued) = facets[*i];
-            row.set_visible(
-                title.contains(&query)
-                    && (a.selected() == 0 || a.selected() == owner)
-                    && (t.selected() == 0 || t.selected() == kind || (queued && t.selected() == 4)),
-            );
-            if !row.is_visible() {
-                check.set_active(false)
-            }
-        }
+        show_matches(&filter, &facets, a.selected(), t.selected(), &query);
     });
     let update = refresh.clone();
     owners.connect_selected_notify(move |_| update());
@@ -908,14 +951,11 @@ fn review_rows(
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let select = gtk::CheckButton::with_label(&lang.tr("review-select"));
     let all = rows.clone();
-    select.connect_toggled(move |b| {
-        for (_, c, _, r, _) in all.iter() {
-            c.set_active(r.is_visible() && c.is_sensitive() && b.is_active())
-        }
-    });
+    select.connect_toggled(move |b| select_visible(&all, b.is_active()));
     tools.append(&select);
     let sort = gtk::Button::with_label("↑↓");
     sort.set_tooltip_text(Some(&lang.tr("review-sort")));
+    sort.update_property(&[gtk::accessible::Property::Label(&lang.tr("review-sort"))]);
     let reverse = Cell::new(false);
     let sorted = list.clone();
     let order = rows.clone();
@@ -934,15 +974,7 @@ fn review_rows(
     preview.set_wrap(true);
     let confirm = gtk::Button::with_label(&lang.tr("review-save"));
     confirm.set_sensitive(false);
-    let pending = std::rc::Rc::new(std::cell::RefCell::new(None));
-    for (_, check, _, _, _) in rows.iter() {
-        let confirm = confirm.clone();
-        let pending = pending.clone();
-        check.connect_toggled(move |_| {
-            confirm.set_sensitive(false);
-            pending.take();
-        });
-    }
+    let pending = invalidate_preview(&rows, &confirm, &preview);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     for choice in labels {
         let session = session.clone();
@@ -961,7 +993,7 @@ fn review_rows(
             }
             let ids: Vec<_> = rows
                 .iter()
-                .filter(|(_, c, _, _, _)| c.is_active())
+                .filter(|(_, c, _, row, _)| c.is_active() && c.is_sensitive() && row.is_visible())
                 .map(|r| r.0)
                 .collect();
             let eligible: Vec<_> = ids
@@ -1015,7 +1047,13 @@ fn review_rows(
         let mut state = session.borrow_mut();
         let Some(review) = state.as_mut() else { return };
         b.set_sensitive(false);
-        if review.decide(&ids, choice).is_err() {
+        if !ids.iter().all(|&i| {
+            rows[i].1.is_active()
+                && rows[i].1.is_sensitive()
+                && rows[i].3.is_visible()
+                && review.rows()[i].allows(choice)
+        }) || !matches!(review.decide(&ids,choice),Ok(n) if n==ids.len())
+        {
             for &i in &ids {
                 rows[i].2.set_text(&lang.tr("analysis-incomplete"))
             }
@@ -1056,4 +1094,74 @@ fn review_rows(
             .build(),
     );
     actions.append(&confirm);
+}
+
+#[test]
+fn b07_hidden_rows_invalidate_keyboard_selection() {
+    if std::env::var_os("RD_REVIEW_GUI").is_none() {
+        let child = std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "b07_hidden_rows_invalidate_keyboard_selection",
+                "--nocapture",
+            ])
+            .env("RD_REVIEW_GUI", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    adw::init().unwrap();
+    let facets = [(1, 1, true), (1, 1, false), (2, 1, false)];
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let lang = Localizer::new(tag);
+        let rows: Vec<ReviewRow> = ["one", "held", "two"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let check = gtk::CheckButton::with_label(name);
+                check.set_sensitive(i != 1);
+                let row = gtk::ListBoxRow::new();
+                row.set_child(Some(&check));
+                (i, check, gtk::Label::new(None), row, name.into())
+            })
+            .collect();
+        let confirm = gtk::Button::with_label(&lang.tr("review-save"));
+        let preview = gtk::Label::new(None);
+        let window = gtk::Window::new();
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        for (_, _, _, row, _) in &rows {
+            list.append(row);
+        }
+        window.set_child(Some(&list));
+        window.present();
+        assert!(rows[0].1.grab_focus());
+        assert!(list.child_focus(gtk::DirectionType::TabForward));
+        assert!(rows[0].1.grab_focus());
+        let pending = invalidate_preview(&rows, &confirm, &preview);
+        assert!(rows[0].1.is_focusable());
+        assert!(gtk::prelude::WidgetExt::activate(&rows[0].1));
+        assert!(rows[0].1.is_active());
+        select_visible(&rows, true);
+        assert!(rows[2].1.is_active() && !rows[1].1.is_active());
+        pending.replace(Some((Choice::Both, vec![0, 2])));
+        preview.set_text(&lang.tr(choice_effect(Choice::Both, true)));
+        confirm.set_sensitive(true);
+        show_matches(&rows, &facets, 1, 4, "");
+        assert!(!rows[2].1.is_active() && !rows[2].3.is_visible());
+        assert!(rows[0].1.is_active());
+        assert!(pending.borrow().is_none() && preview.text().is_empty() && !confirm.is_sensitive());
+        show_matches(&rows, &facets, 0, 0, "two");
+        assert!(!rows[0].1.is_active() && !rows[2].1.is_active());
+        select_visible(&rows, true);
+        assert!(rows[2].1.is_active() && !rows[0].1.is_active());
+        window.close();
+    }
 }

@@ -33,6 +33,13 @@ pub(super) struct Wanted {
     pub selection: DriveItemId,
 }
 
+impl Wanted {
+    pub fn permitted(&self, policy: &revolution_drive_domain::local_name::TemporaryFiles) -> bool {
+        let folder = self.item.kind == ItemKind::Folder;
+        policy.path(&self.path, folder) && policy.permits_provider(&self.item.name, &self.item.kind)
+    }
+}
+
 /// Local folder of a selected Drive folder.
 #[derive(Debug, Clone)]
 pub(super) struct Root {
@@ -101,12 +108,24 @@ pub(super) async fn list<D: DriveService>(
     let mut roots = Vec::new();
     for (selection, climbed) in climbs {
         let climbed = climbed?;
+        // A selected descendant can bypass the normal tree traversal.
+        // Never project away a protected suffix above a selection.
+        if climbed.chain.iter().any(|entry| {
+            !settings
+                .temporary
+                .permits_provider(&entry.name, &entry.kind)
+        }) {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
         if wanted.contains_key(&selection) {
             continue; // Inside another selected folder.
         }
         let path = names
             .root_path(drive, token, settings, &drives, &climbed, &mut siblings)
             .await?;
+        if !settings.temporary.path(&path, true) {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
         let root = climbed.chain[0].clone();
         roots.push(Root {
             selection: selection.clone(),

@@ -45,6 +45,7 @@ pub struct TickOptions {
 
 /// What was true at an account's last successful sync.
 struct Memory {
+    temporary: revolution_drive_domain::local_name::TemporaryFiles,
     selection: BTreeSet<DriveItemId>,
     synced_at: Instant,
 }
@@ -106,7 +107,8 @@ where
             if selection.is_empty() {
                 continue;
             }
-            self.check(&account, selection, options, on_event).await;
+            self.check(&account, selection, &settings.temporary, options, on_event)
+                .await;
         }
         Ok(())
     }
@@ -115,6 +117,7 @@ where
         &self,
         account: &Account,
         selection: BTreeSet<DriveItemId>,
+        temporary: &revolution_drive_domain::local_name::TemporaryFiles,
         options: &TickOptions,
         on_event: &(dyn Fn(SyncEvent<'_>) + Sync),
     ) {
@@ -139,7 +142,9 @@ where
         };
 
         let stale = self.lock_memory().get(&account.id).is_none_or(|m| {
-            m.selection != selection || m.synced_at.elapsed() >= FULL_SYNC_INTERVAL
+            m.temporary != *temporary
+                || m.selection != selection
+                || m.synced_at.elapsed() >= FULL_SYNC_INTERVAL
         });
         let confirmed = options.confirmed_deletions.contains(&account.id);
         let retry = self.state.journal().is_some_and(|j| {
@@ -182,6 +187,7 @@ where
             self.lock_memory().insert(
                 account.id.clone(),
                 Memory {
+                    temporary:temporary.clone(),
                     selection,
                     synced_at: Instant::now(),
                 },
@@ -319,6 +325,7 @@ mod tests {
             w.ana.id.clone(),
             Memory {
                 selection: [DriveItemId::new("docs")].into(),
+                temporary: Default::default(),
                 synced_at: Instant::now(),
             },
         );

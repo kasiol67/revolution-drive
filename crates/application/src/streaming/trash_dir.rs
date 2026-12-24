@@ -248,6 +248,24 @@ where
         };
         let new_parent = self.folder_of(new_dir)?;
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, &new_parent).await?;
+        let [prior] = selected.item.parents.as_slice() else {
+            return Err(StreamError::NotPermitted);
+        };
+        if prior != &new_parent {
+            self.check_folders(&token, prior).await?;
+        }
+        if !self
+            .policy()?
+            .permits_provider(&selected.item.name, &selected.item.kind)
+            || !self.policy()?.permits_provider(
+                &drive_name(new_name, &selected.item.kind),
+                &selected.item.kind,
+            )
+            || !self.policy()?.permits(new_name, is_dir)
+        {
+            return Err(StreamError::NotPermitted);
+        }
         let id = selected.item.id.clone();
         let item = self
             .drive

@@ -47,6 +47,8 @@ Operation counts are independent of file totals. Explain whether folders are inc
 
 Use **Review differences**, **Resume synchronization** and **Keep paused**. Provide **Close**, **Run analysis again** and **Look for newer backups** where relevant. Keep the primary resume action visible and disabled with an accessible explanation until eligible. Default focus is safe. Opening the window, rendering the first page, dismissing a notification, pressing Enter on launch or closing the window cannot acknowledge anything.
 
+For [a replaced document](atomic-save-recovery.md#review-and-resume), group only an independently verified pair and its proven unsent operation. Show one file decision. Keep other blockers visible and counted. Explain an unverified relationship in plain language and offer a fresh comparison or backup search as appropriate. Do not expose paths, digests, raw patterns or operation identifiers in an exported report.
+
 ### A reviewed decision
 
 1. Show both versions where available, identity clues, location, changes, proposed destination, version preservation and concrete consequences. Use [the existing conflict options](interface.md#3-problems-and-conflicts). Never preselect an overwrite. No extra decisions are required for already verified matches.

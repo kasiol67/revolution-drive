@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{DriveItemId, ItemKind};
 
 /// Linux limit for one path component, in bytes.
-const MAX_NAME_BYTES: usize = 255;
+pub const MAX_NAME_BYTES: usize = 255;
 /// Extension of the shortcut files that stand in for Google Docs. An HTML page
 /// opens in the browser from any file manager, unlike `.desktop` links.
 pub const GOOGLE_DOC_EXTENSION: &str = "html";
@@ -40,15 +40,191 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Local files never uploaded: temporary and lock files of common editors and
-/// file managers, and Revolution Drive's own partial downloads.
+/// Ordered classification for both local and provider names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Eligibility {
+    Protected,
+    Excluded,
+    Temporary,
+    Eligible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporaryFiles {
+    pub enabled: bool,
+    patterns: Vec<String>,
+}
+
+impl Default for TemporaryFiles {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            patterns: [
+                ".~lock.*",
+                "~$*",
+                ".goutputstream-*",
+                "*.swp",
+                "*.swo",
+                "*.swx",
+                "*.kate-swp",
+                "*~",
+                "*.tmp",
+                "*.part",
+                "*.filepart",
+                "*.crdownload",
+            ]
+            .map(String::from)
+            .into(),
+        }
+    }
+}
+
+impl TemporaryFiles {
+    pub fn new(enabled: bool, patterns: Vec<String>) -> Option<Self> {
+        if patterns.len() > 64 {
+            return None;
+        }
+        let mut unique = Vec::new();
+        for p in patterns {
+            if p.len() > 255
+                || p.trim().is_empty()
+                || matches!(p.as_str(), "." | "..")
+                || p.contains(['/', '\\'])
+                || p.chars().any(char::is_control)
+                || p.chars()
+                    .all(|c| matches!(c, '?' | '*') || c.is_whitespace())
+            {
+                return None;
+            }
+            if !unique.contains(&p) {
+                unique.push(p)
+            }
+        }
+        Some(Self {
+            enabled,
+            patterns: unique,
+        })
+    }
+
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    pub fn matches_pattern(&self, name: &str) -> bool {
+        self.patterns.iter().any(|pattern| wildcard(pattern, name))
+    }
+
+    /// Check the full provider basename before truncation, numbering or
+    /// shortcut projection can hide a reserved suffix. A Drive slash is
+    /// displayed as the same lookalike used by the local name projection.
+    pub fn permits_provider(&self, name: &str, kind: &ItemKind) -> bool {
+        let folder = *kind == ItemKind::Folder;
+        self.permits(&name.replace('/', "／"), folder)
+            && self.permits(&local_name(name, kind), folder)
+    }
+
+    pub fn classify(&self, name: &str, folder: bool) -> Eligibility {
+        if name.ends_with(PARTIAL_SUFFIX) {
+            return Eligibility::Protected;
+        }
+        if matches!(
+            name,
+            "" | "." | ".." | ".DS_Store" | "Thumbs.db" | "desktop.ini"
+        ) || name.contains(['\0', '/'])
+            || folder
+                && ([".~lock.", "~$", ".goutputstream-"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    || [".swp", ".swo", ".swx", "~"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)))
+        {
+            return Eligibility::Excluded;
+        }
+        if !folder && !self.enabled && self.matches_pattern(name) {
+            return Eligibility::Temporary;
+        }
+        Eligibility::Eligible
+    }
+
+    pub fn permits(&self, name: &str, folder: bool) -> bool {
+        self.classify(name, folder) == Eligibility::Eligible
+    }
+
+    /// A Mirror mapping may retain only the assigned basename. Check a
+    /// possible unnumbered original too. A truncated UTF-8 name may have
+    /// lost a suffix that no local reconstruction can rule out.
+    pub fn recheck_assignment(&self, next: &Self, path: &std::path::Path) -> bool {
+        if self == next || (self.enabled && next.enabled) {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        let changed = |n: &str| {
+            self.permits(n, false) != next.permits(n, false)
+                || n.strip_suffix(".html")
+                    .is_some_and(|s| self.permits(s, false) != next.permits(s, false))
+        };
+        name.len() >= MAX_NAME_BYTES - 3
+            || changed(name)
+            || name.match_indices(" (").any(|(at, _)| {
+                let Some(end) = name[at..].find(')') else {
+                    return false;
+                };
+                let original = format!("{}{}", &name[..at], &name[at + end + 1..]);
+                is_variant(name, &original) && changed(&original)
+            })
+    }
+
+    pub fn path(&self, path: &std::path::Path, folder: bool) -> bool {
+        let mut parts = path.components().peekable();
+        if parts.peek().is_none() {
+            return false;
+        }
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(name) = part else {
+                return false;
+            };
+            if !name
+                .to_str()
+                .is_some_and(|s| self.permits(s, folder || parts.peek().is_some()))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// Backtrack only to the last star, one Unicode scalar at a time.
+fn wildcard(mut pattern: &str, mut name: &str) -> bool {
+    let mut star = None;
+    while let Some(c) = name.chars().next() {
+        if let Some(rest) = pattern.strip_prefix('*') {
+            pattern = rest;
+            star = Some((rest, name));
+        } else if let Some(rest) = pattern
+            .strip_prefix('?')
+            .or_else(|| pattern.strip_prefix(c))
+        {
+            pattern = rest;
+            name = &name[c.len_utf8()..];
+        } else if let Some((rest, tail)) = star
+            && let Some(skip) = tail.chars().next()
+        {
+            pattern = rest;
+            name = &tail[skip.len_utf8()..];
+            star = Some((rest, name));
+        } else {
+            return false;
+        }
+    }
+    pattern.chars().all(|c| c == '*')
+}
+
 pub fn is_ignored(name: &str) -> bool {
-    const PREFIXES: [&str; 3] = [".~lock.", "~$", ".goutputstream-"];
-    const SUFFIXES: [&str; 5] = [".swp", ".swo", ".swx", "~", PARTIAL_SUFFIX];
-    const NAMES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
-    PREFIXES.iter().any(|p| name.starts_with(p))
-        || SUFFIXES.iter().any(|s| name.ends_with(s))
-        || NAMES.contains(&name)
+    !TemporaryFiles::default().permits(name, false)
 }
 
 /// Suffix of files being downloaded (see the local filesystem adapter).
@@ -383,4 +559,79 @@ mod tests {
         assert_eq!(with_suffix(".bashrc", 2), ".bashrc (2)");
         assert_eq!(with_suffix("README", 3), "README (3)");
     }
+}
+
+#[test]
+fn t02_whole_basename_wildcards_and_protection() {
+    let mut policy = TemporaryFiles::default();
+    assert_eq!(policy.patterns().len(), 12);
+    for enabled in [false, true] {
+        policy.enabled = enabled;
+        for name in [
+            ".~lock.a",
+            "~$a",
+            ".goutputstream-a",
+            "a.swp",
+            "a.swo",
+            "a.swx",
+            "a.kate-swp",
+            "a~",
+            "a.tmp",
+            "a.part",
+            "a.filepart",
+            "a.crdownload",
+        ] {
+            assert_eq!(policy.permits(name, false), enabled, "{name}");
+        }
+        for name in [
+            ".hidden",
+            "map.gpkg",
+            "map.gpkg-wal",
+            "map.gpkg-shm",
+            "map.gpkg-journal",
+            "x.TMP",
+            "x.tmpx",
+            "tmp",
+            "x.sWp",
+            "x.bak",
+            "x~a",
+        ] {
+            assert!(policy.permits(name, false), "{name}");
+        }
+        for name in [
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "x.revolution-drive-part",
+        ] {
+            assert!(!policy.permits(name, false))
+        }
+        assert!(policy.permits("folder.tmp", true));
+        assert!(!policy.permits("folder~", true));
+        assert!(!policy.path(
+            std::path::Path::new("folder.revolution-drive-part/x"),
+            false
+        ));
+    }
+    let custom = TemporaryFiles::new(false, vec!["ł?*[x]".into(), "ł?*[x]".into()]).unwrap();
+    assert_eq!(custom.patterns().len(), 1);
+    assert!(!custom.permits("łŻ[x]", false));
+    assert!(custom.permits("ł[x]", false));
+    assert!(custom.permits("łŻx", false));
+    assert!(custom.permits("x.tmp", false));
+    for invalid in [
+        "",
+        "..",
+        ".",
+        "*??",
+        "x/y",
+        "a\\b",
+        "\0",
+        "\n",
+        "  ",
+        &"x".repeat(256),
+    ] {
+        assert!(TemporaryFiles::new(false, vec![invalid.into()]).is_none());
+    }
+    assert!(TemporaryFiles::new(false, vec!["x".into(); 65]).is_none());
 }

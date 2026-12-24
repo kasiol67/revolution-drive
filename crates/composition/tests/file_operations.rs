@@ -1885,6 +1885,7 @@ async fn uncertain_folder_trash_confirms_all_or_none_on_restart() {
             digest: Some(manifest),
             stage: None,
             version: None,
+            source: None,
         })
         .unwrap();
     journal.dispatch(&op).unwrap();
@@ -4295,6 +4296,7 @@ async fn recovery_gap(gap: Gap, missing: bool, automatic: bool) {
             stage: None,
             digest: item.remote_md5.clone(),
             version: None,
+            source: None,
         };
         let saved = state.enqueue(intent).unwrap();
         if gap == Gap::Claimed {

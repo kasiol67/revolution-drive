@@ -1024,3 +1024,17 @@ mod tests {
         assert_eq!(file_list(&i18n, &paths[..1]), "a.txt");
     }
 }
+
+#[tokio::test]
+async fn t06_event_burst_waits_for_a_single_quiet_period() {
+    let (send, mut events) = mpsc::unbounded_channel();
+    for _ in 0..4 {
+        send.send(()).unwrap()
+    }
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(8), settle(&mut events))
+        .await
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(events.is_empty());
+}

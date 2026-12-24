@@ -17,6 +17,7 @@ pub enum SyncMode {
 /// User preferences for syncing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    pub temporary: crate::local_name::TemporaryFiles,
     /// Folder holding one subfolder per account. Always absolute.
     pub sync_root: PathBuf,
     /// Names of the folders, inside each account folder, for My Drive and for

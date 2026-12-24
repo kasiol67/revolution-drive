@@ -8,7 +8,7 @@ mod error;
 mod journal;
 mod local_fs;
 pub use journal::{
-    Change, ConflictHold, Intent, Journal, Mapping, Operation, Reviewed, mass_limit,
+    Change, ConflictHold, Intent, Journal, Mapping, MirrorSource, Operation, Reviewed, mass_limit,
 };
 mod settings;
 mod staging;

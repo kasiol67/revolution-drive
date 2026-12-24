@@ -462,12 +462,24 @@ where
                 }
             }
         };
+        let policy = self.policy()?;
         let table = self.state.table();
         let local = table.local_children.get(&dir).cloned().unwrap_or_default();
         Ok(children
             .into_iter()
             .chain(local)
             .filter_map(|(name, id)| {
+                // Keep all provider identities reserved, even when hidden. The
+                // editor must still be able to open and rename a local stage.
+                if !matches!(table.content(id), Some(Content::Staged(_)))
+                    && table.observed.get(&id).is_some_and(|item| {
+                        let folder = item.kind == ItemKind::Folder;
+                        !policy.permits(&name, folder)
+                            || !policy.permits_provider(&item.name, &item.kind)
+                    })
+                {
+                    return None;
+                }
                 Some(Entry {
                     name,
                     attr: table.attr(id)?,
@@ -562,7 +574,22 @@ where
 
     /// Up to `size` bytes from `offset`, fetching only the blocks not cached yet.
     pub async fn read(&self, node: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
+        let policy = self.policy()?;
         let content = self.state.table().content(node);
+        let observed = self.state.table().observed.get(&node).cloned();
+        if matches!(
+            content,
+            Some(Content::File { .. } | Content::Shortcut { .. })
+        ) && let Some(item) = observed
+            && (!policy.permits_provider(&item.name, &item.kind)
+                || item.parents.iter().any(|p| {
+                    !self
+                        .assigned_permitted(&policy, &item.id, p, false)
+                        .unwrap_or(false)
+                }))
+        {
+            return Err(StreamError::NotPermitted);
+        }
         match content {
             Some(Content::Shortcut { bytes, .. }) => {
                 let start = usize::try_from(offset)
@@ -663,6 +690,24 @@ where
         let last = file_size.saturating_sub(1) / block_size;
         let count = ahead.min(last.saturating_sub(index) + 1);
         let token = self.tokens.access_token(self.account).await?;
+        // Keep cached reads offline. A new range request needs a fresh
+        // identity and a current chain even for an already open handle.
+        let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
+        let [parent] = current.parents.as_slice() else {
+            return Err(AppError::Storage(PortError::isolation()));
+        };
+        self.check_folders(&token, parent).await?;
+        let policy = self.policy()?;
+        if current.id != *id
+            || version_of(&current) != version
+            || !matches!(current.kind,ItemKind::File{size,..} if size==file_size)
+            || !policy.permits_provider(&current.name, &current.kind)
+            || !self
+                .assigned_permitted(&policy, id, parent, false)
+                .map_err(AppError::Storage)?
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         let data = self
             .drive
             .download_range(&token, id, index * block_size, count * block_size)

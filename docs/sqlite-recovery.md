@@ -261,6 +261,10 @@ Use disposable local databases initialized by the application, real temporary fi
 
 [Regression cases](tests.md#data-protection-and-recovery) DB01–DB16 follow the table above in order. The [release checklist](requirements.md#acceptance-checklist) defines scope. See the [implementation sequence](architecture.md#release-gaps-and-proposed-sequence) for outstanding work.
 
+## When an editor replaced a file
+
+Follow [the phase 3.2.2 comparison rules](atomic-save-recovery.md) and [acceptance matrix](phase-3.2.2-tests.md). A stable verified replacement can be reviewed using the same account and folder. If contents differ, present the two versions together once. If they agree and identity is proven, update only the candidate association. Require explicit review and approval even with no choices. If a replacement happened after enqueue or review, revalidate from fresh evidence. Preserve any uncertain operation. An ambiguous file cannot trigger total-loss setup.
+
 ## Phase 3.2 implementation status
 
 [State v4](database.md#state-v4-and-binary-format-1) narrows the old blanket generation hold. An attested cursor interval can be discarded after replay into isolation. An exact unchanged, unsent Mirror update with no claimed round can retire as preserved upon approval. An unverified create, uncertain send, unsupported dependency or staged write stays paused for further evidence. Recovery never sends a request to resolve it. A returning verified copy can supersede an earlier choice and expires the old incident's review. Existing Trash-only restrictions continue. See [executable coverage and limitations](recovery-tests.md#automated-coverage).

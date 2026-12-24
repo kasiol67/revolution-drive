@@ -88,8 +88,9 @@ pub(super) fn plan(
     state: &HashMap<DriveItemId, SyncedItem>,
     is_selected: &dyn Fn(&DriveItemId) -> bool,
     missing: MissingFiles,
-    held_moves: &HashMap<DriveItemId, PathBuf>,
+    observations: (&HashMap<DriveItemId, PathBuf>, &HashSet<DriveItemId>),
 ) -> Plan {
+    let (held_moves, changed) = observations;
     let mut planner = Planner::default();
     let mut base: BTreeMap<DriveItemId, SyncedItem> = BTreeMap::new();
     for item in state.values() {
@@ -251,7 +252,14 @@ pub(super) fn plan(
                 }
                 continue;
             }
-            planner.tracked_file(b, r, local.get(&b.path), alternatives.first(), missing);
+            planner.tracked_file(
+                b,
+                r,
+                local.get(&b.path),
+                alternatives.first(),
+                missing,
+                changed.contains(&b.id),
+            );
         }
     }
 
@@ -441,6 +449,7 @@ impl Planner {
         local: Option<&LocalMetadata>,
         moved_to: Option<&PathBuf>,
         missing: MissingFiles,
+        verified_edit: bool,
     ) {
         let doc = b.kind == SyncedKind::GoogleDoc;
         let id = || b.id.clone();
@@ -451,7 +460,8 @@ impl Planner {
                 // An editor can preserve both the size and timestamp while
                 // replacing the inode. The executor compares the bytes before
                 // recording the new identity or publishing an edit.
-                let changed_locally = b.local_inode != meta.inode || !unchanged(b, meta);
+                let changed_locally =
+                    verified_edit || b.local_inode != meta.inode || !unchanged(b, meta);
                 let Some(w) = r else {
                     if changed_locally && !doc {
                         self.keep(&b.path, ConflictReason::RemoteDeletion);

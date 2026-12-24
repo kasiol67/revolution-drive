@@ -108,6 +108,14 @@ Perform every user workflow in GTK without commands or manual configuration edit
 
 A visible count of all outstanding decisions survives filters, sorting, account changes and restart. After two of three decisions, the last deferred item must still disable resume. The final choice never resumes work. Recheck at activation and distinguish approval of recovery from releasing other holds. Verify [desktop behavior](recovery-tests.md#desktop-and-export).
 
+## 10. Saving documents and temporary files
+
+Use the existing synchronization settings for [Sync temporary files](temporary-files.md#what-users-control). Show the off-by-default switch, its scope, editable patterns, Apply, Cancel and Restore defaults. The switch and pattern editor form one draft. Apply saves both. Cancel reloads the last saved values. Restore defaults changes the draft list. Tab leaves the multiline editor. Invalid input disables Apply and shows a localized explanation. The editor keeps the saved list when the switch is on. Suggested help text follows.
+
+> Some apps create working copies while you edit. Leave this off to skip those files. Your finished documents will still sync. Turning this on may share unfinished copies with others who can access the folder.
+
+In [the existing review](diagnostics.md#review-before-resuming), show the local and Drive versions on one row for each verified pair. Include the pending update and its fate in the preview. If a choice becomes outdated, explain what changed and offer a fresh comparison. Never require users to understand local file identifiers or the editor's save method.
+
 ## Notifications and system tray behavior
 
 ### What the user sees

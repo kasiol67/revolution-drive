@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
+    /// Actual Mirror source. Historical operations can lack this evidence.
+    pub source: Option<MirrorSource>,
     pub account: AccountId,
     pub drive: String,
     pub item: Option<DriveItemId>,
@@ -95,7 +97,33 @@ pub struct Reviewed {
     pub effect: String,
     pub evidence: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MirrorSource {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+}
+
+impl From<&super::LocalMetadata> for MirrorSource {
+    fn from(file: &super::LocalMetadata) -> Self {
+        Self {
+            device: file.device,
+            inode: file.inode,
+            size: file.size,
+        }
+    }
+}
+
 impl Intent {
+    pub fn matches_source(&self, saved: &SyncedItem, now: &super::LocalMetadata) -> bool {
+        !now.is_dir
+            && now.inode != 0
+            && saved.local_inode != 0
+            && self
+                .source
+                .map_or(now.inode == saved.local_inode, |bound| bound == now.into())
+    }
+
     pub fn local_source(&self) -> Option<u64> {
         self.revision
             .strip_prefix("source:")?
@@ -194,6 +222,7 @@ impl Intent {
     ) -> Self {
         let coordinate = parent.or(id).map_or("", DriveItemId::as_str);
         Self {
+            source: None,
             account: account.clone(),
             action: action.into(),
             item: id.cloned(),

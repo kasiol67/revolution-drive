@@ -280,6 +280,12 @@ Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. E
 | DS14 | Cache move | Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files. |
 | DS15 | UI and localization | Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings, recovery actions and English and Polish messages. |
 
+## Phase 3.2.2 acceptance checks
+
+See the [named executable checks](phase-3.2.2-tests.md#executable-evidence). FS08 includes user-defined exact filenames, extensions, Unicode wildcards and an external symlink sentinel with both local and simulated cloud data. The [case map](../scripts/cases.json) keeps separate gaps for installed desktop behavior, mounted Stream, broader recovery faults, history and mass-change protection. A successful regression check on implemented behavior can coexist with blocked release readiness and a red Full regression.
+
+Run [the replacement and filter matrix](phase-3.2.2-tests.md) with the full suite after every edit, including agent and documentation edits. Record each atomic and in-place outcome separately. Cover unchanged content, unsafe replacements, interrupted migration, both filter states, restart, Stream and localized review. Retain R4 and FS04 and all previous negative controls. Update the versioned inventories with actual executed identifiers and unchanged historical assignments. Record open gaps explicitly until executable proof exists.
+
 ## Phase 3.2 acceptance checks
 
 Run the [mandatory recovery scenarios](recovery-tests.md) in addition to the earlier requirements. They refine the existing matrix and do not replace any case. Integrate the checks into the regular automated suite. Preserve all assignments and Rust identifiers, including both parents of a merge. Add distinct executed tests to the [case map](../scripts/cases.json) and [Rust inventory](../scripts/rust-baseline.txt). Keep unverified behavior explicit. The historical diagnostic executable is external evidence only.

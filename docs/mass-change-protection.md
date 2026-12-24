@@ -49,6 +49,8 @@ Use the following implementation conventions for consistent results across clien
 6. Establish initial inventory separately. Suppress only verified first-time population and the exact expected effects of an explicitly reviewed restore. Keep monitoring unrelated changes during both. Never classify lost mappings, an empty mount, an interrupted scan or a reconnect backlog as a fresh installation.
 7. For offline or delayed observations, evaluate the complete outstanding plan before releasing it. If trustworthy event times are missing, evaluate affected files together at discovery and describe them as discovered together. Do not claim that they were modified within an unobserved interval.
 
+For [temporary names and final saves](temporary-files.md), distinguish suppression from deletion. Deduplicate observations of a verified final edit. Recheck eligible work on filter changes without clearing activity or existing holds. The Mirror event quiet period and the safety delay have separate purposes. Neither a filter toggle nor recovery approval overrides the dispatch checks.
+
 ## Safety delay and dispatch
 
 Implement the decision in the Rust application layer, shared by the GUI, CLI, background service, D-Bus requests, scheduled retries and Stream writes. The GUI displays state and submits decisions. A hidden or unavailable GUI cannot disable the protection.

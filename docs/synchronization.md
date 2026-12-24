@@ -17,6 +17,12 @@ Keep private application data, credential files, keyring material and test profi
 - Use stable action codes and original account and Drive IDs for every decision. Apply the [localization rules](localization.md) when displaying status and explaining consequences. Never parse translated labels to infer a user's choice.
 - Changing language alone must leave filesystem names, duplicate mappings, exclusions, queued operations, conflict decisions, export settings and remote state unchanged. On restart, re-render pending messages from their IDs and safe arguments without replaying the associated operation. Verify this with [LC07](tests.md#localization-tests).
 
+## File replacements and temporary names
+
+Follow [temporary files and stable saves](temporary-files.md). Evaluate the final destination independently of the temporary source. A verified replacement updates the existing item. A filter transition cannot trigger removal. Keep remote identities and pending stages safe when items disappear from a filtered view.
+
+During [recovery after a replacement](atomic-save-recovery.md), compare the original mapping, any actual queued source and the current versions separately. A verified local edit can require review even when the editor replaced the original file. Never weaken the move, dispatch or receipt checks below.
+
 ## Excluding a folder in Mirror
 
 1. Identify the exact account, selected folder ID and subtree. Reject ambiguous identities. Pause writes for that scope and coordinate pending transfers. Persist the new exclusion and record cleanup intent before removing any local data.

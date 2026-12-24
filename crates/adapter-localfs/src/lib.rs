@@ -29,7 +29,7 @@ pub struct ChangeWatcher {
 }
 
 /// Calls `on_change` whenever something under `root` is created, changed,
-/// moved or deleted, except for names sync ignores (such as partial downloads).
+/// moved or deleted, except for protected and metadata names. Let the fresh scan apply live preferences.
 pub fn watch(
     root: &Path,
     on_change: impl Fn() + Send + 'static,
@@ -44,7 +44,14 @@ pub fn watch(
         let relevant = event.paths.iter().any(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_none_or(|name| !revolution_drive_domain::local_name::is_ignored(name))
+                .is_none_or(|name| {
+                    !matches!(
+                        revolution_drive_domain::local_name::TemporaryFiles::default()
+                            .classify(name, false),
+                        revolution_drive_domain::local_name::Eligibility::Protected
+                            | revolution_drive_domain::local_name::Eligibility::Excluded
+                    )
+                })
         });
         if relevant {
             on_change();
@@ -119,10 +126,35 @@ fn open_input(path: &Path) -> io::Result<fs::File> {
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(name)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err(ErrorKind::InvalidInput.into());
     }
     Ok(file)
+}
+
+// Resolve every component afresh. A pinned descriptor alone cannot detect
+// a renamed parent or a replacement under the original basename.
+fn stable(path: &Path, before: &fs::Metadata, after: &fs::Metadata) -> Result<(), PortError> {
+    let identity = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.nlink(),
+        )
+    };
+    let live = open_input(path)
+        .and_then(|f| f.metadata())
+        .map_err(PortError::new)?;
+    if identity(before) != identity(after) || identity(after) != identity(&live) {
+        return Err(PortError::isolation());
+    }
+    Ok(())
 }
 
 fn move_unique(from: &Path, to: &Path) -> io::Result<()> {
@@ -156,6 +188,7 @@ fn error(path: &Path, e: io::Error) -> PortError {
 
 fn to_metadata(meta: &fs::Metadata) -> io::Result<LocalMetadata> {
     Ok(LocalMetadata {
+        device: meta.dev(),
         is_dir: meta.is_dir(),
         size: meta.len(),
         modified: meta.modified()?,
@@ -163,9 +196,14 @@ fn to_metadata(meta: &fs::Metadata) -> io::Result<LocalMetadata> {
     })
 }
 
-pub struct Reader(tokio::fs::File);
+pub struct Reader(tokio::fs::File, PathBuf, fs::Metadata);
 
 impl FileReader for Reader {
+    fn check_source(&self) -> Result<(), PortError> {
+        let current = fs::metadata(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+            .map_err(PortError::new)?;
+        stable(&self.1, &self.2, &current)
+    }
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
         // `read` may return less than asked; fill the buffer unless at the end.
         let mut filled = 0;
@@ -191,6 +229,12 @@ fn hex(digest: &[u8]) -> String {
 /// `dir/name` → `dir/.name.revolution-drive-part`.
 fn partial_path(target: &Path) -> PathBuf {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
+    if 1 + name.len() + PARTIAL_SUFFIX.len() > revolution_drive_domain::local_name::MAX_NAME_BYTES {
+        // Only a bounded spelling for the private scratch name. Exclusive
+        // creation and inode checks still arbitrate collisions.
+        let key = hex(&Md5::digest(name.as_bytes()));
+        return target.with_file_name(format!(".rd-{key}{PARTIAL_SUFFIX}"));
+    }
     target.with_file_name(format!(".{name}{PARTIAL_SUFFIX}"))
 }
 
@@ -315,7 +359,8 @@ impl LocalFileSystem for Filesystem {
 
     async fn open_read(&self, path: &Path) -> Result<Reader, PortError> {
         let file = tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?);
-        Ok(Reader(file))
+        let meta = file.metadata().await.map_err(PortError::new)?;
+        Ok(Reader(file, path.to_owned(), meta))
     }
 
     fn metadata(&self, path: &Path) -> Result<Option<LocalMetadata>, PortError> {
@@ -439,11 +484,13 @@ impl LocalFileSystem for Filesystem {
 
     fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {
         let mut file = open_input(path).map_err(|e| error(path, e))?;
+        let before = file.metadata().map_err(PortError::new)?;
         let mut digest = Md5::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let count = std::io::Read::read(&mut file, &mut buffer).map_err(|e| error(path, e))?;
             if count == 0 {
+                stable(path, &before, &file.metadata().map_err(PortError::new)?)?;
                 return Ok(hex(&digest.finalize()));
             }
             digest.update(&buffer[..count]);
@@ -452,11 +499,17 @@ impl LocalFileSystem for Filesystem {
 
     async fn md5_hex(&self, path: &Path) -> Result<String, PortError> {
         let mut file = tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?);
+        let before = file.metadata().await.map_err(PortError::new)?;
         let mut hasher = Md5::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let read = file.read(&mut buffer).await.map_err(|e| error(path, e))?;
             if read == 0 {
+                stable(
+                    path,
+                    &before,
+                    &file.metadata().await.map_err(PortError::new)?,
+                )?;
                 return Ok(hex(&hasher.finalize()));
             }
             hasher.update(&buffer[..read]);
@@ -725,4 +778,28 @@ mod tests {
         assert!(Filesystem.remove_dir_if_empty(&sub).unwrap());
         assert_eq!(Filesystem.metadata(&sub).unwrap(), None);
     }
+}
+
+#[test]
+fn t06_hash_requires_the_same_open_file_and_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("document");
+    fs::write(&path, b"first").unwrap();
+    let mut file = open_input(&path).unwrap();
+    let before = file.metadata().unwrap();
+    let mut hash = Md5::new();
+    let mut prefix = [0; 2];
+    std::io::Read::read_exact(&mut file, &mut prefix).unwrap();
+    hash.update(prefix);
+    fs::write(&path, b"changed").unwrap();
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut rest).unwrap();
+    hash.update(rest);
+    assert_ne!(hash.finalize(), Md5::digest(b"changed"));
+    assert!(stable(&path, &before, &file.metadata().unwrap()).is_err());
+    let original = file.metadata().unwrap();
+    let temp = dir.path().join("replace.tmp");
+    fs::write(&temp, b"changed").unwrap();
+    fs::rename(temp, &path).unwrap();
+    assert!(stable(&path, &original, &file.metadata().unwrap()).is_err());
 }

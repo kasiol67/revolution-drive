@@ -292,7 +292,7 @@ where
             .map(|item| (item.id.clone(), item))
             .collect();
         let token = self.tokens.access_token(account).await?;
-        let (remote, roots) = remote::list(
+        let (mut remote, roots) = remote::list(
             self.drive,
             &token,
             account,
@@ -302,7 +302,7 @@ where
             None,
         )
         .await?;
-        let local = local::scan(self.fs, &dir, &roots)?;
+        let mut local = local::scan(self.fs, &dir, &roots)?;
 
         // A selected folder that was synced before and is now gone entirely is
         // far more likely an unmounted disk than a wish to delete everything.
@@ -313,6 +313,268 @@ where
             }
         }
 
+        // Preserve the complete inventory until both rename endpoints and
+        // every mapping have been classified. Suppression is not absence.
+        let policy = &settings.temporary;
+        let mut hidden: HashSet<PathBuf> = local
+            .iter()
+            .filter(|(p, m)| !policy.path(p, m.is_dir))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let hidden_inodes: HashSet<_> = hidden
+            .iter()
+            .filter_map(|p| local.get(p).map(|m| m.inode))
+            .collect();
+        let mut inactive = HashSet::new();
+        let excluded_folders: Vec<_> = remote
+            .values()
+            .filter(|w| w.item.kind == ItemKind::Folder && !w.permitted(policy))
+            .map(|w| w.path.clone())
+            .collect();
+        for row in remote.values() {
+            if !row.permitted(policy) || excluded_folders.iter().any(|p| row.path.starts_with(p)) {
+                inactive.insert(row.item.id.clone());
+                hidden.insert(row.path.clone());
+            }
+        }
+        let suspended: HashSet<_> = self
+            .state
+            .filtered(&account.id)
+            .map_err(AppError::Storage)?
+            .into_iter()
+            .collect();
+        // Preserve the entire old subtree when the directory inode moved
+        // behind a filter. Descendants cannot be inspected there. Require
+        // the mapped directory to return before releasing the branch.
+        let mut excluded_folders = excluded_folders;
+        for folder in state
+            .values()
+            .filter(|s| s.kind == crate::ports::SyncedKind::Folder)
+        {
+            let visible = local
+                .get(&folder.path)
+                .is_some_and(|m| m.is_dir && m.inode == folder.local_inode && m.inode != 0)
+                && remote.get(&folder.id).is_some_and(|row| {
+                    row.path == folder.path
+                        && row.selection == folder.selection
+                        && row.item.kind == ItemKind::Folder
+                        && row.permitted(policy)
+                });
+            if inactive.contains(&folder.id)
+                || (folder.local_inode != 0 && hidden_inodes.contains(&folder.local_inode))
+                || (suspended.contains(&folder.id) && !visible)
+            {
+                excluded_folders.push(folder.path.clone());
+                if let Some(row) = remote.get(&folder.id) {
+                    excluded_folders.push(row.path.clone());
+                }
+            }
+        }
+        for row in remote.values() {
+            if excluded_folders.iter().any(|p| row.path.starts_with(p)) {
+                inactive.insert(row.item.id.clone());
+                hidden.insert(row.path.clone());
+            }
+        }
+        hidden.extend(
+            local
+                .keys()
+                .filter(|path| excluded_folders.iter().any(|p| path.starts_with(p)))
+                .cloned(),
+        );
+        let mut changed = HashSet::new();
+        // When an already published working file replaces another mapped
+        // document, preserve the working copy on Drive. Only the document
+        // is the destination of this save. Pending sources remain held.
+        let finished: HashSet<_> =
+            state
+                .values()
+                .filter(|item| {
+                    item.kind == crate::ports::SyncedKind::File
+                        && item.local_inode != 0
+                        && item
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| policy.matches_pattern(n))
+                        && !local.contains_key(&item.path)
+                        && state.values().any(|other| {
+                            other.id != item.id
+                                && other.selection == item.selection
+                                && other.kind == crate::ports::SyncedKind::File
+                                && other.path.file_name().and_then(|n| n.to_str()).is_some_and(
+                                    |n| policy.permits(n, false) && !policy.matches_pattern(n),
+                                )
+                                && local
+                                    .get(&other.path)
+                                    .is_some_and(|m| !m.is_dir && m.inode == item.local_inode)
+                        })
+                })
+                .map(|i| i.id.clone())
+                .collect();
+        for item in state.values() {
+            let folder = item.kind == crate::ports::SyncedKind::Folder;
+            let filtered = inactive.contains(&item.id)
+                || finished.contains(&item.id)
+                || excluded_folders.iter().any(|p| item.path.starts_with(p))
+                || !policy.path(&item.path, folder)
+                || (item.local_inode != 0 && hidden_inodes.contains(&item.local_inode));
+            let mut hold = filtered;
+            if filtered && !suspended.contains(&item.id) {
+                self.state
+                    .filter_boundary(&account.id, item, true)
+                    .map_err(AppError::Storage)?;
+            } else if !filtered && suspended.contains(&item.id) {
+                // A disappeared side is not a deletion observed under this policy.
+                if folder {
+                    // Both observations and the inode were checked above.
+                    self.state
+                        .filter_boundary(&account.id, item, false)
+                        .map_err(AppError::Storage)?;
+                } else if let (Some(w), Some(m)) = (remote.get(&item.id), local.get(&item.path))
+                    && w.path == item.path
+                    && w.selection == item.selection
+                    && !m.is_dir
+                    && same_content_kind(item.kind, &w.item.kind)
+                    && item.remote_md5.is_some()
+                {
+                    let digest = self
+                        .fs
+                        .md5_hex(&dir.join(&item.path))
+                        .await
+                        .map_err(AppError::Storage)?;
+                    if self
+                        .fs
+                        .metadata(&dir.join(&item.path))
+                        .map_err(AppError::Storage)?
+                        != Some(*m)
+                    {
+                        return Err(AppError::Storage(crate::ports::PortError::isolation()));
+                    }
+                    if Some(&digest) != item.remote_md5.as_ref() {
+                        // This digest may be the only indication of an edit.
+                        // A crash before publication must force another hash.
+                        changed.insert(item.id.clone());
+                    } else if apply::baseline(&w.item, &w.selection, &w.path, m)
+                        .remote_md5
+                        .as_ref()
+                        == Some(&digest)
+                        && !matches!(&w.item.kind,ItemKind::File{size,..} if *size!=m.size)
+                    {
+                        self.state
+                            .filter_boundary(&account.id, item, false)
+                            .map_err(AppError::Storage)?;
+                    }
+                } else {
+                    hold = true;
+                    report.conflict(dir.join(&item.path), ConflictReason::LocalVersion);
+                }
+            }
+            if hold {
+                inactive.insert(item.id.clone());
+                hidden.insert(item.path.clone());
+                if let Some(w) = remote.get(&item.id) {
+                    hidden.insert(w.path.clone());
+                }
+                // A former temporary file may now be a finished document.
+                // Keep its hidden mapping, but evaluate the destination on
+                // its own merits. Pending operations are handled below.
+                if item.local_inode != 0
+                    && policy.path(&item.path, folder)
+                    && !finished.contains(&item.id)
+                {
+                    hidden.extend(
+                        local
+                            .iter()
+                            .filter(|(_, m)| m.inode == item.local_inode)
+                            .map(|(p, _)| p.clone()),
+                    );
+                }
+            }
+        }
+        // A visible ID can move into a retained path, and another into
+        // its old path. Close over both endpoints before suppressing any
+        // listing. Otherwise a live ID can look like a remote deletion.
+        if !hidden.is_empty() {
+            use std::path::Path;
+            let mut connected: HashMap<&Path, Vec<&Path>> = HashMap::new();
+            for path in state
+                .values()
+                .map(|s| &s.path)
+                .chain(remote.values().map(|w| &w.path))
+                .chain(local.keys())
+            {
+                if let Some(parent) = path.parent() {
+                    connected.entry(parent).or_default().push(path);
+                }
+            }
+            let mut inodes: HashMap<u64, Vec<&Path>> = HashMap::new();
+            for (p, m) in &local {
+                inodes.entry(m.inode).or_default().push(p);
+            }
+            for item in state.values() {
+                let prior = item.path.as_path();
+                if let Some(row) = remote.get(&item.id)
+                    && item.path != row.path
+                {
+                    connected.entry(prior).or_default().push(&row.path);
+                    connected.entry(&row.path).or_default().push(prior);
+                }
+                // A former working source may have become the final file.
+                // Keep that case eligible as in the direct checks above.
+                if item.local_inode != 0
+                    && !finished.contains(&item.id)
+                    && policy.path(prior, item.kind == crate::ports::SyncedKind::Folder)
+                    && let Some(paths) = inodes.get(&item.local_inode)
+                {
+                    for &path in paths {
+                        if prior != path {
+                            connected.entry(prior).or_default().push(path);
+                            connected.entry(path).or_default().push(prior);
+                        }
+                    }
+                }
+            }
+            let mut pending: Vec<_> = hidden.iter().cloned().collect();
+            while let Some(path) = pending.pop() {
+                if let Some(next) = connected.remove(path.as_path()) {
+                    for p in next {
+                        if hidden.insert(p.to_owned()) {
+                            pending.push(p.to_owned());
+                        }
+                    }
+                }
+            }
+            for item in state.values() {
+                if hidden.contains(&item.path) && inactive.insert(item.id.clone()) {
+                    self.state
+                        .filter_boundary(&account.id, item, true)
+                        .map_err(AppError::Storage)?;
+                }
+            }
+            inactive.extend(
+                remote
+                    .values()
+                    .filter(|w| hidden.contains(&w.path))
+                    .map(|w| w.item.id.clone()),
+            );
+        }
+        // Repeat the recovery checks on the full listings. A hidden alias or
+        // a new sibling with the same provider name invalidates the approval.
+        let decisions = self
+            .state
+            .journal()
+            .map(|j| j.reviewed(&account.id))
+            .transpose()
+            .map_err(AppError::Storage)?
+            .unwrap_or_default();
+        let pairs = if decisions.is_empty() {
+            HashMap::new()
+        } else {
+            verified_pairs(account, &settings, &state, &remote, &local)
+        };
+        local.retain(|p, _| !hidden.contains(p));
+        remote.retain(|id, w| !inactive.contains(id) && !hidden.contains(&w.path));
         let mut protected = Vec::new();
         let mut held_moves = HashMap::new();
         if let Some(journal) = self.state.journal() {
@@ -391,6 +653,58 @@ where
                 }
             }
             for mut operation in journal.pending(&account.id).map_err(AppError::Storage)? {
+                let suppressed = operation
+                    .intent
+                    .item
+                    .as_ref()
+                    .is_some_and(|id| inactive.contains(id))
+                    || hidden.contains(&operation.intent.path)
+                    || excluded_folders
+                        .iter()
+                        .any(|p| operation.intent.path.starts_with(p))
+                    || (operation.intent.is_upload()
+                        && (!policy.path(&operation.intent.path, false)
+                            || operation.intent.provider_name.as_ref().is_some_and(|name| {
+                                !policy
+                                    .permits_provider(name, &ItemKind::File { size: 0, md5: None })
+                            })));
+                if suppressed {
+                    let intent = &operation.intent;
+                    // Hiding a pending source must not free a new destination
+                    // for a competing write or consume any retry evidence.
+                    if intent.stage.is_none() && intent.is_upload() {
+                        let source = intent
+                            .local_source()
+                            .or_else(|| intent.source.map(|m| m.inode))
+                            .or_else(|| {
+                                intent
+                                    .item
+                                    .as_ref()
+                                    .and_then(|id| state.get(id))
+                                    .map(|s| s.local_inode)
+                            });
+                        let located = source.is_some_and(|inode| {
+                            hidden_inodes.contains(&inode)
+                                || local.values().any(|m| !m.is_dir && m.inode == inode)
+                        });
+                        for (path, meta) in &local {
+                            if !meta.is_dir
+                                && (source == Some(meta.inode)
+                                    || (!located && !state.values().any(|s| s.path == *path)))
+                            {
+                                protected.push(crate::ports::ConflictHold {
+                                    item: intent.item.clone(),
+                                    path: path.clone(),
+                                    reason: "unknown-outcome".into(),
+                                    inode: meta.inode,
+                                    digest: intent.digest.clone(),
+                                });
+                                report.conflict(dir.join(path), ConflictReason::LocalVersion);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if operation.intent.is_upload()
                     && operation.intent.stage.is_none()
                     && operation.phase == "sending"
@@ -438,6 +752,22 @@ where
                     if !at_origin {
                         protected.push(protect());
                     }
+                }
+                if target.action == "update"
+                    && target.stage.is_none()
+                    && operation.phase == "queued"
+                    && !target
+                        .item
+                        .as_ref()
+                        .and_then(|id| state.get(id))
+                        .zip(local.get(&target.path))
+                        .is_some_and(|(saved, m)| {
+                            target.matches_source(saved, m) && target.revision == saved.revision()
+                        })
+                {
+                    report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                    protected.push(protect());
+                    continue;
                 }
                 if upload {
                     if target.stage.is_some() {
@@ -495,6 +825,7 @@ where
                         })
                         && found.selection == saved.selection
                         && saved.revision() == target.revision
+                        && (target.action != "update" || target.matches_source(saved, meta))
                         && let ItemKind::File {
                             md5: Some(digest),
                             size,
@@ -704,72 +1035,101 @@ where
         };
         let is_selected = |selection: &DriveItemId| settings.is_selected(&account.id, selection);
         let mut reviewed = HashMap::new();
-        if let Some(journal) = self.state.journal() {
-            for decision in journal.reviewed(&account.id).map_err(AppError::Storage)? {
-                let id = &decision.id;
-                let here = local.get(&decision.path);
-                let hash = if here.is_some_and(|m| !m.is_dir) {
-                    Some(
-                        self.fs
-                            .md5_hex(&dir.join(&decision.path))
-                            .await
-                            .map_err(AppError::Storage)?,
-                    )
-                } else {
-                    None
-                };
-                let mut version = None;
-                if decision.evidence.starts_with("provider/")
-                    && let Some(w) = remote.get(id)
-                {
-                    let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
-                    let root = drives
-                        .iter()
-                        .find(|r| r.root.as_str() == w.drive)
-                        .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?;
-                    let (fresh, current) = self
-                        .drive
-                        .recovery_item(&token, id, root)
+        for decision in decisions {
+            let id = &decision.id;
+            if inactive.contains(id) || hidden.contains(&decision.path) {
+                continue;
+            }
+            let here = local.get(&decision.path);
+            let hash = if here.is_some_and(|m| !m.is_dir) {
+                Some(
+                    self.fs
+                        .md5_hex(&dir.join(&decision.path))
                         .await
-                        .map_err(AppError::Drive)?;
-                    if fresh == w.item {
-                        version = current
-                    }
-                }
-                if let Some(w) = remote.get(id)
-                    && w.path == decision.path
-                    && state
-                        .get(id)
-                        .is_some_and(|s| s.path == w.path && s.selection == w.selection)
-                    && binding(&versioned_proof(
-                        version,
-                        proof(state.get(id), w, here, hash.as_deref()),
-                    )) == decision.evidence
-                    && !protected
-                        .iter()
-                        .any(|h| h.protects(Some(id), &decision.path))
-                {
-                    reviewed.insert(id.clone(), decision);
-                } else {
-                    report.conflict(dir.join(&decision.path), ConflictReason::LocalVersion);
+                        .map_err(AppError::Storage)?,
+                )
+            } else {
+                None
+            };
+            let copy_allowed = if decision.effect == "both" {
+                hash.as_ref().is_some_and(|digest| {
+                    let copy = sibling(&decision.path, digest);
+                    // The reviewed copy may already have been published on
+                    // disk before an interruption. Only its journal receipt
+                    // can authorize reuse. Do not plan an independent upload.
                     protected.push(crate::ports::ConflictHold {
-                        item: Some(id.clone()),
-                        path: decision.path,
-                        reason: "stale-review".into(),
-                        inode: here.map_or(0, |m| m.inode),
-                        digest: hash,
+                        item: None,
+                        path: copy.clone(),
+                        reason: "review-copy".into(),
+                        inode: 0,
+                        digest: Some(digest.clone()),
                     });
+                    policy.path(&copy, false)
+                        && !hidden.contains(&copy)
+                        && !remote.values().any(|w| w.path == copy)
+                        && !state.values().any(|s| s.path == copy)
+                })
+            } else {
+                true
+            };
+            let mut version = None;
+            if decision.evidence.starts_with("provider/")
+                && let Some(w) = remote.get(id)
+            {
+                let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+                let root = drives
+                    .iter()
+                    .find(|r| r.root.as_str() == w.drive)
+                    .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?;
+                let (fresh, current) = self
+                    .drive
+                    .recovery_item(&token, id, root)
+                    .await
+                    .map_err(AppError::Drive)?;
+                if fresh == w.item {
+                    version = current
                 }
             }
+            if let Some(w) = remote.get(id)
+                && copy_allowed
+                && here.is_some_and(|meta| pairs.get(id) == Some(meta))
+                && w.path == decision.path
+                && state
+                    .get(id)
+                    .is_some_and(|s| s.path == w.path && s.selection == w.selection)
+                && binding(&versioned_proof(
+                    version,
+                    proof(state.get(id), w, here, hash.as_deref()),
+                )) == decision.evidence
+                && !protected
+                    .iter()
+                    .any(|h| h.protects(Some(id), &decision.path))
+            {
+                reviewed.insert(id.clone(), decision);
+            } else {
+                report.conflict(dir.join(&decision.path), ConflictReason::LocalVersion);
+                protected.push(crate::ports::ConflictHold {
+                    item: Some(id.clone()),
+                    path: decision.path,
+                    reason: "stale-review".into(),
+                    inode: here.map_or(0, |m| m.inode),
+                    digest: hash,
+                });
+            }
         }
+        let visible = state
+            .iter()
+            .filter(|(id, s)| !inactive.contains(*id) && !hidden.contains(&s.path))
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect();
         let mut plan = plan::plan(
             remote,
             &roots,
             local,
-            &state,
+            &visible,
             &is_selected,
             missing,
-            &held_moves,
+            (&held_moves, &changed),
         );
         for entry in reviewed.values() {
             plan.ops.retain(|op| {
@@ -785,6 +1145,60 @@ where
                 plan::Op::Download(entry.id.clone())
             });
         }
+        // The planner projects folder moves before scheduling children.
+        // If a move is withheld, neither endpoint can be used as evidence
+        // for another move, a child upload, a download or a mapping change.
+        let mut deferred = HashSet::new();
+        let overlaps = |p: &std::path::Path, paths: &HashSet<PathBuf>| {
+            paths.iter().any(|h| h.starts_with(p) || p.starts_with(h))
+        };
+        loop {
+            let count = deferred.len();
+            for op in &plan.ops {
+                let (id, from, to) = match op {
+                    plan::Op::MoveLocal { id, from, to } => (id, Some(from), to),
+                    plan::Op::MoveRemote { id, to } => (id, None, to),
+                    _ => continue,
+                };
+                let endpoints = [
+                    Some(to),
+                    from,
+                    state.get(id).map(|s| &s.path),
+                    plan.remote.get(id).map(|w| &w.path),
+                ];
+                if endpoints.iter().flatten().any(|p| {
+                    overlaps(p, &hidden)
+                        || overlaps(p, &deferred)
+                        || protected.iter().any(|h| h.protects(Some(id), p))
+                }) {
+                    deferred.extend(endpoints.into_iter().flatten().cloned());
+                }
+            }
+            if deferred.len() == count {
+                break;
+            }
+        }
+        plan.ops.retain(|op| {
+            let destructive = matches!(
+                op,
+                plan::Op::Trash(_)
+                    | plan::Op::Forget(_)
+                    | plan::Op::MoveRemote { .. }
+                    | plan::Op::MoveLocal { .. }
+                    | plan::Op::RemoveLocal { .. }
+            );
+            let touches = |p: &PathBuf| {
+                deferred.iter().any(|root| p.starts_with(root))
+                    || (destructive && (overlaps(p, &hidden) || overlaps(p, &deferred)))
+            };
+            !(apply::op_path(op, &plan.remote)
+                .as_ref()
+                .is_some_and(touches)
+                || apply::op_item(op)
+                    .and_then(|id| state.get(id))
+                    .is_some_and(|s| touches(&s.path))
+                || matches!(op,plan::Op::MoveLocal{from,..} if touches(from)))
+        });
         if let Some(journal) = self.state.journal() {
             journal
                 .observe(
@@ -808,7 +1222,16 @@ where
             .filter(|w| w.item.kind == ItemKind::Folder)
             .map(|w| (w.path.clone(), w.item.id.clone()))
             .collect();
+        let current_policy = || {
+            self.settings.load().is_ok_and(|s| {
+                s.temporary == settings.temporary
+                    && s.account_dir(account) == dir
+                    && s.mode(&account.id) == settings.mode(&account.id)
+                    && s.selections == settings.selections
+            })
+        };
         let mut executor = apply::Executor {
+            current_policy: &current_policy,
             reviewed,
             active: None,
             protected,
@@ -819,7 +1242,7 @@ where
             fs: self.fs,
             store: self.state,
             account,
-            dir,
+            dir: dir.clone(),
             remote: plan.remote,
             state,
             folders,
@@ -859,6 +1282,8 @@ where
 pub struct Survey {
     pub differences: Vec<Discrepancy>,
     pub verified: Vec<SyncedItem>,
+    /// Stable observations for uniquely identified regular Mirror pairs only.
+    pub sources: BTreeMap<DriveItemId, crate::ports::LocalMetadata>,
     pub unresolved: usize,
     pub metadata: Vec<(String, revolution_drive_domain::DriveItem)>,
     pub versions: std::collections::BTreeMap<DriveItemId, u64>,
@@ -911,7 +1336,7 @@ fn proof(
     local: Option<&crate::ports::LocalMetadata>,
     digest: Option<&str>,
 ) -> String {
-    format!(
+    let observation = format!(
         "{:?}",
         (
             saved,
@@ -922,15 +1347,35 @@ fn proof(
             local,
             digest
         )
-    )
+    );
+    // An approval for a legacy overlong name must never be redirected
+    // silently to the shortened copy.
+    if let Some(hash) = digest
+        && wanted
+            .path
+            .file_name()
+            .is_some_and(|n| n.len() > COPY_STEM_BYTES)
+    {
+        format!("{observation}/copy/{:?}", sibling(&wanted.path, hash))
+    } else {
+        observation
+    }
 }
+
+const COPY_STEM_BYTES: usize = revolution_drive_domain::local_name::MAX_NAME_BYTES - 13;
 
 fn sibling(path: &std::path::Path, digest: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!(
-        "{name}.{}",
-        digest.chars().take(12).collect::<String>()
-    ))
+    let suffix: String = digest.chars().take(12).collect();
+    if name.len() <= COPY_STEM_BYTES {
+        return path.with_file_name(format!("{name}.{suffix}"));
+    }
+    // Long names can share the entire visible prefix and the same new
+    // contents. Distinguish the originals before checking for collisions.
+    use sha2::{Digest, Sha256};
+    let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let stem = &name[..name.floor_char_boundary(COPY_STEM_BYTES - 13)];
+    path.with_file_name(format!("{stem}~{}.{suffix}", &key[..12]))
 }
 
 impl Survey {
@@ -962,7 +1407,8 @@ impl Survey {
             || saved.kind != crate::ports::SyncedKind::File
             || saved.local_inode == 0
             || local.is_dir
-            || local.inode != saved.local_inode
+            || !intent.matches_source(saved, local)
+            || self.sources.get(&saved.id) != Some(local)
             || saved.path.as_os_str() != intent.path.as_os_str()
             || row.path != saved.path
             || saved.id != item.id
@@ -1072,6 +1518,7 @@ pub async fn survey(
     let mut result = Survey {
         differences: vec![],
         verified: vec![],
+        sources: Default::default(),
         connected: HashSet::new(),
         unresolved: 0,
         metadata: vec![],
@@ -1177,9 +1624,45 @@ pub async fn survey(
         .values()
         .map(|w| w.path.clone())
         .chain(local.keys().cloned())
+        .chain(saved.values().map(|item| item.path.clone()))
         .collect();
+    let unique = verified_pairs(account, settings, &saved, &remote, &local);
+    let excluded_folders: Vec<_> = remote
+        .values()
+        .filter(|w| w.item.kind == ItemKind::Folder && !w.permitted(&settings.temporary))
+        .map(|w| w.path.clone())
+        .collect();
+    local.retain(|p, _| !excluded_folders.iter().any(|base| p.starts_with(base)));
     for row in remote.into_values() {
+        if excluded_folders
+            .iter()
+            .any(|base| row.path.starts_with(base))
+        {
+            continue;
+        }
         let item = &row.item;
+        if !row.permitted(&settings.temporary) {
+            use revolution_drive_domain::local_name::{is_variant, local_name};
+            // Re-evaluate the exact assignment with only user patterns
+            // lifted. Protected or excluded aliases must stay inaccessible.
+            let mut opted_in = settings.temporary.clone();
+            opted_in.enabled = true;
+            let user_file = row.permitted(&opted_in)
+                && row
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| is_variant(n, &local_name(&item.name, &item.kind)))
+                && saved.get(&item.id).is_some_and(|prior| {
+                    same_content_kind(prior.kind, &item.kind)
+                        && prior.path == row.path
+                        && prior.selection == row.selection
+                });
+            if !user_file {
+                local.remove(&row.path);
+                continue;
+            }
+        }
         let root = result
             .roots
             .iter()
@@ -1208,6 +1691,9 @@ pub async fn survey(
         if fs.metadata(&absolute).map_err(AppError::Storage)? != meta {
             return Err(AppError::Storage(crate::ports::PortError::isolation()));
         }
+        if let Some(source) = unique.get(&item.id) {
+            result.sources.insert(item.id.clone(), *source);
+        }
         if let Some(m) = meta
             && m.inode != 0
             && m.is_dir == (item.kind == ItemKind::Folder)
@@ -1222,18 +1708,12 @@ pub async fn survey(
                 continue;
             }
         }
-        let eligible = prior.is_some_and(|p| {
-            p.path == row.path
-                && p.selection == row.selection
-                && p.kind == crate::ports::SyncedKind::File
-                && p.local_inode != 0
-                && meta.is_none_or(|m| !m.is_dir && m.inode == p.local_inode)
-        }) && item.parents.len() == 1
+        let eligible = unique.contains_key(&item.id)
             && matches!(&item.kind,ItemKind::File{md5:Some(hash),..} if !hash.is_empty() && Some(hash)!=digest.as_ref());
         let copy = digest
             .as_ref()
             .map(|d| sibling(&row.path, d))
-            .filter(|p| !names.contains(p));
+            .filter(|p| !names.contains(p) && settings.temporary.path(p, false));
         result.differences.push(Discrepancy {
             evidence: versioned_proof(
                 version,
@@ -1247,6 +1727,9 @@ pub async fn survey(
         });
     }
     for (path, meta) in local {
+        if !settings.temporary.path(&path, meta.is_dir) {
+            continue;
+        }
         let full = dir.join(&path);
         let evidence = if meta.is_dir {
             String::new()
@@ -1265,6 +1748,131 @@ pub async fn survey(
             copy: None,
         });
     }
+    // A proposed name can also collide with another proposal in this
+    // account. Never grant two independent decisions the same destination.
+    let mut proposals = HashSet::new();
+    let mut collisions = HashSet::new();
+    for row in &result.differences {
+        if row.eligible
+            && let Some(copy) = &row.copy
+            && !proposals.insert(copy.clone())
+        {
+            collisions.insert(copy.clone());
+        }
+    }
+    for row in &mut result.differences {
+        if row.copy.as_ref().is_some_and(|p| collisions.contains(p)) {
+            row.copy = None;
+        }
+    }
     token.check().await.map_err(AppError::Auth)?;
     Ok(result)
+}
+
+// Reopening a filter requires the same type and a reproducible checksum.
+// Generated shortcuts are compared to their generated bytes only.
+fn same_content_kind(saved: crate::ports::SyncedKind, current: &ItemKind) -> bool {
+    use crate::ports::SyncedKind;
+    match (saved, current) {
+        (SyncedKind::GoogleDoc, ItemKind::GoogleDoc { .. }) => true,
+        (
+            SyncedKind::File,
+            ItemKind::File {
+                md5: Some(digest), ..
+            },
+        ) => !digest.is_empty(),
+        _ => false,
+    }
+}
+
+fn verified_pairs(
+    account: &Account,
+    settings: &revolution_drive_domain::Settings,
+    saved: &HashMap<DriveItemId, SyncedItem>,
+    remote: &BTreeMap<DriveItemId, remote::Wanted>,
+    local: &BTreeMap<PathBuf, crate::ports::LocalMetadata>,
+) -> HashMap<DriveItemId, crate::ports::LocalMetadata> {
+    // Evaluate uniqueness before consuming either listing. A matching path or
+    // checksum cannot distinguish a moved original, a duplicate or an alias.
+    let mut unique = HashMap::new();
+    for row in remote.values() {
+        let item = &row.item;
+        let (Some(prior), Some(m), [parent]) = (
+            saved.get(&item.id),
+            local.get(&row.path),
+            item.parents.as_slice(),
+        ) else {
+            continue;
+        };
+        if !row.permitted(&settings.temporary)
+            || m.is_dir
+            || m.inode == 0
+            || prior.local_inode == 0
+            || prior.kind != crate::ports::SyncedKind::File
+            || prior.path != row.path
+            || prior.selection != row.selection
+            || prior.remote_md5.as_ref().is_none_or(String::is_empty)
+            || !matches!(item.kind, ItemKind::File { .. })
+            || item.name.is_empty()
+            || row.path.file_name().and_then(|n| n.to_str()) != Some(item.name.as_str())
+            || parent.as_str().is_empty()
+            || !item.capabilities.edit
+            || !settings.is_selected(&account.id, &prior.selection)
+        {
+            continue;
+        }
+        // Walk from this file to the selected root. The immediate
+        // directory can survive a replacement of an ancestor intact.
+        let mut ancestor = parent;
+        let mut path = row.path.parent();
+        let scoped = loop {
+            let (Some(folder), Some(current)) = (saved.get(ancestor), remote.get(ancestor)) else {
+                break false;
+            };
+            if folder.kind != crate::ports::SyncedKind::Folder
+                || folder.selection != row.selection
+                || path != Some(folder.path.as_path())
+                || folder.local_inode == 0
+                || !local.get(&folder.path).is_some_and(|p| {
+                    p.is_dir && p.inode == folder.local_inode && p.device == m.device
+                })
+                || current.path != folder.path
+                || current.drive != row.drive
+                || current.selection != row.selection
+                || current.item.kind != ItemKind::Folder
+                || !current.permitted(&settings.temporary)
+            {
+                break false;
+            }
+            if ancestor == &row.selection {
+                break true;
+            }
+            let [next] = current.item.parents.as_slice() else {
+                break false;
+            };
+            path = folder.path.parent();
+            ancestor = next;
+        };
+        if !scoped
+            || remote.values().any(|r| {
+                r.item.id != item.id
+                    && (r.path == row.path
+                        || (r.item.name == item.name && r.item.parents == item.parents))
+            })
+            || saved.values().any(|s| {
+                s.id != prior.id
+                    && (s.path == prior.path
+                        || s.local_inode == m.inode
+                        || s.local_inode == prior.local_inode)
+            })
+            || local.iter().any(|(path, other)| {
+                path != &row.path && (other.inode == m.inode || other.inode == prior.local_inode)
+            })
+        {
+            continue;
+        }
+        unique.insert(item.id.clone(), *m);
+    }
+
+    unique
 }

@@ -249,6 +249,7 @@ fn journal_transactions_survive_reopen_and_reject_stale_acknowledgements() {
         digest: Some("proof".into()),
         stage: None,
         version: None,
+        source: None,
     };
     let row = SyncedItem {
         id: id.clone(),
@@ -1743,6 +1744,7 @@ fn three_rows() -> recovery::Inventory {
                 eligible: true,
                 evidence: format!("rev-{owner}-{id}"),
                 local: Some(revolution_drive_application::ports::LocalMetadata {
+                    device: 1,
                     size: 5,
                     is_dir: false,
                     inode: 11,
@@ -1766,6 +1768,7 @@ fn three_rows() -> recovery::Inventory {
         inv.surveys.push((
             account,
             Survey {
+                sources: Default::default(),
                 differences,
                 verified: vec![],
                 unresolved: 0,
@@ -2174,4 +2177,66 @@ fn j8_second_reviewer_cannot_reuse_a_grant() {
     let state = Profile::open(root).unwrap().0;
     state.check_dispatch().unwrap();
     assert_eq!(segments::status(root).unwrap().sync_generation, 1);
+}
+
+#[test]
+fn b07_mixed_groups_keep_blockers_across_restart() {
+    use recovery::Choice;
+    let dir = incident_fixture();
+    let root = dir.path();
+    let mut inv = three_rows();
+    inv.surveys[0].1.differences[1].eligible = false;
+    let mut r = recovery::compare(root, inv.clone()).unwrap();
+    assert_eq!(r.coverage().0, 2);
+    assert_eq!(r.rows()[1].reason, Some("review-identity"));
+    assert_eq!(r.inspect(&[0, 1, 2], Choice::Drive), [0, 2]);
+    assert!(r.decide(root, &[0], Choice::Drive).is_err());
+    assert_eq!(r.inspect(&[0, 2], Choice::Drive), [0, 2]);
+    assert_eq!(r.decide(root, &[0, 2], Choice::Drive).unwrap(), 2);
+    assert_eq!(r.unresolved(), 1);
+    assert_eq!(r.inspect(&[2], Choice::Later), [2]);
+    r.decide(root, &[2], Choice::Later).unwrap();
+    r.acknowledge();
+    assert!(!r.ready());
+    drop(r);
+    let mut r = recovery::compare(root, inv.clone()).unwrap();
+    assert_eq!(r.rows()[0].choice, Choice::Drive);
+    assert!(!r.rows()[1].allows(Choice::Drive));
+    assert_eq!(r.rows()[2].choice, Choice::Later);
+    assert_eq!(r.unresolved(), 2);
+    r.acknowledge();
+    assert!(!r.ready());
+    assert!(r.approve(root, inv).is_err());
+    assert!(Profile::open(root).is_err());
+}
+
+#[test]
+fn b06_low_space_cannot_record_a_displaced_version() {
+    use recovery::Choice;
+    use revolution_drive_application::ports::Journal;
+    let dir = incident_fixture();
+    let root = dir.path();
+    let mut review = recovery::compare(root, three_rows()).unwrap();
+    let ids = [0, 1, 2];
+    assert_eq!(review.inspect(&ids, Choice::Drive), ids);
+    assert_eq!(review.decide(root, &ids, Choice::Drive).unwrap(), 3);
+    review.acknowledge();
+    review.approve(root, three_rows()).unwrap();
+    let state = Profile::open(root).unwrap().0;
+    let owner = AccountId::new("A");
+    let rows = state.reviewed(&owner).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        state
+            .displaced(&owner, &rows[0], 1_u64 << 62, "remote")
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_dir(root.join("recovery/displaced"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!root.join("recovery/displaced-metadata").exists());
+    assert_eq!(state.reviewed(&owner).unwrap().len(), 2);
 }

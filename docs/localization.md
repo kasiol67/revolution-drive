@@ -95,6 +95,10 @@ Use stable message and action IDs for the [six sections](diagnostics.md#six-sect
 
 Do not store rendered strings as decisions or consent. Test 0, 1, 2, 3, 5, 12 and 22 remaining files, time zone boundaries, screen-reader announcements, keyboard defaults, filtering, restart and locale changes on unapproved evidence. Test all four catalogs, including failures before the database opens. Follow [the desktop scenarios](recovery-tests.md#desktop-and-export).
 
+## Phase 3.2.2 messages
+
+Use Fluent in `en-US`, `pl`, `es` and `pt-BR` for the [temporary file switch and pattern editor](temporary-files.md), validation, restore defaults, review consequences, stale decisions and retry instructions. Reuse existing messages with the same meaning. Preserve user-entered filename patterns literally and render filenames as data. Verify accessibility, keyboard use, fallback and restart with the [new matrix](phase-3.2.2-tests.md).
+
 ## References
 
 [Fluent variables](https://projectfluent.org/fluent/guide/variables.html) · [Plural selectors](https://projectfluent.org/fluent/guide/selectors.html) · [Static resource loading](https://docs.rs/fluent-templates/0.15.1/fluent_templates/) · [Loader API](https://docs.rs/fluent-templates/0.15.1/fluent_templates/trait.Loader.html)

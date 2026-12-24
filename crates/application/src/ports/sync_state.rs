@@ -34,6 +34,18 @@ pub struct SyncedItem {
 /// Remembers the state of synced items, per account.
 pub trait SyncStateStore: Sync {
     fn journal(&self) -> Option<&dyn super::Journal>;
+    /// Re-entry after filtering requires a fresh two-sided observation.
+    fn filtered(&self, _account: &AccountId) -> Result<Vec<DriveItemId>, PortError> {
+        Ok(Vec::new())
+    }
+    fn filter_boundary(
+        &self,
+        _account: &AccountId,
+        _item: &SyncedItem,
+        _filtered: bool,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
     fn check_cleanup(&self, account: &AccountId) -> Result<(), PortError> {
         if let Some(journal) = self.journal() {
             journal.check()?;

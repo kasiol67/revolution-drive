@@ -15,7 +15,7 @@ pub enum TrashScope {
 }
 
 /// The mount holds these identities through the final provider mutation.
-pub type TrashCheck<'a> = dyn Fn(&[DriveItemId]) -> Result<(), PortError> + Sync + 'a;
+pub type TrashCheck<'a> = dyn Fn(&[DriveItem]) -> Result<(), PortError> + Sync + 'a;
 
 /// Account details as reported by Google Drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,8 +381,8 @@ pub trait DriveService: Sync {
         guard: &TrashCheck<'_>,
     ) -> impl Future<Output = Result<(), PortError>> + Send {
         async move {
-            let ids = verified_trash(self, token, item, parent, scope).await?;
-            guard(&ids)?;
+            let entries = verified_trash(self, token, item, parent, scope).await?;
+            guard(&entries)?;
             self.trash(token, &item.id).await
         }
     }
@@ -463,7 +463,7 @@ pub(crate) async fn verified_trash<D: DriveService + ?Sized>(
     root: &DriveItem,
     parent: &DriveItemId,
     scope: TrashScope,
-) -> Result<Vec<DriveItemId>, PortError> {
+) -> Result<Vec<DriveItem>, PortError> {
     use revolution_drive_domain::ItemKind;
     if !root.capabilities.trash
         || !revision_evidence(root)
@@ -473,7 +473,7 @@ pub(crate) async fn verified_trash<D: DriveService + ?Sized>(
         return Err(PortError::isolation());
     }
     if root.kind != ItemKind::Folder {
-        return Ok(vec![root.id.clone()]);
+        return Ok(vec![root.clone()]);
     }
     let mut previous = None;
     for _ in 0..2 {
@@ -502,12 +502,12 @@ pub(crate) async fn verified_trash<D: DriveService + ?Sized>(
     if drive.item(token, &root.id).await? != *root {
         return Err(PortError::isolation());
     }
-    let mut ids: Vec<_> = previous
+    let mut entries: Vec<_> = previous
         .ok_or_else(PortError::isolation)?
-        .into_keys()
+        .into_values()
         .collect();
-    ids.sort();
-    Ok(ids)
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(entries)
 }
 
 /// One journal owner even when the Stream projection wraps the provider.

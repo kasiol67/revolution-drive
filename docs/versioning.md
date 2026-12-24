@@ -4,6 +4,8 @@
 
 It defines the expected behavior and acceptance tests. It does not certify that the feature has shipped.
 
+A verified [identity refresh](atomic-save-recovery.md#decide-once-per-verified-pair) with unchanged contents or a [filter change](temporary-files.md) alone creates no file version. Preserve required history and private displaced copies independently. Apply normal capture protections before an eligible content replacement.
+
 Start with [Storage rules](#storage-rules). Then read only the section relevant to the task.
 
 - [Local storage](#local-application-data) and [ownership](#archive-ownership)

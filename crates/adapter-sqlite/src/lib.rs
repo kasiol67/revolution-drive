@@ -185,6 +185,31 @@ impl SyncStateStore for SqliteSyncState {
         }
     }
 
+    fn filtered(&self, account: &AccountId) -> Result<Vec<DriveItemId>, PortError> {
+        self.with(|c|c.prepare("SELECT DISTINCT item_id FROM conflicts WHERE account_id=? AND reason='filter' AND decision='filtered'")?.query_map([account.as_str()],|r|Ok(DriveItemId::new(r.get::<_,String>(0)?)))?.collect())
+    }
+
+    fn filter_boundary(
+        &self,
+        account: &AccountId,
+        item: &SyncedItem,
+        filtered: bool,
+    ) -> Result<(), PortError> {
+        self.change(|c|{
+            let previous=c.query_row("SELECT * FROM synced_items WHERE account_id=? AND item_id=?",rusqlite::params![account.as_str(),item.id.as_str()],row_to_item)?;
+            if previous!=*item{return Err(rusqlite::Error::InvalidQuery)}
+            if filtered{
+                c.execute("INSERT INTO conflicts(account_id,item_id,path,reason,revision,decision)
+                    SELECT ?1,?2,?3,'filter',?4,'filtered' WHERE NOT EXISTS(
+                        SELECT 1 FROM conflicts WHERE account_id=?1 AND item_id=?2 AND reason='filter' AND decision='filtered')",
+                    rusqlite::params![account.as_str(),item.id.as_str(),item.path.to_str(),item.revision()])?;
+            }else{
+                c.execute("UPDATE conflicts SET decision='rechecked' WHERE account_id=? AND item_id=? AND reason='filter' AND decision='filtered'",rusqlite::params![account.as_str(),item.id.as_str()])?;
+            }
+            Ok(())
+        })
+    }
+
     fn cursor(&self, account: &AccountId) -> Result<Option<String>, PortError> {
         self.with(|c| {
             c.query_row(

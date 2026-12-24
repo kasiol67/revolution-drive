@@ -28,6 +28,9 @@ const BLOCKS_PER_REQUEST: u64 = 8;
 /// A file to keep in the cache, at its current version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineFile {
+    name: String,
+    protected: bool,
+    parents: Vec<DriveItemId>,
     pub account: AccountId,
     pub id: DriveItemId,
     pub version: String,
@@ -196,6 +199,60 @@ where
         Ok(self.status_and_files(account, &settings).await?.0)
     }
 
+    // A pin can point directly at a descendant, bypassing a folder walk.
+    // Check the current ownership chain before fetching missing content.
+    async fn permitted_chain(
+        &self,
+        token: &AccessToken,
+        file: &OfflineFile,
+    ) -> Result<bool, AppError> {
+        let mut current = self
+            .drive
+            .item(token, &file.id)
+            .await
+            .map_err(AppError::Drive)?;
+        if current.id != file.id
+            || current.name != file.name
+            || current.parents != file.parents
+            || !matches!(&current.kind,ItemKind::File{size,..} if *size==file.size)
+            || version_of(&current) != file.version
+        {
+            return Ok(false);
+        }
+        let policy = self.settings.load().map_err(AppError::Storage)?.temporary;
+        let mut seen = HashSet::new();
+        loop {
+            let folder = current.kind == ItemKind::Folder;
+            if !seen.insert(current.id.clone())
+                || !policy.permits_provider(&current.name, &current.kind)
+            {
+                return Ok(false);
+            }
+            let parent = match current.parents.as_slice() {
+                [] => return Ok(folder),
+                [parent] => parent.clone(),
+                _ => return Ok(false),
+            };
+            if self
+                .index
+                .local_names(&file.account, &parent)
+                .map_err(AppError::Storage)?
+                .get(&current.id)
+                .is_some_and(|alias| !policy.permits(alias, folder))
+            {
+                return Ok(false);
+            }
+            current = self
+                .drive
+                .item(token, &parent)
+                .await
+                .map_err(AppError::Drive)?;
+            if current.id != parent || current.kind != ItemKind::Folder {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Downloads the blocks of `files` that are not cached yet. Returns the
     /// bytes downloaded.
     pub async fn download(
@@ -212,9 +269,35 @@ where
             let blocks = file.size.div_ceil(self.block_size);
             let mut index = 0;
             while index < blocks {
+                // Keep offline pins even while publication and fetching are filtered.
+                let policy = self.settings.load().map_err(AppError::Storage)?.temporary;
+                if file.protected
+                    || !policy.permits_provider(
+                        &file.name,
+                        &ItemKind::File {
+                            size: file.size,
+                            md5: None,
+                        },
+                    )
+                    || file.parents.iter().any(|parent| {
+                        self.index
+                            .local_names(&account.id, parent)
+                            .map(|aliases| {
+                                aliases
+                                    .get(&file.id)
+                                    .is_some_and(|name| !policy.permits(name, false))
+                            })
+                            .unwrap_or(true)
+                    })
+                {
+                    break;
+                }
                 if self.cache.contains(&self.key(file, index)) {
                     index += 1;
                     continue;
+                }
+                if !self.permitted_chain(&token, file).await? {
+                    break;
                 }
                 // A run of missing blocks, fetched in one request.
                 let mut count = 1;
@@ -358,10 +441,20 @@ where
         item: &DriveItem,
     ) -> Result<Vec<OfflineFile>, AppError> {
         let mut files = Vec::new();
-        let mut queue = VecDeque::from([item.clone()]);
-        while let Some(item) = queue.pop_front() {
+        // Keep pins for the entire tree. A protected ancestor prevents
+        // fetching its descendants, even when their own names look normal.
+        let policy = revolution_drive_domain::local_name::TemporaryFiles::default();
+        let mut queue = VecDeque::from([(item.clone(), false)]);
+        let mut seen = HashSet::new();
+        while let Some((item, protected)) = queue.pop_front() {
+            if !seen.insert(item.id.clone()) {
+                return Err(AppError::Drive(PortError::isolation()));
+            }
             match &item.kind {
                 ItemKind::File { size, .. } => files.push(OfflineFile {
+                    parents: item.parents.clone(),
+                    name: item.name.clone(),
+                    protected,
                     account: account.clone(),
                     version: version_of(&item),
                     size: *size,
@@ -373,7 +466,19 @@ where
                         .children(token, &item.id)
                         .await
                         .map_err(AppError::Drive)?;
-                    queue.extend(children);
+                    let protected = protected
+                        || !policy.permits_provider(&item.name, &ItemKind::Folder)
+                        || item.parents.iter().any(|parent| {
+                            self.index
+                                .local_names(account, parent)
+                                .map(|aliases| {
+                                    aliases
+                                        .get(&item.id)
+                                        .is_some_and(|n| !policy.permits(n, true))
+                                })
+                                .unwrap_or(true)
+                        });
+                    queue.extend(children.into_iter().map(|child| (child, protected)));
                 }
                 // Google Docs' shortcuts are generated: nothing to download.
                 _ => {}
@@ -620,6 +725,35 @@ mod tests {
         assert_eq!(w.tokens.auth().refresh_count(), 0);
         assert_eq!(w.drive.children_calls.load(Ordering::Relaxed), 0);
         assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn t05_protected_ancestors_and_long_names_never_fetch_content() {
+        for enabled in [false, true] {
+            let w = world();
+            w.drive.rename("sub", "cache.revolution-drive-part");
+            w.drive
+                .rename("a", &format!("{}.revolution-drive-part", "x".repeat(240)));
+            w.settings.update(|s| {
+                s.temporary.enabled = enabled;
+                s.offline
+                    .insert(w.ana.id.clone(), [DriveItemId::new("docs")].into());
+            });
+            let offline = w.offline();
+            let files = offline.files(&w.ana).await.unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(offline.download(&w.ana, &files).await.unwrap(), 0);
+            assert!(files.iter().all(|f| offline.cached_bytes(f) == 0));
+            assert_eq!(offline.files(&w.ana).await.unwrap(), files);
+            w.settings.update(|s| {
+                s.offline
+                    .insert(w.ana.id.clone(), [DriveItemId::new("b")].into());
+            });
+            let direct = offline.files(&w.ana).await.unwrap();
+            assert_eq!(direct.len(), 1);
+            assert_eq!(offline.download(&w.ana, &direct).await.unwrap(), 0);
+            assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]

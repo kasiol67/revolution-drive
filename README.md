@@ -8,6 +8,12 @@ Revolution Drive keeps verified backups of its sync records in private local sto
 
 The [backup and recovery guide](docs/sqlite-recovery.md#automatic-backup-policy) explains where to find the copies and what happens if the computer is off. The approved 0.1.0 workflow requires a single review before sync resumes. If all usable state is lost, keep your old folders intact and set up each affected account in a separate new, empty location. Check the [implementation status](docs/interface.md#implemented-phase-3-entry-points) before using a development build.
 
+## Saving a document
+
+Editors often write a working file and then rename it over your document. Leave **Sync temporary files** off to skip common working files and sync the finished document. Open **Preferences** to change the switch for all accounts. Edit one [filename pattern](docs/temporary-files.md) per line under **Advanced** and choose **Apply**. Turning the switch on can share unfinished content.
+
+If the sync database needs recovery after a save, check the [comparison](docs/atomic-save-recovery.md). For a verified difference you can use the local copy, use Drive, keep both or decide later. Keeping both publishes a second file in the same folder on a later pass. A deferred decision keeps recovery paused. Review the summary and approve separately, even if the versions already agree.
+
 ## Local sign-in
 
 On a new installation, choose **Create a new local profile** or run `revolution-drive initialize`. If you previously used the installation, check the data location before taking any action. Use `revolution-drive status` to check for a recovery pause and `revolution-drive backup` to request a verified manual snapshot.

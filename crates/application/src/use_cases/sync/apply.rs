@@ -28,6 +28,7 @@ pub(super) fn revision(item: &SyncedItem) -> String {
 }
 
 pub(super) struct Executor<'a, A, C, D, F, T> {
+    pub current_policy: &'a (dyn Fn() -> bool + Sync),
     pub reviewed: HashMap<DriveItemId, crate::ports::Reviewed>,
     pub active: Option<Operation>,
     pub protected: Vec<crate::ports::ConflictHold>,
@@ -82,6 +83,7 @@ where
         let mut blocked: Vec<PathBuf> = Vec::new();
         let mut recreated = HashSet::new();
         for op in ops {
+            self.check_policy()?;
             let counted = matches!(
                 op,
                 Op::Download(_)
@@ -275,6 +277,12 @@ where
         Ok(())
     }
 
+    fn check_policy(&self) -> Result<(), AppError> {
+        if !(self.current_policy)() {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        Ok(())
+    }
     fn begin(
         &mut self,
         action: &str,
@@ -282,6 +290,18 @@ where
         parent: Option<&DriveItemId>,
         path: &Path,
         digest: Option<String>,
+    ) -> Result<(), AppError> {
+        self.begin_checked(action, id, parent, path, digest, None)
+    }
+
+    fn begin_checked(
+        &mut self,
+        action: &str,
+        id: Option<&DriveItemId>,
+        parent: Option<&DriveItemId>,
+        path: &Path,
+        digest: Option<String>,
+        source: Option<&LocalMetadata>,
     ) -> Result<(), AppError> {
         let Some(journal) = self.store.journal() else {
             return Ok(());
@@ -326,7 +346,13 @@ where
                 _ => None,
             })
         });
+        if let Some(expected) = source
+            && self.local_meta(path)? != *expected
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         let intent = Intent {
+            source: source.filter(|_| action == "update").map(Into::into),
             account: self.account.id.clone(),
             drive,
             item: id.cloned(),
@@ -340,7 +366,14 @@ where
             stage: None,
             version: None,
         };
+        self.check_policy()?;
         let op = journal.enqueue(intent).map_err(AppError::Storage)?;
+        self.check_policy()?;
+        if let Some(expected) = source
+            && self.local_meta(path)? != *expected
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         journal.dispatch(&op).map_err(AppError::Storage)?;
         self.active = Some(op);
         Ok(())
@@ -929,12 +962,46 @@ where
     }
 
     fn check_review(&self, id: &DriveItemId) -> Result<(), AppError> {
+        self.check_policy()?;
         let Some(decision) = self.reviewed.get(id) else {
             return Ok(());
         };
         let row = self.wanted(id)?;
         let path = self.dir.join(&row.path);
         let meta = self.fs.metadata(&path).map_err(AppError::Storage)?;
+        // Repeat the ancestor check at each effect, including after
+        // provider preflight and during reads. A moved parent can retain
+        // its inode while the selection root itself has been replaced.
+        let invalid = || AppError::Storage(PortError::isolation());
+        let mut child = row;
+        loop {
+            let [parent] = child.item.parents.as_slice() else {
+                return Err(invalid());
+            };
+            let saved = self.state.get(parent).ok_or_else(invalid)?;
+            let folder = self.wanted(parent)?;
+            if saved.local_inode == 0
+                || saved.kind != SyncedKind::Folder
+                || saved.selection != row.selection
+                || saved.path != folder.path
+                || child.path.parent() != Some(folder.path.as_path())
+                || !self
+                    .fs
+                    .metadata(&self.dir.join(&folder.path))
+                    .map_err(AppError::Storage)?
+                    .is_some_and(|p| {
+                        p.is_dir
+                            && p.inode == saved.local_inode
+                            && meta.is_some_and(|m| m.device == p.device)
+                    })
+            {
+                return Err(invalid());
+            }
+            if parent == &row.selection {
+                break;
+            }
+            child = folder;
+        }
         let hash = if meta.is_some() {
             Some(self.fs.cleanup_digest(&path).map_err(AppError::Storage)?)
         } else {
@@ -950,6 +1017,27 @@ where
             return Err(AppError::Storage(PortError::isolation()));
         }
         Ok(())
+    }
+
+    async fn review_copy_target(&self, id: &DriveItemId, digest: &str) -> Result<(), AppError> {
+        let row = self.wanted(id)?;
+        let copy = super::sibling(&row.path, digest);
+        let [parent] = row.item.parents.as_slice() else {
+            return Err(AppError::Storage(PortError::isolation()));
+        };
+        let token = self.tokens.access_token(self.account).await?;
+        let children = self
+            .drive
+            .fresh_children(&token, parent)
+            .await
+            .map_err(AppError::Drive)?;
+        if children.iter().any(|entry| {
+            let name = revolution_drive_domain::local_name::local_name(&entry.name, &entry.kind);
+            copy.file_name().and_then(|n| n.to_str()) == Some(name.as_str())
+        }) {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        self.check_review(id)
     }
 
     /// Keep a private, independently verified copy before any reviewed overwrite.
@@ -987,6 +1075,9 @@ where
         } else {
             return Ok(());
         };
+        if decision.effect == "both" {
+            self.review_copy_target(id, &digest).await?;
+        }
         let target = journal
             .displaced(&self.account.id, decision, size, &digest)
             .map_err(AppError::Storage)?;
@@ -1025,6 +1116,7 @@ where
         if decision.effect == "both" {
             let copy = super::sibling(&row.path, &digest);
             let publication = Intent {
+                source: None,
                 account: self.account.id.clone(),
                 drive: row.drive.clone(),
                 item: Some(id.clone()),
@@ -1099,6 +1191,7 @@ where
                 return Err(invalid());
             }
             self.review_version(id).await?;
+            self.review_copy_target(id, &digest).await?;
             let op = journal.enqueue(publication).map_err(AppError::Storage)?;
             journal.dispatch(&op).map_err(AppError::Storage)?;
             let result = self
@@ -1130,8 +1223,15 @@ where
         if current != original {
             return Ok(false);
         }
-        if self.reviewed.contains_key(id) {
+        if let Some(decision) = self.reviewed.get(id) {
             self.check_review(id)?;
+            if decision.effect == "both" {
+                let digest = self.fs.cleanup_digest(path).map_err(AppError::Storage)?;
+                let copy = super::sibling(path, &digest);
+                if self.fs.cleanup_digest(&copy).map_err(AppError::Storage)? != digest {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         let Some(meta) = current else {
@@ -1210,6 +1310,10 @@ where
             _ => return Err(AppError::NotAFolder(id.clone())),
         }
         self.review_version(id).await?;
+        if self.reviewed.get(id).is_some_and(|d| d.effect == "both") {
+            let digest = self.fs.cleanup_digest(&path).map_err(AppError::Storage)?;
+            self.review_copy_target(id, &digest).await?;
+        }
         if !self.safe_to_replace(id, &path, existing)? {
             self.report.conflict(path, ConflictReason::LocalVersion);
             return Ok(());
@@ -1343,7 +1447,16 @@ where
                     Err(AppError::Drive(error)) => {
                         // Persist a failed read in the very same budget. It
                         // never counts as a content dispatch.
-                        self.begin("update", Some(id), parent.as_ref(), path, digest.clone())?;
+                        crate::ports::FileReader::check_source(&reader)
+                            .map_err(AppError::Storage)?;
+                        self.begin_checked(
+                            "update",
+                            Some(id),
+                            parent.as_ref(),
+                            path,
+                            digest.clone(),
+                            Some(&meta),
+                        )?;
                         return Err(AppError::Drive(error.before_upload()));
                     }
                     Err(error) => return Err(error),
@@ -1374,7 +1487,7 @@ where
             }
             _ => target,
         };
-        let guarded = if let Some(id) = id.filter(|id| self.reviewed.contains_key(*id)) {
+        let guarded = if self.store.journal().is_some() {
             let source = self
                 .fs
                 .open_read(&self.dir.join(path))
@@ -1389,25 +1502,38 @@ where
             )
             .await
             .map_err(AppError::Storage)?;
-            self.check_review(id)?;
-            Some((id, hashes))
+            if let Some(id) = id {
+                self.check_review(id)?;
+            }
+            crate::ports::FileReader::check_source(&reader).map_err(AppError::Storage)?;
+            Some(hashes)
         } else {
             None
         };
-        self.begin(
+        self.begin_checked(
             if id.is_some() { "update" } else { "create" },
             id,
             parent.as_ref(),
             path,
             digest.clone(),
+            Some(&meta),
         )?;
-        let item = if let Some((id, hashes)) = guarded {
+        let item = if let Some(hashes) = guarded {
             let mut source = ReviewedSource {
                 inner: reader,
                 hashes,
                 buffer: Vec::new(),
                 at: 0,
-                check: || self.check_review(id).map_err(|_| PortError::isolation()),
+                check: || {
+                    self.check_policy().map_err(|_| PortError::isolation())?;
+                    if self.fs.metadata(&self.dir.join(path))? != Some(meta) {
+                        return Err(PortError::isolation());
+                    }
+                    if let Some(id) = id {
+                        self.check_review(id).map_err(|_| PortError::isolation())?;
+                    }
+                    Ok(())
+                },
             };
             self.drive
                 .upload(&token, target, meta.size, meta.modified, &mut source)
@@ -1495,6 +1621,7 @@ impl<R: crate::ports::FileReader, C: Fn() -> Result<(), PortError> + Send> crate
     for ReviewedSource<R, C>
 {
     fn check_source(&self) -> Result<(), PortError> {
+        self.inner.check_source()?;
         (self.check)()
     }
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {

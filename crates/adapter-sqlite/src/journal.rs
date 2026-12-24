@@ -15,7 +15,57 @@ fn verified(condition: bool) -> rusqlite::Result<()> {
     }
 }
 
+// Only Mirror updates use this envelope. Keep the v4 table layout and
+// segment preimages intact. Never infer an absent source during replay.
+fn revision(intent: &Intent) -> rusqlite::Result<String> {
+    if let Some(s) = intent.source {
+        verified(
+            intent.action == "update"
+                && s.inode != 0
+                && !intent.revision.is_empty()
+                && intent.digest.is_some(),
+        )?;
+        return Ok(format!(
+            "mirror-source/1/{}/{}/{}/{}",
+            s.device, s.inode, s.size, intent.revision
+        ));
+    }
+    Ok(intent.revision.clone())
+}
+
+fn decode(
+    action: &str,
+    stored: String,
+) -> rusqlite::Result<(
+    String,
+    Option<revolution_drive_application::ports::MirrorSource>,
+)> {
+    if action != "update" || !stored.starts_with("mirror-source") {
+        return Ok((stored, None));
+    }
+    let mut fields = stored
+        .strip_prefix("mirror-source/1/")
+        .ok_or(Error::InvalidQuery)?
+        .splitn(4, '/');
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|n| n.parse::<u64>().ok().filter(|v| v.to_string() == n))
+            .ok_or(Error::InvalidQuery)
+    };
+    let source = revolution_drive_application::ports::MirrorSource {
+        device: number()?,
+        inode: number()?,
+        size: number()?,
+    };
+    let prior = fields.next().ok_or(Error::InvalidQuery)?;
+    verified(source.inode != 0 && !prior.is_empty() && !prior.starts_with("mirror-source"))?;
+    Ok((prior.to_owned(), Some(source)))
+}
+
 pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Operation> {
+    let action: String = row.get("intent")?;
+    let (revision, source) = decode(&action, row.get("revision")?)?;
     Ok(Operation {
         id: row.get("operation_id")?,
         phase: row.get("phase")?,
@@ -34,8 +84,9 @@ pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Operation> {
                 .get::<_, Option<String>>("parent_id")?
                 .map(DriveItemId::new),
             path: row.get::<_, String>("path")?.into(),
-            action: row.get("intent")?,
-            revision: row.get("revision")?,
+            action,
+            revision,
+            source,
             stage: row.get("stage")?,
             digest: row.get("digest")?,
             version: row.get("version_id")?,
@@ -530,12 +581,20 @@ impl Journal for SqliteSyncState {
             let active=c.query_row("SELECT * FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
                     AND (item_id=?2 OR path=?3 OR stage=?4 OR replacement_id=?2 OR item_id=?5 OR replacement_id=?5) LIMIT 1",params![account,item,path,intent.stage,replacement],read).optional()?;
             if let Some(old)=active{
-                verified(old.intent==intent && matches!(old.phase.as_str(),"retry"|"queued"))?;
+                // A pre-upgrade in-place update must keep its original ID, evidence and budget.
+                let mut proposed=intent;
+                if old.intent.action=="update" && old.intent.source.is_none() && let Some(source)=proposed.source {
+                    let mapped=old.intent.item.as_ref().ok_or(Error::InvalidQuery)?;
+                    let saved=c.query_row("SELECT * FROM synced_items WHERE account_id=? AND item_id=?",params![old.intent.account.as_str(),mapped.as_str()],super::row_to_item)?;
+                    verified(saved.revision()==old.intent.revision && source.inode!=0 && saved.local_inode==source.inode)?;
+                    proposed.source=None;
+                }
+                verified(old.intent==proposed && matches!(old.phase.as_str(),"retry"|"queued"))?;
                 return Ok(old)
             }
             c.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,parent_id,intent,path,revision,stage,digest,version_id,replacement_id,provider_name,phase)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'queued')",
-                params![id,account,intent.drive,item,parent,intent.action,path,intent.revision,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
+                params![id,account,intent.drive,item,parent,intent.action,path,revision(&intent)?,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
             if intent.is_upload(){c.execute("INSERT INTO upload_budget(operation_id) VALUES(?1)",[&id])?;}
             Ok(Operation{id,intent,phase:"queued".into(),attempts:0})
         })
@@ -967,4 +1026,25 @@ mod retry_tests {
         );
         state.retry_at(&status.operation, now + 900).unwrap();
     }
+}
+
+#[test]
+fn mirror_source_envelopes_fail_closed() {
+    for malformed in [
+        "mirror-source",
+        "mirror-source/2/1/2/3/old",
+        "mirror-source/1/0/0/4/revision",
+        "mirror-source/1/3/4",
+        "mirror-source/1/3/4/2/",
+        "mirror-source/1/3/04/2/r",
+    ] {
+        assert!(decode("update", malformed.into()).is_err());
+    }
+    assert_eq!(
+        decode("update", "legacy".into()).unwrap(),
+        ("legacy".into(), None)
+    );
+    let (prior, source) = decode("update", "mirror-source/1/5/6/0/old/path".into()).unwrap();
+    assert_eq!(prior, "old/path");
+    assert_eq!(source.unwrap().inode, 6);
 }

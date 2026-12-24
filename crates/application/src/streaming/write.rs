@@ -6,7 +6,7 @@
 //! - If the file changed in Drive since editing began, the edit is uploaded
 //!   as a conflict copy next to it instead of overwriting.
 //! - Deleting requires Trash permission. A denial leaves the item in place.
-//! - Editors' temporary files are never uploaded; renaming one over a file
+//! - Filtered stages stay local. Renaming one over an eligible file
 //!   uploads its content as a new version of that file.
 //! - A file uploads once at a time, and so does each Drive file. What
 //!   happens to it meanwhile (deleting, renaming, saving over it) is applied
@@ -14,7 +14,9 @@
 
 use std::time::{Instant, SystemTime};
 
-use revolution_drive_domain::local_name::{conflict_copy_name, drive_name, is_ignored};
+use revolution_drive_domain::local_name::{
+    Eligibility, TemporaryFiles, conflict_copy_name, drive_name,
+};
 use revolution_drive_domain::{DriveItem, DriveItemId, ItemKind};
 
 use super::{
@@ -36,6 +38,8 @@ pub struct UploadOutcome {
 
 /// Reads a staged file for uploading.
 struct StagedReader<'a, G> {
+    expected: &'a StagedFile,
+    permitted: &'a (dyn Fn() -> bool + Sync),
     state: &'a StreamState,
     generation: u64,
     staging: &'a G,
@@ -45,6 +49,16 @@ struct StagedReader<'a, G> {
 }
 
 impl<G: StagingArea> FileReader for StagedReader<'_, G> {
+    fn check_source(&self) -> Result<(), PortError> {
+        if !(self.permitted)()
+            || self.state.table().staged.get(&self.key).is_none_or(|s| {
+                s.file.editing || &s.file != self.expected || s.generation != self.generation
+            })
+        {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
     fn stage_digest(&self) -> Option<&str> {
         self.digest.as_deref()
     }
@@ -52,6 +66,7 @@ impl<G: StagingArea> FileReader for StagedReader<'_, G> {
         Some(&self.key)
     }
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
+        self.check_source()?;
         let table = self.state.table();
         if table
             .staged
@@ -173,6 +188,124 @@ where
     S: SettingsRepository,
     G: StagingArea,
 {
+    pub(super) fn policy(&self) -> Result<TemporaryFiles, AppError> {
+        self.settings
+            .load()
+            .map(|s| s.temporary)
+            .map_err(AppError::Storage)
+    }
+    // A provider name may have a different persistent numbered projection.
+    // Recheck both the assignment and any name already shown by this mount.
+    pub(super) fn assigned_permitted(
+        &self,
+        policy: &TemporaryFiles,
+        id: &DriveItemId,
+        parent: &DriveItemId,
+        folder: bool,
+    ) -> Result<bool, PortError> {
+        if self
+            .drive
+            .local_names(parent)?
+            .get(id)
+            .is_some_and(|name| !policy.permits(name, folder))
+        {
+            return Ok(false);
+        }
+        let table = self.state.table();
+        Ok(table.observed.iter().all(|(node, item)| {
+            item.id != *id
+                || !item.parents.contains(parent)
+                || table
+                    .shown
+                    .get(node)
+                    .is_none_or(|name| policy.permits(name, folder))
+        }))
+    }
+
+    // A surviving handle or a stage recovered before the first listing
+    // can outlive a provider rename. Require a single permitted chain to
+    // a known Drive root before any new transfer or remote mutation.
+    pub(super) async fn check_folders(
+        &self,
+        token: &AccessToken,
+        folder: &DriveItemId,
+    ) -> Result<(), AppError> {
+        let policy = self.policy()?;
+        let mut id = folder.clone();
+        let mut seen = std::collections::HashSet::new();
+        let denied = || AppError::Storage(PortError::isolation());
+        while seen.len() < 256 && seen.insert(id.clone()) {
+            let item = self.drive.item(token, &id).await.map_err(AppError::Drive)?;
+            if item.id != id
+                || item.kind != ItemKind::Folder
+                || !policy.permits_provider(&item.name, &item.kind)
+            {
+                return Err(denied());
+            }
+            match item.parents.as_slice() {
+                [] => {
+                    let roots = self.drive.drives(token).await.map_err(AppError::Drive)?;
+                    let root = roots.iter().find(|r| r.root == id).ok_or_else(denied)?;
+                    if let revolution_drive_domain::DriveKind::Shared { name } = &root.kind
+                        && (!policy.permits_provider(name, &item.kind)
+                            || !self
+                                .assigned_permitted(
+                                    &policy,
+                                    &id,
+                                    &DriveItemId::new(super::SHARED_DRIVES_NAMES),
+                                    true,
+                                )
+                                .map_err(AppError::Storage)?)
+                    {
+                        return Err(denied());
+                    }
+                    return Ok(());
+                }
+                [parent]
+                    if self
+                        .assigned_permitted(&policy, &id, parent, true)
+                        .map_err(AppError::Storage)? =>
+                {
+                    id = parent.clone()
+                }
+                _ => return Err(denied()),
+            }
+        }
+        Err(denied())
+    }
+
+    fn stage_permitted(
+        &self,
+        policy: &TemporaryFiles,
+        file: &StagedFile,
+    ) -> Result<bool, AppError> {
+        if !policy.permits(&file.name, false) {
+            return Ok(false);
+        }
+        if let StagedTarget::Existing { id, .. } = &file.target
+            && let Some(parent) = &file.expected_parent
+        {
+            return self
+                .assigned_permitted(policy, id, parent, false)
+                .map_err(AppError::Storage);
+        }
+        Ok(true)
+    }
+
+    fn check_stage_source(&self, file: &StagedFile, generation: u64) -> Result<(), AppError> {
+        if !self.stage_permitted(&self.policy()?, file)?
+            || self
+                .state
+                .table()
+                .staged
+                .get(&file.key)
+                .is_none_or(|s| &s.file != file || s.file.editing || s.generation != generation)
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        Ok(())
+    }
+
     /// Picks up files staged before a restart, so they are shown and uploaded.
     pub fn recover(&self) -> Result<usize, AppError> {
         let files = self.staging.list().map_err(AppError::Storage)?;
@@ -210,12 +343,16 @@ where
     /// last upload failed wait for `retry_backoff`.
     pub async fn upload_pending(&self) -> Vec<(String, Result<UploadOutcome, AppError>)> {
         let config = self.state.config;
+        let policy = match self.policy() {
+            Ok(policy) => policy,
+            Err(e) => return vec![(String::new(), Err(e))],
+        };
         let keys: Vec<(String, String)> = {
             let table = self.state.table();
             table
                 .staged
                 .values()
-                .filter(|s| s.dirty() && !s.file.editing && !is_ignored(&s.file.name))
+                .filter(|s| s.dirty() && !s.file.editing && policy.permits(&s.file.name, false))
                 .filter(|s| s.retry_after.is_none_or(|at| Instant::now() >= at))
                 .filter(|s| match s.file.target {
                     StagedTarget::Existing { .. } => true,
@@ -226,7 +363,14 @@ where
         };
         let mut results = Vec::new();
         for (key, name) in keys {
-            results.push((name, self.upload(&key).await));
+            let Some(file) = self.staged_file(&key) else {
+                continue;
+            };
+            match self.stage_permitted(&policy, &file) {
+                Ok(true) => results.push((name, self.upload(&key).await)),
+                Ok(false) => continue,
+                Err(e) => results.push((name, Err(e))),
+            }
         }
         results
     }
@@ -234,6 +378,12 @@ where
     pub async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
         if let Some(result) = self.create_local(dir, name) {
             return result;
+        }
+        if matches!(
+            self.policy()?.classify(name, false),
+            Eligibility::Protected | Eligibility::Excluded
+        ) {
+            return Err(StreamError::NotPermitted);
         }
         let parent = self.folder_of(dir)?;
         let file = StagedFile {
@@ -309,14 +459,20 @@ where
                     .await
                     .map_err(AppError::Drive)?;
                 let observed = snapshot.ok_or(StreamError::NotPermitted)?;
-                if item.id != id
+                let policy = self.policy()?;
+                if !policy.permits_provider(&item.name, &item.kind)
+                    || item.id != id
                     || item.parents.len() != 1
+                    || !self
+                        .assigned_permitted(&policy, &id, &item.parents[0], false)
+                        .map_err(AppError::Storage)?
                     || item != observed
                     || version_of(&observed) != version
                     || !matches!(&observed.kind,ItemKind::File{size:n,..} if *n==size)
                 {
                     return Err(StreamError::NotPermitted);
                 }
+                self.check_folders(&token, &item.parents[0]).await?;
                 let file = StagedFile {
                     pending: truncate,
                     editing: false,
@@ -477,6 +633,10 @@ where
         }
         let parent = self.folder_of(dir)?;
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, &parent).await?;
+        if !self.policy()?.permits(name, true) {
+            return Err(StreamError::NotPermitted);
+        }
         let item = self
             .drive
             .create_folder(&token, &parent, name)
@@ -628,11 +788,42 @@ where
             .lookup(new_dir, new_name)
             .await?
             .filter(|t| t.attr.id != source.attr.id);
-        let content = self
+        let mut content = self
             .state
             .table()
             .content(source.attr.id)
             .ok_or(StreamError::NotFound)?;
+
+        // With publication enabled a working file can reach Drive before
+        // the final rename. Read it through the ordinary verified stage and
+        // retarget the edit, never replace the destination ID through Trash.
+        let policy = self.policy()?;
+        let published_save = target.is_some()
+            && !policy.matches_pattern(new_name)
+            && source_snapshot.as_ref().is_some_and(|item| {
+                matches!(item.kind, ItemKind::File { .. })
+                    && (policy.matches_pattern(name) || policy.matches_pattern(&item.name))
+            });
+        if published_save {
+            let item = source_snapshot.as_ref().ok_or(StreamError::NotPermitted)?;
+            if item.parents.as_slice() != std::slice::from_ref(&old_parent)
+                || !matches!(&item.kind,ItemKind::File{md5:Some(d),..} if !d.is_empty())
+                || !policy.permits(new_name, false)
+            {
+                return Err(StreamError::NotPermitted);
+            }
+            if matches!(content, Content::File { .. }) {
+                self.open_write(source.attr.id, false).await?;
+                content = self
+                    .state
+                    .table()
+                    .content(source.attr.id)
+                    .ok_or(StreamError::NotFound)?;
+            }
+            if !matches!(content, Content::Staged(_)) {
+                return Err(StreamError::NotPermitted);
+            }
+        }
 
         // Values are taken out of the table first: a lock in an `if let` or
         // `match` condition lasts for the whole block, and locking again
@@ -658,10 +849,20 @@ where
         let destination = target
             .as_ref()
             .and_then(|entry| self.state.table().observed.get(&entry.attr.id).cloned());
-        // A file never uploaded (typically an editor's temporary file).
         if let Content::Staged(key) = &content
-            && let Some(StagedTarget::New { .. }) = &source_target
+            && (published_save || matches!(&source_target, Some(StagedTarget::New { .. })))
         {
+            let policy = self.policy()?;
+            if matches!(
+                policy.classify(new_name, false),
+                Eligibility::Protected | Eligibility::Excluded
+            ) || destination
+                .as_ref()
+                .is_some_and(|item| !policy.permits(&item.name, false))
+                || target.is_some() && !policy.permits(new_name, false)
+            {
+                return Err(StreamError::NotPermitted);
+            }
             let captured = self
                 .state
                 .table()
@@ -698,6 +899,37 @@ where
                     }
                 }
             }
+            if published_save {
+                let prior = source_snapshot.as_ref().ok_or(StreamError::NotPermitted)?;
+                let token = self.tokens.access_token(self.account).await?;
+                if !matches!(&source_target,Some(StagedTarget::Existing{id,base_version})
+                        if *id==prior.id && *base_version==super::staged_version(prior))
+                    || !matches!(&target_content,Some(Content::File{id,..}) if *id!=prior.id)
+                    || self
+                        .drive
+                        .item(&token, &prior.id)
+                        .await
+                        .map_err(AppError::Drive)?
+                        != *prior
+                    || self.policy()? != policy
+                {
+                    return Err(StreamError::NotPermitted);
+                }
+                if let Some(journal) = self.drive.journal() {
+                    journal.check().map_err(AppError::Storage)?;
+                    if journal
+                        .pending(&self.account.id)
+                        .map_err(AppError::Storage)?
+                        .iter()
+                        .any(|op| {
+                            op.intent.stage.as_ref() == Some(key)
+                                || op.intent.item.as_ref() == Some(&prior.id)
+                        })
+                    {
+                        return Err(StreamError::NotPermitted);
+                    }
+                }
+            }
             let new_target = match &target {
                 None => StagedTarget::New {
                     parent: new_parent.clone(),
@@ -724,6 +956,10 @@ where
                 let mut table = self.state.table();
                 table.check_stage(key)?;
                 if table.retiring.contains(&new_parent)
+                    || published_save
+                        && (table.uploading.contains_key(key)
+                            || table.observed.get(&source.attr.id) != source_snapshot.as_ref()
+                            || matches!(&new_target,StagedTarget::Existing{id,..} if table.staged_by_drive.contains_key(id)))
                     || matches!(&new_target,StagedTarget::Existing{id,..} if table.retiring.contains(id))
                 {
                     return Err(StreamError::NotPermitted);
@@ -742,8 +978,24 @@ where
                 file.target = new_target.clone();
                 file.expected_parent = matches!(&new_target, StagedTarget::Existing { .. })
                     .then(|| new_parent.clone());
+                let generation = if published_save {
+                    file.pending = true;
+                    staging
+                        .generation
+                        .checked_add(1)
+                        .ok_or(StreamError::NotPermitted)?
+                } else {
+                    staging.generation
+                };
                 self.staging.update(&file).map_err(AppError::Storage)?;
                 staging.file = file;
+                staging.generation = generation;
+                if published_save && let Some(prior) = &source_snapshot {
+                    table.staged_by_drive.remove(&prior.id);
+                    table.by_key.remove(&(dir, prior.id.to_string()));
+                    table.observed.remove(&source.attr.id);
+                    table.shown.insert(source.attr.id, new_name.to_owned());
+                }
                 if let StagedTarget::Existing { id, .. } = &new_target {
                     table.staged_by_drive.insert(id.clone(), key.clone());
                     table
@@ -759,7 +1011,7 @@ where
             }
             // Renamed after it was closed: no flush will come. A failure is
             // retried later; the content is safe in the staging area.
-            if !is_ignored(new_name) {
+            if self.policy()?.permits(new_name, false) {
                 let _ = self.upload(key).await;
             }
             return Ok(());
@@ -785,6 +1037,10 @@ where
         };
         let original = source_snapshot.ok_or(StreamError::NotPermitted)?;
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, &old_parent).await?;
+        if old_parent != new_parent {
+            self.check_folders(&token, &new_parent).await?;
+        }
         if original.id != drive_id
             || !original.capabilities.edit
             || !original.parents.contains(&old_parent)
@@ -800,6 +1056,19 @@ where
         // The name can be rebound while checking the source. Never authorize
         // removal of a new occupant by looking up the destination a second time.
         let name_in_drive = drive_name(new_name, &kind);
+        let folder = kind == ItemKind::Folder;
+        let permits_move = || {
+            self.policy().is_ok_and(|policy| {
+                policy.permits_provider(&original.name, &original.kind)
+                    && policy.permits_provider(&name_in_drive, &kind)
+                    && [name, new_name, &original.name, &name_in_drive]
+                        .iter()
+                        .all(|n| policy.permits(n, folder))
+            })
+        };
+        if !permits_move() {
+            return Err(StreamError::NotPermitted);
+        }
         let reservation = Retiring::new(self.state);
         let moved = if let Some(target) = target {
             let expected = destination.ok_or(StreamError::NotPermitted)?;
@@ -847,6 +1116,9 @@ where
                     .map_err(AppError::Drive)?
                     != original
             {
+                return Err(StreamError::NotPermitted);
+            }
+            if !permits_move() || !self.policy()?.permits(&expected.name, folder) {
                 return Err(StreamError::NotPermitted);
             }
             let mut ids = [expected.id.clone(), original.id.clone()];
@@ -917,7 +1189,8 @@ where
         let Some((file, generation, _claim)) = self.claim_upload(key) else {
             return Ok(UploadOutcome::default());
         };
-        if is_ignored(&file.name) {
+        let start_policy = self.policy()?;
+        if !self.stage_permitted(&start_policy, &file)? {
             return Ok(UploadOutcome::default());
         }
         let Sent {
@@ -938,10 +1211,14 @@ where
             // Deleted: what was just created must not stay. (For an edit of
             // an existing file, deleting already trashed it.)
             if created.is_some() {
+                if !self.policy()?.permits(&item.name, false) {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
                 let parent = item
                     .parents
                     .first()
                     .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+                self.check_folders(&token, parent).await?;
                 self.drive
                     .trash_observed(&token, &item, parent, crate::ports::TrashScope::Entry)
                     .await
@@ -953,18 +1230,36 @@ where
             }
             return Ok(UploadOutcome::default());
         };
-        if now.editing {
+        // Preserve the receipt for an already completed upload even if
+        // policy changed in flight. Any follow-up move or Trash is separate.
+        if now == file {
+            let outcome = UploadOutcome {
+                conflict_copy: current.as_ref().and(created.map(|(_, name)| name)),
+            };
+            self.finish_upload(key, generation, &item, current.as_ref(), len)?;
+            return Ok(outcome);
+        }
+        if now.editing
+            || !self.policy()?.permits(&now.name, false)
+            || !self.policy()?.permits(&item.name, false)
+        {
             return Err(AppError::Storage(PortError::isolation()));
         }
         let item = match (&file.target, &now.target) {
             // Saved over an existing file (see `rename`): the content goes
-            // there as its next version, uploaded next; the file just
-            // created must not stay.
+            // there as its next version. A published working file has
+            // independent history, even if the rename raced its receipt.
             (StagedTarget::New { .. }, StagedTarget::Existing { .. }) => {
+                if start_policy.matches_pattern(&file.name)
+                    || self.policy()?.matches_pattern(&file.name)
+                {
+                    return Ok(UploadOutcome::default());
+                }
                 let parent = item
                     .parents
                     .first()
                     .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+                self.check_folders(&token, parent).await?;
                 self.drive
                     .trash_observed(&token, &item, parent, crate::ports::TrashScope::Entry)
                     .await
@@ -975,6 +1270,10 @@ where
             (StagedTarget::New { parent }, StagedTarget::New { parent: to })
                 if parent != to || file.name != now.name =>
             {
+                self.check_folders(&token, parent).await?;
+                if parent != to {
+                    self.check_folders(&token, to).await?;
+                }
                 match self
                     .drive
                     .move_observed(&token, &item, parent, to, &now.name)
@@ -1043,6 +1342,7 @@ where
             let digest = Some(self.fingerprint(key, len)?);
             (len, digest)
         };
+        self.check_stage_source(file, generation)?;
         let mut pending = if let Some(journal) = self.drive.journal() {
             journal
                 .pending(&self.account.id)
@@ -1069,6 +1369,8 @@ where
             return Err(AppError::Storage(PortError::isolation()));
         }
         let token = self.tokens.access_token(self.account).await?;
+        self.check_stage_source(file, generation)?;
+        let fresh = pending.is_none();
         if let Some((journal, op)) = pending
             && op.phase == "uncertain"
         {
@@ -1153,6 +1455,7 @@ where
                                 &file.name,
                                 base_version,
                             );
+                            self.check_stage_source(file, generation)?;
                             let operation = journal.enqueue(intent).map_err(AppError::Storage)?;
                             journal.dispatch(&operation).map_err(AppError::Storage)?;
                             let error = e.before_upload();
@@ -1165,6 +1468,9 @@ where
                     }
                 };
                 if current.id != *id
+                    || !self
+                        .policy()?
+                        .permits_provider(&current.name, &current.kind)
                     || !crate::ports::revision_evidence(&current)
                     || current.parents.len() != 1
                     || base_version.is_empty()
@@ -1181,6 +1487,18 @@ where
                 if super::staged_version(&current) == *base_version {
                     if current.name != file.name {
                         return Err(AppError::Storage(PortError::isolation()));
+                    }
+                    if fresh
+                        && matches!(&current.kind,ItemKind::File{size,md5:Some(hash)} if *size==len && Some(hash)==digest.as_ref())
+                    {
+                        self.check_stage_source(file, generation)?;
+                        return Ok(Sent {
+                            token,
+                            item: current,
+                            created: None,
+                            current: None,
+                            len,
+                        });
                     }
                     (None, Some(current), None)
                 } else {
@@ -1207,6 +1525,12 @@ where
             }
             StagedTarget::New { parent } => (Some((parent.clone(), file.name.clone())), None, None),
         };
+        let parent = created
+            .as_ref()
+            .map(|(p, _)| p)
+            .or(file.expected_parent.as_ref())
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        self.check_folders(&token, parent).await?;
         let target = match (&created, &existing) {
             (Some((parent, name)), _) => UploadTarget::New { parent, name },
             (None, Some(item)) => UploadTarget::Existing(item, None),
@@ -1221,7 +1545,16 @@ where
         {
             return Err(AppError::Storage(PortError::isolation()));
         }
+        self.check_stage_source(file, generation)?;
+        let permitted = || {
+            self.policy().is_ok_and(|p| {
+                self.stage_permitted(&p, file).unwrap_or(false)
+                    && created.as_ref().is_none_or(|(_, n)| p.permits(n, false))
+            })
+        };
         let mut reader = StagedReader {
+            expected: file,
+            permitted: &permitted,
             state: self.state,
             generation,
             digest,
@@ -1229,6 +1562,7 @@ where
             key: key.to_owned(),
             offset: 0,
         };
+        reader.check_source().map_err(AppError::Storage)?;
         let item = self
             .drive
             .upload(&token, target, len, file.modified, &mut reader)
@@ -1422,13 +1756,35 @@ where
             return Err(StreamError::NotPermitted);
         }
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, parent).await?;
         let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
-        if original != current || !current.capabilities.trash {
+        if original != current
+            || !current.capabilities.trash
+            || !self
+                .policy()?
+                .permits(&current.name, current.kind == ItemKind::Folder)
+        {
             return Err(StreamError::NotPermitted);
         }
         let reservation = Retiring::new(self.state);
-        let protect =
-            |ids: &[DriveItemId]| reservation.reserve(ids, self.staging, clean.as_deref());
+        // The visible list omits filtered children. Check every member of
+        // the twice-verified tree before reserving it for a Trash request.
+        let protect = |entries: &[DriveItem]| {
+            let policy = self.policy().map_err(|_| PortError::isolation())?;
+            if entries.iter().any(|entry| {
+                let folder = entry.kind == ItemKind::Folder;
+                !policy.permits_provider(&entry.name, &entry.kind)
+                    || entry.parents.iter().any(|parent| {
+                        !self
+                            .assigned_permitted(&policy, &entry.id, parent, folder)
+                            .unwrap_or(false)
+                    })
+            }) {
+                return Err(PortError::isolation());
+            }
+            let ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+            reservation.reserve(&ids, self.staging, clean.as_deref())
+        };
         let result = self
             .drive
             .trash_protected(&token, &original, parent, scope, &protect)

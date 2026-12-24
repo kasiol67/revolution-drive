@@ -540,11 +540,13 @@ impl Review {
         let tx = c.unchecked_transaction()?;
         schema::occupancy(&tx)?;
         tx.execute("DELETE FROM cursors", [])?;
-        // Matched IDs, paths, selections, inodes and bytes are unchanged.
-        // Adopt the verified timestamp in the private activation copy only.
+        // The comparison approved the exact observed bytes and identity.
+        // Adopt metadata only in the private activation copy.
         for ((account, _), observed) in &current.files {
-            let nanos = super::to_nanos(observed.local_modified);
-            tx.prepare_cached("UPDATE synced_items SET local_modified=?3 WHERE account_id=?1 AND item_id=?2 AND local_modified!=?3")?.execute(rusqlite::params![account,observed.id.as_str(),nanos])?;
+            tx.prepare_cached("UPDATE synced_items SET local_modified=?3,local_inode=?4,remote_modified=?5,remote_md5=?6,local_size=?7
+                WHERE account_id=?1 AND item_id=?2 AND (local_modified!=?3 OR local_inode!=?4 OR remote_modified!=?5 OR remote_md5 IS NOT ?6 OR local_size!=?7)")?.execute(
+                rusqlite::params![account,observed.id.as_str(),super::to_nanos(observed.local_modified),i64::try_from(observed.local_inode)?,
+                     super::to_nanos(observed.remote_modified),observed.remote_md5,i64::try_from(observed.local_size)?])?;
         }
         // Preserve the history and budget. Only a provider receipt can
         // confirm a send. A local choice reuses the original queued intent.
@@ -900,6 +902,12 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
                 }
             }
         }
+        for row in &mut changes {
+            if row.account == account && row.detail.path == Path::new(&path) {
+                row.detail.eligible = false;
+                row.reason = Some("review-operation");
+            }
+        }
         let key = format!(
             "{:x}",
             Sha256::digest(format!("{:?}", (&report.incident, &account, &path, &proof)))
@@ -947,6 +955,22 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             && item.remote_md5.as_ref().is_some_and(|s| !s.is_empty())
         {
             baseline.local_modified = other.local_modified;
+            if covered
+                && inputs.complete
+                && inputs.surveys.iter().any(|(owner, survey)| {
+                    owner.id.as_str() == account
+                        && survey.sources.get(&item.id).is_some_and(|m| {
+                            m.inode == other.local_inode && m.size == other.local_size
+                        })
+                })
+            {
+                // Both live sides agree and this is the unique, stable
+                // regular pair. They may have converged on newer bytes.
+                baseline.local_inode = other.local_inode;
+                baseline.remote_modified = other.remote_modified;
+                baseline.remote_md5 = other.remote_md5.clone();
+                baseline.local_size = other.local_size;
+            }
         }
         if !inputs.accounts.contains(&account) || observed.as_ref() != Some(&baseline) {
             block(account, item.path, "review-identity");
@@ -1430,12 +1454,22 @@ fn checked_unsent<'a>(
          AND o.stage IS NULL AND o.version_id IS NULL AND o.replacement_id IS NULL
          AND o.result_id IS NULL AND o.revision!='' AND o.item_id!='' AND o.digest!=''
          AND b.writes=0 AND b.rounds=0 AND b.probes=0 AND b.terminal=0 AND b.last_at=0 AND b.reason='pending'
+         AND NOT EXISTS (SELECT 1 FROM conflicts c WHERE c.account_id=o.account_id AND c.decision IS NULL AND (c.item_id=o.item_id OR c.path=o.path))
          AND NOT EXISTS (SELECT 1 FROM operations other WHERE other.account_id=o.account_id
              AND other.operation_id!=o.operation_id AND other.phase NOT IN ('confirmed','preserved')
              AND (other.item_id=o.item_id OR other.replacement_id=o.item_id OR other.path=o.path))",
         [operation, account, path], super::journal::read,
     ).optional()? else {return Ok(None)};
     let intent = &op.intent;
+    if inputs.settings.as_ref().is_some_and(|s| {
+        !s.temporary.path(&intent.path, false)
+            || intent
+                .provider_name
+                .as_deref()
+                .is_some_and(|name| !s.temporary.permits(name, false))
+    }) {
+        return Ok(None);
+    }
     let (Some(id), Some(digest)) = (&intent.item, &intent.digest) else {
         return Ok(None);
     };
@@ -1459,6 +1493,7 @@ fn checked_unsent<'a>(
     if let Some(local) = inputs.files.get(&(account.into(), id.to_string())) {
         // The original R4 case also supports older intents without a recorded name or parent.
         let same = intent.revision == saved.revision() && intent.revision == local.revision()
+            && (intent.source.is_none() || survey.sources.get(id).is_some_and(|m|intent.matches_source(&saved,m)))
             && local.local_inode != 0 && local.path == Path::new(path)
             && local.remote_md5.as_ref() == Some(digest)
             && survey.metadata.iter().any(|(root,item)| {
