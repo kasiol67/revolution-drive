@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub type Badge = (Option<Category>, usize);
+pub type Badge = (Option<Category>, [usize; 9]);
 pub fn register(app: &adw::Application) {
     let open = gio::SimpleAction::new("open-problem", Some(glib::VariantTy::STRING));
     let weak = app.downgrade();
@@ -45,10 +45,11 @@ pub fn monitor(
     i18n: Localizer,
 ) -> watch::Receiver<Badge> {
     let weak = app.downgrade();
-    let (tx, rx) = watch::channel((None, 0));
+    let (tx, rx) = watch::channel((None, [0; 9]));
     // One snapshot after a burst. Ignore Activity while the host is still
     // publishing a batch. Neither a reminder nor a click sends a command.
     let mut previous = None;
+    let mut alerted = false;
     glib::timeout_add_seconds_local(2, move || {
         let Some(app) = weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -61,12 +62,10 @@ pub fn monitor(
         let Ok(current) = services.local.problem_snapshot(Request::Inspect) else {
             return glib::ControlFlow::Continue;
         };
-        let count = current
-            .view
-            .issues
-            .iter()
-            .filter(|i| i.category != Category::Pending)
-            .count();
+        let mut count = [0; 9];
+        for issue in &current.view.issues {
+            count[issue.category as usize] += 1;
+        }
         let badge = (
             current
                 .view
@@ -76,6 +75,13 @@ pub fn monitor(
                 .filter(|k| *k != Category::Pending),
             count,
         );
+        if badge.0 == Some(Category::Mass)
+            && !alerted
+            && let Some(message) = LocalServices::incident_warning(&i18n, None)
+        {
+            alerted = true;
+            crate::show_incident(&app, &i18n, &message);
+        }
         tx.send_if_modified(|old| {
             if *old == badge {
                 false
@@ -138,110 +144,6 @@ fn show(app: &adw::Application, target: Option<&str>) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     toolbar.set_content(Some(&scroller));
-    let result = LocalServices::new(&i18n).and_then(|local| {
-        let snapshot = local
-            .problem_snapshot(Request::Open(target))
-            .map_err(|_| i18n.tr("problem-stale"))?;
-        for id in &snapshot.view.withdraw {
-            app.withdraw_notification(id)
-        }
-        if snapshot.view.stale || !(snapshot.valid)() {
-            return Err(i18n.tr("problem-stale"));
-        }
-        Ok((Rc::new(local), Rc::new(snapshot)))
-    });
-    match result {
-        Ok((local, snapshot)) => {
-            if snapshot.view.issues.is_empty() {
-                page.append(&label(&i18n.tr("problem-empty")))
-            }
-            let eligible: Vec<_> = snapshot
-                .view
-                .issues
-                .iter()
-                .filter(|i| i.upload.as_ref().is_some_and(|s| s.terminal))
-                .cloned()
-                .collect();
-            if eligible.len() > 1 {
-                page.append(&retry(local.clone(), snapshot.clone(), eligible, &i18n));
-            }
-            for issue in &snapshot.view.issues {
-                let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
-                row.set_margin_top(6);
-                let info = label(&local.describe_issue(&snapshot, issue, &i18n));
-                info.set_selectable(true);
-                row.append(&info);
-                if let Some(upload) = &issue.upload {
-                    let technical = gtk::Expander::new(Some(&i18n.tr("problem-technical")));
-                    let reason = match upload.reason.as_str() {
-                        "pending" | "unconfirmed" | "in-flight" | "permission" | "legacy"
-                        | "manual" | "rejected" => upload.reason.as_str(),
-                        _ => "unknown",
-                    };
-                    let code = format!(
-                        "RD/{:?}/{} · {}+{}",
-                        issue.category, reason, upload.writes, upload.probes
-                    );
-                    let details = gtk::Box::new(gtk::Orientation::Vertical, 5);
-                    details.append(&label(&code));
-                    let copy = gtk::Button::with_label(&i18n.tr("problem-copy"));
-                    copy.connect_clicked(move |b| b.clipboard().set_text(&code));
-                    details.append(&copy);
-                    technical.set_child(Some(&details));
-                    row.append(&technical);
-                    if upload.terminal {
-                        row.append(&retry(
-                            local.clone(),
-                            snapshot.clone(),
-                            vec![issue.clone()],
-                            &i18n,
-                        ));
-                    } else {
-                        row.append(&label(&i18n.tr("problem-wait")))
-                    }
-                }
-                if local.problem_path(&snapshot, issue).is_some() {
-                    let locate = gtk::Button::with_label(&i18n.tr("gui-open-folder"));
-                    let (l, s, i, w) = (
-                        local.clone(),
-                        snapshot.clone(),
-                        issue.clone(),
-                        window.downgrade(),
-                    );
-                    locate.connect_clicked(move |_| {
-                        if let Some(path) = l.problem_path(&s, &i)
-                            && let Some(parent) = path.parent()
-                        {
-                            gtk::FileLauncher::new(Some(&gio::File::for_path(parent))).launch(
-                                w.upgrade().as_ref(),
-                                gio::Cancellable::NONE,
-                                |_| {},
-                            );
-                        }
-                    });
-                    row.append(&locate);
-                }
-                page.append(&row);
-                page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-            }
-            let weak = window.downgrade();
-            let valid = snapshot.valid.clone();
-            let content = toolbar.downgrade();
-            glib::timeout_add_seconds_local(1, move || {
-                if content.upgrade().is_none() {
-                    return glib::ControlFlow::Break;
-                }
-                if !valid() {
-                    if let Some(w) = weak.upgrade() {
-                        w.close()
-                    }
-                    return glib::ControlFlow::Break;
-                }
-                glib::ControlFlow::Continue
-            });
-        }
-        Err(message) => page.append(&label(&message)),
-    }
     if target.is_some() {
         let all = gtk::Button::with_label(&i18n.tr("problems-title"));
         all.set_action_name(Some("app.problems"));
@@ -249,6 +151,143 @@ fn show(app: &adw::Application, target: Option<&str>) {
     }
     window.set_content(Some(&toolbar));
     window.present();
+    if let Some(warning) = LocalServices::incident_warning(&i18n, target) {
+        page.append(&label(&warning));
+        return;
+    }
+    let spinner = gtk::Spinner::new();
+    page.append(&spinner);
+    spinner.start();
+    let (weak, content, app) = (window.downgrade(), toolbar.downgrade(), app.downgrade());
+    let token = target.map(str::to_owned);
+    let request = token.clone();
+    let language = i18n.clone();
+    crate::ctx::spawn(
+        async move {
+            let local = LocalServices::new(&language)?;
+            let checked = local
+                .authorize_problems(request.as_deref(), &language)
+                .await?;
+            Ok::<_, String>((local, checked))
+        },
+        move |result| {
+            let (Some(window), Some(toolbar), Some(app)) =
+                (weak.upgrade(), content.upgrade(), app.upgrade())
+            else {
+                return;
+            };
+            if !window.is_visible()
+                || window.content().as_ref() != Some(toolbar.upcast_ref::<gtk::Widget>())
+            {
+                return;
+            }
+            page.remove(&spinner);
+            let result = result.and_then(|(local, checked)| {
+                let snapshot = local
+                    .acknowledge(token.as_deref(), &checked)
+                    .map_err(|_| i18n.tr("problem-stale"))?;
+                for id in &snapshot.view.withdraw {
+                    app.withdraw_notification(id)
+                }
+                Ok((Rc::new(local), Rc::new(snapshot)))
+            });
+            match result {
+                Ok((local, snapshot)) => {
+                    if snapshot.view.issues.is_empty() {
+                        page.append(&label(&i18n.tr("problem-empty")))
+                    }
+                    let eligible: Vec<_> = snapshot
+                        .view
+                        .issues
+                        .iter()
+                        .filter(|i| i.upload.as_ref().is_some_and(|s| s.terminal))
+                        .cloned()
+                        .collect();
+                    if eligible.len() > 1 {
+                        page.append(&retry(local.clone(), snapshot.clone(), eligible, &i18n));
+                    }
+                    for issue in &snapshot.view.issues {
+                        let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                        row.set_margin_top(6);
+                        let info = label(&local.describe_issue(&snapshot, issue, &i18n));
+                        info.set_selectable(true);
+                        row.append(&info);
+                        if let Some(upload) = &issue.upload {
+                            let technical = gtk::Expander::new(Some(&i18n.tr("problem-technical")));
+                            let reason = match upload.reason.as_str() {
+                                "pending" | "unconfirmed" | "in-flight" | "permission"
+                                | "legacy" | "manual" | "preflight" | "rejected" => {
+                                    upload.reason.as_str()
+                                }
+                                _ => "unknown",
+                            };
+                            let code = format!(
+                                "RD/{:?}/{} · {}+{}",
+                                issue.category, reason, upload.writes, upload.probes
+                            );
+                            let details = gtk::Box::new(gtk::Orientation::Vertical, 5);
+                            details.append(&label(&code));
+                            let copy = gtk::Button::with_label(&i18n.tr("problem-copy"));
+                            copy.connect_clicked(move |b| b.clipboard().set_text(&code));
+                            details.append(&copy);
+                            technical.set_child(Some(&details));
+                            row.append(&technical);
+                            if upload.terminal {
+                                row.append(&retry(
+                                    local.clone(),
+                                    snapshot.clone(),
+                                    vec![issue.clone()],
+                                    &i18n,
+                                ));
+                            } else {
+                                row.append(&label(&i18n.tr("problem-wait")))
+                            }
+                        }
+                        if local.problem_path(&snapshot, issue).is_some() {
+                            let locate = gtk::Button::with_label(&i18n.tr("gui-open-folder"));
+                            let (l, s, i, w) = (
+                                local.clone(),
+                                snapshot.clone(),
+                                issue.clone(),
+                                window.downgrade(),
+                            );
+                            locate.connect_clicked(move |_| {
+                                if let Some(path) = l.problem_path(&s, &i)
+                                    && let Some(parent) = path.parent()
+                                {
+                                    gtk::FileLauncher::new(Some(&gio::File::for_path(parent)))
+                                        .launch(
+                                            w.upgrade().as_ref(),
+                                            gio::Cancellable::NONE,
+                                            |_| {},
+                                        );
+                                }
+                            });
+                            row.append(&locate);
+                        }
+                        page.append(&row);
+                        page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                    }
+                    let weak = window.downgrade();
+                    let valid = snapshot.valid.clone();
+                    let content = toolbar.downgrade();
+                    glib::timeout_add_seconds_local(1, move || {
+                        if content.upgrade().is_none() {
+                            return glib::ControlFlow::Break;
+                        }
+                        if !valid() {
+                            if let Some(w) = weak.upgrade() {
+                                w.close()
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                        glib::ControlFlow::Continue
+                    });
+                }
+                Err(message) => page.append(&label(&message)),
+            }
+        },
+    );
 }
 
 fn label(text: &str) -> gtk::Label {

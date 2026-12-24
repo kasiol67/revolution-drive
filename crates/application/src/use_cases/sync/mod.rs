@@ -60,6 +60,8 @@ pub struct SyncReport {
     pub skipped: Vec<(PathBuf, SkipReason)>,
     /// Items that failed; the rest of the sync went on.
     pub failures: Vec<(PathBuf, AppError)>,
+    /// Account-relative paths and version evidence for the private notice ledger.
+    pub file_failures: Vec<(PathBuf, String)>,
 }
 
 impl SyncReport {
@@ -1007,7 +1009,16 @@ pub async fn survey(
     )
     .await?;
     let mut local = local::scan(fs, &dir, &roots)?;
-    result.unresolved += report.skipped.len();
+    for (path, reason) in report.skipped {
+        result.differences.push(Discrepancy {
+            path,
+            evidence: format!("{reason:?}"),
+            local: None,
+            remote: None,
+            eligible: false,
+            copy: None,
+        });
+    }
     let names: HashSet<_> = remote
         .values()
         .map(|w| w.path.clone())

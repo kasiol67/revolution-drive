@@ -3684,6 +3684,8 @@ async fn contradictory_mirror_membership_or_length_cannot_approve_recovery() {
     for _ in 0..2 {
         let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
         assert!(report.details().1 > 0);
+        assert_eq!(report.rows().len(), report.unresolved());
+        assert!(report.rows().iter().all(|d| d.reason.is_some()));
         assert!(!report.ready());
     }
     f.drive.declare_size("sample", 5);
@@ -3927,5 +3929,51 @@ async fn paused_sending_reconciles_in_the_same_process_without_replay() {
     let current = state.pending(&f.owner.id).unwrap().remove(0);
     assert_eq!(current.phase, "uncertain");
     assert_eq!(op.id, current.id);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn touch_only_requires_approval_and_never_resends_identical_bytes() {
+    use revolution_drive_adapter_sqlite::{Profile, recovery};
+    let f = Fixture::new();
+    f.pass().await;
+    let file = f.mapped("sample");
+    f.state().create_backup().unwrap();
+    let root = f.tmp.path().join("profile");
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(&root).is_err());
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+    let credentials = f.tokens();
+    let capture = || {
+        recovery::inventory(
+            &root,
+            &accounts,
+            &f.settings,
+            &credentials,
+            &f.drive,
+            &Filesystem,
+        )
+    };
+    let touch = |n| {
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n))
+            .unwrap()
+    };
+    touch(500);
+    let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
+    assert_eq!(report.details().1, 0);
+    assert!(report.ready());
+    touch(600);
+    assert!(report.approve(&root, capture().await.unwrap()).is_err());
+    assert!(Profile::open(&root).is_err());
+    let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
+    assert_eq!(report.details().1, 0);
+    report.approve(&root, capture().await.unwrap()).unwrap();
+    assert_eq!(
+        f.evidence("sample").1.local_modified,
+        file.metadata().unwrap().modified().unwrap()
+    );
+    f.idle().await;
     assert!(f.drive.requests().is_empty());
 }

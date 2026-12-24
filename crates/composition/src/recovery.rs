@@ -90,6 +90,60 @@ impl Session {
             ],
         )
     }
+    pub fn description(d: &Difference, lang: &Localizer) -> String {
+        let version = |size, time| format!("{} B · {}", size, lang.date_time(time));
+        let local = d
+            .detail
+            .local
+            .map(|m| version(m.size, m.modified))
+            .unwrap_or_else(|| "—".into());
+        let drive = d
+            .detail
+            .remote
+            .as_ref()
+            .map(|r| {
+                let size = match r.kind {
+                    revolution_drive_domain::ItemKind::File { size, .. } => size,
+                    _ => 0,
+                };
+                format!(
+                    "{:?} · {:?} · {}",
+                    r.id.as_str(),
+                    r.name,
+                    version(size, r.modified)
+                )
+            })
+            .unwrap_or_else(|| "—".into());
+        format!(
+            "{:?} · {:?}\n{} ↔ {}",
+            d.account, d.detail.path, local, drive
+        )
+    }
+    pub fn decisions(&self, lang: &Localizer) -> Vec<String> {
+        self.rows()
+            .iter()
+            .map(|d| {
+                let (title, action) = match d.choice {
+                    Choice::Local => ("review-local", "review-local-body"),
+                    Choice::Drive => ("review-drive", "review-drive-body"),
+                    Choice::Both => ("review-both", "review-both-body"),
+                    Choice::Later => ("review-later", d.reason.unwrap_or("recovery-keep")),
+                };
+                let mut description = format!(
+                    "{}\n{} · {}",
+                    Self::description(d, lang),
+                    lang.tr(title),
+                    lang.tr(action)
+                );
+                if d.choice == Choice::Both
+                    && let Some(path) = &d.detail.copy
+                {
+                    description.push_str(&format!(" {path:?}"))
+                }
+                description
+            })
+            .collect()
+    }
     pub fn rows(&self) -> &[Difference] {
         self.report.as_ref().map_or(&[], Review::rows)
     }

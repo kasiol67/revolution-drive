@@ -301,14 +301,11 @@ async fn run(
                     let signal = match &event {
                         SyncEvent::UpToDate(a) => Some((a, None)),
                         SyncEvent::Finished(a, Ok(report)) => {
-                            let uploads = services.local.state.uploads().unwrap_or_default();
-                            let separate = report.failures.iter().any(|(path, _)| {
-                                !uploads.iter().any(|u| {
-                                    u.operation.intent.account == a.id
-                                        && path.ends_with(&u.operation.intent.path)
-                                })
-                            });
-                            Some((a, separate.then_some(Category::Download)))
+                            let saved = services
+                                .local
+                                .state
+                                .file_failures(a.id.as_str(), &report.file_failures);
+                            Some((a, saved.is_err().then_some(Category::Storage)))
                         }
                         SyncEvent::Finished(_, Err(AppError::SyncInProgress(_))) => None,
                         SyncEvent::Finished(a, Err(e)) => Some((a, Some(cause(e)))),

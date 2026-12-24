@@ -248,9 +248,10 @@
       "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
     ],
-    "gap": "Exercise durable regular-file choices, displaced-copy protection, persistent issues, deferred decisions and restart."
+    "gap": "Durable file choices and protected copies have synthetic coverage. Verify installed multi-account selection, conflict previews, late edits and interruption during replacement."
   },
   "CF02": {
     "tests": [
@@ -310,7 +311,8 @@
       "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
       "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
-      "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send"
+      "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
+      "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues"
     ],
     "gap": "Verify interrupted live sessions, provider throttling through transport and offline transitions in both mounted and Mirror workers. Controlled journal claims and a restarted Mirror worker cover deadlines, uncertainty, permanent refusal and manual coalescing."
   },
@@ -367,7 +369,7 @@
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts"
     ],
-    "gap": "Migration fault, rollback and pending uploads"
+    "gap": "Version upgrades and pending upload evidence are covered separately. Exercise a crash across an upgrade during active offline staging and verify the restored queue."
   },
   "AU01": {
     "tests": [
@@ -497,9 +499,10 @@
       "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
       "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
       "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues"
     ],
-    "gap": "Grouped private local records, account invalidation, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery and cancellation across account changes."
+    "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes."
   },
   "UI02": {
     "tests": [
@@ -509,7 +512,8 @@
       "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
       "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
       "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues"
     ],
     "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets."
   },
@@ -956,7 +960,8 @@
       "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
       "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
-      "file_operations/paused_sending_reconciles_in_the_same_process_without_replay"
+      "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
   },
@@ -986,7 +991,8 @@
       "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
       "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
-      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts"
+      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
     ],
     "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },

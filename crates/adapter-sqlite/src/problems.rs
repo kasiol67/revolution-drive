@@ -18,7 +18,7 @@ pub enum Category {
     Mass,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
     pub account: String,
     pub category: Category,
@@ -39,6 +39,8 @@ pub enum Request<'a> {
     Inspect,
     Poll(bool),
     Open(Option<&'a str>),
+    Resolve(Option<&'a str>),
+    Acknowledge(Option<&'a str>, &'a [Issue]),
     SetReminder(u32),
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +65,8 @@ struct Ledger {
     #[serde(default)]
     withdrawn: BTreeSet<String>,
     signals: BTreeMap<String, Category>,
+    #[serde(default)]
+    files: BTreeMap<String, Vec<(String, String)>>,
     reminder: u32,
 }
 
@@ -97,6 +101,16 @@ impl Ledger {
         request: Request<'_>,
         now: u64,
     ) -> profile::Result<View> {
+        let request = if let Request::Acknowledge(target, expected) = request {
+            let current =
+                self.reconcile(issues.clone(), revision, Request::Resolve(target), now)?;
+            if current.stale || current.issues != expected {
+                return Err("problems.stale".into());
+            }
+            Request::Open(target)
+        } else {
+            request
+        };
         let mut view = View::default();
         if let Request::SetReminder(option) = request {
             if option > 5 {
@@ -161,10 +175,12 @@ impl Ledger {
                     group.first = None;
                 }
             }
-            if let Request::Open(target) = request
+            if let Request::Open(target) | Request::Resolve(target) = request
                 && target.is_none_or(|t| t == group.target)
             {
-                group.seen = group.proofs.clone();
+                if matches!(request, Request::Open(_)) {
+                    group.seen = group.proofs.clone();
+                }
                 selected = Some((group.owner.clone(), category));
             }
             if group.seen == group.proofs || matches!(request, Request::Poll(false)) {
@@ -195,7 +211,7 @@ impl Ledger {
             view.withdraw = std::mem::take(&mut self.withdrawn).into_iter().collect();
         }
         self.revision = revision.to_owned();
-        if matches!(request, Request::Open(Some(_))) {
+        if matches!(request, Request::Open(Some(_)) | Request::Resolve(Some(_))) {
             view.stale = selected.is_none();
             view.issues = issues
                 .into_iter()
@@ -212,6 +228,41 @@ impl Ledger {
     }
 }
 
+impl super::Profile {
+    /// A mass incident deliberately prevents opening the ordinary services.
+    /// Use only the protected marker, without attaching either database.
+    pub fn mass_status(
+        root: &std::path::Path,
+        target: Option<&str>,
+    ) -> Option<(usize, [usize; 5])> {
+        let record: profile::Installation = storage::read(&root.join("installation.json")).ok()?;
+        if !record.initialized || !(record.mass_paused || record.incident.is_some()) {
+            return None;
+        }
+        if let Some(token) = target {
+            let ledger: Ledger = storage::read(&root.join("notices.json")).ok()?;
+            if ledger.profile != record.id
+                || !ledger.groups.iter().any(|g| {
+                    g.category == Category::Mass
+                        && g.owner.is_empty()
+                        && g.target == token
+                        && g.proofs.contains(&hash(&format!("{:?}", record.incident)))
+                })
+            {
+                return None;
+            }
+        }
+        let mut total = BTreeSet::new();
+        let mut types: [BTreeSet<&str>; 5] = Default::default();
+        for (key, kind, _) in &record.observations {
+            total.insert(key);
+            if let Some(group) = types.get_mut(*kind as usize) {
+                group.insert(key);
+            }
+        }
+        Some((total.len(), types.map(|s| s.len())))
+    }
+}
 impl SqliteSyncState {
     fn ledger<T>(
         &self,
@@ -251,6 +302,34 @@ impl SqliteSyncState {
         };
         run().map_err(PortError::new)
     }
+    pub fn file_failures(
+        &self,
+        owner: &str,
+        entries: &[(std::path::PathBuf, String)],
+    ) -> Result<(), PortError> {
+        self.ledger(|ledger| {
+            let mut rows = Vec::new();
+            for (file, revision) in entries {
+                if file.is_absolute()
+                    || file
+                        .components()
+                        .any(|p| !matches!(p, std::path::Component::Normal(_)))
+                {
+                    return Err("problems.path".into());
+                }
+                let path = file.to_str().ok_or("problems.path")?.to_owned();
+                rows.push((path.clone(), hash(&format!("{path:?}{revision:?}"))));
+            }
+            if rows.is_empty() {
+                ledger.files.remove(owner);
+            } else {
+                rows.sort();
+                rows.dedup();
+                ledger.files.insert(owner.to_owned(), rows);
+            }
+            Ok(())
+        })
+    }
     pub fn signal(&self, owner: &str, category: Option<Category>) -> Result<(), PortError> {
         self.ledger(|ledger| {
             if let Some(kind) = category {
@@ -286,6 +365,12 @@ impl SqliteSyncState {
                 Ok(Issue{account:owner,category:Category::Conflict,proof:hash(&format!("{path:?}{key:?}")),path,upload:None})
             })?.collect::<rusqlite::Result<Vec<_>>>())?;
             issues.extend(conflicts.into_iter().filter(|i|active(&i.account)));
+            ledger.files.retain(|owner,_|active(owner));
+            for (owner,rows) in &ledger.files{
+                for (path,proof) in rows{
+                    issues.push(Issue{account:owner.clone(),category:Category::Download,path:path.clone(),proof:proof.clone(),upload:None});
+                }
+            }
             ledger.signals.retain(|owner,_|active(owner));
             for (owner,kind) in &ledger.signals{
                 issues.push(Issue{account:owner.clone(),category:*kind,path:String::new(),proof:hash(&format!("signal{kind:?}")),upload:None});
@@ -315,6 +400,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let owners = [AccountId::new("one")];
+        macro_rules! query {
+            ($r:expr) => {
+                state.problems(&owners, "generation", $r)
+            };
+        }
+        let fail = |file: &str, version: &str| {
+            state
+                .file_failures("one", &[(file.into(), version.into())])
+                .unwrap()
+        };
+        fail("x", "v1");
+        let first = query!(Request::Poll(true)).unwrap();
+        let id = &first.notices[0].1;
+        let seen = query!(Request::Resolve(Some(id))).unwrap();
+        assert_eq!(seen.issues[0].path, "x");
+        assert!(seen.withdraw.is_empty());
+        assert!(query!(Request::Acknowledge(Some(id), &[])).is_err());
+        let accepted = query!(Request::Acknowledge(Some(id), &seen.issues)).unwrap();
+        assert_eq!(accepted.withdraw, [first.notices[0].0.clone()]);
+        assert!(query!(Request::Poll(true)).unwrap().notices.is_empty());
+        fail("y", "v1");
+        assert!(query!(Request::Resolve(Some(id))).unwrap().stale);
+        let second = query!(Request::Poll(true)).unwrap();
+        assert_eq!(second.notices.len(), 1);
+        assert_eq!(second.issues[0].path, "y");
+        fail("y", "v2");
+        assert!(
+            query!(Request::Resolve(Some(&second.notices[0].1)))
+                .unwrap()
+                .stale
+        );
+        assert_eq!(query!(Request::Poll(true)).unwrap().notices.len(), 1);
+        state.file_failures("one", &[]).unwrap();
+        assert!(query!(Request::Inspect).unwrap().issues.is_empty());
+    }
     #[test]
     fn grouped_targets_cannot_follow_a_switched_account_or_changed_revision() {
         let mut data = Ledger::default();

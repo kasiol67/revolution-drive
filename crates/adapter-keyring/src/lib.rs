@@ -288,6 +288,16 @@ impl KeyringCredentialStore {
         Ok(result)
     }
 
+    /// Local disclosure requires a current account and its OAuth client binding.
+    pub async fn has_access(&self, a: &AccountId) -> Result<bool> {
+        self.transaction(false, |v| {
+            Ok(v.accounts
+                .get(a.as_str())
+                .is_some_and(|r| !r.token.is_empty() && v.profiles.contains_key(&r.profile)))
+        })
+        .await
+    }
+
     pub async fn profiles(&self) -> Result<Vec<String>> {
         self.transaction(false, |v| Ok(v.profiles.keys().cloned().collect()))
             .await
@@ -497,12 +507,15 @@ mod tests {
         s.store(&a, &ta).await.unwrap();
         s.store(&b, &tb).await.unwrap();
 
+        assert!(s.has_access(&a).await.unwrap());
         let ta = s.load(&a).await.unwrap().unwrap();
         let tb = tb.with_session(s.load(&b).await.unwrap().unwrap().session());
         let mut pending = AccessToken::new(marker());
         s.bind(&a, &ta, &mut pending);
         pending.check().await.unwrap();
         s.clone().delete(&a).await.unwrap();
+        assert!(!s.has_access(&a).await.unwrap());
+        assert!(s.has_access(&b).await.unwrap());
         assert!(pending.check().await.is_err());
         assert!(s.rotate(&a, &ta, &ta).await.is_err());
 

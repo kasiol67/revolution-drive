@@ -199,12 +199,13 @@ pub struct Difference {
     pub account: String,
     pub detail: revolution_drive_application::use_cases::Discrepancy,
     pub choice: Choice,
+    pub reason: Option<&'static str>,
     key: String,
 }
 impl Difference {
     pub fn allows(&self, choice: Choice) -> bool {
         if choice == Choice::Later {
-            return true;
+            return self.detail.eligible;
         }
         self.detail.eligible
             && self.detail.remote.as_ref().is_some_and(|r| match choice {
@@ -219,7 +220,7 @@ type Choices = std::collections::BTreeMap<String, Choice>;
 #[derive(Debug)]
 pub struct Review {
     rows: Vec<Difference>,
-    blockers: usize,
+
     choices: Choices,
     report: Incident,
     inputs: Inventory,
@@ -246,12 +247,10 @@ impl Review {
         &self.rows
     }
     pub fn unresolved(&self) -> usize {
-        self.blockers
-            + self
-                .rows
-                .iter()
-                .filter(|r| r.choice == Choice::Later || !r.allows(r.choice))
-                .count()
+        self.rows
+            .iter()
+            .filter(|r| r.choice == Choice::Later || !r.allows(r.choice))
+            .count()
     }
     pub fn decide(
         &mut self,
@@ -335,6 +334,15 @@ impl Review {
         let tx = c.unchecked_transaction()?;
         schema::occupancy(&tx)?;
         tx.execute("DELETE FROM cursors", [])?;
+        // Matched IDs, paths, selections, inodes and bytes are unchanged.
+        // Adopt the verified timestamp in the private activation copy only.
+        for ((account, _), observed) in &current.files {
+            super::store_item(
+                &tx,
+                &revolution_drive_domain::AccountId::new(account.clone()),
+                observed,
+            )?;
+        }
         for row in &self.rows {
             let remote = row.detail.remote.as_ref().ok_or("review.identity")?;
             let action = match row.choice {
@@ -438,15 +446,38 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     {
         return Err("recovery.identity".into());
     }
-    let mut differences = usize::from(has_staging(root)?);
-    differences += inputs
-        .surveys
-        .iter()
-        .map(|(_, s)| s.unresolved)
-        .sum::<usize>();
+    let mut held = Vec::new();
+    let mut block = |account: String, path: PathBuf, reason: &'static str| {
+        held.push(Difference {
+            account,
+            key: String::new(),
+            choice: Choice::Later,
+            reason: Some(reason),
+            detail: revolution_drive_application::use_cases::Discrepancy {
+                path,
+                local: None,
+                remote: None,
+                evidence: String::new(),
+                eligible: false,
+                copy: None,
+            },
+        });
+    };
+    if has_staging(root)? {
+        block(String::new(), "staging".into(), "review-operation")
+    }
+    for (account, survey) in &inputs.surveys {
+        for _ in 0..survey.unresolved {
+            block(
+                account.id.to_string(),
+                PathBuf::new(),
+                "analysis-incomplete",
+            )
+        }
+    }
     for owner in db.prepare("SELECT account_id FROM cursors UNION SELECT account_id FROM operations UNION SELECT account_id FROM stream_names")?
         .query_map([],|r|r.get::<_,String>(0))?{
-        if !inputs.accounts.contains(&owner?){differences+=1}
+        let owner=owner?;if !inputs.accounts.contains(&owner){block(owner,PathBuf::new(),"review-owner")}
     }
     for name in db
         .prepare("SELECT account_id,folder_id,item_id,name FROM stream_names")?
@@ -488,7 +519,7 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
                     == Some(&assigned)
             })
         }) {
-            differences += 1;
+            block(account, assigned.into(), "review-identity");
         }
     }
     if report.previous_commit.is_some()
@@ -497,7 +528,11 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     {
         // A missing generation can also contain a pending operation, a
         // Stream name decision or conflict absent from every live listing.
-        differences += 1;
+        block(
+            String::new(),
+            Kind::State.file().into(),
+            "review-generation",
+        );
     }
     let choice_path = report.path(root)?.join("choices.json");
     let previous: Choices = if storage::inspect(&choice_path)? {
@@ -520,6 +555,7 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             );
             let mut change = Difference {
                 account: account.id.to_string(),
+                reason: (!detail.eligible).then_some("review-identity"),
                 detail: detail.clone(),
                 key,
                 choice: Choice::Later,
@@ -549,11 +585,10 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         use sha2::{Digest,Sha256};
         let (account,path,proof)=row?;
         let key=format!("{:x}",Sha256::digest(format!("{:?}",(&report.incident,&account,&path,&proof))));
-        changes.push(Difference{account,key,choice:Choice::Later,detail:revolution_drive_application::use_cases::Discrepancy{
+        changes.push(Difference{account,key,choice:Choice::Later,reason:Some("review-operation"),detail:revolution_drive_application::use_cases::Discrepancy{
             path:path.into(),local:None,remote:None,evidence:format!("{proof:?}"),eligible:false,copy:None,
         }});
     }
-    changes.sort_by(|a, b| (&a.account, &a.detail.path).cmp(&(&b.account, &b.detail.path)));
     storage::json(&choice_path, &choices, true)?;
     let mut files = inputs.files.clone();
     let mut stmt = db.prepare("SELECT * FROM synced_items")?;
@@ -564,18 +599,31 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         if represented.contains(&(account.clone(), item.id.to_string())) {
             continue;
         }
-        if !inputs.accounts.contains(&account)
-            || files.remove(&(account, item.id.to_string())).as_ref() != Some(&item)
+        let observed = files.remove(&(account.clone(), item.id.to_string()));
+        let mut baseline = item.clone();
+        if let Some(other) = &observed
+            && item.local_inode != 0
+            && item.kind == super::SyncedKind::File
+            && item.remote_md5.as_ref().is_some_and(|s| !s.is_empty())
         {
-            differences += 1;
+            baseline.local_modified = other.local_modified;
+        }
+        if !inputs.accounts.contains(&account) || observed.as_ref() != Some(&baseline) {
+            block(account, item.path, "review-identity");
         }
     }
-    differences += files.len() + inputs.pending.len();
+    for ((account, _), item) in files {
+        block(account, item.path, "review-identity")
+    }
+    for pending in &inputs.pending {
+        block(String::new(), pending.into(), "review-operation")
+    }
+    changes.extend(held);
+    changes.sort_by(|a, b| (&a.account, &a.detail.path).cmp(&(&b.account, &b.detail.path)));
     Ok(Review {
         report,
         inputs,
-        differences: differences + changes.len(),
-        blockers: differences,
+        differences: changes.len(),
         rows: changes,
         choices,
         viewed: false,

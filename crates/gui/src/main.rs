@@ -65,6 +65,10 @@ fn activate(app: &adw::Application, hidden: bool) {
         .build();
 
     if LocalServices::first_setup() {
+        if hidden {
+            window.close();
+            return;
+        }
         let button = gtk::Button::with_label(&i18n.tr("profile-create"));
         button.set_halign(gtk::Align::Center);
         let page = adw::StatusPage::builder()
@@ -109,7 +113,18 @@ fn activate(app: &adw::Application, hidden: bool) {
         {
             return show_review(&window, &i18n, &message, None);
         }
-        Err(message) => return show_error(&window, &message),
+        Err(message) => {
+            if let Some(warning) = LocalServices::incident_warning(&i18n, None) {
+                window.close();
+                show_incident(app, &i18n, &warning);
+                tray::incident(app, i18n);
+            } else if hidden {
+                window.close();
+            } else {
+                show_error(&window, &message)
+            }
+            return;
+        }
     };
     let host = ctx::runtime().block_on(SyncHost::start(
         services.clone(),
@@ -192,7 +207,11 @@ fn activate(app: &adw::Application, hidden: bool) {
         }
     };
     if !hosting {
-        window.present();
+        if hidden {
+            window.close()
+        } else {
+            window.present()
+        }
         return;
     }
     // This process runs background sync, so closing the window leaves it
@@ -340,6 +359,48 @@ fn show_review(
     keep.grab_focus();
 }
 
+fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
+    if let Some(window) = app
+        .windows()
+        .into_iter()
+        .find(|w| w.widget_name() == "mass-incident")
+    {
+        window.present();
+        return;
+    }
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title(lang.tr("app-name"))
+        .default_width(510)
+        .default_height(420)
+        .build();
+    window.set_widget_name("mass-incident");
+    let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let detail = gtk::Expander::new(Some(&lang.tr("mass-details")));
+    detail.set_child(Some(
+        &gtk::Label::builder().label(message).wrap(true).build(),
+    ));
+    actions.append(&detail);
+    let stop = gtk::Button::with_label(&lang.tr("mass-close"));
+    let application = app.downgrade();
+    stop.connect_clicked(move |_| {
+        if let Some(app) = application.upgrade() {
+            app.quit()
+        }
+    });
+    actions.append(&stop);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    let page = adw::StatusPage::builder()
+        .icon_name("dialog-warning-symbolic")
+        .title(lang.tr("status-paused"))
+        .description(lang.tr("mass-notification"))
+        .child(&actions)
+        .build();
+    toolbar.set_content(Some(&page));
+    window.set_content(Some(&toolbar));
+    window.present();
+}
 fn show_error(window: &adw::ApplicationWindow, message: &str) {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
@@ -574,25 +635,7 @@ fn review_rows(
             facets.push((account as u32, category));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let selected = gtk::CheckButton::new();
-            let version = |size, time| format!("{} B · {}", size, lang.date_time(time));
-            let local = d
-                .detail
-                .local
-                .map(|m| version(m.size, m.modified))
-                .unwrap_or_else(|| "—".into());
-            let drive = d
-                .detail
-                .remote
-                .as_ref()
-                .map(|r| {
-                    let size = match r.kind {
-                        revolution_drive_domain::ItemKind::File { size, .. } => size,
-                        _ => 0,
-                    };
-                    format!("{:?} · {}", r.name, version(size, r.modified))
-                })
-                .unwrap_or_else(|| "—".into());
-            let title = format!("{} · {:?}\n{} ↔ {}", d.account, d.detail.path, local, drive);
+            let title = revolution_drive_composition::recovery::Session::description(d, lang);
             let text = gtk::Label::builder()
                 .label(&title)
                 .xalign(0.0)
@@ -605,7 +648,7 @@ fn review_rows(
             let status = gtk::Label::new(Some(&lang.tr(if d.detail.eligible {
                 choice_name(d.choice)
             } else {
-                "analysis-incomplete"
+                d.reason.unwrap_or("analysis-incomplete")
             })));
             status.set_wrap(true);
             line.append(&selected);

@@ -112,6 +112,25 @@ impl LocalServices {
             && (absent(&data) || std::fs::read_dir(data).is_ok_and(|mut dir| dir.next().is_none()))
     }
     /// Available even when service startup, Drive and the keyring are unavailable.
+    pub fn incident_warning(lang: &Localizer, target: Option<&str>) -> Option<String> {
+        let root = active_data()?;
+        client_storage(&root).ok()?;
+        let (total, counts) = Profile::mass_status(&root, target)?;
+        let summary = lang.tr_args(
+            "mass-count",
+            [("count", revolution_drive_i18n::FluentValue::from(total))],
+        );
+        let detail = lang.tr_args(
+            "mass-breakdown",
+            ["add", "replace", "remove", "rename", "extension"]
+                .into_iter()
+                .zip(counts.map(revolution_drive_i18n::FluentValue::from)),
+        );
+        Some(format!(
+            "{}\n{summary}\n{detail}",
+            lang.tr("mass-notification")
+        ))
+    }
     pub fn pause_status(i18n: &Localizer) -> Option<String> {
         use revolution_drive_adapter_sqlite::recovery::Incident;
         let blocked = || Some(i18n.tr("recovery-blocked"));
@@ -140,6 +159,7 @@ impl LocalServices {
                 Some(i18n.tr("recovery-paused"))
             }
             Ok(None) if matches!(Profile::paused(&data), Ok(false)) => None,
+            Ok(None) => Self::incident_warning(i18n, None).or_else(blocked),
             _ => blocked(),
         }
     }

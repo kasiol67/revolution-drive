@@ -821,6 +821,11 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
     let marker = root.join("installation.json");
     let previous: profile::Installation = storage::read(&marker).unwrap();
     assert!(previous.mass_paused && previous.incident.is_some());
+    assert_eq!(
+        Profile::mass_status(root, None),
+        Some((50, [0, 0, 50, 0, 0]))
+    );
+    assert!(Profile::mass_status(root, Some("unknown")).is_none());
     fs::remove_file(root.join("state.sqlite3")).unwrap();
     assert!(Profile::open(root).is_err());
     let mut review = recovery::compare(root, empty()).unwrap();
@@ -831,6 +836,10 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
     let current: profile::Installation = storage::read(&marker).unwrap();
     assert!(current.mass_paused);
     assert_eq!(current.incident, previous.incident);
+    assert_eq!(
+        Profile::mass_status(root, None),
+        Some((50, [0, 0, 50, 0, 0]))
+    );
     assert_eq!(current.observations, previous.observations);
 }
 

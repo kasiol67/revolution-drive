@@ -212,6 +212,9 @@ where
                             continue;
                         }
                         journal.uncertain(&active).map_err(AppError::Storage)?;
+                        self.report
+                            .file_failures
+                            .push((active.intent.path.clone(), active.id.clone()));
                         let path = self.dir.join(active.intent.path);
                         self.report.failures.push((path, error));
                         break;
@@ -250,6 +253,15 @@ where
                     }
                     if let Some(path) = &label {
                         blocked.push(path.clone());
+                    }
+                    if let Some(path) = &label {
+                        let proof = item
+                            .as_ref()
+                            .and_then(|id| self.remote.get(id))
+                            .map(|row| &row.item);
+                        self.report
+                            .file_failures
+                            .push((path.clone(), format!("{item:?}{proof:?}")));
                     }
                     let path = self.dir.join(label.unwrap_or_default());
                     self.report.failures.push((path, e));

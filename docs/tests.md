@@ -476,3 +476,9 @@ Publish a child referencing the proposed new ID as its parent before a file rece
 Repeat Mirror recovery with a selected folder also parented by its child, a multiparent leaf and a root reporting a parent. Reject each contradictory survey. Change only the declared length with unchanged digest during comparison and again between review and activation. Retain the recovery pause. EX03 also checks canonical root selection, deselection and reselection.
 
 FS06 also reports a length one byte below or above the actual ordinary file size, with a matching provider checksum. Require a failed download without publication, successful independent work and exactly one download after correcting the length.
+
+### Phase 3.1 follow-up evidence
+
+The Stream migration fixture verifies version 1 before opening, then version 2, the original cursor, durable names and subsequent feed progress. An unrelated poll and another item’s removal allow a delayed creation receipt. Removal of the same item prevents resurrection. Mirror tests rename a file after a lost response and inspect the single send and three verification rounds. An interrupted worker can also relinquish a sending claim without a process restart. The journal clock covers throttling before dispatch and during verification.
+
+The restored-file fixture changes only the modification time twice. The first approval expires and a new verified review updates the baseline without an upload. The notification ledger fixture resolves a private target without reading it, rejects an unverified acknowledgment and invalidates the target after a file or revision change. The fake credential store checks local access after account removal. These tests do not exercise installed portal prompts, actual provider throttling or client delivery on Wayland.

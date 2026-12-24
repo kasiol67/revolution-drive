@@ -53,12 +53,9 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             .create_backup()
             .map_err(|_| i18n.tr("backup-failed"))?,
         Command::Problems | Command::RetryUpload(_) => {
-            use revolution_drive_composition::problems::Request;
             let services = LocalServices::new(i18n)?;
             let unavailable = || i18n.tr("problem-stale");
-            let current = services
-                .problem_snapshot(Request::Inspect)
-                .map_err(|_| unavailable())?;
+            let current = services.authorize_problems(None, i18n).await?;
             for issue in &current.view.issues {
                 if !(current.valid)() {
                     return Err(unavailable());
@@ -106,8 +103,13 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             let mut session =
                 revolution_drive_composition::recovery::Session::analyze(i18n).await?;
             println!("{}", session.details(i18n));
-            if session.ready() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-            {
+            let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if interactive {
+                for description in session.decisions(i18n) {
+                    println!("{description}")
+                }
+            }
+            if session.ready() && interactive {
                 println!("{}", i18n.tr("analysis-prompt"));
                 let mut answer = String::new();
                 if std::io::stdin().read_line(&mut answer).is_ok() && answer.trim_end() == "APPROVE"

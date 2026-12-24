@@ -31,6 +31,55 @@ pub fn title(category: Category) -> &'static str {
 }
 
 impl LocalServices {
+    pub async fn authorize_problems(
+        &self,
+        target: Option<&str>,
+        lang: &Localizer,
+    ) -> Result<Snapshot, String> {
+        let stale = || lang.tr("problem-stale");
+        let locked = || lang.tr("gui-keyring-body");
+        let snapshot = self
+            .problem_snapshot(Request::Resolve(target))
+            .map_err(|_| stale())?;
+        if snapshot.view.stale || !(snapshot.valid)() {
+            return Err(stale());
+        }
+        for account in &snapshot.accounts {
+            if snapshot
+                .view
+                .issues
+                .iter()
+                .any(|i| i.account == account.id.as_str())
+            {
+                let vault = crate::KeyringCredentialStore::new(
+                    revolution_drive_adapter_config::credentials_dir().ok_or_else(locked)?,
+                )
+                .map_err(|_| locked())?;
+                if !vault.has_access(&account.id).await.map_err(|_| locked())? {
+                    return Err(locked());
+                }
+            }
+        }
+        if !(snapshot.valid)() {
+            return Err(stale());
+        }
+        Ok(snapshot)
+    }
+    pub fn acknowledge(
+        &self,
+        target: Option<&str>,
+        checked: &Snapshot,
+    ) -> Result<Snapshot, PortError> {
+        let _lock = self.accounts.begin_change()?;
+        if !(checked.valid)() {
+            return Err(PortError::isolation());
+        }
+        let current = self.problem_snapshot(Request::Acknowledge(target, &checked.view.issues))?;
+        if !(checked.valid)() || current.view.stale {
+            return Err(PortError::isolation());
+        }
+        Ok(current)
+    }
     pub fn problem_snapshot(&self, request: Request<'_>) -> Result<Snapshot, PortError> {
         let valid = self.accounts.revision()?;
         let accounts = self.accounts.list()?;
@@ -193,7 +242,7 @@ impl LocalServices {
             lines.push(i18n.tr(match status.reason.as_str() {
                 "permission" => "problem-permissions",
                 "unconfirmed" | "legacy" => "problem-verify",
-                "rejected" => "problem-rejected",
+                "rejected" | "preflight" => "problem-rejected",
                 _ => "problem-wait",
             }));
         }

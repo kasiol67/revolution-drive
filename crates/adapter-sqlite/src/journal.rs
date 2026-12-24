@@ -299,7 +299,7 @@ fn interval(round: i64) -> i64 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadStatus {
     pub operation: Operation,
     pub writes: u32,

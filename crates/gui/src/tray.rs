@@ -155,7 +155,7 @@ pub enum TrayAction {
 
 struct Tray {
     i18n: Localizer,
-    host: Arc<SyncHost>,
+    host: Option<Arc<SyncHost>>,
     status: HostStatus,
     actions: mpsc::UnboundedSender<TrayAction>,
     icons: Icons,
@@ -175,8 +175,29 @@ impl Tray {
         };
         match self.badge.0 {
             Some(category) => {
-                let mut text =
-                    format!("{} ({})", self.i18n.tr(issue_title(category)), self.badge.1);
+                let count = |kind| {
+                    format!(
+                        "{} ({})",
+                        self.i18n.tr(issue_title(kind)),
+                        self.badge.1[kind as usize]
+                    )
+                };
+                let mut text = count(category);
+                for kind in [
+                    Category::Mass,
+                    Category::Storage,
+                    Category::SignIn,
+                    Category::Conflict,
+                    Category::Download,
+                    Category::Unconfirmed,
+                    Category::Transfer,
+                    Category::Offline,
+                    Category::Pending,
+                ] {
+                    if kind != category && self.badge.1[kind as usize] > 0 {
+                        text.push_str(&format!(" · {}", count(kind)))
+                    }
+                }
                 if current != "status-up-to-date" {
                     text.push_str(&format!(" · {}", self.i18n.tr(current)))
                 }
@@ -266,30 +287,37 @@ impl ksni::Tray for Tray {
             }
             .into(),
         );
-        items.push(
-            StandardItem {
-                label: i18n.tr("tray-sync-now"),
-                enabled: self.status.state != STATE_SYNCING,
-                activate: Box::new(|t: &mut Self| t.host.sync_now()),
-                ..StandardItem::default()
-            }
-            .into(),
-        );
-        let paused = self.status.state == STATE_PAUSED;
-        items.push(
-            StandardItem {
-                label: i18n.tr(if paused { "tray-resume" } else { "tray-pause" }),
-                activate: Box::new(move |t: &mut Self| {
-                    if paused {
-                        t.host.resume();
-                    } else {
-                        t.host.pause();
-                    }
-                }),
-                ..StandardItem::default()
-            }
-            .into(),
-        );
+        if self.host.is_some() && self.badge.0 != Some(Category::Mass) {
+            items.push(
+                StandardItem {
+                    label: i18n.tr("tray-sync-now"),
+                    enabled: self.status.state != STATE_SYNCING,
+                    activate: Box::new(|t: &mut Self| {
+                        if let Some(h) = &t.host {
+                            h.sync_now()
+                        }
+                    }),
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
+            let paused = self.status.state == STATE_PAUSED;
+            items.push(
+                StandardItem {
+                    label: i18n.tr(if paused { "tray-resume" } else { "tray-pause" }),
+                    activate: Box::new(move |t: &mut Self| {
+                        let Some(host) = &t.host else { return };
+                        if paused {
+                            host.resume();
+                        } else {
+                            host.pause();
+                        }
+                    }),
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
+        }
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -340,7 +368,7 @@ pub fn start(
     let tray = Tray {
         i18n,
         status: status.borrow().clone(),
-        host,
+        host: Some(host),
         actions,
         icons: Icons::render(),
         badge: *badge.borrow(),
@@ -381,6 +409,44 @@ pub fn start(
     })
 }
 
+pub fn incident(app: &adw::Application, i18n: Localizer) {
+    use adw::prelude::*;
+    let (actions, mut events) = mpsc::unbounded_channel();
+    let tray = Tray {
+        i18n,
+        status: HostStatus {
+            state: STATE_PAUSED.into(),
+            ..Default::default()
+        },
+        host: None,
+        actions,
+        icons: Icons::render(),
+        badge: (Some(Category::Mass), {
+            let mut counts = [0; 9];
+            counts[Category::Mass as usize] = 1;
+            counts
+        }),
+        shown: Shown(Arc::new(AtomicBool::new(true))),
+    };
+    let Ok(handle) = runtime().block_on(
+        tray.disable_dbus_name(ashpd::is_sandboxed())
+            .assume_sni_available(true)
+            .spawn(),
+    ) else {
+        return;
+    };
+    let weak = app.downgrade();
+    glib::spawn_future_local(async move {
+        let _keep = handle;
+        while let Some(action) = events.recv().await {
+            let Some(app) = weak.upgrade() else { break };
+            match action {
+                TrayAction::Quit => app.quit(),
+                TrayAction::Open | TrayAction::Problems => app.activate(),
+            }
+        }
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,7 +464,7 @@ mod tests {
             (Category::Offline, Symbol::Offline),
         ] {
             for state in [STATE_PAUSED, STATE_SYNCING, ""] {
-                let actual = symbol((Some(kind), 200), state);
+                let actual = symbol((Some(kind), [200; 9]), state);
                 assert_eq!(actual, expected);
                 assert_ne!(actual.fallback(), Symbol::Normal.fallback());
                 for language in &languages {
