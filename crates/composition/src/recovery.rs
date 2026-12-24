@@ -9,6 +9,21 @@ use revolution_drive_application::ports::{AccountRepository, AccountRevision, Se
 use std::path::PathBuf;
 
 pub use recovery::{Choice, Difference};
+
+/// The preview, saved decision and interactive CLI must explain the same effect.
+pub fn choice_effect(choice: Choice, queued: bool) -> &'static str {
+    match (choice, queued) {
+        (Choice::Local, true) => "review-queued-local",
+        (Choice::Drive, true) => "review-queued-drive",
+        (Choice::Both, true) => "review-queued-both",
+        (Choice::Later, true) => "review-queued-later",
+        (Choice::Local, false) => "review-local-body",
+        (Choice::Drive, false) => "review-drive-body",
+        (Choice::Both, false) => "review-both-body",
+        (Choice::Later, false) => "recovery-keep",
+    }
+}
+
 pub struct Session {
     root: PathBuf,
     accounts: TomlAccountRepository,
@@ -136,21 +151,29 @@ impl Session {
                 )
             })
             .unwrap_or_else(|| "—".into());
-        format!(
+        let mut description = format!(
             "{:?} · {:?}\n{} ↔ {}",
             d.account, d.detail.path, local, drive
-        )
+        );
+        if d.has_queued_update() {
+            description.push('\n');
+            description.push_str(&lang.tr("review-queued"));
+        }
+        description
     }
     pub fn decisions(&self, lang: &Localizer) -> Vec<String> {
         self.rows()
             .iter()
             .map(|d| {
-                let (title, action) = match d.choice {
-                    Choice::Local => ("review-local", "review-local-body"),
-                    Choice::Drive => ("review-drive", "review-drive-body"),
-                    Choice::Both => ("review-both", "review-both-body"),
-                    Choice::Later => ("review-later", d.reason.unwrap_or("recovery-keep")),
+                let title = match d.choice {
+                    Choice::Local => "review-local",
+                    Choice::Drive => "review-drive",
+                    Choice::Both => "review-both",
+                    Choice::Later => "review-later",
                 };
+                let action = d
+                    .reason
+                    .unwrap_or_else(|| choice_effect(d.choice, d.has_queued_update()));
                 let mut description = format!(
                     "{}\n{} · {}",
                     Self::description(d, lang),

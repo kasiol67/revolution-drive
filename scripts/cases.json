@@ -359,7 +359,11 @@
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
       "file_operations/r4_queued_is_not_a_poll",
-      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant"
+      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant",
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
+      "file_operations/queued_edit::r4_rechecks_after_approval",
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -521,7 +525,8 @@
       "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts",
       "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
-      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json"
+      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
     ],
     "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes. U1, U2, U4 and U5 require accessible review, six sections and local export preview."
   },
@@ -659,7 +664,8 @@
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
       "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
-      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
     ],
     "gap": "GTK markup and accessible rendering"
   },
@@ -680,7 +686,8 @@
       "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
-      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
@@ -986,7 +993,11 @@
       "file_operations/r5_returned_copy_expires_prior_review",
       "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
       "file_operations/r8_incomplete_root_blocks_until_rechecked",
-      "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls"
+      "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls",
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
+      "file_operations/queued_edit::r4_rechecks_after_approval",
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
     ],
     "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files. R3 and R4 must distinguish cursor-only work from queued operations. R5 to R8 and J7 require verified gap reconciliation without replay."
   },
@@ -1031,7 +1042,11 @@
       "file_operations/r4_queued_is_not_a_poll",
       "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
       "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
-      "revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records"
+      "revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records",
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/queued_edit::r4_changed_evidence_holds_the_upload",
+      "file_operations/queued_edit::r4_rechecks_after_approval",
+      "file_operations/queued_edit::r4_unproven_updates_remain_blocked"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results. R4, R6, R7 and J2 require reconciliation of journal attempts across an unknown external result."
   },
@@ -1090,7 +1105,8 @@
       "file_operations/r3_background_cursor_restores_existing_root",
       "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
-      "locale_tests.recovery"
+      "locale_tests.recovery",
+      "file_operations/queued_edit::r4_mirror_edit_choices"
     ],
     "gap": "Verify full real client comparison and approval across all worker paths. R1, R3, U1 and U3 require explicit review even at zero differences. Reading status cannot acknowledge a report."
   },
@@ -1115,7 +1131,8 @@
       "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
       "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation",
       "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
-      "locale_tests.recovery"
+      "locale_tests.recovery",
+      "file_operations/queued_edit::r4_mirror_edit_choices"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes. R5, R8, J8 and U1 to U3 require invalidation and a shared decision gate across client and worker paths."
   },
@@ -1162,7 +1179,9 @@
       "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json",
       "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
       "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
-      "locale_tests.recovery"
+      "locale_tests.recovery",
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "revolution_drive_gui/diagnostics::tests::r4_queued_choice_preview"
     ],
     "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction. U1 to U7 require GUI-first diagnostics, all-file review, local ZIP privacy and limited startup."
   },

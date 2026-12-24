@@ -497,4 +497,6 @@ The restored-file fixture changes only the modification time twice. The first ap
 
 ## Phase 3.2 automated evidence
 
+The R4 extension covers a missing or damaged closed database with each of Use local, Use Drive and Keep both. Interrupt the actual Mirror worker after a durable enqueue. Verify zero claims before approval and no synchronized data changes during analysis. After approval, count Drive mutations by pass. Expect one update then zero for local, zero then zero for Drive, and zero, one separate create, then zero for both. Check original IDs, private copies, final mappings and bytes on both sides. Retain the unchanged-content and uncertain-dispatch cases. The external probe stops at activation.
+
 The [scenario inventory](recovery-tests.md#automated-coverage) maps the 23 detailed checks into the existing matrix. Each executable Rust identifier is retained with the earlier inventory. The partial checks for history retirement exercise only the journal portion of cleanup. Other cleanup, installed desktop and packaging checks retain their own gaps. A passed scenario test covers its assertions only.

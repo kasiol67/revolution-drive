@@ -82,7 +82,7 @@ Manual copies can pin old history. Show space usage and the reason in Diagnostic
 | --- | --- |
 | Complete technical-only history, matching files | Keep the profile. Present a current zero-decision report. Wait for explicit approval. |
 | Confirmed outcome matches the same account, drive, stable ID and revision | Restore the association after validation. Count the result once. No repeated transfer. |
-| Intent is provably unsent | Preserve pending bytes and the original budget. Replan only after review. |
+| Intent is provably unsent | Preserve pending bytes and the original budget. Replan only after review. An exact [queued Mirror edit](sqlite-recovery.md#phase-32-implementation-status) shares its file decision. All unverified work remains blocked. |
 | Missing outcome or competing versions | Obtain positive evidence or show a specific unresolved decision. Never infer a successful create from name or bytes alone. |
 | Missing or incompatible evidence | Preserve the verified prefix for diagnosis. Offer renewed analysis, another backup search and safe inspection. Explain outstanding dependencies. No forced resume, deletion, replay or automatic setup. |
 | Confirmed loss of the authoritative state and all usable matching backups after complete inspection | Follow [new account setup](sqlite-recovery.md#when-no-backup-is-usable). A journal alone cannot authorize reconstruction. Preserve old roots and pending data. |

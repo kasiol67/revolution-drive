@@ -584,6 +584,81 @@ mod tests {
         None
     }
     #[test]
+    fn r4_queued_choice_preview() {
+        use crate::{Choice, PreviewItem, preview_button};
+        if std::env::var_os("RD_GUI_QUEUE_TEST").is_none() {
+            let child = Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "diagnostics::tests::r4_queued_choice_preview",
+                    "--nocapture",
+                ])
+                .env("RD_GUI_QUEUE_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "GTK queue preview failed: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        adw::init().unwrap();
+        for tag in ["en-US", "pl", "es", "pt-BR"] {
+            let lang = Localizer::new(tag);
+            let preview = gtk::Label::new(None);
+            let save = gtk::Button::with_label(&lang.tr("review-save"));
+            save.set_sensitive(false);
+            let summary = crate::FinalSummary::new(&lang);
+            let failed = preview_button(&lang, Choice::Local, &preview, &save, || None);
+            for (choice, key, plain) in [
+                (Choice::Local, "review-queued-local", "review-local-body"),
+                (Choice::Drive, "review-queued-drive", "review-drive-body"),
+                (Choice::Both, "review-queued-both", "review-both-body"),
+                (Choice::Later, "review-queued-later", "recovery-keep"),
+            ] {
+                let button = preview_button(&lang, choice, &preview, &save, || {
+                    Some(vec![
+                        PreviewItem {
+                            title: "edit <A>".into(),
+                            applicable: true,
+                            queued: true,
+                            copy: Some("edit.copy".into()),
+                        },
+                        PreviewItem {
+                            title: "other".into(),
+                            applicable: true,
+                            queued: false,
+                            copy: Some("other.copy".into()),
+                        },
+                        PreviewItem {
+                            title: "held".into(),
+                            applicable: false,
+                            queued: true,
+                            copy: Some("held.copy".into()),
+                        },
+                    ])
+                });
+                assert!(!save.is_sensitive());
+                button.emit_clicked();
+                let text = preview.text();
+                assert!(text.contains("edit <A>") && text.contains(&lang.tr("diag-skipped")));
+                assert_eq!(text.matches(lang.tr(key).as_str()).count(), 1);
+                assert!(text.contains(&lang.tr(plain)));
+                assert_eq!(text.contains("edit.copy"), choice == Choice::Both);
+                assert!(!text.contains("held.copy"));
+                assert!(save.is_sensitive() && !summary.ack.is_sensitive());
+                failed.emit_clicked();
+                assert!(!save.is_sensitive());
+                assert_eq!(preview.text(), lang.tr("analysis-incomplete"));
+            }
+        }
+    }
+
+    #[test]
     fn u4_actions_sections_and_preview_in_limited_startup() {
         if std::env::var_os("RD_GUI_DIAGNOSTICS_TEST").is_none() {
             let status = Command::new("dbus-run-session")

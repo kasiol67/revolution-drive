@@ -11,7 +11,7 @@ use revolution_drive_application::{
         AccountRepository, Authenticator, CredentialStore, DriveService, LocalFileSystem,
         PortError, SettingsRepository,
     },
-    use_cases::{Survey, survey},
+    use_cases::{Discrepancy, Survey, survey},
 };
 use revolution_drive_domain::{Account, Settings};
 use serde::{Deserialize, Serialize};
@@ -308,12 +308,17 @@ pub enum Choice {
 #[derive(Debug)]
 pub struct Difference {
     pub account: String,
-    pub detail: revolution_drive_application::use_cases::Discrepancy,
+    pub detail: Discrepancy,
     pub choice: Choice,
     pub reason: Option<&'static str>,
     key: String,
+    queued_update: Option<String>,
 }
 impl Difference {
+    pub fn has_queued_update(&self) -> bool {
+        self.queued_update.is_some()
+    }
+
     pub fn allows(&self, choice: Choice) -> bool {
         if choice == Choice::Later {
             return self.detail.eligible;
@@ -541,10 +546,22 @@ impl Review {
             let nanos = super::to_nanos(observed.local_modified);
             tx.prepare_cached("UPDATE synced_items SET local_modified=?3 WHERE account_id=?1 AND item_id=?2 AND local_modified!=?3")?.execute(rusqlite::params![account,observed.id.as_str(),nanos])?;
         }
-        // The freshly compared versions agree and no attempt ever escaped.
-        // Retire only that exact intent. Never manufacture a successful upload.
+        // Preserve the history and budget. Only a provider receipt can
+        // confirm a send. A local choice reuses the original queued intent.
+        let preserve = |id: &str| -> Result<()> {
+            let count = tx.execute(
+                "UPDATE operations SET phase='preserved'
+                WHERE operation_id=?1 AND phase='queued' AND attempts=0
+                AND intent='update' AND stage IS NULL AND result_id IS NULL",
+                [id],
+            )?;
+            if count != 1 {
+                return Err("review.operation".into());
+            }
+            Ok(())
+        };
         for id in &self.redundant {
-            if tx.execute("UPDATE operations SET phase='preserved' WHERE operation_id=?1 AND phase='queued' AND attempts=0 AND intent='update' AND stage IS NULL AND result_id IS NULL",[id])?!=1{return Err("review.operation".into())}
+            preserve(id)?;
         }
         // An approval belongs to one incident. Supersede unexecuted
         // decisions from an older activation, retaining their evidence.
@@ -554,6 +571,17 @@ impl Review {
             let remote = row.detail.remote.as_ref().ok_or("review.identity")?;
             if !granted.insert((&row.account, &remote.id)) {
                 return Err("review.duplicate".into());
+            }
+            if let Some(id) = &row.queued_update {
+                let path = row.detail.path.to_str().ok_or("review.path")?;
+                if !matches!(checked_unsent(&tx, &current, &row.account, id, path)?,
+                    Some(Unsent::Edit(detail)) if detail == &row.detail)
+                {
+                    return Err("review.operation".into());
+                }
+                if matches!(row.choice, Choice::Drive | Choice::Both) {
+                    preserve(id)?;
+                }
             }
             let action = match row.choice {
                 Choice::Local => "local",
@@ -691,9 +719,10 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         held.push(Difference {
             account,
             key: String::new(),
+            queued_update: None,
             choice: Choice::Later,
             reason: Some(reason),
-            detail: revolution_drive_application::use_cases::Discrepancy {
+            detail: Discrepancy {
                 path,
                 local: None,
                 remote: None,
@@ -765,12 +794,12 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             block(account, assigned.into(), "review-identity");
         }
     }
-    if report.previous_commit.is_some()
-        || profile.committing.is_some()
-        || report.restored_commits.is_none()
-        || profile.journal != report.previous_journal
-        || !super::segments::covered(root, &profile, &db, report.source_cut.as_ref())
-    {
+    let covered = report.previous_commit.is_none()
+        && profile.committing.is_none()
+        && report.restored_commits.is_some()
+        && profile.journal == report.previous_journal
+        && super::segments::covered(root, &profile, &db, report.source_cut.as_ref());
+    if !covered {
         // A missing generation can also contain a pending operation, a
         // Stream name decision or conflict absent from every live listing.
         block(
@@ -808,19 +837,14 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
                     (&report.incident, &report.candidate_digest, account, detail)
                 ))
             );
-            let mut change = Difference {
+            let change = Difference {
                 account: account.id.to_string(),
                 reason: (!detail.eligible).then_some("review-identity"),
                 detail: detail.clone(),
                 key,
+                queued_update: None,
                 choice: Choice::Later,
             };
-            if let Some(choice) = previous.get(&change.key)
-                && change.allows(*choice)
-            {
-                change.choice = *choice;
-                choices.insert(change.key.clone(), *choice);
-            }
             // An unsupported or unverified discrepancy does not account
             // for a saved identity. Keep both pieces of missing evidence.
             if detail.eligible
@@ -831,23 +855,78 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             changes.push(change);
         }
     }
-    for row in db.prepare("SELECT account_id,path,intent,phase,operation_id FROM operations WHERE phase NOT IN ('confirmed','preserved') UNION ALL SELECT account_id,path,reason,'conflict',revision FROM conflicts WHERE decision IS NULL")?.query_map([],|r|{
-        let owner:String=r.get(0)?;
-        let path:String=r.get(1)?;
-        let proof=(r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?);
-        Ok((owner,path,proof))
-    })?{
-        use sha2::{Digest,Sha256};
-        let (account,path,proof)=row?;
-        if proof.1=="queued" && proof.0=="update" && report.restored_commits.is_some() &&
-           checked_unsent(&db,&inputs,&account,&proof.2,&path)?{
-            redundant.push(proof.2);
-            continue
+    let mut pending_work = db.prepare(
+        "SELECT account_id,path,intent,phase,operation_id FROM operations
+         WHERE phase NOT IN ('confirmed','preserved')
+         UNION ALL SELECT account_id,path,reason,'conflict',revision FROM conflicts
+         WHERE decision IS NULL",
+    )?;
+    for row in pending_work.query_map([], |r| {
+        let owner: String = r.get(0)?;
+        let path: String = r.get(1)?;
+        let proof = (
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        );
+        Ok((owner, path, proof))
+    })? {
+        use sha2::{Digest, Sha256};
+        let (account, path, proof) = row?;
+        if covered
+            && proof.1 == "queued"
+            && proof.0 == "update"
+            && let Some(matched) = checked_unsent(&db, &inputs, &account, &proof.2, &path)?
+        {
+            match matched {
+                Unsent::Redundant => {
+                    redundant.push(proof.2);
+                    continue;
+                }
+                Unsent::Edit(detail) => {
+                    if let Some(row) = changes.iter_mut().find(|row| {
+                        row.account == account
+                            && &row.detail == detail
+                            && row.queued_update.is_none()
+                    }) {
+                        // An old file-only choice did not cover this upload.
+                        row.key = format!(
+                            "{:x}",
+                            Sha256::digest(format!("{:?}", (&row.key, &proof.2)))
+                        );
+                        row.queued_update = Some(proof.2);
+                        continue;
+                    }
+                }
+            }
         }
-        let key=format!("{:x}",Sha256::digest(format!("{:?}",(&report.incident,&account,&path,&proof))));
-        changes.push(Difference{account,key,choice:Choice::Later,reason:Some("review-operation"),detail:revolution_drive_application::use_cases::Discrepancy{
-            path:path.into(),local:None,remote:None,evidence:format!("{proof:?}"),eligible:false,copy:None,
-        }});
+        let key = format!(
+            "{:x}",
+            Sha256::digest(format!("{:?}", (&report.incident, &account, &path, &proof)))
+        );
+        changes.push(Difference {
+            account,
+            key,
+            choice: Choice::Later,
+            queued_update: None,
+            reason: Some("review-operation"),
+            detail: Discrepancy {
+                path: path.into(),
+                local: None,
+                remote: None,
+                evidence: format!("{proof:?}"),
+                eligible: false,
+                copy: None,
+            },
+        });
+    }
+    for change in &mut changes {
+        if let Some(choice) = previous.get(&change.key)
+            && change.allows(*choice)
+        {
+            change.choice = *choice;
+            choices.insert(change.key.clone(), *choice);
+        }
     }
     storage::json(&choice_path, &choices, true)?;
     storage::json(&pending, &Vec::<String>::new(), true)?;
@@ -1330,40 +1409,76 @@ pub fn replace(
     run().map_err(PortError::new)
 }
 
-fn checked_unsent(
+enum Unsent<'a> {
+    Redundant,
+    Edit(&'a Discrepancy),
+}
+
+fn checked_unsent<'a>(
     db: &rusqlite::Connection,
-    inputs: &Inventory,
+    inputs: &'a Inventory,
     account: &str,
     operation: &str,
     path: &str,
-) -> Result<bool> {
-    let mut stmt=db.prepare("SELECT o.drive_id,o.item_id,o.digest,o.parent_id,o.revision,o.provider_name FROM operations o JOIN upload_budget b USING(operation_id)
-    WHERE o.operation_id=?1 AND o.account_id=?2 AND o.path=?3 AND o.phase='queued' AND o.intent='update'
-    AND o.attempts=0 AND o.stage IS NULL AND o.version_id IS NULL AND o.replacement_id IS NULL
-    AND o.result_id IS NULL AND o.revision!='' AND o.retry_at=0 AND b.writes=0 AND b.rounds=0 AND b.probes=0 AND b.terminal=0 AND b.last_at=0
-    AND o.item_id IS NOT NULL AND o.digest IS NOT NULL")?;
-    let mut rows = stmt.query([operation, account, path])?;
-    let Some(r) = rows.next()? else {
-        return Ok(false);
+) -> Result<Option<Unsent<'a>>> {
+    use rusqlite::OptionalExtension;
+    let Some(op) = db.query_row(
+        "SELECT o.* FROM operations o JOIN upload_budget b USING(operation_id)
+         WHERE o.operation_id=?1 AND o.account_id=?2 AND o.path=?3
+         AND o.operation_id!='' AND o.drive_id!=''
+         AND o.phase='queued' AND o.intent='update' AND o.attempts=0 AND o.retry_at=0
+         AND o.stage IS NULL AND o.version_id IS NULL AND o.replacement_id IS NULL
+         AND o.result_id IS NULL AND o.revision!='' AND o.item_id!='' AND o.digest!=''
+         AND b.writes=0 AND b.rounds=0 AND b.probes=0 AND b.terminal=0 AND b.last_at=0 AND b.reason='pending'
+         AND NOT EXISTS (SELECT 1 FROM operations other WHERE other.account_id=o.account_id
+             AND other.operation_id!=o.operation_id AND other.phase NOT IN ('confirmed','preserved')
+             AND (other.item_id=o.item_id OR other.replacement_id=o.item_id OR other.path=o.path))",
+        [operation, account, path], super::journal::read,
+    ).optional()? else {return Ok(None)};
+    let intent = &op.intent;
+    let (Some(id), Some(digest)) = (&intent.item, &intent.digest) else {
+        return Ok(None);
     };
-    let drive: String = r.get(0)?;
-    let id: String = r.get(1)?;
-    let digest: String = r.get(2)?;
-    let parent: Option<String> = r.get(3)?;
-    let Some(local) = inputs.files.get(&(account.into(), id.clone())) else {
-        return Ok(false);
+    let Some(saved) = db
+        .query_row(
+            "SELECT * FROM synced_items WHERE account_id=? AND item_id=?",
+            [account, id.as_str()],
+            super::row_to_item,
+        )
+        .optional()?
+    else {
+        return Ok(None);
     };
-    let revision: String = r.get(4)?;
-    let name: Option<String> = r.get(5)?;
-    let saved = db.query_row(
-        "SELECT * FROM synced_items WHERE account_id=? AND item_id=?",
-        [account, &id],
-        super::row_to_item,
-    )?;
-    Ok(revision==saved.revision() && revision==local.revision() && !digest.is_empty() && local.local_inode!=0 && local.path==Path::new(path)
-        && local.remote_md5.as_ref()==Some(&digest) && inputs.surveys.iter().any(|(a,s)|
-         a.id.as_str()==account && s.metadata.iter().any(|(root,item)|root==&drive && name.as_ref().is_none_or(|n|n==&item.name) && item.id.as_str()==id && item.capabilities.edit && item.parents.len()==1 && parent.as_ref().is_none_or(|p|item.parents[0].as_str()==p)
-            && matches!(&item.kind,revolution_drive_domain::ItemKind::File{md5:Some(hash),size,..} if hash==&digest && *size==local.local_size))))
+    let Some((owner, survey)) = inputs
+        .surveys
+        .iter()
+        .find(|(owner, _)| owner.id == intent.account)
+    else {
+        return Ok(None);
+    };
+    if let Some(local) = inputs.files.get(&(account.into(), id.to_string())) {
+        // The original R4 case also supports older intents without a recorded name or parent.
+        let same = intent.revision == saved.revision() && intent.revision == local.revision()
+            && local.local_inode != 0 && local.path == Path::new(path)
+            && local.remote_md5.as_ref() == Some(digest)
+            && survey.metadata.iter().any(|(root,item)| {
+                *root == intent.drive && item.id == *id && item.capabilities.edit
+                && intent.provider_name.as_ref().is_none_or(|name| name == &item.name)
+                && item.parents.len() == 1 && intent.parent.as_ref().is_none_or(|parent| item.parents[0] == *parent)
+                && matches!(&item.kind,revolution_drive_domain::ItemKind::File{md5:Some(hash),size,..} if hash==digest && *size==local.local_size)
+            });
+        return Ok(same.then_some(Unsent::Redundant));
+    }
+    if !inputs.complete
+        || !inputs.accounts.contains(account)
+        || !inputs.settings.as_ref().is_some_and(|s| {
+            s.mode(&owner.id) == revolution_drive_domain::SyncMode::Mirror
+                && s.is_selected(&owner.id, &saved.selection)
+        })
+    {
+        return Ok(None);
+    }
+    Ok(survey.edited_update(&saved, intent).map(Unsent::Edit))
 }
 
 /// A database inspection never opens an ordinary profile or starts a worker.

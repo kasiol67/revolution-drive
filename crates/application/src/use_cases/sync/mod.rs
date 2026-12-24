@@ -934,6 +934,69 @@ fn sibling(path: &std::path::Path, digest: &str) -> PathBuf {
 }
 
 impl Survey {
+    /// Match the exact observation made by the Mirror survey. Recompute its
+    /// proof with the queued local digest, never infer bytes from a copy name.
+    pub fn edited_update(
+        &self,
+        saved: &SyncedItem,
+        intent: &crate::ports::Intent,
+    ) -> Option<&Discrepancy> {
+        let digest = intent.digest.as_deref()?;
+        let mut rows = self.differences.iter().filter(|d| {
+            d.path == saved.path || d.remote.as_ref().is_some_and(|r| r.id == saved.id)
+        });
+        let row = rows.next()?;
+        let local = row.local.as_ref()?;
+        let item = row.remote.as_ref()?;
+        let ItemKind::File {
+            size,
+            md5: Some(hash),
+        } = &item.kind
+        else {
+            return None;
+        };
+        if rows.next().is_some()
+            || !row.eligible
+            || self.unresolved != 0
+            || intent.action != "update"
+            || saved.kind != crate::ports::SyncedKind::File
+            || saved.local_inode == 0
+            || local.is_dir
+            || local.inode != saved.local_inode
+            || saved.path.as_os_str() != intent.path.as_os_str()
+            || row.path != saved.path
+            || saved.id != item.id
+            || intent.item.as_ref() != Some(&item.id)
+            || saved.revision() != intent.revision
+            || saved.remote_modified != item.modified
+            || *size != saved.local_size
+            || hash.is_empty()
+            || saved.remote_md5.as_ref() != Some(hash)
+            || digest.is_empty()
+            || digest == hash
+            || !item.capabilities.edit
+            || item.name.is_empty()
+            || intent.provider_name.as_ref() != Some(&item.name)
+            || !matches!(item.parents.as_slice(), [parent] if !parent.as_str().is_empty() && Some(parent) == intent.parent.as_ref())
+            || !self.connected.contains(&item.id)
+            || !self
+                .metadata
+                .iter()
+                .any(|(drive, observed)| *drive == intent.drive && observed == item)
+        {
+            return None;
+        }
+        let wanted = remote::Wanted {
+            drive: intent.drive.clone(),
+            item: item.clone(),
+            path: saved.path.clone(),
+            selection: saved.selection.clone(),
+        };
+        let observed = proof(Some(saved), &wanted, Some(local), Some(digest));
+        (versioned_proof(self.versions.get(&item.id).copied(), observed) == row.evidence)
+            .then_some(row)
+    }
+
     fn validate_stream(&self) -> Result<HashSet<DriveItemId>, AppError> {
         let invalid = || AppError::Drive(crate::ports::PortError::isolation());
         let roots: HashSet<_> = self.roots.iter().map(|root| &root.root).collect();

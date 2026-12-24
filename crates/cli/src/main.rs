@@ -136,13 +136,17 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                     if !session.rows()[index].detail.eligible {
                         continue;
                     }
-                    for (token, choice, name, effect) in [
-                        ("1", Choice::Local, "review-local", "review-local-body"),
-                        ("2", Choice::Drive, "review-drive", "review-drive-body"),
-                        ("3", Choice::Both, "review-both", "review-both-body"),
-                        ("4", Choice::Later, "review-later", "recovery-keep"),
+                    for (token, choice, name) in [
+                        ("1", Choice::Local, "review-local"),
+                        ("2", Choice::Drive, "review-drive"),
+                        ("3", Choice::Both, "review-both"),
+                        ("4", Choice::Later, "review-later"),
                     ] {
                         if session.rows()[index].allows(choice) {
+                            let effect = revolution_drive_composition::recovery::choice_effect(
+                                choice,
+                                session.rows()[index].has_queued_update(),
+                            );
                             println!("{token} · {} — {}", i18n.tr(name), i18n.tr(effect));
                             if choice == Choice::Both
                                 && let Some(path) = &session.rows()[index].detail.copy

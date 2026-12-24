@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fix a recovery deadlock after Mirror queued a local edit but stopped before sending it. One reviewed file choice now covers the verified pending update. The preview explains which version will be uploaded and which copy will be protected.
+
 - Store independent binary transaction evidence with separate bookkeeping and sync counters. Bind verified backups to committed positions and preserve unresolved attempts during recovery.
 - Recheck returned backups, reconcile proven cursor-only gaps and unchanged unsent updates, and keep unknown outcomes paused. Require an inspected choice for each eligible difference, a summary review and separate current approval.
 - Add six Diagnostics sections and local, previewed two-entry ZIP reports in four languages. Include read-only CLI diagnostics. Installed desktop checks and parts of the recovery fault matrix remain open.

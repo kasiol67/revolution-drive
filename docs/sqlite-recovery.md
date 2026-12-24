@@ -265,4 +265,15 @@ Use disposable local databases initialized by the application, real temporary fi
 
 [State v4](database.md#state-v4-and-binary-format-1) narrows the old blanket generation hold. An attested cursor interval can be discarded after replay into isolation. An exact unchanged, unsent Mirror update with no claimed round can retire as preserved upon approval. An unverified create, uncertain send, unsupported dependency or staged write stays paused for further evidence. Recovery never sends a request to resolve it. A returning verified copy can supersede an earlier choice and expires the old incident's review. Existing Trash-only restrictions continue. See [executable coverage and limitations](recovery-tests.md#automated-coverage).
 
+A changed Mirror file can also have a queued update. When [the operation and both versions match](database.md#state-v4-and-binary-format-1), review that file once. The operation has not been sent. Check the preview before saving your choice.
+
+| Choice | After separate approval and any other pauses |
+| --- | --- |
+| Use local | Save a private copy of the Drive version. Send the original queued edit to the same Drive item. Collaborators will see the replacement. |
+| Use Drive | Cancel the queued update. Save the edit in a private recovery copy before replacing the local file with Drive's version. |
+| Keep both | Cancel the original update. Keep the Drive version at the original path and save the edit privately and under the displayed new name. The next sync can upload that separate file to the same folder, where collaborators may see it. |
+| Later | Keep the edit and queue intact. Recovery stays paused. |
+
+If the operation cannot be verified, preserve the files and run the comparison again after checking access or searching for a newer backup. A saved file choice cannot clear an independent operation hold.
+
 The old external queued example used an opaque synthetic revision. Its journal interval is now accounted for, while the mismatched intent itself requires further verification. The executable R4 pair distinguishes this case from an update bound to the exact mapped revision. The latter is eligible for preservation after deliberate approval. A persisted choice with a failed replacement cannot authorize the earlier action in that review. Approval with another independent hold is reported as successful recovery with sync still paused.

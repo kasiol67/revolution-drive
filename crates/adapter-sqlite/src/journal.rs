@@ -15,7 +15,7 @@ fn verified(condition: bool) -> rusqlite::Result<()> {
     }
 }
 
-fn read(row: &Row<'_>) -> rusqlite::Result<Operation> {
+pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Operation> {
     Ok(Operation {
         id: row.get("operation_id")?,
         phase: row.get("phase")?,

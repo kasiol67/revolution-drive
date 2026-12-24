@@ -41,6 +41,8 @@ Example summary for a complete analysis with three decisions left:
 | Files requiring a decision | 3 |
 | Unverified associations | 0 |
 
+For a verified [queued local edit](sqlite-recovery.md#phase-32-implementation-status), show the pending upload on its file row. Explain its fate per file in the choice preview and final summary, including the new name for a separate copy. Count a deferred linked file once. Continue to count independent operation holds.
+
 Operation counts are independent of file totals. Explain whether folders are included. Show the backup time and the last check separately. Never present an incomplete comparison as zero differences.
 
 Use **Review differences**, **Resume synchronization** and **Keep paused**. Provide **Close**, **Run analysis again** and **Look for newer backups** where relevant. Keep the primary resume action visible and disabled with an accessible explanation until eligible. Default focus is safe. Opening the window, rendering the first page, dismissing a notification, pressing Enter on launch or closing the window cannot acknowledge anything.

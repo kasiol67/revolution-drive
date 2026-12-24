@@ -22,6 +22,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::glib;
 use revolution_drive_composition::host::{StartError, SyncHost};
+use revolution_drive_composition::recovery::{Choice, choice_effect};
 use revolution_drive_composition::{LocalServices, Services};
 use revolution_drive_i18n::Localizer;
 
@@ -716,6 +717,74 @@ impl FinalSummary {
     }
 }
 
+fn choice_name(c: Choice) -> &'static str {
+    match c {
+        Choice::Later => "review-later",
+        Choice::Drive => "review-drive",
+        Choice::Local => "review-local",
+        Choice::Both => "review-both",
+    }
+}
+
+struct PreviewItem {
+    title: String,
+    applicable: bool,
+    queued: bool,
+    copy: Option<std::path::PathBuf>,
+}
+
+fn preview_button(
+    lang: &Localizer,
+    choice: Choice,
+    preview: &gtk::Label,
+    confirm: &gtk::Button,
+    inspect: impl Fn() -> Option<Vec<PreviewItem>> + 'static,
+) -> gtk::Button {
+    let button = gtk::Button::with_label(&lang.tr(choice_name(choice)));
+    let lang = lang.clone();
+    let preview = preview.clone();
+    let confirm = confirm.clone();
+    button.connect_clicked(move |_| {
+        confirm.set_sensitive(false);
+        let Some(items) = inspect() else {
+            preview.set_text(&lang.tr("analysis-incomplete"));
+            return;
+        };
+        let apply = items.iter().filter(|item| item.applicable).count();
+        if apply == 0 {
+            preview.set_text(&lang.tr("diag-skipped"));
+            return;
+        }
+        let mut text = lang.tr_args(
+            "review-preview",
+            [
+                ("apply", apply.to_string().into()),
+                ("skip", (items.len() - apply).to_string().into()),
+            ],
+        );
+        for item in items {
+            let key = if item.applicable {
+                choice_name(choice)
+            } else {
+                "diag-skipped"
+            };
+            text.push_str(&format!("\n{} · {}", lang.tr(key), item.title));
+            if item.applicable {
+                text.push('\n');
+                text.push_str(&lang.tr(choice_effect(choice, item.queued)));
+                if choice == Choice::Both
+                    && let Some(path) = item.copy
+                {
+                    text.push_str(&format!(" {path:?}"));
+                }
+            }
+        }
+        preview.set_text(&text);
+        confirm.set_sensitive(true);
+    });
+    button
+}
+
 fn review_rows(
     actions: &gtk::Box,
     lang: &Localizer,
@@ -725,7 +794,6 @@ fn review_rows(
     accept: &gtk::Button,
     final_report: &FinalSummary,
 ) {
-    use revolution_drive_composition::recovery::Choice;
     let summary = gtk::Label::new(None);
     let search = gtk::SearchEntry::new();
     let list = gtk::ListBox::new();
@@ -734,12 +802,6 @@ fn review_rows(
     let mut owners = vec![lang.tr("review-accounts")];
     let mut rows = Vec::new();
     let labels = [Choice::Later, Choice::Drive, Choice::Local, Choice::Both];
-    let choice_name = |c| match c {
-        Choice::Later => "review-later",
-        Choice::Drive => "review-drive",
-        Choice::Local => "review-local",
-        Choice::Both => "review-both",
-    };
     let stats = |review: &revolution_drive_composition::recovery::Session| {
         lang.tr_args(
             "review-count",
@@ -772,7 +834,7 @@ fn review_rows(
                 (false, true) => 3,
                 (false, false) => 4,
             };
-            facets.push((account as u32, category));
+            facets.push((account as u32, category, d.has_queued_update()));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let selected = gtk::CheckButton::new();
             let title = revolution_drive_composition::recovery::Session::description(d, lang);
@@ -826,11 +888,11 @@ fn review_rows(
         };
         let query = q.text().to_lowercase();
         for (i, check, _, row, title) in filter.iter() {
-            let (owner, kind) = facets[*i];
+            let (owner, kind, queued) = facets[*i];
             row.set_visible(
                 title.contains(&query)
                     && (a.selected() == 0 || a.selected() == owner)
-                    && (t.selected() == 0 || t.selected() == kind),
+                    && (t.selected() == 0 || t.selected() == kind || (queued && t.selected() == 4)),
             );
             if !row.is_visible() {
                 check.set_active(false)
@@ -883,19 +945,17 @@ fn review_rows(
     }
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     for choice in labels {
-        let b = gtk::Button::with_label(&lang.tr(choice_name(choice)));
         let session = session.clone();
-        let lang = lang.clone();
+        let title_lang = lang.clone();
         let rows = rows.clone();
-        let preview = preview.clone();
         let pending = pending.clone();
-        let confirm = confirm.clone();
         let accept = accept.downgrade();
         let final_report = final_report.clone();
         let summary = summary.clone();
-        b.connect_clicked(move |_| {
+        let b = preview_button(lang, choice, &preview, &confirm, move || {
             let mut state = session.borrow_mut();
-            let Some(review) = state.as_mut() else { return };
+            pending.take();
+            let review = state.as_mut()?;
             if let Some(accept) = accept.upgrade() {
                 accept.set_sensitive(false)
             }
@@ -909,72 +969,37 @@ fn review_rows(
                 .copied()
                 .filter(|&i| review.rows()[i].allows(choice))
                 .collect();
-            confirm.set_sensitive(false);
-            pending.take();
             if eligible.is_empty() {
-                preview.set_text(&lang.tr("diag-skipped"));
-                return;
+                return Some(Vec::new());
             }
             final_report.display("");
-            let offered = review.inspect(&eligible, choice);
-            if offered != eligible {
-                preview.set_text(&lang.tr("analysis-incomplete"));
-                return;
+            if review.inspect(&eligible, choice) != eligible {
+                return None;
             }
             for &i in &eligible {
-                rows[i].2.set_text(&lang.tr("review-later"))
+                rows[i].2.set_text(&title_lang.tr("review-later"))
             }
-            summary.set_text(&lang.tr_args(
+            summary.set_text(&title_lang.tr_args(
                 "review-count",
                 [("count", review.unresolved().to_string().into())],
             ));
-            let who = ids
-                .iter()
-                .map(|&i| {
-                    let row = &review.rows()[i];
-                    let prefix = if row.allows(choice) {
-                        lang.tr(choice_name(choice))
-                    } else {
-                        lang.tr("diag-skipped")
-                    };
-                    format!(
-                        "{} · {}",
-                        prefix,
-                        revolution_drive_composition::recovery::Session::description(row, &lang)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let copies = if choice == Choice::Both {
-                eligible
-                    .iter()
-                    .filter_map(|&i| review.rows()[i].detail.copy.as_ref())
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                String::new()
-            };
-            let msg = lang.tr_args(
-                "review-preview",
-                [
-                    ("apply", eligible.len().to_string().into()),
-                    ("skip", (ids.len() - eligible.len()).to_string().into()),
-                ],
-            );
-            preview.set_text(&format!(
-                "{} {} {}\n{who}",
-                msg,
-                lang.tr(match choice {
-                    Choice::Local => "review-local-body",
-                    Choice::Drive => "review-drive-body",
-                    Choice::Both => "review-both-body",
-                    Choice::Later => "recovery-keep",
-                }),
-                copies
-            ));
-            confirm.set_sensitive(!eligible.is_empty());
             pending.replace(Some((choice, eligible)));
+            Some(
+                ids.iter()
+                    .map(|&i| {
+                        let row = &review.rows()[i];
+                        PreviewItem {
+                            title: revolution_drive_composition::recovery::Session::description(
+                                row,
+                                &title_lang,
+                            ),
+                            applicable: row.allows(choice),
+                            queued: row.has_queued_update(),
+                            copy: row.detail.copy.clone(),
+                        }
+                    })
+                    .collect(),
+            )
         });
         buttons.append(&b);
     }

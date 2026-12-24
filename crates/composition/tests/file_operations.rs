@@ -4461,3 +4461,6 @@ async fn r5_returned_copy_expires_prior_review() {
 async fn r8_incomplete_root_blocks_until_rechecked() {
     recovery_gap(Gap::Offline, true, false).await
 }
+
+#[path = "file_operations/queued_edit.rs"]
+mod queued_edit;
