@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Detect partial SQLite row loss, quarantine damaged Stream projections, guard late creation receipts and keep automatic backups running during a manual pause.
+
 - Specify phase 3.1 recovery in new folders, combined review, automatic database backup rules, bounded upload retries and desktop alerts. Implementation and installed verification are tracked separately.
 
 - Check the exact Trash entry before restore. Keep empty-folder operations separate from intentional recursive Trash and retain staged edits when Drive lacks revision evidence.

@@ -248,7 +248,15 @@ fn delete_account(tx: &Transaction<'_>, account: &str) -> rusqlite::Result<()> {
 }
 
 impl DriveIndex for SqliteDriveIndex {
-    fn publish_creation(&self, account: &AccountId, item: &DriveItem) -> Result<(), PortError> {
+    fn feed_revision(&self) -> Result<i64, PortError> {
+        self.read(crate::schema::generation)
+    }
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        observed: i64,
+    ) -> Result<(), PortError> {
         self.write(|tx| {
             let owner = account.as_str();
             if tx
@@ -263,7 +271,10 @@ impl DriveIndex for SqliteDriveIndex {
             match get_item(&tx, owner, &item.id)? {
                 Some(current) if &current != item => return Err(rusqlite::Error::InvalidQuery),
                 Some(_) => {}
-                None => insert_item(&tx, owner, item)?,
+                None if crate::schema::generation(&tx)? == observed => {
+                    insert_item(&tx, owner, item)?
+                }
+                None => return Err(rusqlite::Error::InvalidQuery),
             }
             crate::schema::validate_graph(&tx, Some(owner))?;
             self.authority
@@ -338,6 +349,7 @@ impl DriveIndex for SqliteDriveIndex {
             if account.is_empty() || cursor.trim().is_empty() || drives.is_empty() {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            tx.execute("UPDATE identity SET generation=generation+1", [])?;
             delete_account(&tx, account)?;
             write_drives(&tx, account, drives)?;
             for item in items {
@@ -377,6 +389,7 @@ impl DriveIndex for SqliteDriveIndex {
                 }
                 write_drives(&tx, account, drives)?;
             }
+            tx.execute("UPDATE identity SET generation=generation+1", [])?;
             let mut folders = Vec::new();
             for change in changes {
                 let (id, new) = match change {
@@ -512,6 +525,7 @@ impl DriveIndex for SqliteDriveIndex {
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {
         self.write(|tx| {
+            tx.execute("UPDATE identity SET generation=generation+1", [])?;
             delete_account(&tx, account.as_str())?;
             tx.commit()
         })?;
@@ -566,6 +580,77 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn removed_before_receipt_and_damaged_projection_survive_restart() {
+        let (dir, index) = open();
+        let a = AccountId::new("ana");
+        let target = item("late", "root", ItemKind::Folder);
+        index
+            .rebuild(&a, &drives(), &[], "before", SystemTime::now())
+            .unwrap();
+        let seen = index.feed_revision().unwrap();
+        index
+            .apply_batch(
+                &a,
+                &[ItemChange::Removed(target.id.clone())],
+                Some("after"),
+                None,
+            )
+            .unwrap();
+        assert!(index.publish_creation(&a, &target, seen).is_err());
+        assert_eq!(index.projected(&a, &target.id).unwrap(), None);
+        index
+            .apply_batch(
+                &a,
+                &[ItemChange::Changed(target.clone())],
+                Some("latest"),
+                None,
+            )
+            .unwrap();
+        index.publish_creation(&a, &target, seen).unwrap();
+        drop(index);
+        let root = dir.path();
+        let staging = root.join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("unsent"), b"private pending").unwrap();
+        let file = root.join("drive-index.sqlite3");
+        std::fs::write(&file, b"broken projection").unwrap();
+        let (_, index) = crate::Profile::open(root).unwrap();
+        assert!(index.status(&a).unwrap().is_none());
+        assert!(
+            index
+                .rebuild(
+                    &a,
+                    &drives(),
+                    &[target.clone(), target.clone()],
+                    "bad",
+                    SystemTime::now()
+                )
+                .is_err()
+        );
+        assert!(index.status(&a).unwrap().is_none());
+        index
+            .rebuild(&a, &drives(), &[target], "final", SystemTime::now())
+            .unwrap();
+        drop(index);
+        let (_, index) = crate::Profile::open(root).unwrap();
+        assert_eq!(index.status(&a).unwrap().unwrap().cursor, "final");
+        assert_eq!(
+            std::fs::read(staging.join("unsent")).unwrap(),
+            b"private pending"
+        );
+        let evidence = std::fs::read_dir(root.join("recovery/damaged"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read(evidence.join("drive-index.sqlite3")).unwrap(),
+            b"broken projection"
+        );
     }
 
     #[test]

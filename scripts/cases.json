@@ -319,7 +319,8 @@
       "revolution_drive_application/streaming::tests::missing_revisions_hold_stream_trash_and_staged_bytes_after_restart",
       "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
       "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
-      "file_operations/mirror_revision_change_before_session_preserves_both_copies"
+      "file_operations/mirror_revision_change_before_session_preserves_both_copies",
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -335,7 +336,8 @@
       "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes",
       "revolution_drive_adapter_sqlite/checks::legacy_column_boundaries_and_same_name_objects_are_not_ignored",
       "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
-      "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change"
+      "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change",
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
     ],
     "gap": "Migration fault, rollback and pending uploads"
   },
@@ -488,7 +490,8 @@
       "revolution_drive_application/streaming::tests::legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit",
       "revolution_drive_application/streaming::tests::pin_before_mount_reserves_the_plain_name_across_a_rebuild",
       "revolution_drive_application/streaming::tests::stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner",
-      "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning"
+      "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning",
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -533,7 +536,8 @@
       "revolution_drive_application/streaming::tests::file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation",
       "revolution_drive_adapter_google/drive::transport::ordinary_metadata_and_receipts_require_positive_active_identity",
       "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
-      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss"
+      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss",
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
     ],
     "gap": "Remount under pressure with dirty content"
   },
@@ -788,7 +792,8 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
       "locale_tests.startup",
-      "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate"
+      "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
     ],
     "gap": "Inject process termination during backup and failure during publication."
   },
@@ -796,13 +801,15 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
       "locale_tests.reject_volatile",
-      "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state"
+      "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state",
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
     ],
     "gap": "Check clock jumps, missed periods, fault injection, fixed rotation, absence of schedule editors and independent evidence lifetimes in clients."
   },
   "DB04": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup"
+      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
     ],
     "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases."
   },
@@ -819,7 +826,8 @@
       "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection",
       "revolution_drive_adapter_sqlite/drive_index::tests::invalid_projection_cannot_replace_the_last_complete_index",
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
-      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest"
+      "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest",
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
     ],
     "gap": "Complete application-level checks for staged data and ownership."
   },
@@ -832,13 +840,15 @@
       "revolution_drive_adapter_sqlite/checks::legacy_column_boundaries_and_same_name_objects_are_not_ignored",
       "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
       "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change",
-      "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer"
+      "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer",
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
     ],
     "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer."
   },
   "DB07": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals"
+      "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
     ],
     "gap": "Exercise incomplete and foreign manifests and show rejection details in clients."
   },
@@ -906,7 +916,8 @@
       "file_operations/unchanged_returned_file_and_subtree_close_only_verified_prompts",
       "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart",
       "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
-      "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases"
+      "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
     ],
     "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },
@@ -1038,7 +1049,8 @@
   },
   "DS12": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup"
+      "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
     ],
     "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore."
   },

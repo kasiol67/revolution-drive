@@ -1574,7 +1574,15 @@ impl InMemoryIndex {
 }
 
 impl DriveIndex for InMemoryIndex {
-    fn publish_creation(&self, account: &AccountId, item: &DriveItem) -> Result<(), PortError> {
+    fn feed_revision(&self) -> Result<i64, PortError> {
+        Ok(0)
+    }
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        _observed: i64,
+    ) -> Result<(), PortError> {
         let mut accounts = self.accounts()?;
         let indexed = accounts.entry(account.clone()).or_default();
         if indexed.items.get(&item.id).is_some_and(|old| old != item)

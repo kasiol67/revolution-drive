@@ -20,8 +20,15 @@ pub struct IndexStatus {
 /// date from Drive's change feed and by what this computer changes there.
 pub trait DriveIndex: Sync {
     fn journal(&self) -> Option<&dyn super::Journal>;
+    /// Capture before the provider request. A newer event can remove even an unseen ID.
+    fn feed_revision(&self) -> Result<i64, PortError>;
     /// Publish only if the projection is still absent or already identical.
-    fn publish_creation(&self, account: &AccountId, item: &DriveItem) -> Result<(), PortError>;
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        observed: i64,
+    ) -> Result<(), PortError>;
     /// Identities already observed before dispatching a create.
     fn known_ids(
         &self,
@@ -108,8 +115,16 @@ pub trait DriveIndex: Sync {
 }
 
 impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
-    fn publish_creation(&self, account: &AccountId, item: &DriveItem) -> Result<(), PortError> {
-        (**self).publish_creation(account, item)
+    fn feed_revision(&self) -> Result<i64, PortError> {
+        (**self).feed_revision()
+    }
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        observed: i64,
+    ) -> Result<(), PortError> {
+        (**self).publish_creation(account, item, observed)
     }
     fn journal(&self) -> Option<&dyn super::Journal> {
         (**self).journal()

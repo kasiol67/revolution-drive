@@ -235,7 +235,7 @@ async fn run(
         Some(services.local.accounts.find_by_email(&email).ok()??.id)
     };
     loop {
-        if !paused && maintenance.elapsed() >= Duration::from_secs(60) {
+        if maintenance.elapsed() >= Duration::from_secs(60) {
             let state = services.local.state.clone();
             if !matches!(
                 tokio::task::spawn_blocking(move || state.maintain()).await,

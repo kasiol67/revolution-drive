@@ -224,13 +224,14 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
 
     async fn publish_creation(
         &self,
+        observed: i64,
         token: &AccessToken,
         item: &DriveItem,
     ) -> Result<(), PortError> {
         let _guard = linked_guard(&*self.accounts, &self.account)?;
         token.check().await?;
         if self.ready() {
-            self.index.publish_creation(&self.account, item)?;
+            self.index.publish_creation(&self.account, item, observed)?;
         }
         Ok(())
     }
@@ -356,6 +357,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
+        let observed = self.index.feed_revision()?;
         let known = self.before_create(token, parent).await?;
         let item = Intent::provider(&self.account, "stream-mkdir", None, Some(parent), name)
             .send(
@@ -373,7 +375,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                 },
             )
             .await?;
-        self.publish_creation(token, &item).await?;
+        self.publish_creation(observed, token, &item).await?;
         Ok(item)
     }
 
@@ -424,6 +426,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                 super::staged_version(source)
             ));
         }
+        let observed = self.index.feed_revision()?;
         let known = match target {
             UploadTarget::New { parent, .. } => Some(self.before_create(token, parent).await?),
             UploadTarget::Existing(_) => None,
@@ -452,7 +455,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             }
         }).await?;
         if known.is_some() {
-            self.publish_creation(token, &item).await?
+            self.publish_creation(observed, token, &item).await?
         } else {
             self.record(token, ItemChange::Changed(item.clone())).await;
         }

@@ -147,6 +147,60 @@ fn check_legacy_source(root: &Path, stream_evidence: bool) -> Result<()> {
     storage::standalone(&root.join(Kind::Stream.file()))
 }
 
+// The replacement has no account cursor. UpdateIndex publishes each complete
+// account inventory in one transaction before it can serve as a projection.
+fn repair_projection(root: &Path, owner: &str, dir: &File, interrupted: bool) -> Result<()> {
+    let marker = root.join("projection-repair.json");
+    let kind = Kind::Stream;
+    let active = root.join(kind.file());
+    let key = if interrupted {
+        storage::read::<String>(&marker)?
+    } else {
+        id()?
+    };
+    key.parse::<u128>()?;
+    let folder = root.join("recovery/damaged").join(&key);
+    let held = storage::directory(&folder, true)?;
+    let trial = folder.join("replacement.sqlite3");
+    if !interrupted {
+        let db = create(&trial, kind, owner)?;
+        db.close().map_err(|(_, e)| e)?;
+        storage::standalone(&trial)?;
+        existing(&trial, kind, owner)?;
+        File::open(&trial)?.sync_all()?;
+        held.sync_all()?;
+        storage::json(&marker, &key, false)?;
+    }
+    if storage::inspect(&trial)? {
+        storage::standalone(&trial)?;
+        if existing(&trial, kind, owner)? != kind.version() {
+            return Err("index.candidate".into());
+        }
+        for suffix in storage::SUFFIXES {
+            let name = format!("{}{suffix}", kind.file());
+            let from = root.join(&name);
+            let to = folder.join(&name);
+            if storage::inspect(&from)? {
+                if storage::inspect(&to)? {
+                    return Err("index.changed".into());
+                }
+                fs::rename(from, to)?;
+                held.sync_all()?;
+                dir.sync_all()?;
+            }
+        }
+        fs::rename(&trial, &active)?;
+        dir.sync_all()?;
+        held.sync_all()?;
+    }
+    if existing(&active, kind, owner)? != kind.version() {
+        return Err("index.verify".into());
+    }
+    fs::remove_file(marker)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn start(
     root: &Path,
     first_setup: bool,
@@ -184,7 +238,7 @@ pub(crate) fn start(
         return Err("maintenance.interrupted".into());
     }
     let has_state = storage::inspect(&state_path)?;
-    let has_index = storage::inspect(&index_path)?;
+    let mut has_index = storage::inspect(&index_path)?;
     let mut fresh =
         first_setup && !initialized && exclusive && fs::read_dir(root)?.next().is_none();
     if !initialized && !fresh && !has_index {
@@ -257,8 +311,31 @@ pub(crate) fn start(
             Err(e) => return Err(e),
         }
     };
-    let index_version = if has_index {
-        Some(existing(&index_path, Kind::Stream, owner)?)
+    let repair_marker = root.join("projection-repair.json");
+    let interrupted_repair = storage::inspect(&repair_marker)?;
+    let can_repair = !setup
+        && exclusive
+        && state_version.is_some_and(|v| v > 0)
+        && !installation.mass_paused
+        && installation.incident.is_none();
+    if interrupted_repair && !can_repair {
+        return Err("index.interrupted".into());
+    }
+    let mut repair = interrupted_repair;
+    let mut index_version = if has_index && !repair {
+        match existing(&index_path, Kind::Stream, owner) {
+            Ok(v) => Some(v),
+            Err(error)
+                if can_repair
+                    && (recovery::corrupt(&*error)
+                        || error.to_string() == "schema.index"
+                        || index_path.metadata()?.len() == 0) =>
+            {
+                repair = true;
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -299,6 +376,11 @@ pub(crate) fn start(
             storage::json(&marker, &installation, true)?;
         }
     }
+    if repair {
+        repair_projection(root, owner, &dir, interrupted_repair)?;
+        has_index = true;
+        index_version = Some(Kind::Stream.version());
+    }
     if !initialized {
         storage::reserve(root, 4 << 20)?;
         storage::json(&marker, &installation, false)?;
@@ -308,7 +390,7 @@ pub(crate) fn start(
     } else {
         storage::connect(&state_path, false, false)?
     };
-    if !has_index && initialized && exclusive && state_version == Some(Kind::State.version()) {
+    if !has_index && initialized && exclusive && state_version.is_some_and(|v| v > 0) {
         // Name decisions are already authoritative. Keep any detached index
         // WAL, SHM and rollback journal together, away from the new generation.
         let evidence = root.join("recovery/damaged").join(id()?);
@@ -328,7 +410,7 @@ pub(crate) fn start(
     } else {
         storage::connect(&index_path, false, false)?
     };
-    if state_version == Some(0) {
+    if state_version.is_some_and(|v| v < Kind::State.version()) {
         backup::migrate(&mut state, root, Kind::State, owner)?
     }
     if index_version == Some(0) {
@@ -371,9 +453,7 @@ pub(crate) fn start(
         tx.commit()?;
         installation.generation = schema::generation(&state)?;
         storage::json(&marker, &installation, true)?;
-        if (!installation.manual_paused && !manual_marker(root, owner)?) || interrupted {
-            backup::due(&state, root, owner, now()?)?;
-        }
+        backup::due(&state, root, owner, now()?)?;
         if interrupted {
             if storage::read::<String>(&maintenance)? != *owner {
                 return Err("maintenance.foreign".into());
@@ -534,14 +614,14 @@ impl SqliteSyncState {
     }
     pub fn maintain(&self) -> std::result::Result<(), PortError> {
         fn run(state: &SqliteSyncState) -> Result<()> {
-            state.lease.check()?;
+            state.lease.validate(true)?;
             let maintenance = storage::lock(&state.lock_dir.join("maintenance"))?;
             maintenance.try_lock()?;
             let owner = &state.lease.owner;
             let root = &state.lease.root;
             let writer = storage::lock(&state.lock_dir.join("authority"))?;
             writer.try_lock()?;
-            state.lease.check()?;
+            state.lease.validate(true)?;
             let marker = root.join("maintenance.json");
             storage::json(&marker, owner, false)?;
             let c = storage::connect(&root.join(Kind::State.file()), false, true)?;
@@ -550,7 +630,7 @@ impl SqliteSyncState {
             backup::due(&c, root, owner, now()?)?;
             fs::remove_file(marker)?;
             state.lease.guard.sync_all()?;
-            state.lease.check()
+            state.lease.validate(true)
         }
         run(self).map_err(PortError::new)
     }

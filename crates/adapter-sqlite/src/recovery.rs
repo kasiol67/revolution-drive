@@ -51,7 +51,8 @@ fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
     if let Some(io) = e.downcast_ref::<std::io::Error>() {
         return io.kind() != std::io::ErrorKind::NotFound;
     }
-    e.is::<rustix::io::Errno>()
+    (e.to_string().starts_with("storage.") && e.to_string() != "storage.missing")
+        || e.is::<rustix::io::Errno>()
         || e.downcast_ref::<rusqlite::Error>()
             .and_then(|e| e.sqlite_error_code())
             .is_some_and(|_| !corrupt(e))
@@ -158,7 +159,7 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
     let path = folder.join(Kind::State.file());
     backup::copy(&db, &path)?;
     let mut candidate = storage::connect(&path, false, false)?;
-    if schema::validate(&candidate, Kind::State, owner)? == 0 {
+    if schema::validate(&candidate, Kind::State, owner)? < Kind::State.version() {
         schema::upgrade(&mut candidate, Kind::State, owner, false)?;
     }
     report.generation = Some(schema::generation(&candidate)?);

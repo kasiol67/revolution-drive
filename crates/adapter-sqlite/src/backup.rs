@@ -94,9 +94,13 @@ pub(crate) fn verified(path: &Path, kind: Kind, owner: &str) -> Result<(Snapshot
 
 pub(crate) fn snapshots(root: &Path, classes: &[&str]) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
+    let base = root.join("backups");
+    if !matches!(fs::symlink_metadata(&base),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        storage::directory(&base, false)?;
+    }
     for class in classes {
         let dir = root.join("backups").join(class);
-        if !dir.try_exists()? {
+        if matches!(fs::symlink_metadata(&dir),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
             continue;
         }
         storage::directory(&dir, false)?;

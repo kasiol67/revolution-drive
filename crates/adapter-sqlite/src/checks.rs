@@ -110,7 +110,7 @@ fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
     assert_eq!(state.cursor(&a).unwrap().as_deref(), Some("hello"));
     assert_eq!(
         schema::version(&state.connection.lock().unwrap()).unwrap(),
-        1
+        2
     );
     assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 1);
     assert_eq!(
@@ -1218,4 +1218,68 @@ fn prior_tree_claims_prevent_stream_creation_even_after_index_loss() {
         .confirm(&create, &DriveItemId::new("new-10"), &[])
         .unwrap();
     assert_eq!(state.pending(&account).unwrap().len(), 3);
+}
+
+#[test]
+fn partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement() {
+    for table in ["synced_items", "operations", "cursors"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let state = Profile::initialize(root).unwrap().0;
+        state.change(|tx|tx.execute_batch("
+            INSERT INTO cursors VALUES('ana','v1'),('bob','v2');
+            INSERT INTO synced_items VALUES('ana','one','root','a','file',1,'x',4,1,1),('ana','two','root','b','file',1,'y',4,1,2);
+            INSERT INTO operations(operation_id,account_id,drive_id,item_id,intent,path,revision,phase)
+            VALUES('1','ana','drive','one','update','a','1','queued'),('2','ana','drive','two','update','b','1','queued');")).unwrap();
+        drop(state);
+        let path = root.join("state.sqlite3");
+        storage::connect(&path, false, false)
+            .unwrap()
+            .execute_batch("DROP TABLE record_counts; PRAGMA user_version=1;")
+            .unwrap();
+        let state = Profile::open(root).unwrap().0;
+        assert_eq!(
+            backup::snapshots(root, &["pre-migration"]).unwrap().len(),
+            1
+        );
+        state.create_backup().unwrap();
+        let sql = format!("DELETE FROM {table} WHERE rowid=(SELECT min(rowid) FROM {table})");
+        state.with(|c| c.execute_batch(&sql)).unwrap();
+        assert!(state.check_dispatch().is_err());
+        assert!(state.create_backup().is_err());
+        drop(state);
+        assert!(Profile::open(root).is_err());
+        let report = recovery::Incident::status(root).unwrap().unwrap();
+        assert_eq!(report.phase, "comparison-required");
+        assert!(report.selected.is_some());
+    }
+}
+
+#[test]
+fn paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.set_cursor(&AccountId::new("ana"), "new").unwrap();
+    state.manual_pause(true).unwrap();
+    state.maintain().unwrap();
+    assert!(state.check_dispatch().is_err());
+    let owner = &state.lease.owner;
+    let before = backup::snapshots(root, &["hourly"]).unwrap();
+    let at = profile::now().unwrap() + 100 * 86400;
+    let c = state.connection.lock().unwrap();
+    let dir = root.join("backups/hourly");
+    fs::rename(&dir, root.join("detached")).unwrap();
+    std::os::unix::fs::symlink("missing", &dir).unwrap();
+    assert!(backup::due(&c, root, owner, at).is_err());
+    fs::remove_file(&dir).unwrap();
+    fs::rename(root.join("detached"), &dir).unwrap();
+    for file in before {
+        backup::verified(&file, Kind::State, owner).unwrap();
+    }
+    for t in [at, at, at - 86400] {
+        backup::due(&c, root, owner, t).unwrap();
+    }
+    assert_eq!(backup::snapshots(root, &["hourly"]).unwrap().len(), 2);
+    assert_eq!(backup::snapshots(root, &["daily"]).unwrap().len(), 2);
 }

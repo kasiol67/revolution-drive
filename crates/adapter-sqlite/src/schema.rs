@@ -3,7 +3,14 @@ use super::profile::Result;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
-const STATE_VERSION: i64 = 1;
+const STATE_VERSION: i64 = 2;
+const COUNTS: &str = "
+CREATE TABLE record_counts(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    mappings INTEGER NOT NULL, cursors INTEGER NOT NULL, names INTEGER NOT NULL,
+    operations INTEGER NOT NULL, conflicts INTEGER NOT NULL);
+";
+const TOTALS: &str = "(SELECT count(*) FROM synced_items), (SELECT count(*) FROM cursors),
+    (SELECT count(*) FROM stream_names), (SELECT count(*) FROM operations), (SELECT count(*) FROM conflicts)";
 const STREAM_VERSION: i64 = 1;
 const META:&str="
 CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),profile TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>=0));
@@ -50,7 +57,7 @@ impl Kind {
     }
     fn ddl(self) -> String {
         match self {
-            Self::State => format!("{}{}{}", super::SCHEMA, META, DURABLE),
+            Self::State => format!("{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS),
             Self::Stream => format!(
                 "{}{}",
                 super::drive_index::SCHEMA
@@ -213,6 +220,28 @@ pub(crate) fn occupancy(c: &Connection) -> Result<()> {
     if expected > 31 || actual & !expected != 0 {
         return Err("schema.unrecorded".into());
     }
+    if version(c)? == STATE_VERSION {
+        let query = format!(
+            "SELECT mappings,cursors,names,operations,conflicts,{TOTALS} FROM record_counts WHERE singleton=1"
+        );
+        let delta = c.query_row(&query, [], |row| {
+            let mut lost = false;
+            for n in 0..5 {
+                let prior = row.get::<_, i64>(n)?;
+                let present = row.get::<_, i64>(n + 5)?;
+                if prior < present {
+                    return Ok(None);
+                }
+                lost |= prior > present;
+            }
+            Ok(Some(lost))
+        })?;
+        match delta {
+            None => return Err("schema.unrecorded".into()),
+            Some(true) => return Err("schema.occupancy".into()),
+            _ => {}
+        }
+    }
     if expected != actual {
         return Err("schema.occupancy".into());
     }
@@ -220,6 +249,10 @@ pub(crate) fn occupancy(c: &Connection) -> Result<()> {
 }
 
 pub(crate) fn record_occupancy(c: &Connection) -> Result<()> {
+    c.execute(
+        &format!("INSERT OR REPLACE INTO record_counts SELECT 1,{TOTALS}"),
+        [],
+    )?;
     if c.execute(
         &format!("UPDATE occupancy SET mask=({OCCUPIED}) WHERE singleton=1"),
         [],
@@ -232,7 +265,7 @@ pub(crate) fn record_occupancy(c: &Connection) -> Result<()> {
 
 pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64> {
     let v = version(c)?;
-    if v != 0 && v != kind.version() {
+    if !(0..=kind.version()).contains(&v) {
         return Err("schema.unsupported".into());
     }
     let actual = layout(c)?;
@@ -257,7 +290,12 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             }
         }
     } else {
-        if actual != template(&kind.ddl())? {
+        let ddl = if kind == Kind::State && v == 1 {
+            format!("{}{}{}", super::SCHEMA, META, DURABLE)
+        } else {
+            kind.ddl()
+        };
+        if actual != template(&ddl)? {
             return Err("schema.unknown".into());
         }
         let (owner, generation): (String, i64) = c.query_row(
@@ -309,7 +347,10 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
         return Err("schema.index".into())
     }
     if kind == Kind::Stream {
-        validate_graph(c, None)?;
+        match validate_graph(c, None) {
+            Err(rusqlite::Error::InvalidQuery) => return Err("schema.index".into()),
+            other => other?,
+        }
     }
     if kind == Kind::State && v != 0 {
         occupancy(c)?;
@@ -370,8 +411,19 @@ pub(crate) fn validate_graph(c: &Connection, account: Option<&str>) -> rusqlite:
 
 pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) -> Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !new && validate(&tx, kind, profile)? != 0 {
-        return Err("schema.version".into());
+    if !new {
+        match (kind, validate(&tx, kind, profile)?) {
+            (Kind::State, 1) => {
+                tx.execute_batch(COUNTS)?;
+                record_occupancy(&tx)?;
+                tx.pragma_update(None, "user_version", kind.version())?;
+                validate(&tx, kind, profile)?;
+                tx.commit()?;
+                return Ok(());
+            }
+            (_, 0) => {}
+            _ => return Err("schema.version".into()),
+        }
     }
     if !new {
         match kind {
