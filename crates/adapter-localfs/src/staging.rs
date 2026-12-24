@@ -59,6 +59,21 @@ impl DiskStaging {
             .map_err(|_| PortError::new("stream.in_use"))
     }
     pub fn open(base: &Path, account: &AccountId) -> Result<Self, PortError> {
+        Self::open_dir(base, account, true)
+    }
+    /// Read only validated metadata. Never create a directory, replay a
+    /// queue or expose another account's records during recovery.
+    pub fn inspection(base: &Path, account: &AccountId) -> Result<Vec<(String, u64)>, PortError> {
+        let stage = Self::open_dir(base, account, false)?;
+        stage.acquire_mount()?;
+        let mut rows = Vec::new();
+        for file in stage.list()? {
+            rows.push((file.name, stage.len(&file.key)?))
+        }
+        rows.sort();
+        Ok(rows)
+    }
+    fn open_dir(base: &Path, account: &AccountId, create: bool) -> Result<Self, PortError> {
         let id = account.as_str();
         if id.is_empty()
             || !id
@@ -67,7 +82,7 @@ impl DiskStaging {
         {
             return Err(PortError::new(ErrorKind::InvalidInput.to_string()));
         }
-        let parent = super::directory(&base.join(id), true).map_err(PortError::new)?;
+        let parent = super::directory(&base.join(id), create).map_err(PortError::new)?;
         let dir = File::open(super::pinned(&parent)).map_err(PortError::new)?;
         if dir.metadata().map_err(PortError::new)?.mode() & 0o077 != 0 {
             return Err(PortError::new(ErrorKind::PermissionDenied.to_string()));
@@ -383,6 +398,12 @@ mod tests {
         let reopened = DiskStaging::open(dir.path(), &AccountId::new("A")).unwrap();
         assert_eq!(reopened.list().unwrap(), [file("k1")]);
         assert_eq!(reopened.len("k1").unwrap(), 8);
+        let inspect = |id| DiskStaging::inspection(dir.path(), &AccountId::new(id));
+        assert_eq!(inspect("A").unwrap(), [(file("k1").name, 8)]);
+        assert!(inspect("B").is_err());
+        assert!(!dir.path().join("B").exists());
+        reopened.acquire_mount().unwrap();
+        assert!(inspect("A").is_err());
         assert_eq!(reopened.read_at("k1", 4, 100).unwrap(), b"o th");
 
         reopened.remove("k1").unwrap();

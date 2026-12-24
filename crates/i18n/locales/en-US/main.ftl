@@ -472,3 +472,6 @@ review-generation = The backup may lack recent operations. Preserve local data a
 review-operation = An operation or conflict remains unconfirmed. Keep the pending data.
 review-owner = The original account is unavailable. Check the account list and access.
 mass-breakdown = Recorded changes may overlap. Added { $add } · Replaced { $replace } · Removed { $remove } · Renamed { $rename } · Changed extension { $extension }. Keep pending files and check all devices before resuming.
+problem-mount = Stream could not start. Check the mount folder and the private cache.
+setup-protected = The old profile keeps pending data. Only verified Stream entries can be listed. Other files may still need recovery.
+setup-inspect = Inspect pending Stream files

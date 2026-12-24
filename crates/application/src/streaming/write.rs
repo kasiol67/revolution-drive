@@ -1133,7 +1133,37 @@ where
         // the original file is now if this became a conflict copy.
         let (created, existing, current) = match &file.target {
             StagedTarget::Existing { id, base_version } => {
-                let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
+                let current = match self.drive.item(&token, id).await {
+                    Ok(item) => item,
+                    Err(e) => {
+                        if let Some(journal) = self.drive.journal() {
+                            let mut intent = crate::ports::Intent::provider(
+                                &self.account.id,
+                                "stream-update",
+                                Some(id),
+                                file.expected_parent.as_ref(),
+                                "",
+                            );
+                            intent.provider_name = Some(file.name.clone());
+                            intent.stage = Some(key.to_owned());
+                            intent.digest = digest.clone();
+                            intent.revision = super::update_revision(
+                                len,
+                                file.modified,
+                                &file.name,
+                                base_version,
+                            );
+                            let operation = journal.enqueue(intent).map_err(AppError::Storage)?;
+                            journal.dispatch(&operation).map_err(AppError::Storage)?;
+                            let error = e.before_upload();
+                            journal
+                                .upload_failed(&operation, error.upload_failure())
+                                .map_err(AppError::Storage)?;
+                            return Err(AppError::Drive(error));
+                        }
+                        return Err(AppError::Drive(e));
+                    }
+                };
                 if current.id != *id
                     || !crate::ports::revision_evidence(&current)
                     || current.parents.len() != 1

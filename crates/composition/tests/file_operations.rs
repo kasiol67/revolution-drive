@@ -3977,3 +3977,104 @@ async fn touch_only_requires_approval_and_never_resends_identical_bytes() {
     f.idle().await;
     assert!(f.drive.requests().is_empty());
 }
+
+#[tokio::test]
+async fn first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream() {
+    use ports::{StagedFile, StagedTarget, StagingArea};
+    use revolution_drive_application::streaming::{IndexedDrive, StreamState, StreamingDrive};
+    use std::{sync::atomic::Ordering, time::SystemTime};
+    let now = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.mapped("sample"), b"edited").unwrap();
+    let before = now();
+    f.drive.throttle_item.store(true, Ordering::Relaxed);
+    let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(report.failures.len(), 1);
+    let status = f.state().uploads().unwrap().remove(0);
+    assert_eq!((status.writes, status.probes), (0, 0));
+    assert!(status.deadline >= before + 120);
+    f.pass().await;
+    assert_eq!(f.drive.throttled_reads.load(Ordering::Relaxed), 1);
+    assert!(f.drive.requests().is_empty());
+    f.drive.throttle_item.store(false, Ordering::Relaxed);
+    f.advance_upload_deadline();
+    assert_eq!(f.pass().await.uploaded, 1);
+    assert!(f.state().uploads().unwrap().is_empty());
+
+    let f = Fixture::new();
+    let staged = fakes::InMemoryStaging::default();
+    let tokens = f.tokens();
+    let stamp = SystemTime::now();
+    let id = DriveItemId::new("sample");
+    let original = f
+        .drive
+        .item(&tokens.access_token(&f.owner).await.unwrap(), &id)
+        .await
+        .unwrap();
+    let revolution_drive_domain::ItemKind::File {
+        md5: Some(base_version),
+        ..
+    } = original.kind
+    else {
+        panic!()
+    };
+    staged
+        .create(&StagedFile {
+            pending: true,
+            editing: false,
+            expected_parent: Some(DriveItemId::new("docs")),
+            key: "edit".into(),
+            name: original.name,
+            target: StagedTarget::Existing { id, base_version },
+            modified: stamp,
+        })
+        .unwrap();
+    staged.write_at("edit", 0, b"edited").unwrap();
+    let cache = fakes::InMemoryBlocks::default();
+    let reads = f.drive.throttled_reads.clone();
+    let profile = f.tmp.path().join("profile");
+    let (state, index) = revolution_drive_adapter_sqlite::Profile::initialize(&profile).unwrap();
+    f.drive.throttle_item.store(true, Ordering::Relaxed);
+    let drive = IndexedDrive::new(
+        f.drive,
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    for _ in 0..3 {
+        let mount = StreamState::new(Default::default());
+        let client = StreamingDrive::new(
+            &tokens,
+            &drive,
+            &cache,
+            &f.settings,
+            &staged,
+            &mount,
+            &f.owner,
+            "copy".into(),
+        );
+        assert_eq!(client.recover().unwrap(), 1);
+        assert!(client.upload_pending().await[0].1.is_err());
+        let status = state.uploads().unwrap().remove(0);
+        assert_eq!(
+            (
+                status.writes,
+                status.probes,
+                status.operation.phase.as_str()
+            ),
+            (0, 0, "retry")
+        );
+        assert!(status.deadline >= before + 120);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(staged.read_at("edit", 0, 6).unwrap(), b"edited");
+    }
+}

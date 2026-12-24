@@ -87,6 +87,16 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             }
             let setup = revolution_drive_composition::recovery::Setup::preview(folder, i18n)?;
             println!("{}", i18n.tr("setup-summary"));
+            if setup.has_pending() {
+                match setup.inspect_pending(i18n).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            println!("{row}")
+                        }
+                    }
+                    Err(error) => println!("{error}"),
+                }
+            }
             for binding in setup.bindings() {
                 println!("{binding:?}");
                 println!("{}", i18n.tr("setup-confirm"));

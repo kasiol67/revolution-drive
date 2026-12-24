@@ -598,6 +598,10 @@ impl Mounts {
             // Logged too (`daemon` shows no notifications), once per problem:
             // mounting is retried every round.
             let problem = |message: String| {
+                let _ = services
+                    .local
+                    .state
+                    .signal(account.id.as_str(), Some(crate::problems::Category::Mount));
                 let line = format!("{}: {message}", account.email);
                 let new = reporter.problem(Notice {
                     kind: NoticeKind::Problem,
@@ -616,7 +620,10 @@ impl Mounts {
                 Some(cache) => cache.clone(),
                 None => match crate::stream::open_cache(i18n, settings.cache_limit) {
                     Ok(cache) => self.cache.insert(cache).clone(),
-                    Err(message) => return problem(message),
+                    Err(message) => {
+                        problem(message);
+                        continue;
+                    }
                 },
             };
             match crate::stream::mount(
@@ -628,6 +635,7 @@ impl Mounts {
                 stream_events(reporter.clone(), i18n.clone()),
             ) {
                 Ok(mount) => {
+                    let _ = services.local.state.signal(account.id.as_str(), None);
                     reporter.recovered(account.email.as_str());
                     self.mounted.insert(id, (dir, mount));
                 }

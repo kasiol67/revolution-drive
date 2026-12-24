@@ -472,3 +472,6 @@ review-generation = La copia puede omitir operaciones recientes. Conserva los da
 review-operation = Hay una operación o un conflicto sin confirmar. Guarda los datos pendientes.
 review-owner = La cuenta original no está disponible. Comprueba las cuentas y el acceso.
 mass-breakdown = Un archivo puede tener varios cambios. Añadidos { $add } · Sustituidos { $replace } · Eliminados { $remove } · Renombrados { $rename } · Extensión modificada { $extension }. Conserva los archivos pendientes y comprueba los dispositivos antes de reanudar.
+problem-mount = No se pudo iniciar Stream. Comprueba la carpeta de montaje y la caché privada.
+setup-protected = Los datos pendientes se conservan en el perfil anterior. Solo se muestran entradas verificadas de Stream. Puede haber otros archivos que recuperar.
+setup-inspect = Ver archivos pendientes de Stream

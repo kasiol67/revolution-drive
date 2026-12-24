@@ -520,6 +520,35 @@ fn show_setup(window: &adw::ApplicationWindow, i18n: &Localizer, message: &str) 
                 .wrap(true)
                 .build(),
         );
+        let setup = std::sync::Arc::new(setup);
+        if setup.has_pending() {
+            let inspect = gtk::Button::with_label(&lang.tr("setup-inspect"));
+            let details = gtk::Label::builder()
+                .wrap(true)
+                .selectable(true)
+                .label(lang.tr("setup-protected"))
+                .build();
+            list.append(&inspect);
+            list.append(&details);
+            let held = setup.clone();
+            let language = lang.clone();
+            inspect.connect_clicked(move |button| {
+                button.set_sensitive(false);
+                let held = held.clone();
+                let language = language.clone();
+                let details = details.downgrade();
+                crate::ctx::spawn(
+                    async move { held.inspect_pending(&language).await },
+                    move |result| {
+                        if let Some(label) = details.upgrade() {
+                            label.set_text(
+                                &result.map(|rows| rows.join("\n")).unwrap_or_else(|e| e),
+                            );
+                        }
+                    },
+                );
+            });
+        }
         let choices = setup
             .bindings()
             .into_iter()

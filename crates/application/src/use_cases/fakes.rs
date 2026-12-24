@@ -206,6 +206,8 @@ pub struct FakeDrive {
     inner: Arc<Mutex<DriveState>>,
     scoped: bool,
     pub changes_calls: AtomicUsize,
+    pub throttle_item: std::sync::atomic::AtomicBool,
+    pub throttled_reads: std::sync::Arc<AtomicUsize>,
     /// Calls to `children`, to check which listings ask Drive.
     pub children_calls: AtomicUsize,
     /// Calls to `download_range`, to check what reads actually fetch.
@@ -337,6 +339,8 @@ impl FakeDrive {
             metadata_barrier: None,
             scoped: false,
             changes_calls: AtomicUsize::new(0),
+            throttle_item: Default::default(),
+            throttled_reads: Default::default(),
             children_calls: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
             fail_uploads: std::sync::atomic::AtomicBool::new(false),
@@ -629,6 +633,15 @@ impl DriveService for FakeDrive {
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.check(token)?;
+        if id.as_str() == "sample" && self.throttle_item.load(Ordering::Relaxed) {
+            self.throttled_reads.fetch_add(1, Ordering::Relaxed);
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
+                rejected: false,
+                permanent: false,
+                delay: 120,
+            }));
+        }
         if id.as_str() == "sample" && self.change_before_write.swap(false, Ordering::Relaxed) {
             self.set_content("sample", "concurrent edit")
         }

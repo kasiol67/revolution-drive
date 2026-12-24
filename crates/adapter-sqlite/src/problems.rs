@@ -15,6 +15,7 @@ pub enum Category {
     Conflict,
     SignIn,
     Storage,
+    Mount,
     Mass,
 }
 
@@ -439,6 +440,40 @@ mod tests {
         assert_eq!(query!(Request::Poll(true)).unwrap().notices.len(), 1);
         state.file_failures("one", &[]).unwrap();
         assert!(query!(Request::Inspect).unwrap().issues.is_empty());
+    }
+    #[test]
+    fn mount_failure_survives_restart_until_the_owner_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let owners = [AccountId::new("one"), AccountId::new("two")];
+        for owner in &owners {
+            state.signal(owner.as_str(), Some(Category::Mount)).unwrap()
+        }
+        let view = state
+            .problems(&owners, "generation", Request::Poll(true))
+            .unwrap();
+        assert_eq!(view.notices.len(), 2);
+        let token = &view.notices[0].1;
+        drop(state);
+        let state = crate::Profile::open(dir.path()).unwrap().0;
+        let view = state
+            .problems(&owners, "generation", Request::Resolve(Some(token)))
+            .unwrap();
+        assert_eq!(view.issues.len(), 1);
+        assert_eq!(view.issues[0].account, "one");
+        assert_eq!(view.issues[0].category, Category::Mount);
+        state.signal("one", None).unwrap();
+        assert!(
+            state
+                .problems(&owners, "generation", Request::Resolve(Some(token)))
+                .unwrap()
+                .stale
+        );
+        let after = state
+            .problems(&owners, "generation", Request::Poll(false))
+            .unwrap();
+        assert_eq!(after.issues.len(), 1);
+        assert_eq!(after.issues[0].account, "two");
     }
     #[test]
     fn grouped_targets_cannot_follow_a_switched_account_or_changed_revision() {

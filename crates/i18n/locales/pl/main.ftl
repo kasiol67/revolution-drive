@@ -499,3 +499,6 @@ review-generation = W kopii może brakować ostatnich operacji. Zachowaj dane lo
 review-operation = Operacja lub konflikt pozostaje bez potwierdzenia. Zachowaj oczekujące dane.
 review-owner = Pierwotne konto jest niedostępne. Sprawdź listę kont i dostęp.
 mass-breakdown = Jeden plik może mieć kilka zmian. Dodane { $add } · Zastąpione { $replace } · Usunięte { $remove } · Zmieniona nazwa { $rename } · Zmienione rozszerzenie { $extension }. Zachowaj oczekujące pliki i sprawdź wszystkie urządzenia przed wznowieniem.
+problem-mount = Nie można uruchomić trybu Stream. Sprawdź katalog montowania i prywatną pamięć podręczną.
+setup-protected = Oczekujące dane pozostają w starym profilu. Lista obejmuje tylko zweryfikowane wpisy Stream. Inne pliki mogą nadal wymagać odzyskania.
+setup-inspect = Sprawdź oczekujące pliki Stream

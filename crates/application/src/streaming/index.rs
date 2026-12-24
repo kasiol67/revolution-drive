@@ -418,12 +418,12 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         );
         if let UploadTarget::Existing(source) = target {
             intent.provider_name = Some(source.name.clone());
-            intent.revision.push_str(&format!(
-                ":{:?}:{:?}:{}",
-                source.name,
-                source.modified,
-                super::staged_version(source)
-            ));
+            intent.revision = super::update_revision(
+                size,
+                modified,
+                &source.name,
+                &super::staged_version(source),
+            );
         }
         let observed = self.index.feed_revision()?;
         let upload = async {

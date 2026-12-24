@@ -177,6 +177,8 @@ impl GoogleDrive {
         query: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<T, PortError> {
+        token.check().await?;
+        self.check_dispatch()?;
         let response = self
             .http
             .request(method, url)
@@ -788,8 +790,7 @@ impl DriveService for GoogleDrive {
             if let UploadTarget::Existing(prior) = target {
                 target.check_existing(&self.item(token, &prior.id).await?)?;
             }
-            token.check().await?;
-            self.check_dispatch()
+            Ok::<_, PortError>(())
         }
         .await
         .map_err(PortError::before_upload)?;
@@ -811,8 +812,8 @@ impl DriveService for GoogleDrive {
             ("fields", FILE_FIELDS),
             ("supportsAllDrives", "true"),
         ];
-        token.check().await?;
-        self.check_dispatch()?;
+        token.check().await.map_err(PortError::before_upload)?;
+        self.check_dispatch().map_err(PortError::before_upload)?;
         let response = self
             .http
             .request(method, url)
@@ -1507,6 +1508,7 @@ mod transport {
     #[tokio::test]
     async fn trash_http_contract() {
         for (scenario, sequence, success) in [
+            ("revoked-after-get", "G", false),
             ("allowed", "GP", true),
             ("already", "G", true),
             ("ambiguous", "G", false),
@@ -1522,6 +1524,7 @@ mod transport {
             .unwrap();
             let marker = format!("synthetic-{}", std::process::id());
             let token = AccessToken::new(marker.clone());
+            let granted = token.clone();
             let server = async move {
                 for (i, expected) in sequence.chars().enumerate() {
                     let (conn, _) = socket.accept().await.unwrap();
@@ -1562,6 +1565,9 @@ mod transport {
                     } else {
                         assert!(data.is_empty());
                     }
+                    if scenario == "revoked-after-get" {
+                        granted.reject()
+                    }
                     let status = if scenario == "denied" && expected == 'P' {
                         "403 Forbidden"
                     } else {
@@ -1581,6 +1587,13 @@ mod transport {
                     );
                     stream.write_all(message.as_bytes()).await.unwrap();
                 }
+                if scenario == "revoked-after-get" {
+                    assert!(
+                        timeout(Duration::from_millis(100), socket.accept())
+                            .await
+                            .is_err()
+                    );
+                }
             };
             let drive = GoogleDrive::new(crate::http_client());
             let id = DriveItemId::new("target");
@@ -1591,6 +1604,9 @@ mod transport {
             .await
             .unwrap();
             assert_eq!(result.is_ok(), success, "{scenario}");
+            if scenario == "revoked-after-get" {
+                assert!(result.as_ref().unwrap_err().is_revoked());
+            }
             if let Ok(receipt) = result {
                 assert_eq!(receipt == TrashReceipt::Acknowledged, scenario == "allowed");
             }

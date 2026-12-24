@@ -418,6 +418,8 @@ where
                     let at_origin = source.is_some_and(|inode| {
                         local.get(&target.path).is_some_and(|m| m.inode == inode)
                     });
+                    let located = source
+                        .is_some_and(|inode| local.values().any(|m| !m.is_dir && m.inode == inode));
                     for (path, meta) in &local {
                         if meta.is_dir || path == &target.path {
                             continue;
@@ -425,7 +427,7 @@ where
                         // A moved source remains part of the same intent. If no
                         // identity survives, hold all otherwise unassigned files.
                         if Some(meta.inode) == source
-                            || (!at_origin && !state.values().any(|s| s.path == *path))
+                            || (!located && !state.values().any(|s| s.path == *path))
                         {
                             protected.push(crate::ports::ConflictHold {
                                 path: path.clone(),

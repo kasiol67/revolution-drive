@@ -26,6 +26,7 @@ pub fn title(category: Category) -> &'static str {
         Category::Download => "problem-download",
         Category::SignIn => "problem-signin",
         Category::Storage => "problem-storage",
+        Category::Mount => "problem-mount",
         Category::Mass => "mass-notification",
     }
 }

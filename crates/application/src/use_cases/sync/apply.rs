@@ -1263,7 +1263,15 @@ where
         };
         if self.store.journal().is_some() {
             if let Some(id) = id {
-                let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
+                let current = match self.drive.item(&token, id).await {
+                    Ok(item) => item,
+                    Err(error) => {
+                        // Persist a failed read in the very same budget. It
+                        // never counts as a content dispatch.
+                        self.begin("update", Some(id), parent.as_ref(), path, digest.clone())?;
+                        return Err(AppError::Drive(error.before_upload()));
+                    }
+                };
                 if target.check_existing(&current).is_err() {
                     self.hold(id, path);
                     self.report

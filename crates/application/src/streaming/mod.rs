@@ -1082,6 +1082,16 @@ pub(crate) fn version_of(item: &DriveItem) -> String {
     }
 }
 
+/// The first provider read may itself be throttled. Bind its deadline to
+/// the exact immutable staged edit, even before fresh metadata is available.
+fn update_revision(size: u64, modified: std::time::SystemTime, name: &str, base: &str) -> String {
+    let stamp = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{size}:{stamp}:{name:?}:{base}")
+}
+
 /// A legacy offline cache key is insufficient evidence for a write.
 fn staged_version(item: &DriveItem) -> String {
     let version = version_of(item);

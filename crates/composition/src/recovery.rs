@@ -270,6 +270,51 @@ impl Setup {
         }
         File::open(path).map_err(PortError::new)
     }
+    pub fn has_pending(&self) -> bool {
+        self.root.join("staging").try_exists().unwrap_or(true)
+    }
+    pub async fn inspect_pending(&self, lang: &Localizer) -> Result<Vec<String>, String> {
+        let locked = || lang.tr("gui-keyring-body");
+        let stale = || lang.tr("setup-invalid");
+        if !(self.valid)()
+            || Some(&self.root) != active_data().as_ref()
+            || Incident::status(&self.root).ok().flatten().as_ref() != Some(&self.report)
+        {
+            return Err(stale());
+        }
+        let vault = crate::KeyringCredentialStore::new(
+            revolution_drive_adapter_config::credentials_dir().ok_or_else(locked)?,
+        )
+        .map_err(|_| locked())?;
+        let base = self.root.join("staging");
+        let mut result = vec![lang.tr("setup-protected")];
+        for user in &self.users {
+            if !vault.has_access(&user.id).await.map_err(|_| locked())? {
+                return Err(locked());
+            }
+            if !base
+                .join(user.id.as_str())
+                .try_exists()
+                .map_err(|_| stale())?
+            {
+                continue;
+            }
+            let entries =
+                revolution_drive_adapter_localfs::DiskStaging::inspection(&base, &user.id)
+                    .map_err(|_| lang.tr("setup-protected"))?;
+            for (name, size) in entries {
+                result.push(format!(
+                    "{:?} · {name:?} · {}",
+                    user.email.to_string(),
+                    lang.bytes(size)
+                ))
+            }
+        }
+        if !(self.valid)() || Some(&self.root) != active_data().as_ref() {
+            return Err(stale());
+        }
+        Ok(result)
+    }
     pub fn bindings(&self) -> Vec<String> {
         self.users
             .iter()
@@ -283,14 +328,14 @@ impl Setup {
             })
             .collect()
     }
-    pub fn confirm(self, i18n: &Localizer) -> Result<(), String> {
+    pub fn confirm(&self, i18n: &Localizer) -> Result<(), String> {
         let blocked = || i18n.tr("setup-invalid");
         if Some(&self.root) != active_data().as_ref() {
             return Err(blocked());
         }
         self.commit(settings_path).map_err(|_| blocked())
     }
-    fn commit(self, path_for: impl FnOnce(&Path) -> Option<PathBuf>) -> Result<(), PortError> {
+    fn commit(&self, path_for: impl FnOnce(&Path) -> Option<PathBuf>) -> Result<(), PortError> {
         let _lock = self.accounts.begin_change()?;
         let verify = || -> Result<(), PortError> {
             if !(self.valid)()

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub type Badge = (Option<Category>, [usize; 9]);
+pub type Badge = (Option<Category>, [usize; 10]);
 pub fn register(app: &adw::Application) {
     let open = gio::SimpleAction::new("open-problem", Some(glib::VariantTy::STRING));
     let weak = app.downgrade();
@@ -45,7 +45,7 @@ pub fn monitor(
     i18n: Localizer,
 ) -> watch::Receiver<Badge> {
     let weak = app.downgrade();
-    let (tx, rx) = watch::channel((None, [0; 9]));
+    let (tx, rx) = watch::channel((None, [0; 10]));
     // One snapshot after a burst. Ignore Activity while the host is still
     // publishing a batch. Neither a reminder nor a click sends a command.
     let mut previous = None;
@@ -62,7 +62,7 @@ pub fn monitor(
         let Ok(current) = services.local.problem_snapshot(Request::Inspect) else {
             return glib::ControlFlow::Continue;
         };
-        let mut count = [0; 9];
+        let mut count = [0; 10];
         for issue in &current.view.issues {
             count[issue.category as usize] += 1;
         }

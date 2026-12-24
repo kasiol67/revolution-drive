@@ -38,7 +38,7 @@ enum Symbol {
 fn symbol(badge: Badge, state: &str) -> Symbol {
     match badge.0 {
         Some(Category::Mass) => Symbol::Mass,
-        Some(Category::SignIn | Category::Storage) => Symbol::Critical,
+        Some(Category::SignIn | Category::Storage | Category::Mount) => Symbol::Critical,
         Some(Category::Conflict) => Symbol::Decision,
         Some(Category::Transfer | Category::Unconfirmed | Category::Download) => Symbol::Warning,
         Some(Category::Offline) => Symbol::Offline,
@@ -185,6 +185,7 @@ impl Tray {
                 let mut text = count(category);
                 for kind in [
                     Category::Mass,
+                    Category::Mount,
                     Category::Storage,
                     Category::SignIn,
                     Category::Conflict,
@@ -422,7 +423,7 @@ pub fn incident(app: &adw::Application, i18n: Localizer) {
         actions,
         icons: Icons::render(),
         badge: (Some(Category::Mass), {
-            let mut counts = [0; 9];
+            let mut counts = [0; 10];
             counts[Category::Mass as usize] = 1;
             counts
         }),
@@ -461,10 +462,11 @@ mod tests {
             (Category::Unconfirmed, Symbol::Warning),
             (Category::Conflict, Symbol::Decision),
             (Category::Storage, Symbol::Critical),
+            (Category::Mount, Symbol::Critical),
             (Category::Offline, Symbol::Offline),
         ] {
             for state in [STATE_PAUSED, STATE_SYNCING, ""] {
-                let actual = symbol((Some(kind), [200; 9]), state);
+                let actual = symbol((Some(kind), [200; 10]), state);
                 assert_eq!(actual, expected);
                 assert_ne!(actual.fallback(), Symbol::Normal.fallback());
                 for language in &languages {
