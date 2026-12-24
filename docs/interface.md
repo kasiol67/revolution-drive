@@ -173,3 +173,9 @@ On a prepared candidate the GTK recovery page and CLI review command can request
 The legacy reconstruction request is rejected. Fresh settings, SQLite files, cache and staging belong to the successor profile. Directory picking through a portal, safe export of preserved pending work and installed-client verification remain pending.
 
 The Restore action uses the Trash row selected for this account. The CLI looks up the requested ID in the current account before restoring. The desktop Trash retains the entry verified after the original request. A changed or ambiguous entry stops restoration. Check the current listing again before making another decision.
+
+### Phase 3.1 problem handling
+
+The main header and tray open Problems. The notification action opens a reusable details window that reads local state without starting synchronization. A target expires when its membership or account registry changes. Only the explicit retry controls can request another cycle. Use the CLI problems command for local status and retry-upload OPERATION to request verification of a due terminal operation. The next eligible worker rechecks the transfer. Private details include local paths when accessible and provider coordinates. The clipboard action copies only a category, reason code and counts.
+
+The profile stores notification references, reminder selection and review history separately from backup generations. GTK polls for current groups and coalesces changes before normal-priority delivery. Disabling notifications leaves in-app records available. The tray uses the highest current warning and separate activity text. These are local simulations and implementation paths. Delivery, activation through exported desktop files, Do Not Disturb, assistive technology and watcher behavior on installed GNOME and KDE Plasma Wayland sessions still require package tests.

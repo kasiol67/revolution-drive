@@ -287,8 +287,39 @@ async fn run(
         } else if !paused {
             let errors = Mutex::new(Vec::new());
             let finished = {
-                let on_event =
-                    |event: SyncEvent<'_>| on_event(&i18n, &reporter, &status, &errors, event);
+                let on_event = |event: SyncEvent<'_>| {
+                    use crate::problems::Category;
+                    let cause = |e: &AppError| match e {
+                        AppError::Auth(_)
+                        | AppError::Credentials(_)
+                        | AppError::MissingCredentials(_) => Category::SignIn,
+                        AppError::Drive(e) if e.is_revoked() => Category::SignIn,
+                        AppError::Drive(_) => Category::Offline,
+                        AppError::MassDeletion { .. } => Category::Mass,
+                        _ => Category::Storage,
+                    };
+                    let signal = match &event {
+                        SyncEvent::UpToDate(a) => Some((a, None)),
+                        SyncEvent::Finished(a, Ok(report)) => {
+                            let uploads = services.local.state.uploads().unwrap_or_default();
+                            let separate = report.failures.iter().any(|(path, _)| {
+                                !uploads.iter().any(|u| {
+                                    u.operation.intent.account == a.id
+                                        && path.ends_with(&u.operation.intent.path)
+                                })
+                            });
+                            Some((a, separate.then_some(Category::Download)))
+                        }
+                        SyncEvent::Finished(_, Err(AppError::SyncInProgress(_))) => None,
+                        SyncEvent::Finished(a, Err(e)) => Some((a, Some(cause(e)))),
+                        SyncEvent::CheckFailed(a, e) => Some((a, Some(cause(e)))),
+                        _ => None,
+                    };
+                    if let Some((account, kind)) = signal {
+                        let _ = services.local.state.signal(account.id.as_str(), kind);
+                    }
+                    on_event(&i18n, &reporter, &status, &errors, event)
+                };
                 let options = TickOptions {
                     force: std::mem::take(&mut force),
                     conflict_label: crate::conflict_label(&i18n),
@@ -631,7 +662,7 @@ fn stream_events(reporter: Arc<Reporter>, i18n: Localizer) -> crate::stream::Eve
             name,
             message,
         } => {
-            (reporter.log)(format!("{account}: {name}: {message}"));
+            (reporter.log)(i18n.tr("problem-wait"));
             reporter.problem(Notice {
                 kind: NoticeKind::Problem,
                 title: i18n.tr_args("notify-upload-failed-title", [("name", name.into())]),

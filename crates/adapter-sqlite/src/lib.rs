@@ -5,6 +5,7 @@ mod backup;
 mod checks;
 mod drive_index;
 mod journal;
+pub mod problems;
 pub use journal::UploadStatus;
 mod profile;
 pub mod recovery;

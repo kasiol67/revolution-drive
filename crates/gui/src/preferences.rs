@@ -96,6 +96,40 @@ pub fn present(ctx: &Rc<Ctx>) {
         .build();
     background.add(&autostart_row);
     background.add(&notifications_row);
+    use revolution_drive_composition::problems::Request;
+    let labels = [
+        "reminder-auto",
+        "reminder-5",
+        "reminder-15",
+        "reminder-30",
+        "reminder-60",
+        "reminder-once",
+    ]
+    .map(|key| i18n.tr(key));
+    let reminders = adw::ComboRow::builder()
+        .title(i18n.tr("reminder-label"))
+        .model(&gtk::StringList::new(
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        ))
+        .selected(
+            ctx.services
+                .local
+                .problem_snapshot(Request::Inspect)
+                .map_or(0, |s| s.view.reminder),
+        )
+        .build();
+    let owner = ctx.clone();
+    reminders.connect_selected_notify(move |row| {
+        if owner
+            .services
+            .local
+            .problem_snapshot(Request::SetReminder(row.selected()))
+            .is_err()
+        {
+            owner.toast(&owner.i18n.tr("problem-stale"))
+        }
+    });
+    background.add(&reminders);
 
     let page = adw::PreferencesPage::new();
     page.add(&group);

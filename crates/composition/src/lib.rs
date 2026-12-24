@@ -14,6 +14,7 @@ use revolution_drive_adapter_config::{TomlAccountRepository, TomlSettingsReposit
 
 pub use revolution_drive_adapter_google::ClientConfig;
 use revolution_drive_adapter_google::{CallbackPage, GoogleDrive, http_client};
+pub mod problems;
 mod profiles;
 pub use profiles::{GoogleAuthenticator, PendingSignIn};
 use revolution_drive_adapter_keyring::KeyringCredentialStore;

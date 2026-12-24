@@ -1,0 +1,202 @@
+//! Local navigation and explicit retry are separate. Opening details never starts a host.
+use crate::LocalServices;
+pub use revolution_drive_adapter_sqlite::problems::{Category, Issue, Request, View};
+use revolution_drive_application::ports::{
+    AccountRepository, AccountRevision, LocalFileSystem, PortError, SettingsRepository, StagingArea,
+};
+use revolution_drive_domain::{Account, SyncMode};
+use revolution_drive_i18n::Localizer;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
+
+pub struct Snapshot {
+    pub view: View,
+    pub accounts: Vec<Account>,
+    pub valid: AccountRevision,
+}
+
+pub fn title(category: Category) -> &'static str {
+    match category {
+        Category::Pending => "problem-wait",
+        Category::Offline => "problem-offline",
+        Category::Transfer => "problem-failed",
+        Category::Unconfirmed => "problem-unconfirmed",
+        Category::Conflict => "problem-conflict",
+        Category::Download => "problem-download",
+        Category::SignIn => "problem-signin",
+        Category::Storage => "problem-storage",
+        Category::Mass => "mass-notification",
+    }
+}
+
+impl LocalServices {
+    pub fn problem_snapshot(&self, request: Request<'_>) -> Result<Snapshot, PortError> {
+        let valid = self.accounts.revision()?;
+        let accounts = self.accounts.list()?;
+        let generation = match self.accounts.path().symlink_metadata() {
+            Ok(meta) if meta.is_file() => format!(
+                "{}-{}-{}-{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && accounts.is_empty() => {
+                String::new()
+            }
+            _ => return Err(PortError::isolation()),
+        };
+        if !valid() {
+            return Err(PortError::isolation());
+        }
+        let view = self.state.problems(
+            &accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            &generation,
+            request,
+        )?;
+        if !valid() {
+            return Err(PortError::isolation());
+        }
+        Ok(Snapshot {
+            view,
+            accounts,
+            valid,
+        })
+    }
+    pub fn problem_path(&self, snapshot: &Snapshot, issue: &Issue) -> Option<PathBuf> {
+        let account = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id.as_str() == issue.account)?;
+        if !(snapshot.valid)()
+            || issue.path.is_empty()
+            || issue
+                .upload
+                .as_ref()
+                .is_some_and(|s| s.operation.intent.stage.is_some())
+        {
+            return None;
+        }
+        let settings = self.settings.load().ok()?;
+        if settings.mode(&account.id) != SyncMode::Mirror
+            || !self.settings.valid_root(&settings.sync_root)
+        {
+            return None;
+        }
+        let root = settings.account_dir(account);
+        let path = root.join(&issue.path);
+        (path.starts_with(&root) && path.canonicalize().ok()? == path && path.is_file())
+            .then_some(path)
+    }
+
+    pub fn request_retry(
+        &self,
+        snapshot: &Snapshot,
+        issue: &Issue,
+        i18n: &Localizer,
+    ) -> Result<(), PortError> {
+        let _lock = self.accounts.begin_change()?;
+        let upload = issue
+            .upload
+            .as_ref()
+            .filter(|s| s.terminal)
+            .ok_or_else(PortError::isolation)?;
+        let op = &upload.operation;
+        let account = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id == op.intent.account && a.id.as_str() == issue.account)
+            .ok_or_else(PortError::isolation)?;
+        if !(snapshot.valid)() {
+            return Err(PortError::isolation());
+        }
+        let path = if let Some(key) = &op.intent.stage {
+            if self.settings.load()?.mode(&account.id) != SyncMode::Stream {
+                return Err(PortError::isolation());
+            }
+            let stage =
+                crate::stream::open_staging(i18n, account).map_err(|_| PortError::isolation())?;
+            if !stage.list()?.iter().any(|f| {
+                f.key == *key
+                    && !f.editing
+                    && f.pending
+                    && op.intent.provider_name.as_ref() == Some(&f.name)
+            }) {
+                return Err(PortError::isolation());
+            }
+            crate::active_data()
+                .ok_or_else(PortError::isolation)?
+                .join("staging")
+                .join(account.id.as_str())
+                .join(format!("{key}.data"))
+        } else {
+            self.problem_path(snapshot, issue)
+                .ok_or_else(PortError::isolation)?
+        };
+        if op.intent.digest.as_ref() != Some(&self.fs.cleanup_digest(&path)?) || !(snapshot.valid)()
+        {
+            return Err(PortError::isolation());
+        }
+        self.state.retry_upload(op)
+    }
+
+    pub fn describe_issue(&self, snapshot: &Snapshot, issue: &Issue, i18n: &Localizer) -> String {
+        let mut lines = vec![i18n.tr(title(issue.category))];
+        if let Some(a) = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id.as_str() == issue.account)
+        {
+            lines.push(format!("{:?}", a.email.to_string()));
+        }
+        let mut bytes = None;
+        if let Some(path) = self.problem_path(snapshot, issue) {
+            bytes = path.metadata().ok().map(|m| m.len());
+            lines.push(format!("{path:?}"));
+        } else if !issue.path.is_empty() {
+            lines.push(format!("{:?}", issue.path))
+        }
+        if let Some(status) = &issue.upload {
+            let intent = &status.operation.intent;
+            if intent.stage.is_some() {
+                bytes = intent
+                    .revision
+                    .split(':')
+                    .next()
+                    .and_then(|v| v.parse().ok());
+            }
+            if let Some(size) = bytes {
+                lines.push(i18n.bytes(size))
+            }
+            lines.push(format!(
+                "Google Drive · {:?} / {:?} / {:?}",
+                intent.drive,
+                intent.parent.as_ref().map_or("", |p| p.as_str()),
+                intent.provider_name.as_deref().unwrap_or_default()
+            ));
+            let date = |s| {
+                UNIX_EPOCH
+                    .checked_add(Duration::from_secs(s))
+                    .filter(|_| s > 0 && s < 253402300800)
+                    .map_or_else(|| "—".to_owned(), |t| i18n.date_time(t))
+            };
+            lines.push(i18n.tr_args(
+                "problem-rounds",
+                [
+                    ("writes", status.writes.to_string().into()),
+                    ("checks", status.probes.to_string().into()),
+                    ("time", date(status.last_at).into()),
+                    ("next", date(status.deadline).into()),
+                ],
+            ));
+            lines.push(i18n.tr(match status.reason.as_str() {
+                "permission" => "problem-permissions",
+                "unconfirmed" | "legacy" => "problem-verify",
+                "rejected" => "problem-rejected",
+                _ => "problem-wait",
+            }));
+        }
+        lines.join("\n")
+    }
+}

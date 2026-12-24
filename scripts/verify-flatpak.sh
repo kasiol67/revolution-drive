@@ -24,6 +24,7 @@ grep -Fx "name=$app" "$install/metadata"
 grep -Fx "runtime=org.gnome.Platform/$ARCH/51" "$install/metadata"
 python3 -B scripts/metadata.py verify-permissions "$install/metadata"
 python3 scripts/metadata.py "$work/expected"
+cmp "data/$app.service" "$install/files/share/dbus-1/services/$app.service"
 cmp "$work/expected/$app.desktop" "$install/files/share/applications/$app.desktop"
 cmp "$work/expected/$app.metainfo.xml" "$install/files/share/metainfo/$app.metainfo.xml"
 # Use the actual installed applications with no host bus, network or host home.

@@ -103,7 +103,10 @@ def startup():
         env = dict(os.environ, LANG=locale, LC_ALL=locale)
         out=sp.check_output(["/target/debug/revolution-drive","account","list"],env=env,text=True,timeout=10)
         assert expected in out
-        gui=sp.Popen(["/target/debug/revolution-drive-gui"],env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+        service = Path("data/io.github.kasiol67.RevolutionDrive.service").read_text()
+        assert "DBusActivatable=true" in Path("data/io.github.kasiol67.RevolutionDrive.desktop").read_text()
+        assert "Exec=/app/bin/revolution-drive-gui --gapplication-service" in service
+        gui=sp.Popen(["/target/debug/revolution-drive-gui"]+(["--gapplication-service"] if default=="pl" else []),env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         try:
             sp.run(["gdbus","wait","--session","--timeout","15","io.github.kasiol67.RevolutionDrive"],
                    check=True,timeout=20,capture_output=True)
@@ -111,6 +114,16 @@ def startup():
                                     "--object-path","/io/github/kasiol67/RevolutionDrive",
                                     "--method","org.freedesktop.DBus.Peer.Ping"],timeout=10)
             assert result.strip()==b"()" and gui.poll() is None
+            client=["gdbus","call","--session","--dest","io.github.kasiol67.RevolutionDrive",
+                    "--object-path","/io/github/kasiol67/RevolutionDrive","--method"]
+            assert b"open-problem" in sp.check_output(client+["org.gtk.Actions.List"],timeout=10)
+            for _ in range(2):
+                result=sp.check_output(client+["org.gtk.Actions.Activate","open-problem","[<'invalid'>]","{}"],timeout=10)
+                assert result.strip()==b"()" and gui.poll() is None
+            if default=="pl":
+                assert sp.run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
+                               "--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.NameHasOwner",
+                               "io.github.kasiol67.RevolutionDrive.Sync"],capture_output=True,timeout=10).stdout.strip()==b"(false,)"
             assert not any(Path.home().rglob("accounts.toml"))
             assert not any(Path.home().rglob("credentials"))
         finally:

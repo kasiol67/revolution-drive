@@ -52,6 +52,37 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             .state
             .create_backup()
             .map_err(|_| i18n.tr("backup-failed"))?,
+        Command::Problems | Command::RetryUpload(_) => {
+            use revolution_drive_composition::problems::Request;
+            let services = LocalServices::new(i18n)?;
+            let unavailable = || i18n.tr("problem-stale");
+            let current = services
+                .problem_snapshot(Request::Inspect)
+                .map_err(|_| unavailable())?;
+            for issue in &current.view.issues {
+                if !(current.valid)() {
+                    return Err(unavailable());
+                }
+                let id = issue
+                    .upload
+                    .as_ref()
+                    .map_or("", |s| s.operation.id.as_str());
+                if let Command::RetryUpload(ref wanted) = command {
+                    if id.is_empty() || id != wanted {
+                        continue;
+                    }
+                    services
+                        .request_retry(&current, issue, i18n)
+                        .map_err(|_| unavailable())?;
+                    println!("{}", i18n.tr("problem-queued"));
+                    return Ok(());
+                }
+                println!("{id} {}", services.describe_issue(&current, issue, i18n));
+            }
+            if matches!(command, Command::RetryUpload(_)) {
+                return Err(unavailable());
+            }
+        }
         Command::Redetect => revolution_drive_composition::recovery::Session::redetect(i18n)?,
         Command::Reconfigure(folder) => {
             if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {

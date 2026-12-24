@@ -13,6 +13,8 @@ pub enum Command {
     Review,
     Reconfigure(PathBuf),
     Redetect,
+    Problems,
+    RetryUpload(String),
     Backup,
     Status,
     Account(AccountCommand),
@@ -136,6 +138,12 @@ fn command(i18n: &Localizer) -> clap::Command {
                         .value_parser(value_parser!(PathBuf))
                         .help(i18n.tr("setup-folder")),
                 ),
+        )
+        .subcommand(clap::Command::new("problems").about(i18n.tr("problems-title")))
+        .subcommand(
+            clap::Command::new("retry-upload")
+                .about(i18n.tr("problem-retry"))
+                .arg(Arg::new("operation").required(true)),
         )
         .subcommand(clap::Command::new("redetect").about(i18n.tr("setup-retry")))
         .subcommand(clap::Command::new("review").about(i18n.tr("analysis-run")))
@@ -404,6 +412,10 @@ fn from_matches(matches: &ArgMatches) -> Command {
         }
         Some(("redetect", _)) => Command::Redetect,
         Some(("review", _)) => Command::Review,
+        Some(("problems", _)) => Command::Problems,
+        Some(("retry-upload", m)) => {
+            Command::RetryUpload(m.get_one::<String>("operation").unwrap().clone())
+        }
         Some(("status", _)) => Command::Status,
         Some(("account", m)) => Command::Account(match m.subcommand() {
             Some(("list", _)) => AccountCommand::List,

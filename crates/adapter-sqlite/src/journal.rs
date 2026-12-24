@@ -755,6 +755,7 @@ mod retry_tests {
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let mut op = state.enqueue(intent).unwrap();
         let id = op.id.clone();
+        assert_eq!([interval(1), interval(2), interval(3)], [5, 15, 30]);
         drop(state);
         for (i, (now, next)) in [(100, 105), (105, 126), (126, 156), (156, 156)]
             .into_iter()

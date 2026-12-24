@@ -1,29 +1,292 @@
 //! Desktop notifications (freedesktop.org, through GNotification).
 
 use adw::prelude::*;
-use gtk::gio;
-use revolution_drive_composition::host::{Notice, NoticeKind};
-use revolution_drive_i18n::Localizer;
+use gtk::{gio, glib};
+use revolution_drive_composition::{
+    LocalServices, Services,
+    problems::{self, Category, Request, Snapshot},
+};
+use revolution_drive_i18n::{FluentValue, Localizer};
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::sync::watch;
 
-pub fn send(app: &adw::Application, notice: &Notice) {
-    let notification = gio::Notification::new(&notice.title);
-    notification.set_body(Some(&notice.body));
-    notification.set_icon(&gio::ThemedIcon::new(match notice.kind {
-        NoticeKind::ConflictCopies => "edit-copy-symbolic",
-        NoticeKind::NeedsAttention | NoticeKind::ConfirmDeletions => "dialog-warning-symbolic",
-        NoticeKind::Problem => "dialog-error-symbolic",
-    }));
-    notification.set_default_action("app.show-window");
-    if notice.kind == NoticeKind::ConfirmDeletions {
-        notification.add_button(
-            &Localizer::from_system().tr("notify-open"),
-            "app.show-window",
+pub type Badge = (Option<Category>, usize);
+pub fn register(app: &adw::Application) {
+    let open = gio::SimpleAction::new("open-problem", Some(glib::VariantTy::STRING));
+    let weak = app.downgrade();
+    open.connect_activate(move |_, v| {
+        if let (Some(app), Some(token)) = (weak.upgrade(), v.and_then(|v| v.str())) {
+            show(&app, Some(token));
+        }
+    });
+    app.add_action(&open);
+    let list = gio::SimpleAction::new("problems", None);
+    let weak = app.downgrade();
+    list.connect_activate(move |_, _| {
+        if let Some(app) = weak.upgrade() {
+            show(&app, None)
+        }
+    });
+    app.add_action(&list);
+}
+
+fn body(i18n: &Localizer, category: Category, count: usize) -> String {
+    let total = i18n.tr_args(
+        "notify-attention-title",
+        [("count", FluentValue::from(count))],
+    );
+    format!("{} · {total}", i18n.tr(problems::title(category)))
+}
+
+pub fn monitor(
+    app: &adw::Application,
+    services: Arc<Services>,
+    i18n: Localizer,
+) -> watch::Receiver<Badge> {
+    let weak = app.downgrade();
+    let (tx, rx) = watch::channel((None, 0));
+    // One snapshot after a burst. Ignore Activity while the host is still
+    // publishing a batch. Neither a reminder nor a click sends a command.
+    let mut previous = None;
+    glib::timeout_add_seconds_local(2, move || {
+        let Some(app) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let enabled = services
+            .local
+            .get_settings()
+            .execute()
+            .is_ok_and(|s| s.notifications);
+        let Ok(current) = services.local.problem_snapshot(Request::Inspect) else {
+            return glib::ControlFlow::Continue;
+        };
+        let count = current
+            .view
+            .issues
+            .iter()
+            .filter(|i| i.category != Category::Pending)
+            .count();
+        let badge = (
+            current
+                .view
+                .issues
+                .first()
+                .map(|i| i.category)
+                .filter(|k| *k != Category::Pending),
+            count,
         );
-        notification.set_priority(gio::NotificationPriority::High);
+        tx.send_if_modified(|old| {
+            if *old == badge {
+                false
+            } else {
+                *old = badge;
+                true
+            }
+        });
+        if previous.replace(badge) != Some(badge) && enabled {
+            return glib::ControlFlow::Continue;
+        }
+        if let Ok(current) = services.local.problem_snapshot(Request::Poll(enabled)) {
+            for id in &current.view.withdraw {
+                app.withdraw_notification(id)
+            }
+            for (id, token, category, count) in current.view.notices {
+                let notification = gio::Notification::new(&i18n.tr("app-name"));
+                notification.set_body(Some(&body(&i18n, category, count)));
+                notification.set_priority(gio::NotificationPriority::Normal);
+                notification.set_icon(&gio::ThemedIcon::new(crate::APP_ID));
+                notification.set_default_action_and_target_value(
+                    "app.open-problem",
+                    Some(&token.to_variant()),
+                );
+                app.send_notification(Some(&id), &notification);
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    rx
+}
+
+fn show(app: &adw::Application, target: Option<&str>) {
+    let i18n = Localizer::from_system();
+    let window = app
+        .windows()
+        .into_iter()
+        .find(|w| w.widget_name() == "problem-view")
+        .and_then(|w| w.downcast::<adw::ApplicationWindow>().ok())
+        .unwrap_or_else(|| {
+            let w = adw::ApplicationWindow::builder()
+                .application(app)
+                .title(i18n.tr("problems-title"))
+                .default_width(580)
+                .default_height(540)
+                .build();
+            w.set_widget_name("problem-view");
+            w
+        });
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    toolbar.add_top_bar(&header);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    page.set_margin_top(18);
+    page.set_margin_bottom(18);
+    page.set_margin_start(18);
+    page.set_margin_end(18);
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&page)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    toolbar.set_content(Some(&scroller));
+    let result = LocalServices::new(&i18n).and_then(|local| {
+        let snapshot = local
+            .problem_snapshot(Request::Open(target))
+            .map_err(|_| i18n.tr("problem-stale"))?;
+        for id in &snapshot.view.withdraw {
+            app.withdraw_notification(id)
+        }
+        if snapshot.view.stale || !(snapshot.valid)() {
+            return Err(i18n.tr("problem-stale"));
+        }
+        Ok((Rc::new(local), Rc::new(snapshot)))
+    });
+    match result {
+        Ok((local, snapshot)) => {
+            if snapshot.view.issues.is_empty() {
+                page.append(&label(&i18n.tr("problem-empty")))
+            }
+            let eligible: Vec<_> = snapshot
+                .view
+                .issues
+                .iter()
+                .filter(|i| i.upload.as_ref().is_some_and(|s| s.terminal))
+                .cloned()
+                .collect();
+            if eligible.len() > 1 {
+                page.append(&retry(local.clone(), snapshot.clone(), eligible, &i18n));
+            }
+            for issue in &snapshot.view.issues {
+                let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                row.set_margin_top(6);
+                let info = label(&local.describe_issue(&snapshot, issue, &i18n));
+                info.set_selectable(true);
+                row.append(&info);
+                if let Some(upload) = &issue.upload {
+                    let technical = gtk::Expander::new(Some(&i18n.tr("problem-technical")));
+                    let reason = match upload.reason.as_str() {
+                        "pending" | "unconfirmed" | "in-flight" | "permission" | "legacy"
+                        | "manual" | "rejected" => upload.reason.as_str(),
+                        _ => "unknown",
+                    };
+                    let code = format!(
+                        "RD/{:?}/{} · {}+{}",
+                        issue.category, reason, upload.writes, upload.probes
+                    );
+                    let details = gtk::Box::new(gtk::Orientation::Vertical, 5);
+                    details.append(&label(&code));
+                    let copy = gtk::Button::with_label(&i18n.tr("problem-copy"));
+                    copy.connect_clicked(move |b| b.clipboard().set_text(&code));
+                    details.append(&copy);
+                    technical.set_child(Some(&details));
+                    row.append(&technical);
+                    if upload.terminal {
+                        row.append(&retry(
+                            local.clone(),
+                            snapshot.clone(),
+                            vec![issue.clone()],
+                            &i18n,
+                        ));
+                    } else {
+                        row.append(&label(&i18n.tr("problem-wait")))
+                    }
+                }
+                if local.problem_path(&snapshot, issue).is_some() {
+                    let locate = gtk::Button::with_label(&i18n.tr("gui-open-folder"));
+                    let (l, s, i, w) = (
+                        local.clone(),
+                        snapshot.clone(),
+                        issue.clone(),
+                        window.downgrade(),
+                    );
+                    locate.connect_clicked(move |_| {
+                        if let Some(path) = l.problem_path(&s, &i)
+                            && let Some(parent) = path.parent()
+                        {
+                            gtk::FileLauncher::new(Some(&gio::File::for_path(parent))).launch(
+                                w.upgrade().as_ref(),
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                        }
+                    });
+                    row.append(&locate);
+                }
+                page.append(&row);
+                page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let weak = window.downgrade();
+            let valid = snapshot.valid.clone();
+            let content = toolbar.downgrade();
+            glib::timeout_add_seconds_local(1, move || {
+                if content.upgrade().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                if !valid() {
+                    if let Some(w) = weak.upgrade() {
+                        w.close()
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        Err(message) => page.append(&label(&message)),
     }
-    // One notification per kind and account: a newer one replaces it.
-    let id = format!("{:?}-{}", notice.kind, notice.account);
-    app.send_notification(Some(&id), &notification);
+    if target.is_some() {
+        let all = gtk::Button::with_label(&i18n.tr("problems-title"));
+        all.set_action_name(Some("app.problems"));
+        header.pack_start(&all);
+    }
+    window.set_content(Some(&toolbar));
+    window.present();
+}
+
+fn label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .build()
+}
+
+fn retry(
+    local: Rc<LocalServices>,
+    snapshot: Rc<Snapshot>,
+    issues: Vec<problems::Issue>,
+    i18n: &Localizer,
+) -> gtk::Button {
+    let button = gtk::Button::with_label(&i18n.tr(if issues.len() > 1 {
+        "problem-retry-all"
+    } else {
+        "problem-retry"
+    }));
+    let i18n = i18n.clone();
+    button.connect_clicked(move |b| {
+        b.set_sensitive(false);
+        let mut queued = 0;
+        for issue in &issues {
+            if local.request_retry(&snapshot, issue, &i18n).is_ok() {
+                queued += 1
+            }
+        }
+        b.set_label(&i18n.tr(if queued == issues.len() {
+            "problem-queued"
+        } else {
+            "problem-stale"
+        }));
+    });
+    button
 }
 
 /// Closing the window without a tray icon to bring it back: says that sync
@@ -33,4 +296,20 @@ pub fn send_still_running(app: &adw::Application, i18n: &Localizer) {
     notification.set_body(Some(&i18n.tr("notify-background-body")));
     notification.set_default_action("app.show-window");
     app.send_notification(Some("background"), &notification);
+}
+
+#[test]
+fn desktop_text_contains_only_localized_counts_and_categories() {
+    for tag in ["pl", "en-US", "es", "pt-BR"] {
+        let i18n = Localizer::new(tag);
+        for n in [1, 2, 3, 5, 200] {
+            let text = body(&i18n, Category::Transfer, n);
+            assert!(text.contains(&i18n.tr("problem-failed")));
+            assert!(!text.contains(['@', '/', '\\']));
+            assert_ne!(text, body(&i18n, Category::Unconfirmed, n));
+            if n == 200 {
+                assert!(text.contains("200"))
+            }
+        }
+    }
 }

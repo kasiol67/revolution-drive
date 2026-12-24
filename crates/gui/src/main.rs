@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::glib;
-use revolution_drive_composition::host::{Notice, StartError, SyncHost};
+use revolution_drive_composition::host::{StartError, SyncHost};
 use revolution_drive_composition::{LocalServices, Services};
 use revolution_drive_i18n::Localizer;
 
@@ -33,6 +33,10 @@ fn main() -> glib::ExitCode {
         .expect("embedded resources are valid");
     let hidden = std::env::args().any(|arg| arg == autostart::BACKGROUND_FLAG);
     let app = adw::Application::builder().application_id(APP_ID).build();
+    notifications::register(&app);
+    if std::env::args().any(|arg| arg == "--gapplication-service") {
+        app.set_flags(gtk::gio::ApplicationFlags::IS_SERVICE);
+    }
     // Only the first activation may start hidden; later ones (launching the
     // app again, clicking the tray icon) show the window.
     let first = Cell::new(true);
@@ -42,7 +46,11 @@ fn main() -> glib::ExitCode {
 }
 
 fn activate(app: &adw::Application, hidden: bool) {
-    if let Some(window) = app.windows().into_iter().next() {
+    if let Some(window) = app
+        .windows()
+        .into_iter()
+        .find(|w| w.widget_name() != "problem-view")
+    {
         window.present();
         return;
     }
@@ -103,30 +111,13 @@ fn activate(app: &adw::Application, hidden: bool) {
         }
         Err(message) => return show_error(&window, &message),
     };
-    // Notices come from the sync thread; notifications are sent from GTK's.
-    let (notices_tx, mut notices) = tokio::sync::mpsc::unbounded_channel::<Notice>();
-    let notify = Box::new(move |notice: Notice| {
-        let _ = notices_tx.send(notice);
-    });
     let host = ctx::runtime().block_on(SyncHost::start(
         services.clone(),
         i18n.clone(),
         Box::new(|_| {}),
-        notify,
+        Box::new(|_| {}),
     ));
-    let (app_ref, notifying) = (app.downgrade(), services.clone());
-    glib::spawn_future_local(async move {
-        while let Some(notice) = notices.recv().await {
-            let enabled = notifying
-                .local
-                .get_settings()
-                .execute()
-                .is_ok_and(|s| s.notifications);
-            if let (true, Some(app)) = (enabled, app_ref.upgrade()) {
-                notifications::send(&app, &notice);
-            }
-        }
-    });
+    let badge = notifications::monitor(app, services.clone(), i18n.clone());
     let show = gtk::gio::SimpleAction::new("show-window", None);
     let shown = window.downgrade();
     show.connect_activate(move |_, _| {
@@ -187,7 +178,7 @@ fn activate(app: &adw::Application, hidden: bool) {
     }
     let hosting = host.is_ok();
     let tray = match host {
-        Ok(host) => tray::start(i18n, host),
+        Ok(host) => tray::start(i18n, host, badge),
         Err(StartError::AlreadyRunning) => {
             ctx.toast(&ctx.i18n.tr("gui-host-elsewhere"));
             None
@@ -212,7 +203,13 @@ fn activate(app: &adw::Application, hidden: bool) {
     let shown = tray.as_ref().map(|tray| tray.shown.clone());
     let (told, app_ref, i18n) = (Cell::new(false), app.downgrade(), ctx.i18n.clone());
     window.connect_close_request(move |_| {
-        if !shown.as_ref().is_some_and(tray::Shown::get)
+        if ctx
+            .services
+            .local
+            .get_settings()
+            .execute()
+            .is_ok_and(|s| s.notifications)
+            && !shown.as_ref().is_some_and(tray::Shown::get)
             && !told.replace(true)
             && let Some(app) = app_ref.upgrade()
         {
@@ -229,6 +226,9 @@ fn activate(app: &adw::Application, hidden: bool) {
                         if let Some(window) = window_ref.upgrade() {
                             window.present();
                         }
+                    }
+                    tray::TrayAction::Problems => {
+                        gtk::gio::prelude::ActionGroupExt::activate_action(&app, "problems", None)
                     }
                     tray::TrayAction::Quit => app.quit(),
                 }

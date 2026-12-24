@@ -88,6 +88,41 @@ pub fn build(ctx: &Rc<Ctx>) -> adw::NavigationPage {
         .tooltip_text(i18n.tr("gui-add-account"))
         .build();
     header.pack_start(&add);
+    let problems = gtk::Button::builder()
+        .icon_name("dialog-warning-symbolic")
+        .tooltip_text(i18n.tr("problems-title"))
+        .action_name("app.problems")
+        .build();
+    header.pack_end(&problems);
+    let local = ctx.services.clone();
+    let weak = problems.downgrade();
+    let language = i18n.clone();
+    gtk::glib::timeout_add_seconds_local(2, move || {
+        let Some(button) = weak.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        if let Ok(current) = local
+            .local
+            .problem_snapshot(revolution_drive_composition::problems::Request::Inspect)
+        {
+            let count = current
+                .view
+                .issues
+                .iter()
+                .filter(|i| i.category != revolution_drive_composition::problems::Category::Pending)
+                .count();
+            if count > 0 {
+                button.add_css_class("warning")
+            } else {
+                button.remove_css_class("warning")
+            }
+            button.set_tooltip_text(Some(&format!(
+                "{} ({count})",
+                language.tr("problems-title")
+            )));
+        }
+        gtk::glib::ControlFlow::Continue
+    });
     let menu = gio::Menu::new();
     menu.append(
         Some(&i18n.tr("gui-preferences")),

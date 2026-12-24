@@ -11,3 +11,4 @@ Terminal=false
 Categories=Network;FileTransfer;GTK;
 Keywords=Google;Drive;sync;cloud;
 StartupNotify=true
+DBusActivatable=true

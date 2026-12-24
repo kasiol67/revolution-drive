@@ -303,7 +303,9 @@
       "revolution_drive_adapter_google/drive::retry_after_accepts_seconds_and_provider_dates",
       "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
       "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
-      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
+      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts",
+      "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
+      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only"
     ],
     "gap": "Verify interrupted live sessions, provider throttling through transport and offline transitions in both mounted and Mirror workers. Controlled journal claims and a restarted Mirror worker cover deadlines, uncertainty, permanent refusal and manual coalescing."
   },
@@ -480,16 +482,25 @@
       "revolution_drive_application/use_cases::sync::tests::reports_progress",
       "revolution_drive_application/use_cases::add_account::tests::cancelling_verified_sign_in_or_losing_storage_preserves_metadata",
       "file_operations/au05_disconnect_cannot_retarget_pending_edit",
-      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused"
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+      "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
+      "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
+      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
-    "gap": "Verify account switching, cancellation, persistent problems, grouped alerts, reminders and click routing in GTK."
+    "gap": "Grouped private local records, account invalidation, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery and cancellation across account changes."
   },
   "UI02": {
     "tests": [
       "revolution_drive_gui/tray::tests::the_icon_is_drawn_in_each_color",
-      "locale_tests.startup"
+      "locale_tests.startup",
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
+      "revolution_drive_adapter_sqlite/problems::tests::grouped_targets_cannot_follow_a_switched_account_or_changed_revision",
+      "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
+      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
-    "gap": "Verify warning precedence, settings reopening, desktop activation, unavailable notifications and full access without a tray."
+    "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets."
   },
   "ST01": {
     "tests": [
@@ -608,13 +619,18 @@
       "locale_tests.startup",
       "locale_tests.authentication",
       "file_operations/au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure",
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
+      "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
   "LC07": {
     "tests": [
-      "file_operations/lc07_replay_actions_under_two_languages"
+      "file_operations/lc07_replay_actions_under_two_languages",
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
     "gap": "Saved override, two paused accounts, queue and export policies"
   },
@@ -767,7 +783,9 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
       "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
-      "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval"
+      "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval",
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
+      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only"
     ],
     "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work."
   },
@@ -789,7 +807,8 @@
   },
   "MC14": {
     "tests": [
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes"
     ],
     "gap": "Verify actual alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback."
   },
