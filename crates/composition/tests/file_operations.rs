@@ -3748,6 +3748,13 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         if choice == Choice::Both {
             let full = f.settings.load().unwrap().account_dir(&f.owner).join(&copy);
             assert_eq!(fs::read(full).unwrap(), b"other edit");
+            let private = fs::read_dir(root.join("recovery/displaced"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(private).unwrap(), b"other edit");
             f.pass().await;
             let created = f
                 .drive

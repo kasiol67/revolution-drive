@@ -89,6 +89,8 @@ impl SqliteSyncState {
         profile.committing = Some(next);
         storage::json(&marker, &profile, true).map_err(PortError::new)?;
         tx.commit().map_err(PortError::new)?;
+        #[cfg(test)]
+        crate::checks::boundary("commit");
         profile.committing = None;
         profile.generation = next;
         storage::json(&marker, &profile, true).map_err(PortError::new)?;

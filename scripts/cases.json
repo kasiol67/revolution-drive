@@ -246,14 +246,16 @@
       "file_operations/untracked_collision_is_not_a_new_upload_when_remote_disappears",
       "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Exercise durable regular-file choices, displaced-copy protection, persistent issues, deferred decisions and restart."
   },
   "CF02": {
     "tests": [
       "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension",
-      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "User selection and timeout after creating copy"
   },
@@ -337,7 +339,8 @@
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "revolution_drive_adapter_google/drive::retry_after_accepts_seconds_and_provider_dates",
       "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
-      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write"
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -354,7 +357,8 @@
       "revolution_drive_adapter_sqlite/checks::legacy_column_boundaries_and_same_name_objects_are_not_ignored",
       "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
       "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change",
-      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Migration fault, rollback and pending uploads"
   },
@@ -517,7 +521,8 @@
       "revolution_drive_application/streaming::tests::pin_before_mount_reserves_the_plain_name_across_a_rebuild",
       "revolution_drive_application/streaming::tests::stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner",
       "revolution_drive_application/streaming::tests::temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning",
-      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -830,23 +835,26 @@
       "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
       "locale_tests.startup",
       "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
-      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Inject process termination during backup and failure during publication."
+    "gap": "Kill coverage at the unpublished manual manifest boundary complements live WAL and fallback tests. Inject I/O and directory flush faults at every publication step."
   },
   "DB03": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
       "locale_tests.reject_volatile",
       "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state",
-      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Check clock jumps, missed periods, fault injection, fixed rotation, absence of schedule editors and independent evidence lifetimes in clients."
   },
   "DB04": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
-      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases."
   },
@@ -864,7 +872,8 @@
       "revolution_drive_adapter_sqlite/drive_index::tests::invalid_projection_cannot_replace_the_last_complete_index",
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest",
-      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Complete application-level checks for staged data and ownership."
   },
@@ -878,7 +887,8 @@
       "revolution_drive_adapter_sqlite/checks::previous_alter_table_upgrade_still_migrates_with_its_cursor",
       "revolution_drive_adapter_sqlite/checks::live_clients_stop_on_each_schema_or_version_change",
       "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer",
-      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer."
   },
@@ -896,9 +906,10 @@
       "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
       "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
-    "gap": "Trace 100 uploads and 30 renames, multiple accounts, protected pending bytes and exclusion across a generation gap."
+    "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files."
   },
   "DB09": {
     "tests": [
@@ -934,7 +945,8 @@
       "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
-      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write"
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
   },
@@ -944,7 +956,7 @@
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
-    "gap": "Verify explicit reconfiguration after total loss, new empty roots, preservation, interruption and rejection of former roots and legacy reconstruction."
+    "gap": "Verify installed root changes and bind aliases, unavailable historical roots and user inspection of protected unacknowledged bytes. Test crashes throughout setup publication."
   },
   "DB11": {
     "tests": [
@@ -962,7 +974,8 @@
       "file_operations/edited_return_with_preserved_mtime_blocks_the_cursor_across_restart",
       "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
       "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
-      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
     "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },
@@ -982,7 +995,8 @@
       "revolution_drive_adapter_sqlite/checks::resolved_prompts_survive_reuse_of_an_identical_revision",
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Verify full real client comparison and approval across all worker paths."
   },
@@ -999,7 +1013,8 @@
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
-      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes."
   },
@@ -1020,15 +1035,17 @@
       "revolution_drive_adapter_sqlite/checks::unfinished_marker_is_resolved_on_both_sides_of_commit",
       "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
       "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
-      "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection"
+      "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection",
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Terminate a real worker during preservation, publication, activation, rollback and marker updates."
+    "gap": "Extend real process death checks to every file and sidecar during initial preservation, marker publication and interrupted setup."
   },
   "DB16": {
     "tests": [
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
     "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction."
   },

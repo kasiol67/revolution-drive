@@ -231,6 +231,9 @@ pub(crate) fn occupancy(c: &Connection) -> Result<()> {
     if expected > 31 || actual & !expected != 0 {
         return Err("schema.unrecorded".into());
     }
+    if version(c)? >= 3 && c.prepare("SELECT 1 FROM operations o LEFT JOIN upload_budget u USING(operation_id) WHERE o.intent IN ('update','create','stream-update','stream-create') AND u.operation_id IS NULL")?.exists([])?{
+        return Err("schema.occupancy".into())
+    }
     if version(c)? >= 2 {
         let query = format!(
             "SELECT mappings,cursors,names,operations,conflicts,{TOTALS} FROM record_counts WHERE singleton=1"
@@ -365,14 +368,6 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             other => other?,
         }
     }
-    if kind == Kind::State
-        && v >= 3
-        && invalid(
-            "SELECT 1 FROM operations o LEFT JOIN upload_budget u USING(operation_id) WHERE o.intent IN ('update','create','stream-update','stream-create') AND u.operation_id IS NULL",
-        )?
-    {
-        return Err("schema.occupancy".into());
-    }
     if kind == Kind::State && v != 0 {
         occupancy(c)?;
     }
@@ -444,6 +439,10 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
                 // automatic budget to an operation whose history is ambiguous.
                 tx.execute("INSERT INTO upload_budget(operation_id,rounds,writes,terminal,reason)
                     SELECT operation_id,min(attempts,4),attempts,attempts>0,'legacy' FROM operations WHERE intent IN ('create','update','stream-create','stream-update')",[])?;
+                #[cfg(test)]
+                if tx.path().is_some_and(|p| !p.contains("/migration/")) {
+                    crate::checks::boundary("migrate");
+                }
                 tx.pragma_update(None, "user_version", kind.version())?;
                 validate(&tx, kind, profile)?;
                 tx.commit()?;

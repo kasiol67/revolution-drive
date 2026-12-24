@@ -980,10 +980,47 @@ where
                 )
                 .map_err(AppError::Storage)?;
             journal.check().map_err(AppError::Storage)?;
-            // NOREPLACE also rejects cross-volume publication. Leave the protected
-            // copy in place and the decision pending on unsupported filesystems.
+            // Keep the private recovery copy even after publishing a sibling.
+            // A user may remove the sibling before the next pass.
+            let sibling = self.dir.join(copy);
+            if self
+                .fs
+                .metadata(&sibling)
+                .map_err(AppError::Storage)?
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            let mut reader = self
+                .fs
+                .open_read(&target)
+                .await
+                .map_err(AppError::Storage)?;
+            let mut out = self
+                .fs
+                .begin_write(&sibling)
+                .await
+                .map_err(AppError::Storage)?;
+            let mut bytes = vec![0; 65536];
+            loop {
+                let got = reader.read(&mut bytes).await.map_err(AppError::Storage)?;
+                if got == 0 {
+                    break;
+                }
+                out.write(&bytes[..got]).await.map_err(AppError::Storage)?;
+            }
+            if out.written() != size || out.md5_hex() != digest {
+                return Err(invalid());
+            }
             self.fs
-                .rename(&target, &self.dir.join(copy))
+                .commit_checked(out, modified, || {
+                    journal.check()?;
+                    if self.fs.metadata(&sibling)?.is_some() {
+                        return Err(PortError::isolation());
+                    }
+                    self.check_review(id).map_err(|_| PortError::isolation())
+                })
+                .await
                 .map_err(AppError::Storage)?;
         }
         Ok(())

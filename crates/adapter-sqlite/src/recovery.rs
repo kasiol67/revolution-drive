@@ -385,6 +385,8 @@ impl Review {
         dir.sync_all()?;
         let active = root.join(Kind::State.file());
         fs::rename(&candidate, &active)?;
+        #[cfg(test)]
+        crate::checks::boundary("activating");
         dir.sync_all()?;
         File::open(candidate.parent().unwrap())?.sync_all()?;
         incident.phase = "verifying".into();
@@ -402,6 +404,8 @@ impl Review {
         storage::json(&root.join("installation.json"), &profile, true)?;
         incident.phase = "approved".into();
         incident.save(root)?;
+        #[cfg(test)]
+        crate::checks::boundary("verified");
         fs::rename(root.join("recovery.json"), folder.join("approved.json"))?;
         File::open(folder)?.sync_all()?;
         dir.sync_all()?;
@@ -536,6 +540,19 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             changes.push(change);
         }
     }
+    for row in db.prepare("SELECT account_id,path,intent,phase,operation_id FROM operations WHERE phase NOT IN ('confirmed','preserved') UNION ALL SELECT account_id,path,reason,'conflict',revision FROM conflicts WHERE decision IS NULL")?.query_map([],|r|{
+        let owner:String=r.get(0)?;
+        let path:String=r.get(1)?;
+        let proof=(r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?);
+        Ok((owner,path,proof))
+    })?{
+        use sha2::{Digest,Sha256};
+        let (account,path,proof)=row?;
+        let key=format!("{:x}",Sha256::digest(format!("{:?}",(&report.incident,&account,&path,&proof))));
+        changes.push(Difference{account,key,choice:Choice::Later,detail:revolution_drive_application::use_cases::Discrepancy{
+            path:path.into(),local:None,remote:None,evidence:format!("{proof:?}"),eligible:false,copy:None,
+        }});
+    }
     changes.sort_by(|a, b| (&a.account, &a.detail.path).cmp(&(&b.account, &b.detail.path)));
     storage::json(&choice_path, &choices, true)?;
     let mut files = inputs.files.clone();
@@ -554,12 +571,6 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         }
     }
     differences += files.len() + inputs.pending.len();
-    for sql in [
-        "SELECT count(*) FROM operations WHERE phase NOT IN ('confirmed','preserved')",
-        "SELECT count(*) FROM conflicts WHERE decision IS NULL",
-    ] {
-        differences += usize::try_from(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)?;
-    }
     Ok(Review {
         report,
         inputs,
@@ -616,6 +627,8 @@ pub(crate) fn resume(root: &Path) -> Result<()> {
         }
         if !exists && storage::inspect(&held)? {
             fs::rename(held, path)?;
+            #[cfg(test)]
+            crate::checks::boundary("rollback");
             old.sync_all()?;
             dir.sync_all()?;
         }
@@ -885,6 +898,18 @@ pub fn replace(
         };
         report.check_loss(root)?;
         prepare(&path)?;
+        // A returned disk or an independent incident invalidates authorization
+        // even if it appeared while the destination was being prepared.
+        let current = report.check_loss(root)?;
+        if current.mass_paused != previous.mass_paused
+            || current.incident != previous.incident
+            || current.manual_paused != previous.manual_paused
+            || current.storage_paused != previous.storage_paused
+            || current.generation != previous.generation
+            || current.committing != previous.committing
+        {
+            return Err("recovery.changed".into());
+        }
         storage::json(&root.join("successor.json"), &link, false)
     };
     run().map_err(PortError::new)

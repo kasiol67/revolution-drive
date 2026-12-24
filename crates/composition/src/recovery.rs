@@ -177,7 +177,17 @@ impl Setup {
         let valid = accounts.revision()?;
         let before = settings.load()?;
         let users = accounts.list()?;
-        if users.is_empty() || !valid() {
+        if users.is_empty()
+            || !valid()
+            || before
+                .selections
+                .keys()
+                .chain(before.offline.keys())
+                .chain(before.streamed.iter())
+                .any(|owner| !users.iter().any(|a| &a.id == owner))
+            || folder.starts_with(&root)
+            || root.starts_with(&folder)
+        {
             return Err(PortError::isolation());
         }
         settings.check_destination(&folder)?;
@@ -211,10 +221,10 @@ impl Setup {
             .iter()
             .map(|user| {
                 format!(
-                    "{}  {}  →  {}",
+                    "{}  {:?}  →  {:?}",
                     user.email,
-                    self.before.account_dir(user).display(),
-                    self.folder.join(user.storage_name()).display()
+                    self.before.account_dir(user),
+                    self.folder.join(user.storage_name())
                 )
             })
             .collect()
@@ -349,6 +359,11 @@ fn fresh_locations_are_checked_again_for_every_account() {
     fs::create_dir(&new).unwrap();
     assert!(preview.commit(|_| None).is_err());
     assert_eq!(recovery::current(&data).unwrap(), data);
+    assert!(plan(&new).unwrap().commit(|_| None).is_err());
+    assert_eq!(recovery::current(&data).unwrap(), data);
+    assert!(Profile::open(&data).is_err());
+    assert!(plan(&data.join("staging")).is_err());
+    assert_eq!(fs::read(data.join("staging/unsent")).unwrap(), b"only copy");
     let next = plan(&new).unwrap();
     assert_eq!(next.bindings().len(), 2);
     let settings = t.path().join("fresh.toml");

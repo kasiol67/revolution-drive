@@ -1232,12 +1232,21 @@ fn prior_tree_claims_prevent_stream_creation_even_after_index_loss() {
 
 #[test]
 fn partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement() {
-    for table in ["synced_items", "operations", "cursors"] {
+    for table in [
+        "synced_items",
+        "operations",
+        "cursors",
+        "upload_budget",
+        "conflicts",
+        "stream_names",
+    ] {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let state = Profile::initialize(root).unwrap().0;
         state.change(|tx|tx.execute_batch("
             INSERT INTO cursors VALUES('ana','v1'),('bob','v2');
+            INSERT INTO conflicts VALUES('ana','one','a','local','abc',NULL),('ana','two','b','local','abc',NULL);
+            INSERT INTO stream_names VALUES('ana','root','one','a'),('ana','root','two','b');
             INSERT INTO synced_items VALUES('ana','one','root','a','file',1,'x',4,1,1),('ana','two','root','b','file',1,'y',4,1,2);
             INSERT INTO operations(operation_id,account_id,drive_id,item_id,intent,path,revision,phase)
             VALUES('1','ana','drive','one','update','a','1','queued'),('2','ana','drive','two','update','b','1','queued');")).unwrap();
@@ -1329,4 +1338,178 @@ fn inaccessible_backup_and_returned_copy_prevent_reconfiguration() {
             .approve(root, empty())
             .is_err()
     );
+}
+
+// Test binaries only. Stop a child after the precise durability boundary
+// and let the parent kill it without an opportunity for cleanup.
+pub(crate) fn boundary(point: &str) {
+    if std::env::var("RD_KILL_BOUNDARY").as_deref() == Ok(point) {
+        use std::io::Write;
+        println!("reached-{point}");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("child was not terminated")
+    }
+}
+
+#[test]
+fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    if let Ok(step) = std::env::var("RD_KILL_BOUNDARY") {
+        let root = std::env::current_dir().unwrap();
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("rd-worker-")
+        );
+        match step.as_str() {
+            "snapshot" => {
+                Profile::open(&root).unwrap().0.create_backup().unwrap();
+            }
+            "migrate" | "rollback" | "rebuild" => {
+                let _ = Profile::open(&root);
+            }
+            "commit" => {
+                Profile::open(&root)
+                    .unwrap()
+                    .0
+                    .set_cursor(&AccountId::new("one"), "new")
+                    .unwrap();
+            }
+            "activating" | "verified" => {
+                let mut review = recovery::compare(&root, empty()).unwrap();
+                review.details();
+                review.approve(&root, empty()).unwrap();
+            }
+            _ => panic!("unknown test boundary"),
+        }
+        panic!("boundary not reached")
+    }
+    let kill = |root: &std::path::Path, step: &str| {
+        let mut worker = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+                "--nocapture",
+            ])
+            .env("RD_KILL_BOUNDARY", step)
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = format!("reached-{step}");
+        let reached = BufReader::new(worker.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains(&marker));
+        if reached {
+            worker.kill().unwrap()
+        }
+        let result = worker.wait().unwrap();
+        assert!(reached && !result.success(), "{step}");
+    };
+    for point in [
+        "snapshot",
+        "migrate",
+        "commit",
+        "rebuild",
+        "activating",
+        "verified",
+    ] {
+        let dir = tempfile::Builder::new()
+            .prefix("rd-worker-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path();
+        let state = Profile::initialize(root).unwrap().0;
+        state.create_backup().unwrap();
+        let saved = backup::snapshots(root, &["manual"]).unwrap().pop().unwrap();
+        let owner = state.lease.owner.clone();
+        let path = root.join("state.sqlite3");
+        drop(state);
+        match point {
+            "migrate" => storage::connect(&path, false, false)
+                .unwrap()
+                .execute_batch("DROP TABLE upload_budget; PRAGMA user_version=2;")
+                .unwrap(),
+            "activating" | "verified" => {
+                fs::write(&path, b"damaged").unwrap();
+                assert!(Profile::open(root).is_err());
+            }
+            "rebuild" => fs::write(root.join("drive-index.sqlite3"), b"damaged").unwrap(),
+            _ => {}
+        }
+        kill(root, point);
+        backup::verified(&saved, Kind::State, &owner).unwrap();
+        if point == "snapshot" {
+            assert_eq!(backup::snapshots(root, &["manual"]).unwrap().len(), 1)
+        }
+        if matches!(point, "activating" | "verified") {
+            kill(root, "rollback");
+            assert!(Profile::open(root).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"damaged");
+            let mut review = recovery::compare(root, empty()).unwrap();
+            assert!(!review.ready());
+            review.details();
+            review.approve(root, empty()).unwrap();
+        }
+        let state = Profile::open(root).unwrap().0;
+        assert_eq!(state.lease.owner, owner);
+        state.check_dispatch().unwrap();
+        assert_eq!(
+            state.cursor(&AccountId::new("one")).unwrap().as_deref(),
+            (point == "commit").then_some("new")
+        );
+        backup::verified(&saved, Kind::State, &owner).unwrap();
+    }
+}
+
+#[test]
+fn one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.change(|tx|{
+        for owner in ["one","two"]{
+            for n in 0..65{
+                let action=if n<50{"update"}else{"move"};
+                tx.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,intent,path,revision,phase) VALUES(?1,?2,'drive',?3,?4,?5,'base','queued')",
+                    params![format!("{owner}-{n}"),owner,format!("item-{n}"),action,format!("folder/file-{n}")])?;
+                if n<50{tx.execute("INSERT INTO upload_budget(operation_id) VALUES(?1)",[format!("{owner}-{n}")])?;}
+            }
+        }
+        Ok(())
+    }).unwrap();
+    state.create_backup().unwrap();
+    drop(state);
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut inputs = empty();
+    inputs.accounts.extend(["one".to_owned(), "two".to_owned()]);
+    let mut report = recovery::compare(root, inputs.clone()).unwrap();
+    assert_eq!(report.details().1, 130);
+    assert_eq!(report.rows().len(), 130);
+    for account in ["one", "two"] {
+        assert_eq!(
+            report
+                .rows()
+                .iter()
+                .filter(|r| r.account == account)
+                .count(),
+            65
+        );
+    }
+    let all: Vec<_> = (0..130).collect();
+    assert_eq!(
+        report.decide(root, &all, recovery::Choice::Drive).unwrap(),
+        0
+    );
+    assert_eq!(report.unresolved(), 130);
+    assert!(report.approve(root, inputs).is_err());
+    assert!(!root.join("state.sqlite3").exists());
+    assert!(Profile::open(root).is_err());
 }

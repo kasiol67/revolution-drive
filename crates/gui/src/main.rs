@@ -529,6 +529,8 @@ fn review_rows(
     let search = gtk::SearchEntry::new();
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
+    let mut facets = Vec::new();
+    let mut owners = vec![lang.tr("review-accounts")];
     let mut rows = Vec::new();
     let labels = [Choice::Later, Choice::Drive, Choice::Local, Choice::Both];
     let choice_name = |c| match c {
@@ -554,6 +556,22 @@ fn review_rows(
             return;
         }
         for (i, d) in review.rows().iter().enumerate() {
+            let account = owners
+                .iter()
+                .skip(1)
+                .position(|a| a == &d.account)
+                .map(|p| p + 1)
+                .unwrap_or_else(|| {
+                    owners.push(d.account.clone());
+                    owners.len() - 1
+                });
+            let category = match (d.detail.local.is_some(), d.detail.remote.is_some()) {
+                (true, true) => 1,
+                (true, false) => 2,
+                (false, true) => 3,
+                (false, false) => 4,
+            };
+            facets.push((account as u32, category));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let selected = gtk::CheckButton::new();
             let version = |size, time| format!("{} B · {}", size, lang.date_time(time));
@@ -571,16 +589,10 @@ fn review_rows(
                         revolution_drive_domain::ItemKind::File { size, .. } => size,
                         _ => 0,
                     };
-                    format!("{} · {}", r.name, version(size, r.modified))
+                    format!("{:?} · {}", r.name, version(size, r.modified))
                 })
                 .unwrap_or_else(|| "—".into());
-            let title = format!(
-                "{} · {}\n{} ↔ {}",
-                d.account,
-                d.detail.path.display(),
-                local,
-                drive
-            );
+            let title = format!("{} · {:?}\n{} ↔ {}", d.account, d.detail.path, local, drive);
             let text = gtk::Label::builder()
                 .label(&title)
                 .xalign(0.0)
@@ -607,15 +619,47 @@ fn review_rows(
     }
     let rows = std::rc::Rc::new(rows);
     let filter = rows.clone();
-    search.connect_search_changed(move |entry| {
-        let query = entry.text().to_lowercase();
-        for (_, check, _, row, title) in filter.iter() {
-            row.set_visible(title.contains(&query));
+    let owners =
+        gtk::DropDown::from_strings(&owners.iter().map(String::as_str).collect::<Vec<_>>());
+    let types = [
+        "review-types",
+        "review-competing",
+        "review-local-only",
+        "review-drive-only",
+        "review-pending",
+    ]
+    .map(|k| lang.tr(k));
+    let types = gtk::DropDown::from_strings(&types.iter().map(String::as_str).collect::<Vec<_>>());
+    let fields = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    fields.append(&owners);
+    fields.append(&types);
+    let account = owners.downgrade();
+    let category = types.downgrade();
+    let query = search.downgrade();
+    let refresh = std::rc::Rc::new(move || {
+        let (Some(a), Some(t), Some(q)) = (account.upgrade(), category.upgrade(), query.upgrade())
+        else {
+            return;
+        };
+        let query = q.text().to_lowercase();
+        for (i, check, _, row, title) in filter.iter() {
+            let (owner, kind) = facets[*i];
+            row.set_visible(
+                title.contains(&query)
+                    && (a.selected() == 0 || a.selected() == owner)
+                    && (t.selected() == 0 || t.selected() == kind),
+            );
             if !row.is_visible() {
                 check.set_active(false)
             }
         }
     });
+    let update = refresh.clone();
+    owners.connect_selected_notify(move |_| update());
+    let update = refresh.clone();
+    types.connect_selected_notify(move |_| update());
+    search.connect_search_changed(move |_| refresh());
+    actions.append(&fields);
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let select = gtk::CheckButton::with_label(&lang.tr("review-select"));
     let all = rows.clone();
@@ -646,6 +690,14 @@ fn review_rows(
     let confirm = gtk::Button::with_label(&lang.tr("review-save"));
     confirm.set_sensitive(false);
     let pending = std::rc::Rc::new(std::cell::RefCell::new(None));
+    for (_, check, _, _, _) in rows.iter() {
+        let confirm = confirm.clone();
+        let pending = pending.clone();
+        check.connect_toggled(move |_| {
+            confirm.set_sensitive(false);
+            pending.take();
+        });
+    }
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     for choice in labels {
         let b = gtk::Button::with_label(&lang.tr(choice_name(choice)));
@@ -737,6 +789,12 @@ fn review_rows(
             .build(),
     );
     actions.append(&buttons);
-    actions.append(&preview);
+    actions.append(
+        &gtk::ScrolledWindow::builder()
+            .propagate_natural_height(true)
+            .max_content_height(110)
+            .child(&preview)
+            .build(),
+    );
     actions.append(&confirm);
 }

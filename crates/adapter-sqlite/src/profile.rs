@@ -189,6 +189,8 @@ fn repair_projection(root: &Path, owner: &str, dir: &File, interrupted: bool) ->
                 dir.sync_all()?;
             }
         }
+        #[cfg(test)]
+        crate::checks::boundary("rebuild");
         fs::rename(&trial, &active)?;
         dir.sync_all()?;
         held.sync_all()?;

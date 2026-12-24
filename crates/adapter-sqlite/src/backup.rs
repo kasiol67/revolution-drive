@@ -150,6 +150,10 @@ fn capture_at(
     };
     check.close().map_err(|(_, e)| e)?;
     let manifest = file.with_extension("json");
+    #[cfg(test)]
+    if class == "manual" {
+        crate::checks::boundary("snapshot");
+    }
     storage::json(&manifest, &meta, false)?;
     verified(&manifest, kind, owner)?;
     if class == "pre-migration" {
