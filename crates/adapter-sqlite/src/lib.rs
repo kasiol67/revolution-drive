@@ -162,20 +162,24 @@ fn lock_file_name(account: &AccountId) -> String {
     format!("{safe}.lock")
 }
 
+/// Exclusive per-account dispatch lease. Keep it through the whole pass.
+pub struct AccountLock {
+    _guard: storage::Guard,
+}
+
 impl SyncStateStore for SqliteSyncState {
     fn journal(&self) -> Option<&dyn revolution_drive_application::ports::Journal> {
         Some(self)
     }
-    /// The kernel releases the lock when the file is closed, even if the
-    /// process crashes.
-    type Lock = std::fs::File;
+    /// Drop explicitly releases the lease. A crash still closes the file.
+    type Lock = AccountLock;
 
-    fn try_lock(&self, account: &AccountId) -> Result<Option<std::fs::File>, PortError> {
+    fn try_lock(&self, account: &AccountId) -> Result<Option<Self::Lock>, PortError> {
         self.check_dispatch()?;
         let path = self.lock_dir.join(lock_file_name(account));
         let file = storage::lock(&path).map_err(PortError::new)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(AccountLock { _guard: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(PortError::new(e)),
         }

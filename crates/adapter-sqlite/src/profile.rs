@@ -45,10 +45,10 @@ pub(crate) struct Installation {
 pub(crate) struct Lease {
     pub root: PathBuf,
     pub owner: String,
-    pub guard: File,
+    pub guard: storage::Guard,
     files: [(u64, u64); 2],
     pins: [i64; 2],
-    failed_pause: Mutex<Option<File>>,
+    failed_pause: Mutex<Option<storage::Guard>>,
     pausing: std::sync::atomic::AtomicBool,
 }
 pub(crate) fn manual_marker(root: &Path, owner: &str) -> Result<bool> {
@@ -211,7 +211,7 @@ pub(crate) fn start(
     first_setup: bool,
     stream_evidence: bool,
 ) -> Result<(SqliteSyncState, SqliteDriveIndex)> {
-    let dir = storage::directory(root, true)?;
+    let dir = storage::lease(root, true)?;
     let exclusive = match dir.try_lock() {
         Ok(()) => true,
         Err(std::fs::TryLockError::WouldBlock) => {

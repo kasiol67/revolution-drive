@@ -287,7 +287,29 @@ pub(crate) fn standalone(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn lock(path: &Path) -> Result<File> {
+/// A just-spawned process can retain a duplicate until exec closes it.
+/// End the advisory lock at the owner's scope, independently of such
+/// duplicates. Every guard owns a separately opened file description.
+#[derive(Debug)]
+pub(crate) struct Guard(pub(crate) File);
+impl std::ops::Deref for Guard {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // Closing the descriptor remains the fallback on failure or crash.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lease(path: &Path, create: bool) -> Result<Guard> {
+    directory(path, create).map(Guard)
+}
+
+pub(crate) fn lock(path: &Path) -> Result<Guard> {
     inspect(path)?;
     let handle = OpenOptions::new()
         .create(true)
@@ -301,7 +323,7 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
     if !inspect(path)? || (a.dev(), a.ino()) != (b.dev(), b.ino()) {
         return Err("storage.lock".into());
     }
-    Ok(handle)
+    Ok(Guard(handle))
 }
 
 #[cfg(test)]

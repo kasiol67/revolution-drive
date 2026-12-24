@@ -1895,12 +1895,12 @@ fn u2_exact_preview_failed_save_and_stale_activation() {
     assert!(r.ready());
     // A failed reservation never enables Save. A failure at the first
     // save lock after a successful reservation survives restart.
-    let lease = storage::directory(root, false).unwrap();
+    let lease = storage::lease(root, false).unwrap();
     lease.try_lock_shared().unwrap();
     assert!(r.inspect(&[0], Choice::Later).is_empty());
     drop(lease);
     assert_eq!(r.inspect(&[0], Choice::Later), [0]);
-    let lease = storage::directory(root, false).unwrap();
+    let lease = storage::lease(root, false).unwrap();
     lease.try_lock_shared().unwrap();
     assert!(r.decide(root, &[0], Choice::Later).is_err());
     drop(lease);
@@ -1949,6 +1949,25 @@ fn u2_exact_preview_failed_save_and_stale_activation() {
 }
 #[test]
 fn u3_status_and_restarts_never_grant_consent() {
+    // A duplicate models the open file description inherited by a child
+    // between spawn and exec. It must not extend the owner's critical section.
+    let restart = tempdir().unwrap();
+    let root = restart.path();
+    let live = Profile::initialize(root).unwrap();
+    let inherited = live.0.lease.guard.try_clone().unwrap();
+    let guard = storage::lock(&root.join("locks/notices")).unwrap();
+    guard.try_lock().unwrap();
+    let duplicate = guard.try_clone().unwrap();
+    let other = storage::lock(&root.join("locks/notices")).unwrap();
+    assert!(other.try_lock().is_err());
+    drop(guard);
+    other.try_lock().unwrap();
+    drop(live);
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let review = recovery::compare(root, empty()).unwrap();
+    assert!(!review.ready());
+    drop((inherited, duplicate, other));
     let dir = incident_fixture();
     let root = dir.path();
     let mut incomplete = empty();

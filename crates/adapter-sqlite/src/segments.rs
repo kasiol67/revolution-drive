@@ -1064,13 +1064,13 @@ fn field(row: &[Field], at: usize) -> &str {
     }
 }
 pub fn status(root: &Path) -> Result<Status> {
-    let dir = storage::directory(root, false)?;
+    let dir = storage::lease(root, false)?;
     dir.try_lock_shared()?;
     let lock = root.join("locks/authority");
     if !storage::inspect(&lock)? {
         return Err("journal.lock".into());
     }
-    let guard = File::open(lock)?;
+    let guard = storage::Guard(File::open(lock)?);
     guard.try_lock_shared()?;
     let p: Installation = storage::read(&root.join("installation.json"))?;
     let b = p.journal.as_ref().ok_or("journal.legacy")?;

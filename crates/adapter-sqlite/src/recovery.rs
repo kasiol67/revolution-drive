@@ -372,7 +372,7 @@ impl Review {
         // preview cannot be submitted. Once offered, even failure to acquire
         // the first save lock cannot revive the superseded choice on restart.
         let mut reserve = || -> Result<()> {
-            let dir = storage::directory(&self.root, false)?;
+            let dir = storage::lease(&self.root, false)?;
             dir.try_lock()?;
             if storage::read::<Incident>(&self.root.join("recovery.json"))? != self.report {
                 return Err("review.stale".into());
@@ -424,7 +424,7 @@ impl Review {
     ) -> std::result::Result<usize, PortError> {
         self.viewed = false;
         let mut run = || -> Result<usize> {
-            let dir = storage::directory(root, false)?;
+            let dir = storage::lease(root, false)?;
             dir.try_lock()?;
             self.viewed = false;
             if root != self.root
@@ -480,7 +480,7 @@ impl Review {
         self.activate(root, current).map_err(PortError::new)
     }
     fn activate(self, root: &Path, current: Inventory) -> Result<()> {
-        let dir = storage::directory(root, false)?;
+        let dir = storage::lease(root, false)?;
         dir.try_lock()?;
         let mut incident: Incident = storage::read(&root.join("recovery.json"))?;
         if incident.selected.is_none()
@@ -664,7 +664,7 @@ pub fn compare(root: &Path, inputs: Inventory) -> std::result::Result<Review, Po
     analysis(root, inputs).map_err(PortError::new)
 }
 fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
-    let dir = storage::directory(root, false)?;
+    let dir = storage::lease(root, false)?;
     dir.try_lock()?;
     let mut report: Incident = storage::read(&root.join("recovery.json"))?;
     if report.phase != "comparison-required" || report.selected.is_none() {
@@ -1020,7 +1020,7 @@ pub(crate) fn has_staging(root: &Path) -> Result<bool> {
 
 type PriorMappings = Vec<(String, super::SyncedItem)>;
 fn prior(root: &Path) -> Result<(String, PriorMappings)> {
-    let dir = storage::directory(root, false)?;
+    let dir = storage::lease(root, false)?;
     dir.try_lock_shared()?;
     let report: Incident = storage::read(&root.join("recovery.json"))?;
     if report.phase != "comparison-required" || report.selected.is_none() {
@@ -1149,7 +1149,7 @@ impl Incident {
     }
     pub fn redetect(root: &Path) -> std::result::Result<(), PortError> {
         fn run(root: &Path) -> Result<()> {
-            let dir = storage::directory(root, false)?;
+            let dir = storage::lease(root, false)?;
             dir.try_lock()?;
             let report: Incident = storage::read(&root.join("recovery.json"))?;
             let owner: Installation = storage::read(&root.join("installation.json"))?;
@@ -1265,7 +1265,7 @@ pub fn replace(
     prepare: impl FnOnce(&Path) -> std::result::Result<Vec<(PathBuf, File)>, PortError>,
 ) -> std::result::Result<(), PortError> {
     let run = || -> Result<()> {
-        let dir = storage::directory(root, false)?;
+        let dir = storage::lease(root, false)?;
         dir.try_lock()?;
         let previous = report.check_loss(root)?;
         let child = id()?;
@@ -1389,7 +1389,7 @@ pub struct CopyInfo {
     pub generation: i64,
 }
 pub fn health(root: &Path) -> Result<Health> {
-    let dir = storage::directory(root, false)?;
+    let dir = storage::lease(root, false)?;
     dir.try_lock_shared()?;
     health_under_lock(root)
 }
@@ -1454,7 +1454,7 @@ fn health_under_lock(root: &Path) -> Result<Health> {
 /// Active clients hold a shared lease. Publish the pause under the
 /// same gates as dispatch, then defer copying to exclusive startup.
 pub fn choose(root: &Path, id: &str) -> Result<()> {
-    let dir = storage::directory(root, false)?;
+    let dir = storage::lease(root, false)?;
     let quiet = match dir.try_lock() {
         Ok(()) => true,
         Err(std::fs::TryLockError::WouldBlock) => {
