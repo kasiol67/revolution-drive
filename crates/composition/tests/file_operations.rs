@@ -3749,6 +3749,30 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         review.approve(&root, capture().await.unwrap()).unwrap();
         assert!(f.drive.requests().is_empty());
         assert_eq!(fs::read(&path).unwrap(), b"other edit");
+        if choice == Choice::Local {
+            use std::{sync::atomic::Ordering, time::SystemTime};
+            let before = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            f.drive.throttle_item.store(true, Ordering::Relaxed);
+            let held =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                    .await
+                    .unwrap();
+            assert_eq!(held.failures.len(), 1);
+            let status = f.state().uploads().unwrap().remove(0);
+            assert!(status.deadline >= before + 120);
+            assert_eq!((status.writes, status.probes), (0, 0));
+            f.idle().await;
+            assert_eq!(f.drive.throttled_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(fs::read(&path).unwrap(), b"other edit");
+            assert_eq!(f.drive.content("sample").unwrap(), "cloud");
+            assert!(f.drive.requests().is_empty());
+            f.drive.throttle_item.store(false, Ordering::Relaxed);
+            f.advance_upload_deadline();
+        }
         f.pass().await;
         let expected = if choice == Choice::Local {
             "other edit"

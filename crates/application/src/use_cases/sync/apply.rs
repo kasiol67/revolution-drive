@@ -1215,9 +1215,6 @@ where
         path: &Path,
         selection: &DriveItemId,
     ) -> Result<(), AppError> {
-        if let UploadKind::Update(id) = kind {
-            self.preserve_review(id).await?;
-        }
         // Taken before reading: if the file changes during the upload, its
         // new mtime marks it as changed for the next sync.
         let meta = self.local_meta(path)?;
@@ -1263,14 +1260,20 @@ where
         };
         if self.store.journal().is_some() {
             if let Some(id) = id {
-                let current = match self.drive.item(&token, id).await {
+                let preparation = async {
+                    self.preserve_review(id).await?;
+                    self.drive.item(&token, id).await.map_err(AppError::Drive)
+                }
+                .await;
+                let current = match preparation {
                     Ok(item) => item,
-                    Err(error) => {
+                    Err(AppError::Drive(error)) => {
                         // Persist a failed read in the very same budget. It
                         // never counts as a content dispatch.
                         self.begin("update", Some(id), parent.as_ref(), path, digest.clone())?;
                         return Err(AppError::Drive(error.before_upload()));
                     }
+                    Err(error) => return Err(error),
                 };
                 if target.check_existing(&current).is_err() {
                     self.hold(id, path);

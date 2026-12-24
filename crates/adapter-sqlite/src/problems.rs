@@ -67,6 +67,8 @@ struct Ledger {
     withdrawn: BTreeSet<String>,
     signals: BTreeMap<String, Category>,
     #[serde(default)]
+    refresh: BTreeMap<String, Category>,
+    #[serde(default)]
     files: BTreeMap<String, Vec<(String, String)>>,
     reminder: u32,
 }
@@ -331,6 +333,20 @@ impl SqliteSyncState {
             Ok(())
         })
     }
+    pub fn signal_refresh(
+        &self,
+        owner: &AccountId,
+        category: Option<Category>,
+    ) -> Result<(), PortError> {
+        self.ledger(|ledger| {
+            if let Some(kind) = category {
+                ledger.refresh.insert(owner.to_string(), kind);
+            } else {
+                ledger.refresh.remove(owner.as_str());
+            }
+            Ok(())
+        })
+    }
     pub fn signal(&self, owner: &str, category: Option<Category>) -> Result<(), PortError> {
         self.ledger(|ledger| {
             if let Some(kind) = category {
@@ -371,6 +387,10 @@ impl SqliteSyncState {
                 for (path,proof) in rows{
                     issues.push(Issue{account:owner.clone(),category:Category::Download,path:path.clone(),proof:proof.clone(),upload:None});
                 }
+            }
+            ledger.refresh.retain(|owner,_|active(owner));
+            for (owner,kind) in &ledger.refresh{
+                issues.push(Issue{account:owner.clone(),category:*kind,path:String::new(),proof:hash(&format!("refresh{kind:?}")),upload:None});
             }
             ledger.signals.retain(|owner,_|active(owner));
             for (owner,kind) in &ledger.signals{

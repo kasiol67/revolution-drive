@@ -133,6 +133,11 @@ impl AccountStream {
         )
         .execute(&self.account)
         .await;
+        let _ = record_refresh(
+            &self.services.local.state,
+            &self.account.id,
+            result.as_ref().err(),
+        );
         match result {
             Ok(update) => {
                 self.state.index_changed(&update);
@@ -160,6 +165,26 @@ impl AccountStream {
     }
 }
 
+fn record_refresh(
+    state: &revolution_drive_adapter_sqlite::SqliteSyncState,
+    owner: &revolution_drive_domain::AccountId,
+    error: Option<&revolution_drive_application::AppError>,
+) -> Result<(), revolution_drive_application::ports::PortError> {
+    use crate::problems::Category;
+    use revolution_drive_application::AppError;
+    state.signal_refresh(
+        owner,
+        error.map(|e| match e {
+            AppError::Auth(_)
+            | AppError::Credentials(_)
+            | AppError::MissingCredentials(_)
+            | AppError::AccountNotFound(_) => Category::SignIn,
+            AppError::Drive(e) if e.is_revoked() || e.is_locked() => Category::SignIn,
+            AppError::Drive(_) => Category::Offline,
+            _ => Category::Storage,
+        }),
+    )
+}
 impl StreamBackend for AccountStream {
     fn attr(&self, id: NodeId) -> Option<NodeAttr> {
         self.fs().attr(id)
@@ -535,4 +560,44 @@ pub fn is_empty_dir(path: &Path) -> bool {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+#[test]
+fn refresh_warnings_track_revocation_and_clear_independently_of_mounts() {
+    use crate::problems::{Category, Request};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::{AppError, ports::PortError};
+    use revolution_drive_domain::{AccountId, Email};
+    let temp = tempfile::tempdir().unwrap();
+    let state = Profile::initialize(temp.path()).unwrap().0;
+    let owners = [AccountId::new("one"), AccountId::new("two")];
+    let a = &owners[0];
+    state.signal(a.as_str(), Some(Category::Mount)).unwrap();
+    for (error, kind) in [
+        (
+            AppError::MissingCredentials(Email::parse("one@example.invalid").unwrap()),
+            Category::SignIn,
+        ),
+        (AppError::Drive(PortError::revoked()), Category::SignIn),
+        (
+            AppError::Drive(PortError::new("offline")),
+            Category::Offline,
+        ),
+        (AppError::Storage(PortError::isolation()), Category::Storage),
+    ] {
+        record_refresh(&state, a, Some(&error)).unwrap();
+        let view = state.problems(&owners, "1", Request::Inspect).unwrap();
+        assert_eq!(view.issues.len(), 2);
+        assert!(view.issues.iter().all(|i| i.account == "one"));
+        assert!(view.issues.iter().any(|i| i.category == kind));
+    }
+    drop(state);
+    let state = Profile::open(temp.path()).unwrap().0;
+    let notice = state.problems(&owners, "1", Request::Poll(true)).unwrap();
+    assert_eq!(notice.notices.len(), 2);
+    record_refresh(&state, a, None).unwrap();
+    let remaining = state.problems(&owners, "1", Request::Poll(true)).unwrap();
+    assert_eq!(remaining.issues.len(), 1);
+    assert_eq!(remaining.issues[0].category, Category::Mount);
+    assert_eq!(remaining.withdraw.len(), 1);
 }

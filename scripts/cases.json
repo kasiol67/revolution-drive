@@ -504,7 +504,8 @@
       "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
-      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers"
+      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
     ],
     "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes."
   },
@@ -518,7 +519,8 @@
       "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
-      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers"
+      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
     ],
     "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets."
   },
@@ -540,7 +542,8 @@
       "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
-      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers"
+      "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
     ],
     "gap": "Large listing and combined pin smoke"
   },

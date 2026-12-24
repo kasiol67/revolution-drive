@@ -313,6 +313,9 @@ async fn run(
                         _ => None,
                     };
                     if let Some((account, kind)) = signal {
+                        // This callback runs for Mirror accounts only. A
+                        // former mount no longer owns their refresh warnings.
+                        let _ = services.local.state.signal_refresh(&account.id, None);
                         let _ = services.local.state.signal(account.id.as_str(), kind);
                     }
                     on_event(&i18n, &reporter, &status, &errors, event)
