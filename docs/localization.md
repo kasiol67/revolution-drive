@@ -32,7 +32,7 @@ The [English examples](examples/locales/en-US/main.ftl) and [Polish examples](ex
 | `gui-export-replace-body` | `{ $format }` is the real export format. Warn about the effect on collaborators and potential formatting loss. |
 | `gui-language-system` | Choosing this option restores automatic language selection across accounts. |
 
-The optional single-version conflict actions remain subject to the separate [interface decision](interface.md#3-problems-and-conflicts). A sample message never enables an action.
+The [regular-file choices](interface.md#3-problems-and-conflicts) require localized consequences and protection of displaced bytes. A translation alone never authorizes an action.
 
 ## Selection and fallback
 
@@ -78,6 +78,12 @@ All four shipped catalogs include initial copy for the [planned views](interface
 | space-* | Display [required, available and missing capacity](storage-management.md#settings-and-notifications), preserving the current file. |
 
 LC01 and the catalog rendering fixture cover resources only. Verify truncation, assistive labels, dismissal, re-rendering after restart and no operation replay in the actual clients before closing the UI and localization gaps.
+
+## Phase 3.1 messages
+
+Use Fluent in en-US, pl, es and pt-BR. Replace the reconstruction offer with [reconfiguration guidance](sqlite-recovery.md#when-no-backup-is-usable) only after confirmed loss. Distinguish an unavailable location, no matching backups and rejected copies. Name the required new empty location and explain what happens to old files. Keep the wording for first setup and Add account separate.
+
+For [notifications](interface.md#notifications-and-system-tray-behavior), translate group counts, failed versus unconfirmed uploads, remaining choices, reminder settings and accessible tray states. Use neutral desktop summaries and private details. Test Polish plural forms including 1, 2, 5, 12 and 22. Rendering, switching languages or following a notification must never decide a conflict, retry a transfer or acknowledge a safety incident.
 
 ## Verification
 

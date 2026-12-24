@@ -73,6 +73,26 @@ Keep an export mapping with the account, source Drive ID, native type, source ve
 3. Commit verified results, journal acknowledgement and mapping updates together. Preserve uncertainty across restart. Reconcile by original ID and revision before retry, including an already accepted Trash request. Hold ambiguous creates and competing edits. Preserve both sides of each deferred conflict.
 4. During [recovery](sqlite-recovery.md#recovery-procedure) allow private diagnosis and read-only comparison only. Replan after explicit current approval. Never replay a restored cursor across an unverified gap. Ordinary Resume, restored space and archive reconnect cannot authorize an incident. Cleanup, cache movement and history retention generate zero Drive mutations.
 
+## Upload retries
+
+Use one policy for Mirror, Stream, the CLI, the desktop and manual retry. Scope one retry budget to an account, operation and immutable content revision. A different file, unchanged rescan, worker restart or account switch cannot silently reset the original budget. Applying this policy must leave the Trash, retention, storage and recovery rules intact.
+
+| Evidence | Decision |
+| --- | --- |
+| A transient error proves that the write did not take effect | Retry the same operation when due and still permitted. |
+| A response was lost, a timeout occurred after dispatch or acceptance is uncertain | Use the next round to verify the result without writing. Keep the original operation and staged bytes. |
+| Trusted evidence confirms the exact write | Record one success, atomically update the mapping and dismiss the resolved problem. Never resend. |
+| Evidence shows a competing edit or an ambiguous match | Hold the file. Offer comparison or read-only verification as applicable. Never create an extra copy to escape uncertainty. |
+| A permission, authorization, storage or other persistent condition prevents progress | Show the specific corrective action. Avoid futile requests and keep the data safe. Resume only after fresh checks. |
+
+1. Allow one initial dispatch and **at most three automatic rounds**. The first is due 5 seconds after the initial failure. Wait 15 seconds after the first unsuccessful round and 30 seconds after the second. Honor a longer provider delay. Verification and retry share this budget. Do not multiply attempts across UI, workers, HTTP helpers, resumable sessions or rescans.
+2. Persist the operation, evidence, attempt stage, deadline and reason before scheduling. Claim each due round once even with concurrent workers. Do not spend a round while merely paused, offline or waiting for capacity. A timer or a reconnect cannot override a longer deadline. Restart must not create a burst of catch-up requests.
+3. For an uncertain result, check the original account, drive, stable ID or reliable creation evidence, parent, base revision, expected content and available provider receipts. A matching name, a lone negative lookup, or an incomplete list is insufficient. While uncertainty remains, only verify. A proven non-commit permits a later retry within the remaining budget. If verification and a safe continuation share a round, permit at most one mutating dispatch for that round. Never send without renewed evidence.
+4. After the final unsuccessful round keep a durable, actionable problem. Distinguish **Upload failed** from **Upload could not be confirmed**. Include the reason and actual attempts in the details. Preserve bytes, pause only the affected scope and continue independent work. Report a permanent error earlier if it needs user intervention.
+5. [Manual retry](interface.md#notifications-and-system-tray-behavior) revalidates the operation and any uncertain outcome first. Coalesce repeated clicks and use the same operation identity. A new user-requested cycle requires a still-applicable, safely retryable transfer. Never turn a stale selection or an unresolved create into another write. Review superseded local content separately. Reminder timers never start transfers.
+
+The phase 3 journal counts some pre-dispatch deferrals in a shared counter. Trace all retry layers. Keep the upload budget separate from storage waits, ordinary maintenance and the safeguards for other operation types. A global change to the journal limit would affect unrelated operations.
+
 ## Restart boundaries in phase 3
 
 Production Stream routes uploads, moves, folder creation, Trash and restore through the state journal. Recheck the local lease and independent pauses on Google requests, including upload chunks. A confirmed staged create still present at restart is held instead of sent again. Pending or uploading data cannot be silently discarded by unlink. A divergent staged edit stays local for review. The in-memory adapter still exercises the historical conflict-copy behavior without a durable journal. Stream currently records the immediate provider coordinate. Verification of every shared drive root and automated reattachment of uncertain stages need further work.

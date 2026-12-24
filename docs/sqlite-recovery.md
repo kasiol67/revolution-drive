@@ -2,9 +2,25 @@
 
 **Implementation specification for Codex · Release 0.1.0**
 
-It defines the expected behavior and acceptance tests. It does not certify that recovery has been implemented.
+This guide describes the approved behavior and acceptance tests. For the current implementation, see [database status](database.md#phase-3-implementation).
 
-> **Restore automatically. Resume only after review.** On confirmed damage or loss of the sync database, restore the newest verified, compatible backup into an isolated local location without asking for permission. Compare it with current data, show the results and wait for an explicit user decision. Even a clean comparison with zero differences requires approval. There is no automatic resume.
+> **Restore automatically. Resume only after review.** For confirmed loss or damage, restore the newest verified, compatible copy in isolation if one exists. Compare it with current data, show the results and wait for an explicit user decision, even at zero differences. If a complete search confirms that no usable backup exists, follow [account reconfiguration](#when-no-backup-is-usable).
+
+## Automatic backup policy
+
+**For users.** These backups protect your sync records and file associations. They do not contain your documents. Optional [file version history](versioning.md) has its own schedule and storage. There is no schedule to configure.
+
+| When a copy is made | How many are kept |
+| --- | --- |
+| Once per hour if the saved state has changed | Six most recent verified hourly copies |
+| Once per day while the app runs | Seven most recent verified daily copies |
+| Before a database upgrade | Three most recent verified pre-migration copies |
+| Before a restore or repair | Until the outcome is confirmed |
+| When you choose **Create backup** | Listed separately, outside automatic rotation |
+
+If the computer was off, the app checks what is due when it starts or wakes. It makes only the currently due copies, even if several intervals have passed. Each new copy must pass verification before an older one can be retired. A failed copy leaves earlier good copies intact. A damaged database is preserved separately.
+
+Find the copies under `backups/` in the [local app data folder](#backup-policy). **Advanced → Databases** shows health, last successful backup, verified count and space used. It offers manual checks, backup and restore. If a copy fails, open **Problems** for the reason and the safe next step. A backup can be restored automatically. Synchronization stays paused until you review the report and approve. [If every usable copy is lost](#when-no-backup-is-usable), keep your old files and set up the accounts in new empty folders.
 
 Read [Recovery rules](#recovery-rules) first. Then use the relevant section for [backups](#backup-policy), [diagnosis](#diagnosis), [recovery](#recovery-procedure), [user approval](#review-and-resume), [index rebuilds](#index-rebuilds) or [tests](#acceptance-tests).
 
@@ -29,21 +45,29 @@ The phase 2 [state adapter](../crates/adapter-sqlite/src/lib.rs) and [Stream ada
 
 Persist an installation ID and initialization record outside the databases. Recognize an existing installation through its profile, account configuration, backup inventory, staging and other durable evidence. Support the first upgrade of installations that predate the record. A missing marker alone never proves a new installation.
 
-Only explicit first-time initialization may create an empty authoritative database. Open existing databases without a create flag. Treat a missing, zero-length or unexpectedly empty state database on a known installation as possible state loss. If identity is uncertain, enter recovery and keep writes disabled.
+Only verified first setup may initialize a first profile. The separate [reconfiguration flow](#when-no-backup-is-usable) can create a fresh, isolated profile after confirmed loss. Open existing databases without a create flag. Treat a missing, zero-length or unexpectedly empty state database on a known installation as possible state loss. If identity is uncertain, enter recovery and keep writes disabled.
+
+## Startup decision
+
+Resolve the following states before using any normal database creation path. Persist an installation identity, completed setup state and prior root identities outside SQLite and its backup rotation in protected local storage. Record root changes safely and retain the history needed to reject previous destinations. Do not store credentials there.
+
+| Evidence | Required outcome |
+| --- | --- |
+| First setup on a verified accessible empty profile with no previous-use evidence | Show normal onboarding. Require a deliberate initialization. No loss warning. |
+| Healthy existing profile and **Add account** | Use ordinary account setup without a recovery prompt or reset. |
+| Access denied, unavailable mount, locked storage, out of space, unreadable backup location or uncertain initialization | Explain the actual condition. Retry diagnosis and keep dependent writes paused. Never declare all copies lost from incomplete evidence. |
+| Newer or unknown schema or foreign installation | Require compatible software or the correct profile. No downgrade or silent reset. |
+| Only a rebuildable index is damaged | Follow [index rebuilds](#index-rebuilds). Keep the authoritative state, durable names, pins and pending writes intact. |
+| Confirmed loss of authoritative state with a valid bound copy | Pause every account and automatically restore in isolation. Present one report. |
+| Confirmed loss with a complete search and no usable copy | Require [new account setup](#when-no-backup-is-usable) for all affected accounts. Never guess old associations. |
+
+A completely erased installation may be indistinguishable from a new one. Do not claim detection without evidence. Avoid adopting pre-existing files on first setup. In ambiguous situations keep the old data isolated and ask for review.
 
 ## Backup policy
 
 Use the existing application data directory returned by the [configuration adapter](../crates/adapter-config/src/lib.rs). The usual native location is `~/.local/share/revolution-drive/`. Flatpak normally uses `~/.var/app/io.github.kasiol67.RevolutionDrive/data/revolution-drive/`. Check the actual filesystem and keep the directory outside all sync and archive roots.
 
-| Backup of authoritative state | Trigger | Default retention |
-| --- | --- | --- |
-| Hourly | Every hour if committed state changed since the last hourly capture | Last 6 verified copies |
-| Daily | Once per day | Last 7 verified copies |
-| Before migration | Before each schema upgrade of a database containing durable state | Last 3 verified pre-migration copies |
-| Before recovery | Before every restore or repair, including a manual restore | Keep until the recovery outcome is confirmed |
-| Manual | User selects **Create backup** | List separately. Never silently rotate it as a scheduled backup. |
-
-Allow users to configure the schedule and retention in **Settings → Advanced → Databases**. Mandatory pre-migration and pre-recovery safeguards remain in force. Run a due backup after startup when the database is healthy. Never back up a suspect or unreviewed candidate into the normal rotation.
+Implement the [automatic backup policy](#automatic-backup-policy) as a fixed application policy. Check at startup, on wake and regularly while running, even if a healthy profile has a manual sync pause. Compute due time from verified generations and durable capture times. Handle clock jumps and restarts. Coalesce missed work, prevent overlapping runs and never loop to replay missed hours. A single verified capture may satisfy coincident schedules if both independent retention rules remain correct. Never rotate in a suspect source or unapproved candidate. A failed capture remains due and retries with bounded delay when safe. Report a persistent problem without opening a dialog.
 
 Use separate local subdirectories under `backups/` for each class. Keep damaged originals under `recovery/damaged/<incident-id>/` for **30 days** by default. Never age out an unresolved incident, the only usable recovery source or evidence still needed to recover outstanding work. Show space usage and failed backup attempts. A failed backup must never displace a verified copy.
 
@@ -132,6 +156,16 @@ Show the incident and report revision, affected accounts, selected backup time a
 
 Closing the window, inactivity, pressing Escape, ordinary Resume, Sync now, reconnecting, restarting and automatic retries never count as approval. A background service cannot approve recovery. A user who selects a manual backup still reviews the results separately.
 
+### One report for every account
+
+Keep one review window per recovery incident. Group differences by account, folder and file. Show both versions, timestamps, sizes, paths, availability, pending transfers, direction, proposed effect and unresolved count. Offer search, filters, sorting, previews where supported and selection of multiple compatible rows. Use a single summary even for thousands of differences. Never open a dialog per file.
+
+Use [the conflict choices](interface.md#3-problems-and-conflicts). For two verified regular versions offer local, Drive, both and later. For one-sided differences offer only applicable download or upload actions after proving identity and intent. Treat a disappearance or an ambiguous create separately. Missing evidence alone cannot authorize a deletion, new upload or overwrite. Show the planned destination, required permissions and shared-folder consequences. Preserve a recoverable copy of displaced content even with optional versioning disabled. Disable unsafe choices with a reason.
+
+Record decisions durably in private incident state against the viewed account, item, local identity, revisions and report. Decisions made during analysis must have zero external effects. On reopen, preserve still-valid choices and flag stale ones. Never preselect an overwrite. Offer a batch preview with counts and consequences. Skip incompatible rows and explain why. Keep ambiguous identities out of bulk decisions. **Later** keeps recovery paused. Ordinary conflicts outside recovery may allow unrelated work.
+
+Require zero **unresolved blocking decisions**, even if the historical count of differences is nonzero. A decision needs evidence, a validated effect and current preconditions. Never hide a discrepancy by resetting a counter. Recheck all inputs before activation, invalidate stale choices and require a new review after changes. Replan from verified evidence after approval. Revalidate each intended effect again before dispatch.
+
 ### Approval and activation
 
 1. Bind approval to the current incident, candidate, report revision, affected accounts and reviewed inputs. Recheck for local changes, account changes, newer remote revisions and changes to pending operations. If the comparison is stale, invalidate approval and present updated results.
@@ -141,9 +175,18 @@ Closing the window, inactivity, pressing Escape, ordinary Resume, Sync now, reco
 
 ## When no backup is usable
 
-Keep synchronization blocked and show **Start reconstruction**, **Show details** and **Close application**. Explain that reconstruction compares local and remote data and may leave unidentified files. Start it only on an explicit request. Build an isolated candidate from verified information. Never initialize an empty live database and launch a first sync.
+On confirmed loss of the shared authoritative database with no usable matching backup, stop all normal dispatch. Explain which accounts require setup. Distinguish absent copies from rejected copies. Show the actual reason when a damaged database is still present. A missing database on a known profile with no backups can use this wording.
 
-SQLite recovery tools may be used on a disposable copy as a last resort. Salvaged rows are untrusted hints. They can contain obsolete or previously deleted records. Never use them alone to authorize an upload, overwrite, deletion or restoration. Preserve unresolved data and offer a retry. A reconstructed candidate follows the same full analysis and explicit approval procedure.
+> **Set up your accounts again**
+>
+> Revolution Drive could not find the sync database or a matching backup. Choose a new, empty sync folder for each affected account. Your previous files will stay where they are. Unsynced changes may exist only in those folders or in pending transfers.
+
+Offer **Set up again**, **Retry detection** and **Close application**. Preserve the incident on close, cancel, interruption and restart. A retry searches again without altering data. Disable automatic and manual reconstruction of old mappings in GTK, CLI, services and legacy entry points. Never infer ownership from a name, path, digest or timestamp. Do not remove prior evidence, local trees, staged bytes, conflicts, pins, unsent versions or the bound archive.
+
+1. Require explicit setup of each affected account. Identify the original account before offering any preserved work. Keep access secrets in the existing protected store. Do not revoke a grant or sign in automatically as a side effect of loss.
+2. Require new, distinct, empty synchronization locations. Reject all known former roots, even empty ones, and aliases, descendants, ancestors and overlap with other accounts, private state, staging, caches, archives or mounts used for sync. Revalidate actual directory identities and emptiness immediately before committing. For unknown old roots create a fresh private child in an approved location and report the uncertainty. Never treat a missing mount as an empty folder.
+3. Build a separate local profile generation. Never open an empty replacement as the old installation. Make restarts idempotent and preserve the original profile. Do not automatically replay its queue, adopt paths, prune history or bind an unverified archive. Offer protected pending data for inspection or safe export after ownership is verified.
+4. Show the new bindings, expected initial downloads, untouched old locations and remaining pending work together. Require explicit confirmation before starting the new sync. Recheck the account and all independent pauses. Initial absence in an empty root can never propagate a deletion. No writes to Drive, old synchronized trees or archives during diagnosis or reconfiguration.
 
 ## Index rebuilds
 
@@ -155,7 +198,7 @@ SQLite recovery tools may be used on a disposable copy as a last resort. Salvage
 
 Add **Settings → Advanced → Databases**. For each database, display purpose, status, size, last successful check, last verified backup if applicable and any unresolved recovery. Distinguish a restored database awaiting approval from a healthy, actively syncing profile.
 
-Offer **Check integrity**, **Create backup**, **View backups**, **Restore selected backup**, **Rebuild Drive index**, **Rebuild version history**, **View recovery report** and schedule and retention controls. Show progress and a safe cancellation point. Cancellation preserves the previous generation and never resumes sync implicitly. Keep reports free of credentials, tokens, upload session URLs and file contents. Keep account-specific paths inside the authorized review view.
+Offer **Check integrity**, **Create backup**, **View backups**, **Restore selected backup**, **Rebuild Drive index**, **Rebuild version history**, **View recovery report** and read-only backup status. Do not expose schedule or retention editors in the GUI or CLI. File history preferences remain separate. Show progress and a safe cancellation point. Cancellation preserves the previous generation and never resumes sync implicitly. Keep reports free of credentials, tokens, upload session URLs and file contents. Keep account-specific paths inside the authorized review view.
 
 Follow the [interface guide](interface.md) and [localization rules](localization.md). Use Fluent message IDs and parameters. Update all shipped catalogs. Keep application decisions independent of translated labels.
 
@@ -165,16 +208,16 @@ Use disposable local databases initialized by the application, real temporary fi
 
 | Test | Required result |
 | --- | --- |
-| New profile, legacy profile, missing database, empty database and missing marker | Only a verified first-time setup creates empty authoritative state. Existing profiles cannot start an accidental initial sync. |
+| New profile, legacy profile, missing database, empty database and missing marker | Verify fresh setup, addition of an account and confirmed loss separately. Only explicit setup creates fresh isolated state. No accidental initial sync. |
 | Live WAL and interrupted backup | A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run. |
-| Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, configuration, local-only storage and unresolved cases older than 30 days. |
+| Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, missed periods, absence of schedule editors, local-only storage and unresolved cases older than 30 days. |
 | Resource failures | Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot. |
 | Physical and logical corruption | Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient. |
 | Migration failure | Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts. |
 | Latest backup invalid | Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection. |
 | Snapshot predates later changes | Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay. |
 | Lost response and restart | Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action. |
-| No valid backup | Keep all data. Require explicit reconstruction, then an independent review and approval. |
+| No valid backup | Preserve every old file and pending byte. Require reconfiguration in new empty roots. Reject reconstruction, old roots and aliases. Verify cancellation, restart and zero remote writes. |
 | Drive and version indexes | Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation. |
 | Zero differences | Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report. |
 | Dismissal, stale approval and headless startup | Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval. |

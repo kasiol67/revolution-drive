@@ -40,9 +40,17 @@ Put a durable operation journal in `state.sqlite3`, outside the rebuildable inde
 
 ## Recovery and related state contracts
 
-The [backup and recovery specification](sqlite-recovery.md) requires installation identity, initialization, independent pauses, incident phase and reviewed revision outside backup rotation. Validate private local storage before every open. Preserve matching sidecars under recovery/damaged per incident. Use separate hourly, daily, pre-migration, pre-recovery and manual classes under backups. Require verified online snapshots and retain previous usable generations during failures. On confirmed loss or damage restore into an isolated incident candidate automatically. Compare every account without mutations, then require a fresh, complete, explicitly approved report before activation, even for zero differences.
+The [backup and recovery specification](sqlite-recovery.md) requires installation identity, initialization, independent pauses, incident phase and reviewed revision outside backup rotation. Validate private local storage before every open. Preserve matching sidecars under recovery/damaged per incident. Use separate hourly, daily, pre-migration, pre-recovery and manual classes under backups. Require verified online snapshots and retain previous usable generations during failures. On confirmed loss or damage restore a compatible verified backup into an isolated incident candidate automatically if one is available. Compare every account without mutations, then require a fresh, complete, explicitly approved report before activation, even for zero differences.
 
 Keep [mass incidents](mass-change-protection.md) independent of restored state. Track the original operation, version and archive binding outside the rebuildable [versions.sqlite3 lookup index](versioning.md#responsibilities). Rebuild only from verified committed manifests, objects and pending evidence. Keep versioning/pending in private hidden local home storage. Apply [space checks](storage-management.md#space-checks) to backups, migrations, staging and recovery. No generic cleanup may touch these records.
+
+## Phase 3.1 storage requirements
+
+- Keep setup history and former roots outside the database rotation. Write and verify a new profile generation separately from the preserved originals. Make interrupted reconfiguration recoverable with no implicit activation. A change to an account list must never overwrite the installation marker of a known earlier generation.
+- Bind proposed choices to the exact incident, candidate, identity and evidence. Store those choices independently of an untrusted snapshot. Track unresolved blockers separately from the total differences seen. Preserve a reason for each rejected action. If durable evidence cannot be saved, keep the pause.
+- Persist [upload retry state](synchronization.md#upload-retries), the deadline, verification outcome, issue identity and reminder status. Use stable local references for notification targets. Store neither secrets nor session URLs. Reconcile pending work across process death. If the schema changes, upgrade transactionally after a verified backup and a migration rehearsal.
+- Check for partial loss of mappings and journal entries as well as a completely emptied table. Exercise missing individual rows in otherwise populated tables. Distinguish legitimate retirement from unexplained loss using durable consistency evidence. Document which cases remain undetectable. Never use an ambiguous absence to infer deletion.
+- Complete safe replacement of a damaged Stream projection only after its authoritative names and pending edits are protected and the isolated rebuild is fully verified. A delayed creation receipt cannot revive stale metadata or authorize a write to an obsolete identity.
 
 ## Phase 3 implementation
 
@@ -74,11 +82,11 @@ Background verification writes a maintenance marker before the first check. Ever
 
 The host persists a manual pause separately from recovery. Reopening for inspection does not enable dispatch. Only explicit Resume can clear the manual flag. A provisional COMMIT cannot be resolved from an older backup after state loss. Quarantine remains in effect. SQLite subdirectories stay on the profile device. A required version reference in an operation blocks dispatch until support for verified capture is implemented.
 
-If no snapshot can be used, an explicit reconstruction request prepares an isolated schema for comparison. No mapping is inferred from names, sizes or timestamps. The normal survey and a separate approval are still required. A populated installation with missing identity evidence remains paused pending resolution.
+The original phase 3 reconstruction request could only prepare an isolated schema. It is superseded by [explicit reconfiguration](sqlite-recovery.md#when-no-backup-is-usable). A missing or unreadable database alone never authorizes fresh initialization.
 
 Under an installation, open descriptors must match both the device and Linux mount ID of their parent. Unknown mount identity or a nested bind mount blocks access, including on the same filesystem. A busy maintenance lock stops the attempted operation without selecting an older snapshot.
 
-Settings validation compares the device and filesystem-relative locations of the synchronization root and private directories. It resolves paths through the mount IDs of existing ancestors, including bind mounts above the installation. Unavailable mount evidence blocks validation before setup and reconstruction.
+Settings validation compares the device and filesystem-relative locations of the synchronization root and private directories. It resolves paths through the mount IDs of existing ancestors, including bind mounts above the installation. Unavailable mount evidence blocks validation before setup and profile replacement.
 
 The state journal loads unresolved content conflicts per account before reconciling pending operations. The reason is independent of the UI language. A local inode, when available, supplements the original path, provider ID and saved revision. Mapping removal and dispatch check unresolved records in the write transaction. Deselecting can invalidate an inode without releasing a conflict. An exact confirmed Trash or a separately verified uncertain result records the corresponding decision. Neither clears a conflicting version.
 

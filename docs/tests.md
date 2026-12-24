@@ -243,16 +243,16 @@ Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. E
 
 | ID | Arrange and act | Required assertions |
 | --- | --- | --- |
-| DB01 | New profile, legacy profile, missing database, empty database and missing marker | Only a verified first-time setup creates empty authoritative state. Existing profiles cannot start an accidental initial sync. |
+| DB01 | New profile, legacy profile, missing database, empty database and missing marker | Verify fresh setup, addition of an account and confirmed loss separately. Only explicit setup creates fresh isolated state. No accidental initial sync. |
 | DB02 | Live WAL and interrupted backup | A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run. |
-| DB03 | Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, configuration, local-only storage and unresolved cases older than 30 days. |
+| DB03 | Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, missed periods, absence of schedule editors, local-only storage and unresolved cases older than 30 days. |
 | DB04 | Resource failures | Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot. |
 | DB05 | Physical and logical corruption | Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient. |
 | DB06 | Migration failure | Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts. |
 | DB07 | Latest backup invalid | Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection. |
 | DB08 | Snapshot predates later changes | Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay. |
 | DB09 | Lost response and restart | Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action. |
-| DB10 | No valid backup | Keep all data. Require explicit reconstruction, then an independent review and approval. |
+| DB10 | No valid backup | Preserve every old file and pending byte. Require reconfiguration in new empty roots. Reject reconstruction, old roots and aliases. Verify cancellation, restart and zero remote writes. |
 | DB11 | Drive and version indexes | Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation. |
 | DB12 | Zero differences | Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report. |
 | DB13 | Dismissal, stale approval and headless startup | Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval. |
@@ -279,6 +279,27 @@ Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. E
 | DS13 | Independent pauses | Restore capacity during a global mass change pause, a manual pause and SQLite recovery. Restart. No blocked operation resumes until its own conditions and required approvals are satisfied. |
 | DS14 | Cache move | Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files. |
 | DS15 | UI and localization | Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings, recovery actions and English and Polish messages. |
+
+## Phase 3.1 acceptance checks
+
+Extend the existing cases below with executable tests. The checks are additive. Preserve every earlier case and test association, including coverage of the old reconstruction entry point. Convert the obsolete success expectation into proof that the old entry cannot bypass safe reconfiguration. Preserve its original protections and add independent tests for the replacement path. Never mark a case complete because the specification changed.
+
+Use a disposable home, actual small files, synthetic Drive and account records, test databases, a controllable clock, fake notification and tray backends, and an isolated display and session bus. Count attempted mutations and read-only checks separately. Record expected and observed owner, item, revision, request count, held bytes, foreground requests and pause reasons.
+
+| Existing cases | Exercise | Required result |
+| --- | --- | --- |
+| DB01, DB07, DB10 | Start fresh, add an account, upgrade a legacy installation, deny access, lose a mount, remove the database, reject the newest copy and then exhaust all copies. | Only confirmed total loss after complete inspection offers reconfiguration. Prefer an older verified copy. No accidental initial sync. |
+| DB10, FS08, TR05 | Two accounts, nonempty destination, old but empty root, parent, child, symlink, bind alias, unavailable storage, directory replaced after validation, interrupted setup and restart. | Reject dangerous roots. Preserve old trees, conflicts, archive and staging. No remote writes. Successful setup uses distinct verified empty roots and explicit consent. |
+| DB02 to DB06, DB15, RC03 | Kill a real disposable worker during publication, migration, activation and rollback. Inject storage faults and remove individual rows while other rows remain. | Keep the last verified copy and consistent generation. No inferred deletion. Explain any condition for which detection cannot be proven. |
+| DB03, DS12 | Change state, wait without changes, simulate sleep and clock jumps, overlap copies, fail verification, restore and migrate. | Keep six hourly, seven daily and three pre-migration generations. Keep manual and unresolved recovery copies separate. No missed-hour burst, schedule editor or premature retirement. |
+| DB08, DB09, DB12 to DB16, CF01, CF02 | Review 100 uploads and 30 renames, two accounts with duplicate names, one-sided losses, competing edits, incompatible bulk choices, restart and changed inputs. | One review window. Preserve bytes, choices and blockers. Reject stale or implicit approval. Explicit approval even at zero differences. No effect during analysis. Recheck after activation. |
+| DB11, ST01, ST02, RC02 | Damage only the Stream projection, interrupt rebuild and deliver a delayed create receipt after a newer remove. | Keep authoritative identity, pins and staged edits. Reject stale effects and incomplete generations. No account reset. |
+| RC01, RC02, FS05, DB09 | Fail the first attempt. Exercise 5, 15 and 30 second delays, a longer provider deadline, response loss after acceptance, restarted workers, permanent errors and concurrent manual retries. | At most three automatic rounds. No early claims or duplicate writes. Verification only while uncertain. Exactly one recorded success for a confirmed transfer. A blocked claim does not consume an attempt. |
+| UI01, UI02, RC01 | Fail 200 files in one burst. Repeat with a single issue, a second account, a similarly named file, no active window, a resolved item and a removed account. | One current summary per group, no focus steal. Correct click destination or safe stale state. No action on a different file. Retry only on explicit request after verification. |
+| UI01, UI02, LC06 | Simulate reminders, quiet mode, dismissal, sleep, restart, viewing a group, new problems and final resolution. | Automatic reminders at elapsed minutes 5, 30, 60 and 300. Test every fixed option and first only. No backlog burst. Viewing stops reminders. A dismissed notification cannot clear the problem. |
+| UI02, MC09, MC14, LC06, LC07 | Exercise every warning with sync active or paused, restart, no tray, missing notification service and language changes. | Preserve severity until resolved. No lost access to Problems or incident controls. No approval on click. Verify accessible labels, keyboard navigation, privacy, plurals and all four catalogs. |
+
+Test real installed desktop delivery separately under [the Flatpak plan](flatpak.md#desktop-notification-checks). Report untested environments and dependent features explicitly. Simulations do not establish installed behavior.
 
 ## Additional checks for built packages
 
@@ -364,7 +385,7 @@ Inject a provider edit after planning and before the final metadata check. Both 
 
 Inject a changed, absent or unreadable grandchild during the final folder check. Retain every mapping and send no Trash. Change a cached Stream item's parent or content before unlink. Exercise a 100-file timestamp-only pass, reject mode changes and deselection during an uncertain operation and verify manual pause through restart and recovery. A lost database with a provisional commit cannot yield a clean report.
 
-Simulate nine days of verified rotation, unchanged hours and an independent manual copy. Detach all backup classes, lose a newer generation and request reconstruction. Require a second review, a reported gap and no active replacement.
+Simulate nine days of verified rotation, unchanged hours and an independent manual copy. Detach all backup classes, lose a newer generation and request diagnosis. Distinguish unreachable backup storage from confirmed loss. Require no automatic replacement, no reconstruction and an explicit choice of fresh locations after total loss.
 
 Survey and explicitly approve an unchanged multi-file Mirror inventory with eight identical names. Preserve each ID and assigned local name, then verify an idle pass. With two live clients, inject an unexpected index during maintenance. Require denial across clients until exclusive revalidation.
 

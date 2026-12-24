@@ -2,11 +2,13 @@
 
 ## [Unreleased]
 
+- Specify phase 3.1 recovery in new folders, combined review, automatic database backup rules, bounded upload retries and desktop alerts. Implementation and installed verification are tracked separately.
+
 - Check the exact Trash entry before restore. Keep empty-folder operations separate from intentional recursive Trash and retain staged edits when Drive lacks revision evidence.
 
 - Hold both items during Stream replacement, preserve child deletion prompts across parent moves and detect unexpected loss of all rows in a state table. Allow isolated recovery during an independent mass pause.
 
-- Require explicit profile initialization. Support explicit isolated reconstruction when no backup is usable. Add local backup, read-only recovery analysis and reviewed activation with a second inventory. Preserve independent pauses and hold work with missing evidence.
+- Require explicit profile initialization. The initial reconstruction experiment is superseded by the approved reconfiguration policy. Add local backup, read-only recovery analysis and reviewed activation with a second inventory. Preserve independent pauses and hold work with missing evidence.
 - Check Stream content fingerprints and displayed deletion evidence. Evaluate the default mass-change limits on Mirror batches and individual Stream writes. Full settings, delays and incident resolution remain pending.
 - Journal Mirror effects and conflicts. Keep ambiguous outcomes across restart and reconcile confirmed Trash without resending the request.
 - Add independently versioned SQLite layouts, pre-upgrade snapshots, durable Stream name assignments and isolated recovery candidates. Affected profiles can remain paused pending review.

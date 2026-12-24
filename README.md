@@ -2,6 +2,12 @@
 
 An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Version 0.1.0 is in development. This draft can authorize a desktop client and run background synchronization. Do not use it with personal files. Integration and distribution remain blocked. Real Google sign-in is a separate manual developer check.
 
+## How your sync database is protected
+
+Revolution Drive keeps verified backups of its sync records in private local storage. It keeps six hourly copies when records change, seven daily copies and three copies from before database upgrades. Special recovery copies stay until the outcome is confirmed. Manual backups are separate. The application manages the schedule itself. These copies cannot replace backups of your files.
+
+The [backup and recovery guide](docs/sqlite-recovery.md#automatic-backup-policy) explains where to find the copies and what happens if the computer is off. The approved 0.1.0 workflow requires a single review before sync resumes. If all usable state is lost, keep your old folders intact and set up each affected account in a separate new, empty location. Check the [implementation status](docs/interface.md#implemented-phase-3-entry-points) before using a development build.
+
 ## Local sign-in
 
 On a new installation, choose **Create a new local profile** or run `revolution-drive initialize`. If you previously used the installation, check the data location before taking any action. Use `revolution-drive status` to check for a recovery pause and `revolution-drive backup` to request a verified manual snapshot.

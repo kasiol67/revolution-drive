@@ -68,15 +68,22 @@ Composition must establish a verified local profile and check [recovery state](s
 
 [Settings](../crates/domain/src/settings.rs) already default the shared Stream budget to 5 GiB with a 256 MiB minimum. [TOML settings](../crates/adapter-config/src/settings.rs) store cache_limit_bytes. Preserve explicit values during upgrades. [Stream startup](../crates/composition/src/stream.rs) uses blocks-v2 in cache storage and separate private staging. [Disk policy](storage-management.md) requires one allocation decision per operation across all backing filesystems, peak costs in bytes and separate protected pin, stage, backup and queue accounting. The full policy, cache relocation and guarded category cleanup remain pending.
 
+## Phase 3.1 delivery order
+
+1. Establish startup classification, verified backups, new-root reconfiguration, damaged projection recovery and evidence for partial state loss.
+2. Connect one incident review to durable per-file choices, independent holds and safe activation. Keep file operations out of the comparison phase.
+3. Enforce the upload budget in the worker and provider adapter. Make each problem addressable without exposing a path or an account in notification text.
+4. Implement native alert grouping, targeted navigation, reminder controls, warning icons, locale coverage and headless tests. Record GNOME and KDE Plasma installed checks for the separately authorized validation stage.
+
 ## Release gaps and proposed sequence
 
-[Release requirements](requirements.md) and the [case map](../scripts/cases.json) govern completion. Phase 3 is in progress. Phase 4 requires separate approval. Later sequencing is proposed. All items remain in scope for 0.1.0.
+[Release requirements](requirements.md) and the [case map](../scripts/cases.json) govern completion. Phase 3.1 is approved to finish the durability work and related user interactions. Phase 4 requires separate approval. Later sequencing is proposed. All items remain in scope for 0.1.0.
 
 1. Foundation and isolated regression are present. Keep extending crash, identity and path fixtures.
 2. Runtime authorization and account isolation are implemented within the tested boundaries above. Real desktop and installed checks remain open.
-3. Local SQLite startup, independent migrations, authoritative names, durable operation evidence, conflict records, backup rotation and reviewed recovery are wired. Rehearse interrupted upgrades, missing state, duplicate names, recovered operations and stale consent. Complete the remaining DB and RC cases before release, including reconstruction of missing identities, ambiguous publication and storage faults.
+3. Local SQLite startup, independent migrations, authoritative names, durable operation evidence, conflict records, backup rotation and reviewed recovery are wired. Rehearse interrupted upgrades, missing state, duplicate names, recovered operations and stale consent. For phase 3.1 complete [recovery and reconfiguration](sqlite-recovery.md#startup-decision), partial record loss detection, verified replacement of damaged Stream metadata, stale receipt handling, [bounded retries](synchronization.md#upload-retries), combined review, [desktop alerts](interface.md#notifications-and-system-tray-behavior) and their [acceptance checks](tests.md#phase-31-acceptance-checks). Keep all DB and RC cases required for release.
 4. After owner approval, complete both-direction mass detection and delayed dispatch, storage scheduling, retention-safe cleanup, cache relocation and the remaining recovery and incident controls. Complete optional capture, archive publication, history search, comparison, retention and restore.
 5. Complete persistent nested exclusions, protected cleanup and reselection. Remove the inherited Keep choice. Cover filename filters, interrupted work and replay.
 6. Bind exports and per-account replacement policies to source revisions. Test separate uploads, conversion failure and retries.
-7. Complete the language selector, account switcher, progress, conflict decisions, notifications, settings, bandwidth and tray fallback. Verify localized consequences for all safety flows.
-8. Verify real Stream and permissions on Fedora Atomic and both packaged architectures. Check installed recovery, offline access and separately authorized CIFS behavior. Exercise preview, beta and RC only after both verdicts pass. Only the owner promotes and publishes.
+7. Complete the language selector, account switcher, progress, settings and bandwidth controls. Retain and verify the review, notifications and tray fallback required in phase 3.1. Verify localized consequences for all safety flows.
+8. Verify real Stream and permissions on Fedora Atomic and both packaged architectures. Check installed recovery, GNOME and KDE Plasma on Wayland, offline access and separately authorized CIFS behavior. Exercise preview, beta and RC only after both verdicts pass. Only the owner promotes and publishes.
