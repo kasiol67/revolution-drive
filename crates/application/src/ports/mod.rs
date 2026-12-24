@@ -28,7 +28,7 @@ pub use drive::{
 };
 pub(crate) use drive::{restore_checked, revision_evidence, same_move_content, verified_trash};
 pub use drive_index::{DriveIndex, IndexStatus};
-pub use error::PortError;
+pub use error::{PortError, UploadFailure};
 pub use local_fs::{DirEntry, FileReader, FileWriter, LocalFileSystem, LocalMetadata};
 pub use settings::SettingsRepository;
 pub use staging::{StagedFile, StagedTarget, StagingArea};

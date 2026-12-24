@@ -443,6 +443,7 @@ pub(crate) fn start(
         let tx = state.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         schema::verify_pin(&tx, Kind::State, owner, pins[0])?;
         schema::occupancy(&tx)?;
+        tx.execute("UPDATE upload_budget SET terminal=rounds>=4,reason='unconfirmed' WHERE operation_id IN (SELECT operation_id FROM operations WHERE phase='sending')",[])?;
         if tx.execute(
             "UPDATE operations SET phase='uncertain' WHERE phase='sending'",
             [],

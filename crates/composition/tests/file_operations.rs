@@ -62,6 +62,11 @@ impl Fixture {
         )
     }
 
+    // Advance only this disposable profile to the next due round.
+    fn advance_upload_deadline(&self) {
+        let db = rusqlite::Connection::open(self.tmp.path().join("profile/state.sqlite3")).unwrap();
+        assert_eq!(db.execute("UPDATE operations SET retry_at=0 WHERE intent IN ('create','update','stream-create','stream-update') AND phase IN ('retry','uncertain')",[]).unwrap(),1);
+    }
     // Each call drops the worker, token provider, and database connection.
     async fn pass(&self) -> SyncReport {
         self.run(&[]).await
@@ -1657,6 +1662,11 @@ async fn lost_update_or_move_needs_id_content_and_current_destination() {
             .await
             .unwrap();
         assert_eq!(report.failures.len(), 1);
+        if !moved {
+            assert!(!f.pass().await.conflicts.is_empty());
+            assert_eq!(f.state().uploads().unwrap()[0].probes, 0);
+            f.advance_upload_deadline();
+        }
         assert!(f.pass().await.conflicts.is_empty());
         assert_eq!(f.mapped("sample"), target);
         assert_eq!(f.drive.raw("sample"), fs::read(&target).unwrap());
@@ -2516,6 +2526,9 @@ async fn mirror_reconciliation_requires_the_raw_name_and_sole_parent() {
                 f.drive.rename("sample", if moved { "a/b" } else { "a／b" });
             }
             for _ in 0..2 {
+                if !moved {
+                    f.advance_upload_deadline();
+                }
                 assert!(!f.pass().await.conflicts.is_empty());
                 let state = f.state();
                 let pending = state.journal().unwrap().pending(&f.owner.id).unwrap();
@@ -2528,6 +2541,9 @@ async fn mirror_reconciliation_requires_the_raw_name_and_sole_parent() {
             }
             f.drive.move_to("sample", "docs");
             f.drive.rename("sample", provider);
+            if !moved {
+                f.advance_upload_deadline();
+            }
             assert!(f.pass().await.conflicts.is_empty());
             assert_eq!(f.mapped("sample"), target);
             assert_eq!(fs::read(&target).unwrap(), f.drive.raw("sample"));
@@ -2566,6 +2582,7 @@ async fn divergent_mirror_uploads_preserve_existing_identities() {
             assert_eq!(first, f.evidence("sample"));
             assert_eq!(other, f.evidence("child"));
             assert_eq!(fs::read(&path).unwrap(), b"new local bytes");
+            f.advance_upload_deadline();
             let reopened = f.pass().await;
             assert_eq!(!reopened.conflicts.is_empty(), create);
             assert_eq!(f.drive.requests().len(), 1);
@@ -3806,4 +3823,47 @@ async fn one_review_holds_renames_and_filters_incompatible_bulk_decisions() {
     assert!(!report.ready());
     assert!(Profile::open(&root).is_err());
     assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    f.drive.fail_uploads.store(true, Ordering::Relaxed);
+    let path = f.mapped("sample");
+    fs::write(&path, "keep this revision").unwrap();
+    for round in 1..=4 {
+        if round > 1 {
+            f.advance_upload_deadline();
+        }
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        let status = f.state().uploads().unwrap().remove(0);
+        assert_eq!(
+            (status.writes, status.probes, status.terminal),
+            (round, 0, round == 4)
+        );
+        assert_eq!(status.operation.intent.account, f.owner.id);
+        assert_eq!(
+            status.operation.intent.item,
+            Some(DriveItemId::new("sample"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"keep this revision");
+        f.pass().await;
+        assert_eq!(f.drive.requests().len(), round as usize);
+    }
+    f.drive.fail_uploads.store(false, Ordering::Relaxed);
+    let state = f.state();
+    let op = &state.uploads().unwrap()[0].operation;
+    state.retry_upload(op).unwrap();
+    assert!(state.retry_upload(op).is_err());
+    drop(state);
+    assert_eq!(f.pass().await.uploaded, 1);
+    assert!(f.state().uploads().unwrap().is_empty());
+    assert_eq!(f.drive.requests().len(), 5);
+    assert_eq!(f.drive.raw("sample"), b"keep this revision");
 }

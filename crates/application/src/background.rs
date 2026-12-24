@@ -142,7 +142,14 @@ where
             m.selection != selection || m.synced_at.elapsed() >= FULL_SYNC_INTERVAL
         });
         let confirmed = options.confirmed_deletions.contains(&account.id);
-        if !(options.force || options.local_changes || confirmed || changes.any || stale) {
+        let retry = self.state.journal().is_some_and(|j| {
+            j.pending(&account.id).is_ok_and(|ops| {
+                ops.iter().any(|op| {
+                    op.intent.is_upload() && op.intent.stage.is_none() && j.due(op).unwrap_or(false)
+                })
+            })
+        });
+        if !(options.force || options.local_changes || confirmed || changes.any || stale || retry) {
             return on_event(SyncEvent::UpToDate(account));
         }
 

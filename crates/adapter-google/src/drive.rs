@@ -219,6 +219,9 @@ impl GoogleDrive {
         let mut sent: u64 = 0;
         loop {
             let read = content.read(&mut buf).await?;
+            if (read as u64) > size.saturating_sub(sent) {
+                return Err(PortError::isolation());
+            }
             let range = match read {
                 0 if sent == size => format!("bytes */{size}"),
                 0 => return Err(PortError::new("file shrank during upload")),
@@ -238,10 +241,22 @@ impl GoogleDrive {
                 .map_err(|_| PortError::new("drive.request_failed"))?;
             sent += read as u64;
             if response.status() == StatusCode::PERMANENT_REDIRECT {
-                // "Resume incomplete": Drive wants the next piece.
+                if read == 0
+                    || sent >= size
+                    || response
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        != Some(format!("bytes=0-{}", sent - 1).as_str())
+                {
+                    return Err(PortError::isolation());
+                }
                 continue;
             }
-            let response = check_status(token, response).await?;
+            let response = upload_status(token, response, false).await?;
+            if sent != size {
+                return Err(PortError::isolation());
+            }
             let bytes = response
                 .bytes()
                 .await
@@ -284,6 +299,50 @@ impl GoogleDrive {
 }
 
 /// Turns an error response into a `PortError` without provider-controlled data.
+fn backoff(value: &str, now: i64) -> Option<u64> {
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return Some(seconds);
+    }
+    let date = value.trim().strip_suffix(" GMT")?;
+    let time =
+        jiff::Timestamp::strptime("%a, %d %b %Y %H:%M:%S %z", format!("{date} +0000")).ok()?;
+    Some(time.as_second().saturating_sub(now).max(0) as u64)
+}
+
+async fn upload_status(
+    token: &AccessToken,
+    response: oauth2::reqwest::Response,
+    opening: bool,
+) -> Result<oauth2::reqwest::Response, PortError> {
+    let status = response.status();
+    if status.is_success() || status == StatusCode::UNAUTHORIZED {
+        return check_status(token, response).await;
+    }
+    let delay = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map_or(Some(0), |header| {
+            header
+                .to_str()
+                .ok()
+                .and_then(|value| backoff(value, jiff::Timestamp::now().as_second()))
+        });
+    // Only a refused session opening proves that no content was dispatched.
+    let rejected = opening && status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT;
+    Err(PortError::new(
+        revolution_drive_application::ports::UploadFailure {
+            rejected,
+            permanent: delay.is_none()
+                || (status.is_client_error()
+                    && !matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    )),
+            delay: delay.unwrap_or(0),
+        },
+    ))
+}
+
 async fn check_status(
     token: &AccessToken,
     response: oauth2::reqwest::Response,
@@ -755,7 +814,7 @@ impl DriveService for GoogleDrive {
             .send()
             .await
             .map_err(|_| PortError::new("drive.request_failed"))?;
-        let response = check_status(token, response).await?;
+        let response = upload_status(token, response, true).await?;
         let session = response
             .headers()
             .get(header::LOCATION)
@@ -1535,4 +1594,12 @@ fn malformed_identity_never_reaches_diagnostics() {
     .unwrap();
     let err = about_to_info(info).unwrap_err();
     assert!(!format!("{err:?} {err}").contains(&marker));
+}
+
+#[test]
+fn retry_after_accepts_seconds_and_provider_dates() {
+    assert_eq!(backoff("47", 0), Some(47));
+    assert_eq!(backoff("Thu, 01 Jan 1970 00:01:00 GMT", 1), Some(59));
+    assert_eq!(backoff("Thu, 01 Jan 1970 00:01:00 GMT", 80), Some(0));
+    assert!(backoff("invalid", 0).is_none());
 }

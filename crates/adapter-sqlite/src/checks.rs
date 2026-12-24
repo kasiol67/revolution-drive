@@ -110,7 +110,7 @@ fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
     assert_eq!(state.cursor(&a).unwrap().as_deref(), Some("hello"));
     assert_eq!(
         schema::version(&state.connection.lock().unwrap()).unwrap(),
-        2
+        3
     );
     assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 1);
     assert_eq!(
@@ -1245,7 +1245,9 @@ fn partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement() {
         let path = root.join("state.sqlite3");
         storage::connect(&path, false, false)
             .unwrap()
-            .execute_batch("DROP TABLE record_counts; PRAGMA user_version=1;")
+            .execute_batch(
+                "DROP TABLE upload_budget; DROP TABLE record_counts; PRAGMA user_version=1;",
+            )
             .unwrap();
         let state = Profile::open(root).unwrap().0;
         assert_eq!(

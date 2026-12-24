@@ -95,7 +95,21 @@ pub struct Reviewed {
     pub effect: String,
     pub evidence: String,
 }
+impl Intent {
+    pub fn is_upload(&self) -> bool {
+        matches!(
+            self.action.as_str(),
+            "update" | "create" | "stream-update" | "stream-create"
+        )
+    }
+}
 pub trait Journal: Send + Sync {
+    fn due(&self, op: &Operation) -> Result<bool, PortError>;
+    /// Claims a read-only round. Never return an uncertain request to dispatch.
+    fn verify_upload(&self, op: &Operation) -> Result<(), PortError>;
+    fn upload_failed(&self, op: &Operation, failure: super::UploadFailure)
+    -> Result<(), PortError>;
+
     fn reviewed(&self, _account: &AccountId) -> Result<Vec<Reviewed>, PortError> {
         Ok(vec![])
     }
@@ -246,7 +260,11 @@ impl Intent {
                 Ok(value)
             }
             Err(error) => {
-                journal.uncertain(&operation)?;
+                if operation.intent.is_upload() {
+                    journal.upload_failed(&operation, error.upload_failure())?
+                } else {
+                    journal.uncertain(&operation)?
+                }
                 Err(error)
             }
         }

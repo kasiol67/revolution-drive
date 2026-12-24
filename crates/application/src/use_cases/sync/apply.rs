@@ -196,6 +196,21 @@ where
                 }
                 if let Some(active) = self.active.take() {
                     if let Err(error) = result {
+                        if active.intent.is_upload() {
+                            let failure = match &error {
+                                AppError::Drive(e) => e.upload_failure(),
+                                _ => PortError::isolation().upload_failure(),
+                            };
+                            journal
+                                .upload_failed(&active, failure)
+                                .map_err(AppError::Storage)?;
+                            blocked.push(active.intent.path.clone());
+                            self.report
+                                .failures
+                                .push((self.dir.join(active.intent.path), error));
+                            self.effects.clear();
+                            continue;
+                        }
                         journal.uncertain(&active).map_err(AppError::Storage)?;
                         let path = self.dir.join(active.intent.path);
                         self.report.failures.push((path, error));

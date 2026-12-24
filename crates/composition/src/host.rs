@@ -343,6 +343,20 @@ async fn run(
             .execute()
             .map(|s| s.poll_interval_secs)
             .unwrap_or(revolution_drive_domain::Settings::DEFAULT_POLL_INTERVAL_SECS);
+        let now = unix_now().max(0) as u64;
+        let interval = services
+            .local
+            .state
+            .uploads()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                !s.terminal
+                    && s.operation.intent.stage.is_none()
+                    && matches!(s.operation.phase.as_str(), "retry" | "uncertain")
+            })
+            .map(|s| s.deadline.saturating_sub(now).max(1))
+            .fold(interval.min(60), u64::min);
         // A forced sync requested during the last one runs right away.
         if reconcile_only {
             continue;
@@ -353,6 +367,7 @@ async fn run(
         }
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(interval)), if !paused => {}
+            () = tokio::time::sleep(Duration::from_secs(60).saturating_sub(maintenance.elapsed())), if paused => {}
             Some(()) = local_rx.recv() => {
                 settle(&mut local_rx).await;
                 local_changes = true;

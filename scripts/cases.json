@@ -51,7 +51,9 @@
       "revolution_drive_application/tokens::tests::expiry_revocation_and_offline_backoff_are_account_bound",
       "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
       "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
-      "file_operations/provider_edit_after_planning_prevents_trash_and_update"
+      "file_operations/provider_edit_after_planning_prevents_trash_and_update",
+      "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
     ],
     "gap": "Durable offline Mirror edits and conflict after pause"
   },
@@ -297,9 +299,13 @@
       "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
       "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
       "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
-      "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget"
+      "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget",
+      "revolution_drive_adapter_google/drive::retry_after_accepts_seconds_and_provider_dates",
+      "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
     ],
-    "gap": "Exercise controlled deadlines, three upload rounds, verification after lost acknowledgements, throttling, outage and safe manual retry."
+    "gap": "Verify interrupted live sessions, provider throttling through transport and offline transitions in both mounted and Mirror workers. Controlled journal claims and a restarted Mirror worker cover deadlines, uncertainty, permanent refusal and manual coalescing."
   },
   "RC02": {
     "tests": [
@@ -326,7 +332,10 @@
       "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
       "file_operations/mirror_revision_change_before_session_preserves_both_copies",
       "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
-      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "revolution_drive_adapter_google/drive::retry_after_accepts_seconds_and_provider_dates",
+      "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -543,7 +552,8 @@
       "revolution_drive_adapter_google/drive::transport::ordinary_metadata_and_receipts_require_positive_active_identity",
       "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
       "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss",
-      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write"
     ],
     "gap": "Remount under pressure with dirty content"
   },
@@ -903,7 +913,9 @@
       "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
       "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
       "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss",
-      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "file_operations/rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
   },
@@ -1071,7 +1083,8 @@
   "DS12": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
-      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication"
+      "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
     ],
     "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore."
   },

@@ -904,7 +904,7 @@ where
 
     async fn upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
         let result = self.try_upload(key).await;
-        if result.is_err() {
+        if result.is_err() && self.drive.journal().is_none() {
             let mut table = self.state.table();
             if let Some(staging) = table.staged.get_mut(key) {
                 staging.retry_after = Some(Instant::now() + self.state.config.retry_backoff);
@@ -1043,7 +1043,78 @@ where
             let digest = Some(self.fingerprint(key, len)?);
             (len, digest)
         };
+        let pending = if let Some(journal) = self.drive.journal() {
+            journal
+                .pending(&self.account.id)
+                .map_err(AppError::Storage)?
+                .into_iter()
+                .find(|op| op.intent.stage.as_deref() == Some(key))
+                .map(|op| (journal, op))
+        } else {
+            None
+        };
+        if let Some((journal, op)) = &pending
+            && (op.intent.digest != digest
+                || !op.intent.is_upload()
+                || !journal.due(op).map_err(AppError::Storage)?
+                || op.phase == "sending")
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         let token = self.tokens.access_token(self.account).await?;
+        if let Some((journal, op)) = pending
+            && op.phase == "uncertain"
+        {
+            journal.verify_upload(&op).map_err(AppError::Storage)?;
+            let target = &op.intent;
+            let stamp = file
+                .modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            match &file.target {
+                StagedTarget::Existing { id, base_version }
+                    if target.item.as_ref() == Some(id)
+                        && target.action == "stream-update"
+                        && !base_version.is_empty()
+                        && target.revision.starts_with(&format!("{len}:{stamp}:"))
+                        && target.revision.ends_with(&format!(":{base_version}"))
+                        && target.parent.is_some()
+                        && target.parent == file.expected_parent =>
+                {
+                    if let Ok(item) = self.drive.item(&token, id).await
+                        && item.id == *id
+                        && crate::ports::revision_evidence(&item)
+                        && target.provider_name.as_ref() == Some(&item.name)
+                        && file.name == item.name
+                        && item.parents.as_slice() == target.parent.as_slice()
+                        && matches!(&item.kind,ItemKind::File{size,md5:Some(actual)} if *size==len && Some(actual)==digest.as_ref())
+                        && self
+                            .state
+                            .table()
+                            .staged
+                            .get(key)
+                            .is_some_and(|s| s.generation == generation && !s.file.editing)
+                        && self.fingerprint(key, len).ok() == digest
+                    {
+                        journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
+                        return Ok(Sent {
+                            token,
+                            item,
+                            created: None,
+                            current: None,
+                            len,
+                        });
+                    }
+                }
+                StagedTarget::New { parent } if target.parent.as_ref() == Some(parent) => {
+                    let _ = self.drive.fresh_children(&token, parent).await;
+                }
+                _ => {}
+            }
+            journal.uncertain(&op).map_err(AppError::Storage)?;
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         // (parent and name of a new file, or the file to update), and what
         // the original file is now if this became a conflict copy.
         let (created, existing, current) = match &file.target {

@@ -3,7 +3,18 @@ use super::profile::Result;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
-const STATE_VERSION: i64 = 2;
+const STATE_VERSION: i64 = 3;
+const BUDGET: &str = "
+CREATE TABLE upload_budget(
+    operation_id TEXT PRIMARY KEY NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE,
+    rounds INTEGER NOT NULL DEFAULT 0 CHECK(rounds BETWEEN 0 AND 4),
+    writes INTEGER NOT NULL DEFAULT 0 CHECK(writes>=0),
+    probes INTEGER NOT NULL DEFAULT 0 CHECK(probes>=0),
+    last_at INTEGER NOT NULL DEFAULT 0 CHECK(last_at>=0),
+    reason TEXT NOT NULL DEFAULT 'pending',
+    terminal INTEGER NOT NULL DEFAULT 0 CHECK(terminal IN (0,1))
+);";
+
 const COUNTS: &str = "
 CREATE TABLE record_counts(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     mappings INTEGER NOT NULL, cursors INTEGER NOT NULL, names INTEGER NOT NULL,
@@ -57,7 +68,7 @@ impl Kind {
     }
     fn ddl(self) -> String {
         match self {
-            Self::State => format!("{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS),
+            Self::State => format!("{}{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS, BUDGET),
             Self::Stream => format!(
                 "{}{}",
                 super::drive_index::SCHEMA
@@ -220,7 +231,7 @@ pub(crate) fn occupancy(c: &Connection) -> Result<()> {
     if expected > 31 || actual & !expected != 0 {
         return Err("schema.unrecorded".into());
     }
-    if version(c)? == STATE_VERSION {
+    if version(c)? >= 2 {
         let query = format!(
             "SELECT mappings,cursors,names,operations,conflicts,{TOTALS} FROM record_counts WHERE singleton=1"
         );
@@ -292,6 +303,8 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
     } else {
         let ddl = if kind == Kind::State && v == 1 {
             format!("{}{}{}", super::SCHEMA, META, DURABLE)
+        } else if kind == Kind::State && v == 2 {
+            format!("{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS)
         } else {
             kind.ddl()
         };
@@ -325,7 +338,7 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             OR local_size<0 OR local_modified<0 OR remote_modified<0 OR path='' OR path LIKE '/%' OR '/'||path||'/' LIKE '%/../%' OR instr(path,char(0))>0")?
             || (actual.keys().any(|(kind,name,_)|kind=="table" && name=="cursors") && invalid("SELECT 1 FROM cursors WHERE account_id IS NULL OR account_id='' OR cursor=''")?)
             || (v>0 && (invalid("SELECT 1 FROM operations WHERE account_id='' OR operation_id='' OR intent='' OR path='' OR drive_id='' OR path LIKE '/%' OR '/'||path||'/' LIKE '%/../%' OR instr(path,char(0))>0
-                OR item_id='' OR parent_id='' OR stage IN ('','.','..') OR instr(stage,'/')>0 OR instr(stage,char(0))>0 OR retry_at<0 OR attempts>8
+                OR item_id='' OR parent_id='' OR stage IN ('','.','..') OR instr(stage,'/')>0 OR instr(stage,char(0))>0 OR retry_at<0 OR (attempts>8 AND intent NOT IN ('create','update','stream-create','stream-update'))
                 OR intent NOT IN ('trash','remove-local','mkdir-local','mkdir','move','move-local','download','update','create','stream-create','stream-update','stream-trash','stream-move','stream-replace','stream-mkdir','restore')
                 OR (phase='confirmed' AND (result_id IS NULL OR result_id='' OR result_id!=item_id))
                 OR (phase!='confirmed' AND result_id IS NOT NULL) OR (phase IN ('sending','uncertain','confirmed') AND attempts=0)")?
@@ -351,6 +364,14 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             Err(rusqlite::Error::InvalidQuery) => return Err("schema.index".into()),
             other => other?,
         }
+    }
+    if kind == Kind::State
+        && v >= 3
+        && invalid(
+            "SELECT 1 FROM operations o LEFT JOIN upload_budget u USING(operation_id) WHERE o.intent IN ('update','create','stream-update','stream-create') AND u.operation_id IS NULL",
+        )?
+    {
+        return Err("schema.occupancy".into());
     }
     if kind == Kind::State && v != 0 {
         occupancy(c)?;
@@ -413,9 +434,16 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !new {
         match (kind, validate(&tx, kind, profile)?) {
-            (Kind::State, 1) => {
-                tx.execute_batch(COUNTS)?;
-                record_occupancy(&tx)?;
+            (Kind::State, old @ (1 | 2)) => {
+                if old == 1 {
+                    tx.execute_batch(COUNTS)?;
+                    record_occupancy(&tx)?;
+                }
+                tx.execute_batch(BUDGET)?;
+                // Legacy attempts may include capacity deferrals. Never grant a new
+                // automatic budget to an operation whose history is ambiguous.
+                tx.execute("INSERT INTO upload_budget(operation_id,rounds,writes,terminal,reason)
+                    SELECT operation_id,min(attempts,4),attempts,attempts>0,'legacy' FROM operations WHERE intent IN ('create','update','stream-create','stream-update')",[])?;
                 tx.pragma_update(None, "user_version", kind.version())?;
                 validate(&tx, kind, profile)?;
                 tx.commit()?;

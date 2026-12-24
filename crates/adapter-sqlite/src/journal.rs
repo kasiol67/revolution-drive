@@ -284,7 +284,112 @@ fn retire_prompt(
     Ok(())
 }
 
+fn interval(round: i64) -> i64 {
+    match round {
+        1 => 5,
+        2 => 15,
+        3 => 30,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadStatus {
+    pub operation: Operation,
+    pub writes: u32,
+    pub probes: u32,
+    pub last_at: u64,
+    pub deadline: u64,
+    pub terminal: bool,
+    pub reason: String,
+}
+impl SqliteSyncState {
+    pub fn uploads(&self) -> Result<Vec<UploadStatus>, PortError> {
+        self.with(|c|c.prepare("SELECT o.*,u.writes,u.probes,u.last_at,u.terminal,u.reason FROM operations o JOIN upload_budget u USING(operation_id) WHERE o.phase NOT IN ('preserved','confirmed') ORDER BY o.operation_id")?
+            .query_map([],|r|Ok(UploadStatus{operation:read(r)?,writes:r.get("writes")?,probes:r.get("probes")?,last_at:u64::try_from(r.get::<_,i64>("last_at")?).map_err(|_|Error::InvalidQuery)?,deadline:u64::try_from(r.get::<_,i64>("retry_at")?).map_err(|_|Error::InvalidQuery)?,terminal:r.get("terminal")?,reason:r.get("reason")?}))?.collect())
+    }
+
+    /// The caller previews this exact immutable revision. A second click cannot
+    /// start another cycle and an unconfirmed request can only be verified.
+    pub fn retry_upload(&self, op: &Operation) -> Result<(), PortError> {
+        self.retry_at(op, clock()?)
+    }
+    fn retry_at(&self, op: &Operation, now: i64) -> Result<(), PortError> {
+        self.change(|c|{
+            verified(lookup(c,op)?==*op && op.intent.is_upload() && matches!(op.phase.as_str(),"retry"|"uncertain"))?;
+            allow_operation(c,&op.intent)?;
+            verified(c.execute("UPDATE upload_budget SET rounds=0,terminal=0,reason='manual' WHERE operation_id=?1 AND terminal=1 AND EXISTS(SELECT 1 FROM operations WHERE operation_id=?1 AND retry_at<=?2)",params![op.id,now])?==1)
+        })
+    }
+
+    fn claim_upload_at(&self, op: &Operation, now: i64, verify: bool) -> Result<(), PortError> {
+        super::storage::reserve(&self.lease.root, 1 << 20).map_err(PortError::new)?;
+        self.change(|c|{
+            verified(op.intent.is_upload() && lookup(c,op)?==*op && op.intent.version.is_none())?;
+            verified(if verify {op.phase=="uncertain"}else{matches!(op.phase.as_str(),"queued"|"retry")})?;
+            allow_operation(c,&op.intent)?;
+            let round:i64=c.query_row("UPDATE upload_budget SET rounds=rounds+1,writes=writes+?2,probes=probes+?3,last_at=?4,reason='in-flight'
+                WHERE operation_id=?1 AND rounds<4 AND terminal=0 RETURNING rounds",params![op.id,!verify,verify,now],|r|r.get(0))?;
+            verified(c.execute("UPDATE operations SET phase='sending',attempts=attempts+1,retry_at=?3 WHERE operation_id=?1 AND retry_at<=?2",
+                params![op.id,now,now.saturating_add(interval(round))])?==1)
+        })
+    }
+    fn failed_at(
+        &self,
+        op: &Operation,
+        failure: revolution_drive_application::ports::UploadFailure,
+        now: i64,
+    ) -> Result<(), PortError> {
+        self.change(|c| {
+            let actual = lookup(c, op)?;
+            verified(
+                op.intent.is_upload()
+                    && actual.attempts == op.attempts + 1
+                    && actual.phase == "sending",
+            )?;
+            let round: i64 = c.query_row(
+                "SELECT rounds FROM upload_budget WHERE operation_id=?1",
+                [&op.id],
+                |r| r.get(0),
+            )?;
+            let retry = failure.rejected && op.phase != "uncertain";
+            let phase = if retry { "retry" } else { "uncertain" };
+            let reason = if failure.permanent {
+                "permission"
+            } else if retry {
+                "rejected"
+            } else {
+                "unconfirmed"
+            };
+            let delay = interval(round).max(i64::try_from(failure.delay).unwrap_or(i64::MAX));
+            c.execute(
+                "UPDATE upload_budget SET terminal=?2,reason=?3,last_at=?4 WHERE operation_id=?1",
+                params![op.id, round >= 4 || failure.permanent, reason, now],
+            )?;
+            c.execute(
+                "UPDATE operations SET phase=?2,retry_at=max(retry_at,?3) WHERE operation_id=?1",
+                params![op.id, phase, now.saturating_add(delay)],
+            )?;
+            Ok(())
+        })
+    }
+}
 impl Journal for SqliteSyncState {
+    fn due(&self, op: &Operation) -> Result<bool, PortError> {
+        let now = clock()?;
+        self.with(|c|c.prepare("SELECT 1 FROM operations JOIN upload_budget USING(operation_id) WHERE operation_id=?1 AND attempts=?2 AND phase=?3 AND retry_at<=?4 AND terminal=0 AND rounds<4")?.exists(params![op.id,op.attempts,op.phase,now]))
+    }
+    fn verify_upload(&self, op: &Operation) -> Result<(), PortError> {
+        self.claim_upload_at(op, clock()?, true)
+    }
+    fn upload_failed(
+        &self,
+        op: &Operation,
+        failure: revolution_drive_application::ports::UploadFailure,
+    ) -> Result<(), PortError> {
+        self.failed_at(op, failure, clock()?)
+    }
+
     fn reviewed(
         &self,
         account: &AccountId,
@@ -387,12 +492,16 @@ impl Journal for SqliteSyncState {
             c.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,parent_id,intent,path,revision,stage,digest,version_id,replacement_id,provider_name,phase)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'queued')",
                 params![id,account,intent.drive,item,parent,intent.action,path,intent.revision,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
+            if intent.is_upload(){c.execute("INSERT INTO upload_budget(operation_id) VALUES(?1)",[&id])?;}
             Ok(Operation{id,intent,phase:"queued".into(),attempts:0})
         })
     }
 
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
         let now = clock()?;
+        if op.intent.is_upload() {
+            return self.claim_upload_at(op, now, false);
+        }
         if let Err(e) = super::storage::reserve(&self.lease.root, 1 << 20) {
             // No dispatch claim exists yet. The exact unchanged intent may
             // retry with backoff after capacity returns.
@@ -424,6 +533,9 @@ impl Journal for SqliteSyncState {
         })
     }
     fn uncertain(&self, op: &Operation) -> Result<(), PortError> {
+        if op.intent.is_upload() {
+            return self.upload_failed(op, PortError::isolation().upload_failure());
+        }
         self.change(|c| {
             let actual = lookup(c, op)?;
             verified(actual.attempts == op.attempts + 1 && actual.phase == "sending")?;
@@ -439,6 +551,10 @@ impl Journal for SqliteSyncState {
         self.change(|c|{
             verified(lookup(c,op)?==*op && matches!(op.phase.as_str(),"queued"|"retry"))?;
             let next=now.checked_add(5<<op.attempts.min(7)).ok_or(Error::InvalidQuery)?;
+            if op.intent.is_upload(){
+                allow_operation(c,&op.intent)?;
+                return verified(c.execute("UPDATE operations SET phase='retry',attempts=attempts+1,retry_at=?2 WHERE operation_id=?1 AND retry_at<=?3",params![op.id,next,now])?==1)
+            }
             allow_operation(c,&op.intent)?;
             verified(c.execute("UPDATE operations SET phase=CASE WHEN attempts>=7 THEN 'held' ELSE 'retry' END,attempts=attempts+1,retry_at=?2 WHERE operation_id=?1 AND phase IN ('queued','retry') AND retry_at<=?3 AND attempts<8",params![op.id,next,now])?==1)
         })
@@ -617,5 +733,140 @@ impl Journal for SqliteSyncState {
             params![account.as_str(),item.map_or("",DriveItemId::as_str),path.to_str().ok_or(Error::InvalidQuery)?,reason,revision])?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use revolution_drive_application::ports::UploadFailure;
+
+    #[test]
+    fn deadlines_survive_restart_and_uncertain_rounds_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = AccountId::new("one");
+        let intent = Intent::provider(
+            &owner,
+            "stream-create",
+            None,
+            Some(&DriveItemId::new("parent")),
+            "name",
+        );
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let mut op = state.enqueue(intent).unwrap();
+        let id = op.id.clone();
+        drop(state);
+        for (i, (now, next)) in [(100, 105), (105, 126), (126, 156), (156, 156)]
+            .into_iter()
+            .enumerate()
+        {
+            let state = crate::Profile::open(dir.path()).unwrap().0;
+            assert_eq!(state.pending(&owner).unwrap(), [op.clone()]);
+            assert_eq!(id, op.id);
+            let probe = i > 0;
+            if probe {
+                assert!(state.claim_upload_at(&op, now - 1, true).is_err());
+                assert!(state.claim_upload_at(&op, now, false).is_err());
+            }
+            state.claim_upload_at(&op, now, probe).unwrap();
+            assert!(state.claim_upload_at(&op, now, probe).is_err());
+            state
+                .failed_at(
+                    &op,
+                    UploadFailure {
+                        rejected: probe,
+                        permanent: false,
+                        delay: if i == 1 { 21 } else { 0 },
+                    },
+                    now,
+                )
+                .unwrap();
+            let status = state.uploads().unwrap().remove(0);
+            assert_eq!(
+                (
+                    status.writes,
+                    status.probes,
+                    status.deadline,
+                    status.terminal
+                ),
+                (1, i as u32, next, i == 3)
+            );
+            op = status.operation;
+            assert_eq!(op.phase, "uncertain");
+        }
+        let state = crate::Profile::open(dir.path()).unwrap().0;
+        assert!(state.claim_upload_at(&op, 10000, true).is_err());
+        let successes = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| state.retry_at(&op, 10000).is_ok()))
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| usize::from(w.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(successes, 1);
+        assert!(state.claim_upload_at(&op, 10000, false).is_err());
+        state.claim_upload_at(&op, 10000, true).unwrap();
+        drop(state);
+        let state = crate::Profile::open(dir.path()).unwrap().0;
+        let status = &state.uploads().unwrap()[0];
+        assert_eq!(
+            (
+                status.writes,
+                status.probes,
+                status.operation.phase.as_str()
+            ),
+            (1, 4, "uncertain")
+        );
+    }
+
+    #[test]
+    fn capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = AccountId::new("two");
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let op = state
+            .enqueue(Intent::provider(
+                &owner,
+                "create",
+                None,
+                Some(&DriveItemId::new("parent")),
+                "name",
+            ))
+            .unwrap();
+        state.defer(&op).unwrap();
+        let pending = state.uploads().unwrap().remove(0);
+        let now = pending.deadline as i64;
+        let op = pending.operation;
+        state.manual_pause(true).unwrap();
+        assert!(state.claim_upload_at(&op, now, false).is_err());
+        state.manual_pause(false).unwrap();
+        assert_eq!(state.uploads().unwrap()[0].writes, 0);
+        state.claim_upload_at(&op, now, false).unwrap();
+        state
+            .failed_at(
+                &op,
+                UploadFailure {
+                    rejected: true,
+                    permanent: true,
+                    delay: 900,
+                },
+                now,
+            )
+            .unwrap();
+        let status = state.uploads().unwrap().remove(0);
+        assert!(status.terminal);
+        assert_eq!(
+            (status.writes, status.probes, status.reason.as_str()),
+            (1, 0, "permission")
+        );
+        assert!(state.retry_at(&status.operation, now + 899).is_err());
+        assert!(
+            state
+                .claim_upload_at(&status.operation, now + 900, false)
+                .is_err()
+        );
+        state.retry_at(&status.operation, now + 900).unwrap();
     }
 }

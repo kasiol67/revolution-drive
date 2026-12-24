@@ -396,56 +396,113 @@ where
                 {
                     continue;
                 }
+                let upload = target.is_upload();
+                let protect = || crate::ports::ConflictHold {
+                    item: target.item.clone(),
+                    path: target.path.clone(),
+                    reason: "unknown-outcome".into(),
+                    inode: 0,
+                    digest: target.digest.clone(),
+                };
+                if upload {
+                    if target.stage.is_some() {
+                        continue;
+                    }
+                    if !journal.due(&operation).map_err(AppError::Storage)?
+                        || operation.phase == "sending"
+                    {
+                        protected.push(protect());
+                        if operation.phase == "uncertain" {
+                            report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                        }
+                        continue;
+                    }
+                    if operation.phase == "uncertain" {
+                        journal
+                            .verify_upload(&operation)
+                            .map_err(AppError::Storage)?;
+                        // A create without a stable receipt cannot be inferred from
+                        // a listing, even when it contains exactly one matching name.
+                        if target.action == "create"
+                            && let Some(parent) = &target.parent
+                        {
+                            let _ = self.drive.fresh_children(&token, parent).await;
+                        }
+                    }
+                }
                 if !matches!(operation.phase.as_str(), "uncertain" | "sending" | "held") {
                     continue;
                 }
-                if operation.phase == "uncertain"
-                    && matches!(
-                        target.action.as_str(),
-                        "update" | "move" | "download" | "move-local"
-                    )
-                    && let Some(id) = &target.item
-                    && let Some(saved) = state.get(id)
-                    && let Some(found) = remote.get(id)
-                    && let Some(meta) = local.get(&target.path)
-                    && !meta.is_dir
-                    && meta.inode != 0
-                    && target.drive == found.drive
-                    && target.path == found.path
-                    && found.item.id == *id
-                    && target.provider_name.as_ref() == Some(&found.item.name)
-                    && target.parent.as_ref().is_some_and(|parent| {
-                        found.item.parents.as_slice() == std::slice::from_ref(parent)
-                    })
-                    && found.selection == saved.selection
-                    && saved.revision() == target.revision
-                    && let ItemKind::File {
-                        md5: Some(digest),
-                        size,
-                    } = &found.item.kind
-                    && meta.size == *size
-                    && target.digest.as_ref().or(saved.remote_md5.as_ref()) == Some(digest)
-                    && (!matches!(target.action.as_str(), "move" | "move-local")
-                        || (saved.local_inode == meta.inode && saved.local_size == meta.size))
-                    && self
-                        .fs
-                        .md5_hex(&dir.join(&target.path))
-                        .await
-                        .map_err(AppError::Storage)?
-                        == *digest
-                    && self.drive.item(&token, id).await.map_err(AppError::Drive)? == found.item
-                    && self
-                        .fs
-                        .metadata(&dir.join(&target.path))
-                        .map_err(AppError::Storage)?
-                        .as_ref()
-                        == Some(meta)
-                {
-                    let matched = apply::baseline(&found.item, &found.selection, &found.path, meta);
-                    journal
-                        .confirm(&operation, id, &[Mapping::Save(matched.clone())])
-                        .map_err(AppError::Storage)?;
-                    state.insert(id.clone(), matched);
+                let confirmation = async {
+                    if operation.phase == "uncertain"
+                        && matches!(
+                            target.action.as_str(),
+                            "update" | "move" | "download" | "move-local"
+                        )
+                        && let Some(id) = &target.item
+                        && let Some(saved) = state.get(id)
+                        && let Some(found) = remote.get(id)
+                        && let Some(meta) = local.get(&target.path)
+                        && !meta.is_dir
+                        && meta.inode != 0
+                        && target.drive == found.drive
+                        && target.path == found.path
+                        && found.item.id == *id
+                        && target.provider_name.as_ref() == Some(&found.item.name)
+                        && target.parent.as_ref().is_some_and(|parent| {
+                            found.item.parents.as_slice() == std::slice::from_ref(parent)
+                        })
+                        && found.selection == saved.selection
+                        && saved.revision() == target.revision
+                        && let ItemKind::File {
+                            md5: Some(digest),
+                            size,
+                        } = &found.item.kind
+                        && meta.size == *size
+                        && target.digest.as_ref().or(saved.remote_md5.as_ref()) == Some(digest)
+                        && (!matches!(target.action.as_str(), "move" | "move-local")
+                            || (saved.local_inode == meta.inode && saved.local_size == meta.size))
+                        && self
+                            .fs
+                            .md5_hex(&dir.join(&target.path))
+                            .await
+                            .map_err(AppError::Storage)?
+                            == *digest
+                        && self.drive.item(&token, id).await.map_err(AppError::Drive)? == found.item
+                        && self
+                            .fs
+                            .metadata(&dir.join(&target.path))
+                            .map_err(AppError::Storage)?
+                            .as_ref()
+                            == Some(meta)
+                    {
+                        let matched =
+                            apply::baseline(&found.item, &found.selection, &found.path, meta);
+                        journal
+                            .confirm(&operation, id, &[Mapping::Save(matched.clone())])
+                            .map_err(AppError::Storage)?;
+                        return Ok::<_, AppError>(Some((id.clone(), matched)));
+                    }
+                    Ok(None)
+                }
+                .await;
+                match confirmation {
+                    Ok(Some((id, matched))) => {
+                        state.insert(id, matched);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if upload {
+                            journal.uncertain(&operation).map_err(AppError::Storage)?
+                        }
+                        return Err(e);
+                    }
+                }
+                if upload {
+                    journal.uncertain(&operation).map_err(AppError::Storage)?;
+                    report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                    protected.push(protect());
                     continue;
                 }
                 // Never repeat an ambiguous mutation. A matching Trash listing is positive

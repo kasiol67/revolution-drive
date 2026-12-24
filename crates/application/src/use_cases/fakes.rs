@@ -808,7 +808,11 @@ impl DriveService for FakeDrive {
         }
         self.check(token)?;
         if self.fail_uploads.load(Ordering::Relaxed) {
-            return Err(PortError::new("offline"));
+            return Err(PortError::new(crate::ports::UploadFailure {
+                rejected: true,
+                permanent: false,
+                delay: 0,
+            }));
         }
         if self.slow_sessions.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;

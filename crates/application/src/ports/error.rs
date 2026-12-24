@@ -61,3 +61,24 @@ impl PortError {
         self.0.is::<Durability>()
     }
 }
+
+/// Only positive evidence that a session did not commit can permit a new send.
+#[derive(Debug, Error, Clone, Copy)]
+#[error("upload.request")]
+pub struct UploadFailure {
+    pub rejected: bool,
+    pub permanent: bool,
+    pub delay: u64,
+}
+impl PortError {
+    pub fn upload_failure(&self) -> UploadFailure {
+        self.0
+            .downcast_ref::<UploadFailure>()
+            .copied()
+            .unwrap_or(UploadFailure {
+                rejected: false,
+                permanent: self.is_revoked() || self.is_locked(),
+                delay: 0,
+            })
+    }
+}

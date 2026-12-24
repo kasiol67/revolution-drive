@@ -2369,6 +2369,7 @@ name = "revolution-drive-adapter-google"
 version = "0.1.0"
 dependencies = [
  "humantime",
+ "jiff",
  "oauth2",
  "revolution-drive-application",
  "revolution-drive-domain",
@@ -2472,6 +2473,7 @@ dependencies = [
  "revolution-drive-application",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "rusqlite",
  "rustix",
  "tempfile",
  "tokio",
