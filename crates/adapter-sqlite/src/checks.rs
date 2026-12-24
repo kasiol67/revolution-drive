@@ -1836,6 +1836,7 @@ fn u1_three_decisions_span_two_accounts() {
 #[test]
 fn u2_exact_preview_failed_save_and_stale_activation() {
     use recovery::Choice;
+    use std::os::unix::fs::PermissionsExt;
     let bulk = incident_fixture();
     let mut inv = three_rows();
     let sample = inv.surveys[0].1.differences[0].clone();
@@ -1863,7 +1864,12 @@ fn u2_exact_preview_failed_save_and_stale_activation() {
     reopened.approve(bulk.path(), inv).unwrap();
     let state = Profile::open(bulk.path()).unwrap().0;
     assert_eq!(state.with(|c|c.query_row("SELECT COUNT(*) FROM conflicts WHERE decision='drive' AND revision LIKE 'provider/44/sha256/%'",[],|r|r.get::<_,i64>(0))).unwrap(),15000);
-    let large = tempdir().unwrap();
+    // This standalone fixture bypasses profile initialization. Request a
+    // private directory even when the runner uses a permissive umask.
+    let large = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let path = large.path().join("choices.json");
     let rows = (0..15000)
         .map(|i| (format!("{i:064x}"), Choice::Drive))
