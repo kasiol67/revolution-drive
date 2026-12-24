@@ -67,6 +67,8 @@ On every revision retain the original case inventory and the [protection matrix]
 
 Changes to shipped Fluent catalogs and SQLite dependency features qualify for preview selection on a successful trusted dev push. Documentation or test-only edits still require full regression. Never place profile databases, incident evidence or archive files in CI artifacts.
 
+For [phase 3.2](recovery-tests.md), keep old case identities, assignments and Rust inventory on both histories. Add executable checks to the existing cases. Do not treat external baseline probes or a checklist as newly passed coverage. Validate the new source links and role instructions as part of DC01. Never upload local journals, profile data, diagnostic reports or raw fixtures. Retain the same jobs, trigger rules and delivery gates.
+
 ## Workflow selection
 
 Implement all three workflows under `.github/workflows/` in the [first development PR](../AGENTS.md#first-development-pr). This table governs trigger selection. The [Flatpak guide](flatpak.md) governs packaging, naming and verification. Every row that builds a package requires a full automated pass on the same revision.

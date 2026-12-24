@@ -20,9 +20,15 @@ This guide describes the approved behavior and acceptance tests. For the current
 
 If the computer was off, the app checks what is due when it starts or wakes. It makes only the currently due copies, even if several intervals have passed. Each new copy must pass verification before an older one can be retired. A failed copy leaves earlier good copies intact. A damaged database is preserved separately.
 
-Find the copies under `backups/` in the [local app data folder](#backup-policy). **Advanced → Databases** shows health, last successful backup, verified count and space used. It offers manual checks, backup and restore. If a copy fails, open **Problems** for the reason and the safe next step. A backup can be restored automatically. Synchronization stays paused until you review the report and approve. [If every usable copy is lost](#when-no-backup-is-usable), keep your old files and set up the accounts in new empty folders.
+Find the copies under `backups/` in the [local app data folder](#backup-policy). **Advanced → Diagnostics → Databases** shows health, last successful backup, verified count and space used. It offers manual checks, backup and restore. If a copy fails, open **Problems** for the reason and the safe next step. A backup can be restored automatically. Synchronization stays paused until you review the report and approve. [If every usable copy is lost](#when-no-backup-is-usable), keep your old files and set up the accounts in new empty folders.
 
 Read [Recovery rules](#recovery-rules) first. Then use the relevant section for [backups](#backup-policy), [diagnosis](#diagnosis), [recovery](#recovery-procedure), [user approval](#review-and-resume), [index rebuilds](#index-rebuilds) or [tests](#acceptance-tests).
+
+## Recover without starting over
+
+A verified older copy keeps your existing accounts and folders. The app checks its [independent local journal](operation-journal.md) and compares current data. It can identify a routine background check separately from a queued transfer. If a newer copy becomes available, choose **Look for newer backups**. The app checks again, even if it already selected a copy. A change to the selected copy requires a new comparison and approval.
+
+Open **Review differences** and inspect every file that needs a decision. A deferred item keeps sync paused, even if you filter it out. Review the final report and approve it separately. Zero differences still require your approval. If evidence is missing, keep the pause and use the next step shown in [Diagnostics](diagnostics.md). A missing interval alone never requires a new profile.
 
 ## Recovery rules
 
@@ -59,6 +65,7 @@ Resolve the following states before using any normal database creation path. Per
 | Newer or unknown schema or foreign installation | Require compatible software or the correct profile. No downgrade or silent reset. |
 | Only a rebuildable index is damaged | Follow [index rebuilds](#index-rebuilds). Keep the authoritative state, durable names, pins and pending writes intact. |
 | Confirmed loss of authoritative state with a valid bound copy | Pause every account and automatically restore in isolation. Present one report. |
+| Older verified copy or unresolved journal interval | Follow [interval reconciliation](operation-journal.md#reconcile-a-snapshot-gap). Preserve account settings and roots. Keep unsafe actions blocked and enable another search even with a selected copy. |
 | Confirmed loss with a complete search and no usable copy | Require [new account setup](#when-no-backup-is-usable) for all affected accounts. Never guess old associations. |
 
 A completely erased installation may be indistinguishable from a new one. Do not claim detection without evidence. Avoid adopting pre-existing files on first setup. In ambiguous situations keep the old data isolated and ask for review.
@@ -70,6 +77,8 @@ Use the existing application data directory returned by the [configuration adapt
 Implement the [automatic backup policy](#automatic-backup-policy) as a fixed application policy. Check at startup, on wake and regularly while running, even if a healthy profile has a manual sync pause. Compute due time from verified generations and durable capture times. Handle clock jumps and restarts. Coalesce missed work, prevent overlapping runs and never loop to replay missed hours. A single verified capture may satisfy coincident schedules if both independent retention rules remain correct. Never rotate in a suspect source or unapproved candidate. A failed capture remains due and retries with bounded delay when safe. Report a persistent problem without opening a dialog.
 
 Use separate local subdirectories under `backups/` for each class. Keep damaged originals under `recovery/damaged/<incident-id>/` for **30 days** by default. Never age out an unresolved incident, the only usable recovery source or evidence still needed to recover outstanding work. Show space usage and failed backup attempts. A failed backup must never displace a verified copy.
+
+Capture [a consistent position and both counters](operation-journal.md#snapshot-and-retention) for each new authoritative backup. Verify outstanding dependencies across the cut. Pin required journal segments for every retained snapshot and open incident before rotation. Keep incomplete legacy history explicit.
 
 ### Creating and validating a backup
 
@@ -119,6 +128,8 @@ Search verified copies from newest to oldest, regardless of rotation class. Chec
 
 Restore the winning snapshot into a fresh `recovery/<incident-id>/candidate/` directory. Migrate the candidate if required, validate it again and record its generation. Never edit the original backup. A successful restore requires no user action and grants no synchronization permission.
 
+Follow [the snapshot gap procedure](operation-journal.md#reconcile-a-snapshot-gap). Use independently verified evidence to recover internal state without executing the recorded operations. Allow read-only redetection at any safe review point. Revalidate all candidates and the original evidence. Never overwrite an existing working candidate in place. Selecting another verified copy expires the previous approval.
+
 ### 3. Compare current data without changing it
 
 Read the restored mappings, current account settings, actual local trees, current Drive metadata, pending files and available operation evidence. Reconcile every configured account and drive using stable IDs. Include shared drives, duplicate filenames, renamed folders, excluded subtrees, linked exports and pending Stream writes. Keep the restored cursor separate until a complete scan or verified change history covers the recovery gap.
@@ -139,6 +150,8 @@ Never replay an old operation journal blindly. A snapshot can omit operations co
 
 ### Required user interaction
 
+Apply [the shared decision gate](diagnostics.md#shared-decision-gate). A foreground user reviews the current report and the exact affected rows before deciding. Merely fetching or rendering details does not count. All outstanding files require explicit valid decisions before a separate final approval. Filters never alter the count. Require durable saves, complete comparison and fresh verification across every client.
+
 Show the recovery report automatically when analysis finishes. If no GUI is available, expose the paused state through the CLI and present the report when the GUI opens. The application must remain usable for review even if the normal sync database cannot open.
 
 > **Database restored. Synchronization is paused.**
@@ -151,6 +164,7 @@ Show the incident and report revision, affected accounts, selected backup time a
 | --- | --- |
 | **Review details** | Show the evidence and proposed changes. Resolve ambiguous mappings individually without modifying user files or Drive. |
 | **Run analysis again** | Refresh the comparison and invalidate the preceding review. |
+| **Look for newer backups** | Search every class again even after selection or restart. Preserve the current candidate if the search is incomplete. |
 | **Keep paused** | Save the incident and allow later review. This is the safe default. |
 | **Approve and resume synchronization** | Available only after the user has viewed the current complete report and resolved all blocking decisions. Require a deliberate action tied to that report. |
 
@@ -175,7 +189,7 @@ Require zero **unresolved blocking decisions**, even if the historical count of 
 
 ## When no backup is usable
 
-On confirmed loss of the shared authoritative database with no usable matching backup, stop all normal dispatch. Explain which accounts require setup. Distinguish absent copies from rejected copies. Show the actual reason when a damaged database is still present. A missing database on a known profile with no backups can use this wording.
+Only after complete inspection confirms loss of the shared authoritative database with no usable matching backup, stop all normal dispatch. Explain which accounts require setup. Distinguish absent copies from rejected copies. Show the actual reason when a damaged database is still present. A missing database on a known profile with no backups can use this wording.
 
 > **Set up your accounts again**
 >
@@ -196,7 +210,9 @@ Offer **Set up again**, **Retry detection** and **Close application**. Preserve 
 
 ## Diagnostics and configuration
 
-Add **Settings → Advanced → Databases**. For each database, display purpose, status, size, last successful check, last verified backup if applicable and any unresolved recovery. Distinguish a restored database awaiting approval from a healthy, actively syncing profile.
+Use the [diagnostics center](diagnostics.md) even when the main database cannot open. Support inspection of protected pending data where ownership is verified. Reports use the [local sanitized export](diagnostics.md#safe-diagnostic-export).
+
+Add **Settings → Advanced → Diagnostics → Databases**. For each database, display purpose, status, size, last successful check, last verified backup if applicable and any unresolved recovery. Distinguish a restored database awaiting approval from a healthy, actively syncing profile.
 
 Offer **Check integrity**, **Create backup**, **View backups**, **Restore selected backup**, **Rebuild Drive index**, **Rebuild version history**, **View recovery report** and read-only backup status. Do not expose schedule or retention editors in the GUI or CLI. File history preferences remain separate. Show progress and a safe cancellation point. Cancellation preserves the previous generation and never resumes sync implicitly. Keep reports free of credentials, tokens, upload session URLs and file contents. Keep account-specific paths inside the authorized review view.
 

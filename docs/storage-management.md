@@ -27,6 +27,7 @@ Start with [Safety rules](#safety-rules). Read the sections relevant to the chan
 | Regenerable thumbnails and previews | Evict inactive entries under their own limit. |
 | Rotated application logs and proven disposable temporary files | Apply the cleanup rules below. Protect active files and incident evidence. |
 | Committed file history and verified SQLite backups | Leave retention to [versioning](versioning.md) and [SQLite recovery](sqlite-recovery.md). Never accelerate retention to free space. |
+| Independent binary journal, anchors and open operation evidence | Pin all ranges required by retained snapshots, rollback, readers and pending effects. Follow [safe rotation](operation-journal.md#snapshot-and-retention). |
 | Mirror files, completed or pending offline pins, dirty blocks, staged writes, resumable transfers and conflict copies | Exclude from cleanup. Keep bytes, identity and recovery metadata together. |
 | Pending versions, unpublished archive objects and unfinished restores | Only the owning workflow may release data after checking all dependencies. |
 | SQLite databases, journals, WAL, SHM, temporary database files, migrations, recovery evidence, configuration and credentials | Exclude from generic cleanup and cache relocation. Keep protected state local and private. |
@@ -126,6 +127,12 @@ Allow removal only when the application can prove ownership, elapsed inactivity,
 A `.revolution-drive-part` suffix is insufficient. A hidden `.cleanup-*.revolution-drive-part/entry` may hold the only complete copy after an interrupted Mirror operation. Preserve it for reconciliation regardless of age. Protect Stream `staging/` data and paired metadata, unpaired records, uncertain uploads and archive temporary objects. Never recursively purge an arbitrary directory.
 
 Rotate logs under their configured age and size rules. If protected logs prevent rotation, limit new optional logging and report the condition without a retry loop. Exclude credentials, file contents and sensitive paths from logs, notifications and diagnostic exports.
+
+### Journal and diagnostic files
+
+The internal operation journal is critical state. Reserve peak space for publication, seal, pending outcomes, anchors and recovery alongside SQLite. Never count protected ranges as disposable logs. History filters, clearing visible history and cache moves cannot release journal evidence. Under pressure report the reason and preserve unresolved work.
+
+Use separate private scratch storage for the allowlisted [diagnostic export](diagnostics.md#safe-diagnostic-export). Reserve the required peak on each actual volume. On cancel or failure remove only owned partial output after verifying identity. Never rotate or collect a user-saved ZIP as a temporary log.
 
 ## Cache relocation
 

@@ -261,6 +261,12 @@ At the separately authorized installed-build stage, test the packaged GTK applic
 - Exercise StatusNotifierItem when available, including badge precedence while syncing or paused. Keep the same actions in the main window. Verify legibility on light and dark panels at small sizes.
 - Check portal access to the chosen new empty directory after restart, denial or revocation. Never fall back to the former sync root. Do not widen sandbox permissions to make a test pass. Keep packaging and distribution under the existing gates.
 
+### Diagnostics in the installed application
+
+When an installed check is authorized, verify all [diagnostic sections](diagnostics.md#six-sections), limited startup, recovery review and system file chooser on GNOME and KDE Plasma Wayland using disposable profiles. Verify journal placement in private persistent local app storage across updates. Exclude cache and synchronized folders. Test permission denial, cancellation, stale destinations and partial output. Do not add broad filesystem permissions for diagnostic export.
+
+Keep journal codec and ZIP dependencies compatible with the locked offline build. Verify the existing source generation procedure, architecture support, license and input checks without embedding sample profiles or diagnostic archives in bundles. Separate simulation evidence from installed observations. This section does not request a package.
+
 ## 5. Release and troubleshooting
 
 Only the repository owner promotes `dev` to `main`, selects the full release SHA and stable version, and authorizes `flatpak-release.yml` for that revision. Pushing a tag or merging to `main` alone never publishes anything. Confirm owner authorization, version, tag availability and the exact source SHA. Reject prerelease labels. Review all differences from the tested RC. Run the full regression suite again and use the [shared build procedure](#shared-build-procedure) with the `stable` branch.

@@ -507,7 +507,7 @@
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
       "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
     ],
-    "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes."
+    "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes. U1, U2, U4 and U5 require accessible review, six sections and local export preview."
   },
   "UI02": {
     "tests": [
@@ -522,7 +522,7 @@
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
       "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
     ],
-    "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets."
+    "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets. U3, U4 and U7 require recovery access without a daemon or tray and service-side enforcement."
   },
   "ST01": {
     "tests": [
@@ -851,7 +851,7 @@
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
-    "gap": "Exercise missing markers, legacy upgrades, first setup, account addition and total loss in installed clients."
+    "gap": "Exercise missing markers, legacy upgrades, first setup, account addition and total loss in installed clients. J6 also needs proof of legacy installation migration and the new epoch."
   },
   "DB02": {
     "tests": [
@@ -861,7 +861,7 @@
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Kill coverage at the unpublished manual manifest boundary complements live WAL and fallback tests. Inject I/O and directory flush faults at every publication step."
+    "gap": "Kill coverage at the unpublished manual manifest boundary complements live WAL and fallback tests. Inject I/O and directory flush faults at every publication step. J2 and J3 require verified cuts and interruption across journal and SQLite publication."
   },
   "DB03": {
     "tests": [
@@ -871,7 +871,7 @@
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Check clock jumps, missed periods, fault injection, fixed rotation, absence of schedule editors and independent evidence lifetimes in clients."
+    "gap": "Check clock jumps, missed periods, fault injection, fixed rotation, absence of schedule editors and independent evidence lifetimes in clients. J3 and J4 require retention of journal dependencies across rotation, including manual snapshots."
   },
   "DB04": {
     "tests": [
@@ -879,7 +879,7 @@
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases."
+    "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases. J5 requires safe failure of journal reservations, completion records and durable boundaries."
   },
   "DB05": {
     "tests": [
@@ -898,7 +898,7 @@
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Complete application-level checks for staged data and ownership."
+    "gap": "Complete application-level checks for staged data and ownership. J1 and J7 require bounded binary decoding and detection of gaps, foreign records and incomplete tails."
   },
   "DB06": {
     "tests": [
@@ -914,7 +914,7 @@
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts"
     ],
-    "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer."
+    "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer. J1 and J6 require proof of format compatibility and interruption during migration."
   },
   "DB07": {
     "tests": [
@@ -922,7 +922,7 @@
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration"
     ],
-    "gap": "Exercise incomplete and foreign manifests and show rejection details in clients."
+    "gap": "Exercise incomplete and foreign manifests and show rejection details in clients. R5 requires redetection with an existing candidate and a newer returning backup."
   },
   "DB08": {
     "tests": [
@@ -933,7 +933,7 @@
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
-    "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files."
+    "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files. R3 and R4 must distinguish cursor-only work from queued operations. R5 to R8 and J7 require verified gap reconciliation without replay."
   },
   "DB09": {
     "tests": [
@@ -974,7 +974,7 @@
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
       "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
     ],
-    "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
+    "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results. R4, R6, R7 and J2 require reconciliation of journal attempts across an unknown external result."
   },
   "DB10": {
     "tests": [
@@ -982,7 +982,7 @@
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
-    "gap": "Verify installed root changes and bind aliases, unavailable historical roots and user inspection of protected unacknowledged bytes. Simulations exercise read-only per-account staging inspection. Test crashes throughout setup publication."
+    "gap": "Verify installed root changes and bind aliases, unavailable historical roots and user inspection of protected unacknowledged bytes. Simulations exercise read-only per-account staging inspection. Test crashes throughout setup publication. R2 requires a complete negative search. An older usable copy alone must never trigger setup."
   },
   "DB11": {
     "tests": [
@@ -1026,7 +1026,7 @@
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
-    "gap": "Verify full real client comparison and approval across all worker paths."
+    "gap": "Verify full real client comparison and approval across all worker paths. R1, R3, U1 and U3 require explicit review even at zero differences. Reading status cannot acknowledge a report."
   },
   "DB13": {
     "tests": [
@@ -1044,7 +1044,7 @@
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
-    "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes."
+    "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes. R5, R8, J8 and U1 to U3 require invalidation and a shared decision gate across client and worker paths."
   },
   "DB14": {
     "tests": [
@@ -1054,7 +1054,7 @@
       "revolution_drive_adapter_sqlite/checks::pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client",
       "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits"
     ],
-    "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts."
+    "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts. R8 and U3 require independent hold behavior in both approval orders."
   },
   "DB15": {
     "tests": [
@@ -1066,7 +1066,7 @@
       "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
     ],
-    "gap": "Extend real process death checks to every file and sidecar during initial preservation, marker publication and interrupted setup."
+    "gap": "Extend real process death checks to every file and sidecar during initial preservation, marker publication and interrupted setup. R3 and J2, J3, J6 to J8 require fault tests for journal durability, activation and restart."
   },
   "DB16": {
     "tests": [
@@ -1075,7 +1075,7 @@
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
     ],
-    "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction."
+    "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction. U1 to U7 require GUI-first diagnostics, all-file review, local ZIP privacy and limited startup."
   },
   "DS01": {
     "tests": [
@@ -1150,7 +1150,7 @@
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
       "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
     ],
-    "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore."
+    "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore. J4 and J5 require journal retention under pressure and partial publication."
   },
   "DS13": {
     "tests": [

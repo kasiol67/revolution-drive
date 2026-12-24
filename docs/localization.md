@@ -89,6 +89,12 @@ For [notifications](interface.md#notifications-and-system-tray-behavior), transl
 
 Codex must run the entire [automated suite](tests.md#run-after-every-change) after every change. The [localization cases LC01 through LC08](tests.md#localization-tests) are mandatory parts of that suite. CI independently repeats it for every PR revision and every push to `dev`. A change to a shipped catalog counts as a [packaging input](github.md#workflow-selection). Apply the [installed package checks](flatpak.md#language-checks-for-installed-bundles) to each actual bundle.
 
+## Phase 3.2 diagnostics and review
+
+Use stable message and action IDs for the [six sections](diagnostics.md#six-sections), backup selection and rescan, interval status, durable choices, review counts, explanation of disabled actions, partial availability, range selection, preview, export and cancellation. Render the human summary in the selected language. Use the same privacy policy in every locale. Diagnostic JSON keys and journal protocol values are stable and independent of translations.
+
+Do not store rendered strings as decisions or consent. Test 0, 1, 2, 3, 5, 12 and 22 remaining files, time zone boundaries, screen-reader announcements, keyboard defaults, filtering, restart and locale changes on unapproved evidence. Test all four catalogs, including failures before the database opens. Follow [the desktop scenarios](recovery-tests.md#desktop-and-export).
+
 ## References
 
 [Fluent variables](https://projectfluent.org/fluent/guide/variables.html) · [Plural selectors](https://projectfluent.org/fluent/guide/selectors.html) · [Static resource loading](https://docs.rs/fluent-templates/0.15.1/fluent_templates/) · [Loader API](https://docs.rs/fluent-templates/0.15.1/fluent_templates/trait.Loader.html)

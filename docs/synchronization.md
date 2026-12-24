@@ -73,6 +73,12 @@ Keep an export mapping with the account, source Drive ID, native type, source ve
 3. Commit verified results, journal acknowledgement and mapping updates together. Preserve uncertainty across restart. Reconcile by original ID and revision before retry, including an already accepted Trash request. Hold ambiguous creates and competing edits. Preserve both sides of each deferred conflict.
 4. During [recovery](sqlite-recovery.md#recovery-procedure) allow private diagnosis and read-only comparison only. Replan after explicit current approval. Never replay a restored cursor across an unverified gap. Ordinary Resume, restored space and archive reconnect cannot authorize an incident. Cleanup, cache movement and history retention generate zero Drive mutations.
 
+### Operation evidence during recovery
+
+Apply [durable write order](operation-journal.md#durable-write-order) at every claim, outcome, retry, name assignment and mapping change for Mirror and Stream. Reuse the live queue and its existing deadlines. A cursor-only check can be recovered through a proven technical interval. Acknowledgment, retirement or pending work must never be downgraded to that class. Preserve an unknown outcome across recovery and verify it by identity before any resend. Even an exact matching file cannot independently prove that no transfer is pending.
+
+Use [a single service gate](diagnostics.md#shared-decision-gate) for every direct or indirect action. Checking the journal, preparing a report or presenting a decision cannot trigger a write to either side. Require a reviewed, current, complete report and separate approval before replanning.
+
 ## Upload retries
 
 Use one policy for Mirror, Stream, the CLI, the desktop and manual retry. Scope one retry budget to an account, operation and immutable content revision. A different file, unchanged rescan, worker restart or account switch cannot silently reset the original budget. Applying this policy must leave the Trash, retention, storage and recovery rules intact.

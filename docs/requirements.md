@@ -18,6 +18,8 @@ The first public release includes the full agreed functionality. Internal builds
 | [File history](versioning.md) | VE01–VE13. Optional capture per account, single owner and archive, durable offline queue, immutable whole-file objects, verified publication, safe retention, history browser, ZIP export and all three restore modes. Explain plaintext storage before opt-in. |
 | [Mass changes](mass-change-protection.md) | MC01–MC14. Default-on rolling limits and delay across accounts, directions and clients. Stop before notification, preserve independent Trash checks and require one fresh review per incident. |
 | [SQLite recovery](sqlite-recovery.md) | DB01–DB16. Verified private local storage, independent migrations, durable journal and mappings, verified backups, isolated automatic restore and mandatory approval after read-only comparison. Preserve originals, names and pending data across rebuilds. Apply the fixed backup policy. Require [fresh locations](sqlite-recovery.md#when-no-backup-is-usable) after confirmed total loss. Keep one review for all differences. |
+| [Independent operation journal](operation-journal.md) | Verify both counters, versioned segments, durable attempt recording, full evidence across retained copies, recovery from an older verified backup in the same profile and rescan after selection. No blind replay. |
+| [Diagnostics and review](diagnostics.md) | Every user operation is available in GTK. Verify all six sections, limited startup, all-account review, durable decisions, accessible explanations, a second explicit approval and private local ZIP preview and export. |
 | [Disk space](storage-management.md) | DS01–DS15. Shared reservations, reserve and resume thresholds, protected staging, guarded cleanup, cache relocation and per-volume reporting. Maintenance produces zero sync events or Drive mutations. |
 | Documents | Offer unconverted browser shortcuts and configurable exports, including DOCX/XLSX/PPTX, OpenDocument and PDF where supported. During setup and in account settings offer separate upload or replacement of the original Google document. Show the consequences of each. Test isolation from ordinary Office files. |
 | Conflicts | Compare versions, explain consequences, let the user choose, persist deferred cases and notify on errors or conflicts. Test simultaneous edits and edits competing with deletion. |
@@ -48,6 +50,8 @@ The developer checks [actual sign-in](tests.md#developer-only-manual-google-sign
 6. Run the Stream checks in this repository. After the first build, record results from an isolated Flatpak profile on Fedora Atomic. Check opening on demand, offline pins and retry after restart separately from building the bundle.
 7. Start the installed application under Polish and English system locales. Select the other language before signing in, restart, switch between simulated accounts and restore automatic selection. Confirm messages, accessible names and warnings change without any file, account or queue operations.
 8. Add a complete test language as one catalog in an isolated fixture. Rebuild, confirm it is available and remove it. Verify [LC01 through LC08](tests.md#localization-tests), including fallback and preservation of sync state.
+
+Apply the [phase 3.2 acceptance scenarios](recovery-tests.md) to the existing matrix. Demonstrate different outcomes for cursor-only work and a pending transfer with the same visible files. Prove a returned backup is found and a deferred file cannot be hidden by filters or a restart.
 
 ## Keeping requirements current
 

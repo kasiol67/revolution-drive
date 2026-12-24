@@ -52,6 +52,14 @@ Keep [mass incidents](mass-change-protection.md) independent of restored state. 
 - Check for partial loss of mappings and journal entries as well as a completely emptied table. Exercise missing individual rows in otherwise populated tables. Distinguish legitimate retirement from unexplained loss using durable consistency evidence. Document which cases remain undetectable. Never use an ambiguous absence to infer deletion.
 - Complete safe replacement of a damaged Stream projection only after its authoritative names and pending edits are protected and the isolated rebuild is fully verified. A delayed creation receipt cannot revive stale metadata or authorize a write to an obsolete identity.
 
+## Phase 3.2 storage contract
+
+The current SQLite operations table remains the live queue. Add the [independent binary journal](operation-journal.md) outside the database. Keep the current schema protections and installation record. Distinguish the existing generation used to detect rollback from the new `technical_generation`, `sync_generation` and ordered journal positions. Protect open operations across snapshot boundaries and never advance the external durable floor based on a single unchecked file.
+
+Document actual migrations, storage layout, identity fields, types and bounds, codec version, validation, counters, epoch transitions, snapshot anchors, writer lock order and safe retirement once implemented. Include a crash table for every write boundary and the authority used to resolve disagreement among the journal, marker and database. Verify the migration on a disposable legacy profile. State which historical gaps remain unprovable.
+
+At `a99c8cb9` the [comparison](../crates/adapter-sqlite/src/recovery.rs) reports an unresolved generation for either a cursor-only write or queued work. Selection also prevents redetection. The [acceptance scenarios](recovery-tests.md) preserve these as baseline observations and specify the required distinct outcomes.
+
 ## Phase 3 implementation
 
 [Profile startup](../crates/adapter-sqlite/src/profile.rs) checks local storage, installation.json and recovery.json before normal services. An exclusive directory lock coordinates maintenance. Normal handles share a lease. Existing files open without CREATE. Only an explicit setup action on an empty profile without account, settings, credential or state evidence selects initialization. A failed initialization, ambiguous marker or unknown layout stops startup.
@@ -76,7 +84,7 @@ The background host checks for maintenance on active polling cycles at least a m
 
 Approval prepares a distinct activation file and keeps the reviewed candidate immutable. Interruption during activation, verification or final marker publication returns the original set to its previous location under exclusive access, invalidates the consent and requires a new comparison. An ambiguous file set stays blocked. Failed preservation or selection is retried with a separate evidence directory. Pre-migration retention keeps the newest verified capture and two earlier verified captures per database.
 
-The [recovery session](../crates/composition/src/recovery.rs) obtains a fresh account revision, configuration, selected Mirror trees, local digests and provider identities without the normal dispatcher. Stream surveys enumerate metadata and check saved item and parent identities. The SQLite adapter independently gates on staging, conflicts, pending operations, orphaned accounts and lost generations. A generation gap is held for review even if the visible listings match. Current recovery cannot resolve such a gap automatically.
+The [recovery session](../crates/composition/src/recovery.rs) obtains a fresh account revision, configuration, selected Mirror trees, local digests and provider identities without the normal dispatcher. Stream surveys enumerate metadata and check saved item and parent identities. The SQLite adapter independently gates on staging, conflicts, pending operations, orphaned accounts and lost generations. At the phase 3.1 baseline a generation gap is held even when visible listings match. Phase 3.2 requires [evidence-based reconciliation](operation-journal.md#reconcile-a-snapshot-gap).
 
 Background verification writes a maintenance marker before the first check. Every client must stop while the marker exists. After interruption or a failed check, only an exclusive startup with both databases revalidated and successful backup checks may remove the matching marker. Stream recovery checks assigned names against the original item and folder or virtual shared-drive root. Production Stream uploads bind the stage key and fingerprint, validate provider size and digest and recheck unchanged staging before cleanup.
 

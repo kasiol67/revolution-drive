@@ -280,6 +280,18 @@ Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. E
 | DS14 | Cache move | Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files. |
 | DS15 | UI and localization | Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings, recovery actions and English and Polish messages. |
 
+## Phase 3.2 acceptance checks
+
+Run the [mandatory recovery scenarios](recovery-tests.md) in addition to the earlier requirements. They refine the existing matrix and do not replace any case. Integrate the checks into the regular automated suite. Preserve all assignments and Rust identifiers, including both parents of a merge. Add distinct executed tests to the [case map](../scripts/cases.json) and [Rust inventory](../scripts/rust-baseline.txt). Keep unverified behavior explicit. The historical diagnostic executable is external evidence only.
+
+| Scope | Required observations |
+| --- | --- |
+| [Recovery outcomes](recovery-tests.md#recovery-outcomes) | R1 through R8. Distinguish technical changes from queued work, verify a returned backup, preserve accounts and prevent duplicate effects. |
+| [Journal durability](recovery-tests.md#journal-durability) | J1 through J8. Verify binary compatibility, positions, queued dependencies, process death, low space, migration and independent restrictions. |
+| [Desktop and export](recovery-tests.md#desktop-and-export) | U1 through U7. Exercise the service and real GTK actions under isolation. Verify all-item review, explicit approval, privacy, localization and limited startup. |
+
+Check new document links and matching role instructions in DC01. Keep every automation offline. Report actual installed tests separately when authorized. Never infer a live desktop result from a synthetic test. A documented gap alone cannot justify suppressing a failed assertion.
+
 ## Phase 3.1 acceptance checks
 
 Extend the existing cases below with executable tests. The checks are additive. Preserve every earlier case and test association, including coverage of the old reconstruction entry point. Convert the obsolete success expectation into proof that the old entry cannot bypass safe reconfiguration. Preserve its original protections and add independent tests for the replacement path. Never mark a case complete because the specification changed.
