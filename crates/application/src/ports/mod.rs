@@ -7,7 +7,9 @@ mod drive_index;
 mod error;
 mod journal;
 mod local_fs;
-pub use journal::{Change, ConflictHold, Intent, Journal, Mapping, Operation, mass_limit};
+pub use journal::{
+    Change, ConflictHold, Intent, Journal, Mapping, Operation, Reviewed, mass_limit,
+};
 mod settings;
 mod staging;
 mod sync_state;

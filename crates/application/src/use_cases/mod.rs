@@ -19,8 +19,8 @@ pub use list_accounts::ListAccounts;
 pub use remove_account::RemoveAccount;
 pub use settings::{GetSettings, SetCacheLimit, SetNotifications, SetSyncRoot};
 pub use sync::{
-    Conflict, ConflictReason, Deletions, MASS_DELETION_MIN, SkipReason, Survey, SyncAccount,
-    SyncOptions, SyncProgress, SyncReport, survey,
+    Conflict, ConflictReason, Deletions, Discrepancy, MASS_DELETION_MIN, SkipReason, Survey,
+    SyncAccount, SyncOptions, SyncProgress, SyncReport, survey,
 };
 
 #[cfg(test)]

@@ -596,7 +596,45 @@ where
             Deletions::Ask | Deletions::Trash => plan::MissingFiles::Trash,
         };
         let is_selected = |selection: &DriveItemId| settings.is_selected(&account.id, selection);
-        let plan = plan::plan(
+        let mut reviewed = HashMap::new();
+        if let Some(journal) = self.state.journal() {
+            for decision in journal.reviewed(&account.id).map_err(AppError::Storage)? {
+                let id = &decision.id;
+                let here = local.get(&decision.path);
+                let hash = if here.is_some_and(|m| !m.is_dir) {
+                    Some(
+                        self.fs
+                            .md5_hex(&dir.join(&decision.path))
+                            .await
+                            .map_err(AppError::Storage)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(w) = remote.get(id)
+                    && w.path == decision.path
+                    && state
+                        .get(id)
+                        .is_some_and(|s| s.path == w.path && s.selection == w.selection)
+                    && proof(state.get(id), w, here, hash.as_deref()) == decision.evidence
+                    && !protected
+                        .iter()
+                        .any(|h| h.protects(Some(id), &decision.path))
+                {
+                    reviewed.insert(id.clone(), decision);
+                } else {
+                    report.conflict(dir.join(&decision.path), ConflictReason::LocalVersion);
+                    protected.push(crate::ports::ConflictHold {
+                        item: Some(id.clone()),
+                        path: decision.path,
+                        reason: "stale-review".into(),
+                        inode: here.map_or(0, |m| m.inode),
+                        digest: hash,
+                    });
+                }
+            }
+        }
+        let mut plan = plan::plan(
             remote,
             &roots,
             local,
@@ -605,6 +643,20 @@ where
             missing,
             &held_moves,
         );
+        for entry in reviewed.values() {
+            plan.ops.retain(|op| {
+                apply::op_item(op) != Some(&entry.id)
+                    && apply::op_path(op, &plan.remote).as_ref() != Some(&entry.path)
+            });
+            plan.ops.push(if entry.effect == "local" {
+                plan::Op::UploadUpdate {
+                    id: entry.id.clone(),
+                    path: entry.path.clone(),
+                }
+            } else {
+                plan::Op::Download(entry.id.clone())
+            });
+        }
         if let Some(journal) = self.state.journal() {
             journal
                 .observe(
@@ -629,6 +681,7 @@ where
             .map(|w| (w.path.clone(), w.item.id.clone()))
             .collect();
         let mut executor = apply::Executor {
+            reviewed,
             active: None,
             protected,
             effects: Vec::new(),
@@ -676,12 +729,51 @@ where
 /// advance a cursor or download content while the profile is quarantined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Survey {
+    pub differences: Vec<Discrepancy>,
     pub verified: Vec<SyncedItem>,
     pub unresolved: usize,
     pub metadata: Vec<(String, revolution_drive_domain::DriveItem)>,
     pub roots: Vec<revolution_drive_domain::Drive>,
     /// IDs whose parent chain was validated by the Stream survey or Mirror traversal.
     pub connected: HashSet<DriveItemId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discrepancy {
+    pub path: PathBuf,
+    pub local: Option<crate::ports::LocalMetadata>,
+    pub remote: Option<revolution_drive_domain::DriveItem>,
+    pub evidence: String,
+    pub eligible: bool,
+    pub copy: Option<PathBuf>,
+}
+
+fn proof(
+    saved: Option<&SyncedItem>,
+    wanted: &remote::Wanted,
+    local: Option<&crate::ports::LocalMetadata>,
+    digest: Option<&str>,
+) -> String {
+    format!(
+        "{:?}",
+        (
+            saved,
+            &wanted.drive,
+            &wanted.item,
+            &wanted.path,
+            &wanted.selection,
+            local,
+            digest
+        )
+    )
+}
+
+fn sibling(path: &std::path::Path, digest: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(
+        "{name}.{}",
+        digest.chars().take(12).collect::<String>()
+    ))
 }
 
 impl Survey {
@@ -758,6 +850,7 @@ pub async fn survey(
         return Err(AppError::Storage(crate::ports::PortError::isolation()));
     }
     let mut result = Survey {
+        differences: vec![],
         verified: vec![],
         connected: HashSet::new(),
         unresolved: 0,
@@ -812,36 +905,83 @@ pub async fn survey(
     .await?;
     let mut local = local::scan(fs, &dir, &roots)?;
     result.unresolved += report.skipped.len();
-    for (_, row) in remote {
-        let item = row.item;
-        if drive.item(token, &item.id).await.map_err(AppError::Drive)? != item {
+    let names: HashSet<_> = remote
+        .values()
+        .map(|w| w.path.clone())
+        .chain(local.keys().cloned())
+        .collect();
+    for row in remote.into_values() {
+        let item = &row.item;
+        if drive.item(token, &item.id).await.map_err(AppError::Drive)? != *item {
             return Err(AppError::Drive(crate::ports::PortError::isolation()));
         }
         result.connected.insert(item.id.clone());
-        result.metadata.push((row.drive, item.clone()));
-        let Some(meta) = local.remove(&row.path) else {
-            result.unresolved += 1;
-            continue;
+        result.metadata.push((row.drive.clone(), item.clone()));
+        let prior = saved.get(&item.id);
+        let meta = local.remove(&row.path);
+        let absolute = dir.join(&row.path);
+        let digest = if meta.is_some_and(|m| !m.is_dir) {
+            Some(fs.md5_hex(&absolute).await.map_err(AppError::Storage)?)
+        } else {
+            None
         };
-        let verified = apply::baseline(&item, &row.selection, &row.path, &meta);
-        if meta.is_dir != (item.kind == ItemKind::Folder) || meta.inode == 0 {
-            result.unresolved += 1;
-            continue;
+        if fs.metadata(&absolute).map_err(AppError::Storage)? != meta {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
         }
-        if !meta.is_dir {
-            let path = dir.join(&row.path);
-            let digest = fs.md5_hex(&path).await.map_err(AppError::Storage)?;
-            if matches!(&item.kind,ItemKind::File{size,..} if *size!=meta.size)
-                || verified.remote_md5.as_ref() != Some(&digest)
-                || fs.metadata(&path).map_err(AppError::Storage)?.as_ref() != Some(&meta)
+        if let Some(m) = meta
+            && m.inode != 0
+            && m.is_dir == (item.kind == ItemKind::Folder)
+        {
+            let checked = apply::baseline(item, &row.selection, &row.path, &m);
+            if m.is_dir
+                || (checked.remote_md5.is_some()
+                    && checked.remote_md5 == digest
+                    && !matches!(&item.kind,ItemKind::File{size,..} if *size!=m.size))
             {
-                result.unresolved += 1;
+                result.verified.push(checked);
                 continue;
             }
         }
-        result.verified.push(verified);
+        let eligible = prior.is_some_and(|p| {
+            p.path == row.path
+                && p.selection == row.selection
+                && p.kind == crate::ports::SyncedKind::File
+                && p.local_inode != 0
+                && meta.is_none_or(|m| !m.is_dir && m.inode == p.local_inode)
+        }) && item.parents.len() == 1
+            && matches!(&item.kind,ItemKind::File{md5:Some(hash),..} if !hash.is_empty() && Some(hash)!=digest.as_ref());
+        let copy = digest
+            .as_ref()
+            .map(|d| sibling(&row.path, d))
+            .filter(|p| !names.contains(p));
+        result.differences.push(Discrepancy {
+            evidence: proof(prior, &row, meta.as_ref(), digest.as_deref()),
+            eligible,
+            path: row.path,
+            local: meta,
+            remote: Some(row.item),
+            copy,
+        });
     }
-    result.unresolved += local.len();
+    for (path, meta) in local {
+        let full = dir.join(&path);
+        let evidence = if meta.is_dir {
+            String::new()
+        } else {
+            fs.md5_hex(&full).await.map_err(AppError::Storage)?
+        };
+        if fs.metadata(&full).map_err(AppError::Storage)? != Some(meta) {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
+        result.differences.push(Discrepancy {
+            path,
+            local: Some(meta),
+            remote: None,
+            evidence,
+            eligible: false,
+            copy: None,
+        });
+    }
     token.check().await.map_err(AppError::Auth)?;
     Ok(result)
 }

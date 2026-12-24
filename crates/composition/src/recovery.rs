@@ -8,6 +8,7 @@ use revolution_drive_adapter_sqlite::recovery::{self, Incident, Inventory, Revie
 use revolution_drive_application::ports::{AccountRepository, AccountRevision, SettingsRepository};
 use std::path::PathBuf;
 
+pub use recovery::{Choice, Difference};
 pub struct Session {
     root: PathBuf,
     accounts: TomlAccountRepository,
@@ -88,6 +89,21 @@ impl Session {
                 ("differences", count.to_string().into()),
             ],
         )
+    }
+    pub fn rows(&self) -> &[Difference] {
+        self.report.as_ref().map_or(&[], Review::rows)
+    }
+    pub fn unresolved(&self) -> usize {
+        self.report.as_ref().map_or(0, Review::unresolved)
+    }
+    pub fn decide(&mut self, indices: &[usize], choice: Choice) -> Result<usize, PortError> {
+        if !(self.valid)() {
+            return Err(PortError::isolation());
+        }
+        self.report
+            .as_mut()
+            .ok_or_else(PortError::isolation)?
+            .decide(&self.root, indices, choice)
     }
     pub fn ready(&self) -> bool {
         self.report.as_ref().is_some_and(Review::ready)

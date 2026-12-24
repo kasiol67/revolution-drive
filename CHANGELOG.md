@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Save compatible recovery choices in a single review, revalidate at approval and on the next sync, and secure displaced file contents before replacement.
+
 - Replace reconstruction with confirmed setup of distinct account folders in an empty location. Preserve the previous profile and keep its work out of new queues.
 
 - Detect partial SQLite row loss, quarantine damaged Stream projections, guard late creation receipts and keep automatic backups running during a manual pause.

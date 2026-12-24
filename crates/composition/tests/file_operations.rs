@@ -3668,3 +3668,142 @@ async fn contradictory_mirror_membership_or_length_cannot_approve_recovery() {
     assert!(Profile::open(&root).is_err());
     assert!(f.drive.requests().is_empty());
 }
+
+#[tokio::test]
+async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
+    use revolution_drive_adapter_sqlite::{
+        Profile,
+        recovery::{self, Choice},
+    };
+    for choice in [Choice::Local, Choice::Drive, Choice::Both] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let root = f.tmp.path().join("profile");
+        f.state().create_backup().unwrap();
+        fs::write(&path, b"local edit").unwrap();
+        f.drive.set_content("sample", "cloud");
+        fs::remove_file(root.join("state.sqlite3")).unwrap();
+        assert!(Profile::open(&root).is_err());
+        let accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+        let credentials = f.tokens();
+        let capture = || {
+            recovery::inventory(
+                &root,
+                &accounts,
+                &f.settings,
+                &credentials,
+                &f.drive,
+                &Filesystem,
+            )
+        };
+        let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
+        assert!(review.decide(&root, &[0], choice).is_err());
+        assert_eq!(review.details().1, 1);
+        assert_eq!(review.decide(&root, &[0], choice).unwrap(), 1);
+        assert!(review.ready());
+        drop(review);
+        assert!(Profile::open(&root).is_err());
+        let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
+        assert_eq!(review.rows()[0].choice, choice);
+        assert!(!review.ready());
+        review.details();
+        fs::write(&path, b"other edit").unwrap();
+        assert!(review.approve(&root, capture().await.unwrap()).is_err());
+        let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
+        assert_eq!(review.details().1, 1);
+        assert_eq!(review.rows()[0].choice, Choice::Later);
+        assert!(!review.ready());
+        review.decide(&root, &[0], choice).unwrap();
+        let copy = review.rows()[0].detail.copy.clone().unwrap();
+        assert_eq!(review.unresolved(), 0);
+        review.approve(&root, capture().await.unwrap()).unwrap();
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"other edit");
+        f.pass().await;
+        let expected = if choice == Choice::Local {
+            "other edit"
+        } else {
+            "cloud"
+        };
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        assert_eq!(f.drive.content("sample").unwrap(), expected);
+        if choice == Choice::Both {
+            let full = f.settings.load().unwrap().account_dir(&f.owner).join(&copy);
+            assert_eq!(fs::read(full).unwrap(), b"other edit");
+            f.pass().await;
+            let created = f
+                .drive
+                .find("docs", copy.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+            assert_eq!(f.drive.content(created.id.as_str()).unwrap(), "other edit");
+        } else {
+            let held = fs::read_dir(root.join("recovery/displaced"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(
+                fs::read_to_string(held).unwrap(),
+                if choice == Choice::Local {
+                    "cloud"
+                } else {
+                    "other edit"
+                }
+            );
+        }
+        f.idle().await;
+    }
+}
+
+#[tokio::test]
+async fn one_review_holds_renames_and_filters_incompatible_bulk_decisions() {
+    use revolution_drive_adapter_sqlite::{
+        Profile,
+        recovery::{self, Choice},
+    };
+    let mut f = Fixture::new();
+    for n in 0..30 {
+        f.drive = f
+            .drive
+            .with_content("docs", &format!("old{n}"), &format!("file{n}"), "old");
+    }
+    f.pass().await;
+    let path = f.mapped("sample");
+    f.state().create_backup().unwrap();
+    let root = f.tmp.path().join("profile");
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(&root).is_err());
+    for n in 0..30 {
+        f.drive.rename(&format!("old{n}"), &format!("renamed{n}"));
+    }
+    for n in 0..100 {
+        f.drive = f
+            .drive
+            .with_content("docs", &format!("later{n}"), &format!("new{n}"), "added");
+    }
+    fs::write(path, b"edit").unwrap();
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+    let credentials = f.tokens();
+    let inputs = recovery::inventory(
+        &root,
+        &accounts,
+        &f.settings,
+        &credentials,
+        &f.drive,
+        &Filesystem,
+    )
+    .await
+    .unwrap();
+    let mut report = recovery::compare(&root, inputs).unwrap();
+    let historical = report.details().1;
+    assert!(historical >= 131);
+    let all: Vec<_> = (0..report.rows().len()).collect();
+    assert_eq!(report.decide(&root, &all, Choice::Drive).unwrap(), 1);
+    assert_eq!(report.details().1, historical);
+    assert_eq!(report.unresolved(), historical - 1);
+    assert!(!report.ready());
+    assert!(Profile::open(&root).is_err());
+    assert!(f.drive.requests().is_empty());
+}

@@ -186,8 +186,41 @@ pub struct Inventory {
     pub(crate) pending: std::collections::BTreeSet<String>,
     pub(crate) complete: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Choice {
+    Local,
+    Drive,
+    Both,
+    Later,
+}
+
+#[derive(Debug)]
+pub struct Difference {
+    pub account: String,
+    pub detail: revolution_drive_application::use_cases::Discrepancy,
+    pub choice: Choice,
+    key: String,
+}
+impl Difference {
+    pub fn allows(&self, choice: Choice) -> bool {
+        if choice == Choice::Later {
+            return true;
+        }
+        self.detail.eligible
+            && self.detail.remote.as_ref().is_some_and(|r| match choice {
+                Choice::Local => self.detail.local.is_some() && r.capabilities.edit,
+                Choice::Both => self.detail.copy.is_some() && r.capabilities.edit,
+                Choice::Drive => true,
+                Choice::Later => true,
+            })
+    }
+}
+type Choices = std::collections::BTreeMap<String, Choice>;
 #[derive(Debug)]
 pub struct Review {
+    rows: Vec<Difference>,
+    blockers: usize,
+    choices: Choices,
     report: Incident,
     inputs: Inventory,
     differences: usize,
@@ -207,7 +240,54 @@ impl Review {
         (&self.report, self.differences)
     }
     pub fn ready(&self) -> bool {
-        self.viewed && self.differences == 0 && self.inputs.complete
+        self.viewed && self.unresolved() == 0 && self.inputs.complete
+    }
+    pub fn rows(&self) -> &[Difference] {
+        &self.rows
+    }
+    pub fn unresolved(&self) -> usize {
+        self.blockers
+            + self
+                .rows
+                .iter()
+                .filter(|r| r.choice == Choice::Later || !r.allows(r.choice))
+                .count()
+    }
+    pub fn decide(
+        &mut self,
+        root: &Path,
+        indices: &[usize],
+        choice: Choice,
+    ) -> std::result::Result<usize, PortError> {
+        let mut run = || -> Result<usize> {
+            let dir = storage::directory(root, false)?;
+            dir.try_lock()?;
+            if !self.viewed
+                || storage::read::<Incident>(&root.join("recovery.json"))? != self.report
+            {
+                return Err("review.stale".into());
+            }
+            let path = self.report.path(root)?.join("choices.json");
+            if storage::read::<Choices>(&path)? != self.choices {
+                return Err("review.changed".into());
+            }
+            let mut next = self.choices.clone();
+            let mut accepted = std::collections::BTreeSet::new();
+            for &i in indices {
+                let row = self.rows.get(i).ok_or("review.index")?;
+                if row.allows(choice) {
+                    next.insert(row.key.clone(), choice);
+                    accepted.insert(i);
+                }
+            }
+            storage::json(&path, &next, true)?;
+            self.choices = next;
+            for &i in &accepted {
+                self.rows[i].choice = choice;
+            }
+            Ok(accepted.len())
+        };
+        run().map_err(PortError::new)
     }
     /// The caller must take a second complete inventory for the deliberate approval action.
     pub fn approve(self, root: &Path, current: Inventory) -> std::result::Result<(), PortError> {
@@ -236,6 +316,9 @@ impl Review {
             return Err("recovery.identity".into());
         }
         let folder = incident.path(root)?;
+        if storage::read::<Choices>(&folder.join("choices.json"))? != self.choices {
+            return Err("review.changed".into());
+        }
         let candidate = folder.join("candidate/state.sqlite3");
         storage::standalone(&candidate)?;
         if Some(storage::digest(&candidate)?) != incident.candidate_digest {
@@ -252,6 +335,17 @@ impl Review {
         let tx = c.unchecked_transaction()?;
         schema::occupancy(&tx)?;
         tx.execute("DELETE FROM cursors", [])?;
+        for row in &self.rows {
+            let remote = row.detail.remote.as_ref().ok_or("review.identity")?;
+            let action = match row.choice {
+                Choice::Local => "local",
+                Choice::Drive => "drive",
+                Choice::Both => "both",
+                Choice::Later => return Err("review.later".into()),
+            };
+            tx.execute("INSERT INTO conflicts(account_id,item_id,path,reason,revision,decision) VALUES(?1,?2,?3,'review',?4,?5)",
+                rusqlite::params![row.account,remote.id.as_str(),row.detail.path.to_str(),row.detail.evidence,action])?;
+        }
         schema::record_occupancy(&tx)?;
         tx.execute(
             "UPDATE identity SET generation=max(generation,?1)+1",
@@ -401,12 +495,58 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         // Stream name decision or conflict absent from every live listing.
         differences += 1;
     }
+    let choice_path = report.path(root)?.join("choices.json");
+    let previous: Choices = if storage::inspect(&choice_path)? {
+        storage::read(&choice_path)?
+    } else {
+        Choices::default()
+    };
+    let mut choices = Choices::default();
+    let mut changes = Vec::new();
+    let mut represented = std::collections::BTreeSet::new();
+    for (account, survey) in &inputs.surveys {
+        for detail in &survey.differences {
+            use sha2::{Digest, Sha256};
+            let key = format!(
+                "{:x}",
+                Sha256::digest(format!(
+                    "{:?}",
+                    (&report.incident, &report.candidate_digest, account, detail)
+                ))
+            );
+            let mut change = Difference {
+                account: account.id.to_string(),
+                detail: detail.clone(),
+                key,
+                choice: Choice::Later,
+            };
+            if let Some(choice) = previous.get(&change.key)
+                && change.allows(*choice)
+            {
+                change.choice = *choice;
+                choices.insert(change.key.clone(), *choice);
+            }
+            // An unsupported or unverified discrepancy does not account
+            // for a saved identity. Keep both pieces of missing evidence.
+            if detail.eligible
+                && let Some(item) = &detail.remote
+            {
+                represented.insert((change.account.clone(), item.id.to_string()));
+            }
+            changes.push(change);
+        }
+    }
+    changes.sort_by(|a, b| (&a.account, &a.detail.path).cmp(&(&b.account, &b.detail.path)));
+    storage::json(&choice_path, &choices, true)?;
     let mut files = inputs.files.clone();
     let mut stmt = db.prepare("SELECT * FROM synced_items")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let account: String = row.get("account_id")?;
         let item = super::row_to_item(row)?;
+        if represented.contains(&(account.clone(), item.id.to_string())) {
+            continue;
+        }
         if !inputs.accounts.contains(&account)
             || files.remove(&(account, item.id.to_string())).as_ref() != Some(&item)
         {
@@ -423,7 +563,10 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     Ok(Review {
         report,
         inputs,
-        differences,
+        differences: differences + changes.len(),
+        blockers: differences,
+        rows: changes,
+        choices,
         viewed: false,
     })
 }

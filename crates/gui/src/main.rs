@@ -287,9 +287,14 @@ fn show_review(
         );
     });
     actions.append(&run);
-    if let Some(review) = session.filter(|review| review.ready()) {
+    if let Some(review) = session {
+        let ready = review.ready();
+        let review = std::rc::Rc::new(std::cell::RefCell::new(Some(review)));
         let accept = gtk::Button::with_label(&i18n.tr("recovery-approve"));
-        let once = std::cell::RefCell::new(Some(review));
+        accept.set_sensitive(ready);
+        review_rows(&actions, i18n, &review, &accept);
+        let once = review;
+
         let weak = window.downgrade();
         let group = actions.downgrade();
         let language = i18n.clone();
@@ -509,4 +514,229 @@ fn show_setup(window: &adw::ApplicationWindow, i18n: &Localizer, message: &str) 
     window.set_default_widget(Some(&close));
     window.present();
     close.grab_focus();
+}
+
+fn review_rows(
+    actions: &gtk::Box,
+    lang: &Localizer,
+    session: &std::rc::Rc<
+        std::cell::RefCell<Option<revolution_drive_composition::recovery::Session>>,
+    >,
+    accept: &gtk::Button,
+) {
+    use revolution_drive_composition::recovery::Choice;
+    let summary = gtk::Label::new(None);
+    let search = gtk::SearchEntry::new();
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let mut rows = Vec::new();
+    let labels = [Choice::Later, Choice::Drive, Choice::Local, Choice::Both];
+    let choice_name = |c| match c {
+        Choice::Later => "review-later",
+        Choice::Drive => "review-drive",
+        Choice::Local => "review-local",
+        Choice::Both => "review-both",
+    };
+    let stats = |review: &revolution_drive_composition::recovery::Session| {
+        lang.tr_args(
+            "review-count",
+            [("count", review.unresolved().to_string().into())],
+        )
+    };
+    {
+        let session = session.borrow();
+        let Some(review) = session.as_ref() else {
+            return;
+        };
+        summary.set_text(&stats(review));
+        actions.append(&summary);
+        if review.rows().is_empty() {
+            return;
+        }
+        for (i, d) in review.rows().iter().enumerate() {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let selected = gtk::CheckButton::new();
+            let version = |size, time| format!("{} B · {}", size, lang.date_time(time));
+            let local = d
+                .detail
+                .local
+                .map(|m| version(m.size, m.modified))
+                .unwrap_or_else(|| "—".into());
+            let drive = d
+                .detail
+                .remote
+                .as_ref()
+                .map(|r| {
+                    let size = match r.kind {
+                        revolution_drive_domain::ItemKind::File { size, .. } => size,
+                        _ => 0,
+                    };
+                    format!("{} · {}", r.name, version(size, r.modified))
+                })
+                .unwrap_or_else(|| "—".into());
+            let title = format!(
+                "{} · {}\n{} ↔ {}",
+                d.account,
+                d.detail.path.display(),
+                local,
+                drive
+            );
+            let text = gtk::Label::builder()
+                .label(&title)
+                .xalign(0.0)
+                .wrap(true)
+                .hexpand(true)
+                .selectable(true)
+                .build();
+            selected.update_property(&[gtk::accessible::Property::Label(&title)]);
+            selected.set_sensitive(d.detail.eligible);
+            let status = gtk::Label::new(Some(&lang.tr(if d.detail.eligible {
+                choice_name(d.choice)
+            } else {
+                "analysis-incomplete"
+            })));
+            status.set_wrap(true);
+            line.append(&selected);
+            line.append(&text);
+            line.append(&status);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&line));
+            list.append(&row);
+            rows.push((i, selected, status, row, title.to_lowercase()));
+        }
+    }
+    let rows = std::rc::Rc::new(rows);
+    let filter = rows.clone();
+    search.connect_search_changed(move |entry| {
+        let query = entry.text().to_lowercase();
+        for (_, check, _, row, title) in filter.iter() {
+            row.set_visible(title.contains(&query));
+            if !row.is_visible() {
+                check.set_active(false)
+            }
+        }
+    });
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let select = gtk::CheckButton::with_label(&lang.tr("review-select"));
+    let all = rows.clone();
+    select.connect_toggled(move |b| {
+        for (_, c, _, r, _) in all.iter() {
+            c.set_active(r.is_visible() && c.is_sensitive() && b.is_active())
+        }
+    });
+    tools.append(&select);
+    let sort = gtk::Button::with_label("↑↓");
+    sort.set_tooltip_text(Some(&lang.tr("review-sort")));
+    let reverse = Cell::new(false);
+    let sorted = list.clone();
+    let order = rows.clone();
+    sort.connect_clicked(move |_| {
+        let desc = !reverse.get();
+        reverse.set(desc);
+        for (_, _, _, row, _) in order.iter() {
+            sorted.remove(row)
+        }
+        for i in 0..order.len() {
+            sorted.append(&order[if desc { order.len() - 1 - i } else { i }].3)
+        }
+    });
+    tools.append(&sort);
+    let preview = gtk::Label::new(None);
+    preview.set_wrap(true);
+    let confirm = gtk::Button::with_label(&lang.tr("review-save"));
+    confirm.set_sensitive(false);
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    for choice in labels {
+        let b = gtk::Button::with_label(&lang.tr(choice_name(choice)));
+        let session = session.clone();
+        let lang = lang.clone();
+        let rows = rows.clone();
+        let preview = preview.clone();
+        let pending = pending.clone();
+        let confirm = confirm.clone();
+        b.connect_clicked(move |_| {
+            let state = session.borrow();
+            let Some(review) = state.as_ref() else { return };
+            let ids: Vec<_> = rows
+                .iter()
+                .filter(|(_, c, _, _, _)| c.is_active())
+                .map(|r| r.0)
+                .collect();
+            let eligible: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&i| review.rows()[i].allows(choice))
+                .collect();
+            let copies = if choice == Choice::Both {
+                eligible
+                    .iter()
+                    .filter_map(|&i| review.rows()[i].detail.copy.as_ref())
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+            let msg = lang.tr_args(
+                "review-preview",
+                [
+                    ("apply", eligible.len().to_string().into()),
+                    ("skip", (ids.len() - eligible.len()).to_string().into()),
+                ],
+            );
+            preview.set_text(&format!(
+                "{} {} {}",
+                msg,
+                lang.tr(match choice {
+                    Choice::Local => "review-local-body",
+                    Choice::Drive => "review-drive-body",
+                    Choice::Both => "review-both-body",
+                    Choice::Later => "recovery-keep",
+                }),
+                copies
+            ));
+            confirm.set_sensitive(!eligible.is_empty());
+            pending.replace(Some((choice, eligible)));
+        });
+        buttons.append(&b);
+    }
+    let session = session.clone();
+    let accept = accept.clone();
+    let lang = lang.clone();
+    let info = preview.clone();
+    confirm.connect_clicked(move |b| {
+        let Some((choice, ids)) = pending.take() else {
+            return;
+        };
+        let mut state = session.borrow_mut();
+        let Some(review) = state.as_mut() else { return };
+        b.set_sensitive(false);
+        if review.decide(&ids, choice).is_err() {
+            accept.set_sensitive(false);
+            info.set_text(&lang.tr("analysis-incomplete"));
+            return;
+        }
+        for i in ids {
+            rows[i].2.set_text(&lang.tr(choice_name(choice)));
+            rows[i].1.set_active(false)
+        }
+        summary.set_text(&lang.tr_args(
+            "review-count",
+            [("count", review.unresolved().to_string().into())],
+        ));
+        accept.set_sensitive(review.ready());
+        info.set_text("");
+    });
+    actions.append(&search);
+    actions.append(&tools);
+    actions.append(
+        &gtk::ScrolledWindow::builder()
+            .min_content_height(190)
+            .child(&list)
+            .build(),
+    );
+    actions.append(&buttons);
+    actions.append(&preview);
+    actions.append(&confirm);
 }

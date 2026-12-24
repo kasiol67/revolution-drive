@@ -242,13 +242,16 @@
       "file_operations/provider_edit_after_planning_prevents_trash_and_update",
       "file_operations/unresolved_versions_survive_restart_and_only_hold_related_work",
       "file_operations/untracked_collision_is_not_a_new_upload_when_remote_disappears",
-      "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch"
+      "file_operations/successful_move_cannot_adopt_edits_made_during_dispatch",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
     ],
     "gap": "Exercise durable regular-file choices, displaced-copy protection, persistent issues, deferred decisions and restart."
   },
   "CF02": {
     "tests": [
-      "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension"
+      "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
     ],
     "gap": "User selection and timeout after creating copy"
   },
@@ -322,7 +325,8 @@
       "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
       "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
       "file_operations/mirror_revision_change_before_session_preserves_both_copies",
-      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart"
+      "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -861,7 +865,9 @@
     "tests": [
       "file_operations/restored_mirror_requires_live_identity_bytes_and_fresh_consent",
       "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
-      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval"
+      "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
     ],
     "gap": "Trace 100 uploads and 30 renames, multiple accounts, protected pending bytes and exclusion across a generation gap."
   },
@@ -896,7 +902,8 @@
       "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
       "file_operations/stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases",
       "file_operations/stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed",
-      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss"
+      "revolution_drive_adapter_sqlite/checks::prior_tree_claims_prevent_stream_creation_even_after_index_loss",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results."
   },
@@ -942,7 +949,9 @@
       "file_operations/recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_prompt",
       "file_operations/parent_repath_carries_the_exact_child_prompt_to_restore",
       "revolution_drive_adapter_sqlite/checks::resolved_prompts_survive_reuse_of_an_identical_revision",
-      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery"
+      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
     ],
     "gap": "Verify full real client comparison and approval across all worker paths."
   },
@@ -958,7 +967,8 @@
       "revolution_drive_adapter_sqlite/checks::failed_maintenance_stops_other_clients_until_exclusive_validation",
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
-      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes."
   },
@@ -985,7 +995,9 @@
   },
   "DB16": {
     "tests": [
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
+      "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions"
     ],
     "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction."
   },

@@ -28,6 +28,7 @@ pub(super) fn revision(item: &SyncedItem) -> String {
 }
 
 pub(super) struct Executor<'a, A, C, D, F, T> {
+    pub reviewed: HashMap<DriveItemId, crate::ports::Reviewed>,
     pub active: Option<Operation>,
     pub protected: Vec<crate::ports::ConflictHold>,
     pub effects: Vec<Mapping>,
@@ -862,6 +863,117 @@ where
         );
     }
 
+    fn check_review(&self, id: &DriveItemId) -> Result<(), AppError> {
+        let Some(decision) = self.reviewed.get(id) else {
+            return Ok(());
+        };
+        let row = self.wanted(id)?;
+        let path = self.dir.join(&row.path);
+        let meta = self.fs.metadata(&path).map_err(AppError::Storage)?;
+        let hash = if meta.is_some() {
+            Some(self.fs.cleanup_digest(&path).map_err(AppError::Storage)?)
+        } else {
+            None
+        };
+        if super::proof(self.state.get(id), row, meta.as_ref(), hash.as_deref())
+            != decision.evidence
+            || self.fs.metadata(&path).map_err(AppError::Storage)? != meta
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        Ok(())
+    }
+
+    /// Keep a private, independently verified copy before any reviewed overwrite.
+    async fn preserve_review(&self, id: &DriveItemId) -> Result<(), AppError> {
+        use crate::ports::FileReader;
+        let Some(decision) = self.reviewed.get(id) else {
+            return Ok(());
+        };
+        self.check_review(id)?;
+        let invalid = || AppError::Storage(PortError::isolation());
+        let journal = self.store.journal().ok_or_else(invalid)?;
+        journal.check().map_err(AppError::Storage)?;
+        let row = self.wanted(id)?;
+        let token = self.tokens.access_token(self.account).await?;
+        if self.drive.item(&token, id).await.map_err(AppError::Drive)? != row.item {
+            return Err(invalid());
+        }
+        let local = self.dir.join(&row.path);
+        let (size, digest, modified) = if decision.effect == "local" {
+            let ItemKind::File {
+                size,
+                md5: Some(hash),
+            } = &row.item.kind
+            else {
+                return Err(invalid());
+            };
+            (*size, hash.clone(), row.item.modified)
+        } else if let Some(meta) = self.fs.metadata(&local).map_err(AppError::Storage)? {
+            (
+                meta.size,
+                self.fs.cleanup_digest(&local).map_err(AppError::Storage)?,
+                meta.modified,
+            )
+        } else {
+            return Ok(());
+        };
+        let target = journal.displaced(size).map_err(AppError::Storage)?;
+        let mut out = self
+            .fs
+            .begin_write(&target)
+            .await
+            .map_err(AppError::Storage)?;
+        if decision.effect == "local" {
+            self.drive
+                .download(&token, id, &mut out)
+                .await
+                .map_err(AppError::Drive)?;
+        } else {
+            let mut reader = self.fs.open_read(&local).await.map_err(AppError::Storage)?;
+            let mut buf = vec![0; 65536];
+            loop {
+                let n = reader.read(&mut buf).await.map_err(AppError::Storage)?;
+                if n == 0 {
+                    break;
+                }
+                out.write(&buf[..n]).await.map_err(AppError::Storage)?;
+            }
+        }
+        if out.written() != size || out.md5_hex() != digest {
+            return Err(invalid());
+        }
+        self.fs
+            .commit_checked(out, modified, || journal.check())
+            .await
+            .map_err(AppError::Storage)?;
+        if self.fs.cleanup_digest(&target).map_err(AppError::Storage)? != digest {
+            return Err(invalid());
+        }
+        self.check_review(id)?;
+        if decision.effect == "both" {
+            let copy = super::sibling(&row.path, &digest);
+            if self.remote.values().any(|w| w.path == copy)
+                || self.state.values().any(|s| s.path == copy)
+            {
+                return Err(invalid());
+            }
+            journal
+                .observe(
+                    &self.account.id,
+                    &[(format!("new:{copy:?}"), crate::ports::Change::Addition)],
+                )
+                .map_err(AppError::Storage)?;
+            journal.check().map_err(AppError::Storage)?;
+            // NOREPLACE also rejects cross-volume publication. Leave the protected
+            // copy in place and the decision pending on unsupported filesystems.
+            self.fs
+                .rename(&target, &self.dir.join(copy))
+                .map_err(AppError::Storage)?;
+        }
+        Ok(())
+    }
+
     fn safe_to_replace(
         &self,
         id: &DriveItemId,
@@ -871,6 +983,10 @@ where
         let current = self.fs.metadata(path).map_err(AppError::Storage)?;
         if current != original {
             return Ok(false);
+        }
+        if self.reviewed.contains_key(id) {
+            self.check_review(id)?;
+            return Ok(true);
         }
         let Some(meta) = current else {
             return Ok(true);
@@ -892,6 +1008,7 @@ where
     }
 
     async fn download(&mut self, id: &DriveItemId) -> Result<(), AppError> {
+        self.preserve_review(id).await?;
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
         // Only the item's own copy may be replaced. Anything else there is
@@ -1024,6 +1141,9 @@ where
         path: &Path,
         selection: &DriveItemId,
     ) -> Result<(), AppError> {
+        if let UploadKind::Update(id) = kind {
+            self.preserve_review(id).await?;
+        }
         // Taken before reading: if the file changes during the upload, its
         // new mtime marks it as changed for the next sync.
         let meta = self.local_meta(path)?;
@@ -1083,6 +1203,9 @@ where
                 return Ok(());
             }
         }
+        if let Some(id) = id {
+            self.check_review(id)?;
+        }
         self.begin(
             if id.is_some() { "update" } else { "create" },
             id,
@@ -1131,7 +1254,7 @@ enum UploadKind<'a> {
 }
 
 /// The item an operation acts on, if any.
-fn op_item(op: &Op) -> Option<&DriveItemId> {
+pub(super) fn op_item(op: &Op) -> Option<&DriveItemId> {
     match op {
         Op::Forget(id)
         | Op::Trash(id)
@@ -1148,7 +1271,7 @@ fn op_item(op: &Op) -> Option<&DriveItemId> {
 }
 
 /// Path an operation is about, for failure reports.
-fn op_path(op: &Op, remote: &BTreeMap<DriveItemId, Wanted>) -> Option<PathBuf> {
+pub(super) fn op_path(op: &Op, remote: &BTreeMap<DriveItemId, Wanted>) -> Option<PathBuf> {
     let of = |id: &DriveItemId| remote.get(id).map(|w| w.path.clone());
     match op {
         Op::Forget(_) => None,

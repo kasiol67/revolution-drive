@@ -285,6 +285,20 @@ fn retire_prompt(
 }
 
 impl Journal for SqliteSyncState {
+    fn reviewed(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<revolution_drive_application::ports::Reviewed>, PortError> {
+        self.with(|c|c.prepare("SELECT item_id,path,decision,revision FROM conflicts WHERE account_id=?1 AND reason='review' AND decision IN ('both','local','drive')")?.query_map([account.as_str()],|r|Ok(revolution_drive_application::ports::Reviewed{id:DriveItemId::new(r.get::<_,String>(0)?),path:r.get::<_,String>(1)?.into(),effect:r.get(2)?,evidence:r.get(3)?}))?.collect())
+    }
+    fn displaced(&self, bytes: u64) -> Result<std::path::PathBuf, PortError> {
+        self.check_dispatch()?;
+        let dir = self.lease.root.join("recovery/displaced");
+        super::storage::directory(&dir, true).map_err(PortError::new)?;
+        super::storage::reserve(&dir, bytes).map_err(PortError::new)?;
+        Ok(dir.join(profile::id().map_err(PortError::new)?))
+    }
+
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError> {
         self.with(|c| unresolved_rows(c, account))
     }
@@ -580,6 +594,9 @@ impl Journal for SqliteSyncState {
                     }
             }){
                 retire_prompt(c,account,result,&prior,&op.intent.revision)?;
+            }
+            if matches!(op.intent.action.as_str(),"download"|"update"){
+                c.execute("UPDATE conflicts SET decision='applied' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='review' AND decision IN ('both','local','drive')",params![account.as_str(),result.as_str(),op.intent.path.to_str()])?;
             }
             c.execute("UPDATE conflicts SET decision='verified' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='unknown-outcome' AND revision=?4 AND decision IS NULL",
                 params![account.as_str(),result.as_str(),op.intent.path.to_str(),op.intent.revision])?;

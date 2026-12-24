@@ -88,7 +88,21 @@ impl ConflictHold {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Reviewed {
+    pub id: DriveItemId,
+    pub path: PathBuf,
+    pub effect: String,
+    pub evidence: String,
+}
 pub trait Journal: Send + Sync {
+    fn reviewed(&self, _account: &AccountId) -> Result<Vec<Reviewed>, PortError> {
+        Ok(vec![])
+    }
+    fn displaced(&self, _bytes: u64) -> Result<PathBuf, PortError> {
+        Err(PortError::isolation())
+    }
+
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError>;
     fn observe(&self, account: &AccountId, changes: &[(String, Change)]) -> Result<(), PortError>;
     fn pending(&self, account: &AccountId) -> Result<Vec<Operation>, PortError>;
