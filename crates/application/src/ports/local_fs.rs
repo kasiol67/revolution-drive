@@ -22,6 +22,10 @@ pub struct DirEntry {
 
 /// Content of a local file being uploaded.
 pub trait FileReader: Send {
+    /// Recheck a reviewed source after preflight and before sending a chunk.
+    fn check_source(&self) -> Result<(), PortError> {
+        Ok(())
+    }
     fn stage_digest(&self) -> Option<&str> {
         None
     }

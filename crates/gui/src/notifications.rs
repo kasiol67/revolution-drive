@@ -133,6 +133,7 @@ fn show(app: &adw::Application, target: Option<&str>) {
         });
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
+    header.pack_end(&crate::diagnostics::button(&i18n));
     toolbar.add_top_bar(&header);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
     page.set_margin_top(18);

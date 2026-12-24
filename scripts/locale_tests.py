@@ -208,3 +208,102 @@ def authentication():
             for entry in home.rglob("*"):
                 if entry.is_file() and entry != source:
                     clean(entry.read_bytes())
+
+
+def recovery():
+    """Drive the production command parser on a private, empty account set."""
+    import json
+    import pty
+    import select
+    import time
+    cli = "/target/debug/revolution-drive"
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        env = dict(os.environ, HOME=tmp, LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8",
+                   XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config",
+                   XDG_CACHE_HOME=tmp + "/cache", DBUS_SESSION_BUS_ADDRESS="unix:path="+tmp+"/absent")
+        def run(*args, expected=0, data=b""):
+            result = sp.run([cli,*args], env=env, input=data, capture_output=True, timeout=15)
+            assert result.returncode == expected, args[0]
+            assert tmp.encode() not in result.stdout + result.stderr
+            return result.stdout
+
+        run("initialize")
+        run("backup")
+        profile = home / "data/revolution-drive"
+        db = profile / "state.sqlite3"
+        marker = profile / "recovery.json"
+        report = json.loads(run("diagnostics"))
+        assert report["state_verified"] and report["journal_verified"] and not report["recovery"]
+        assert report["until_utc"] - report["from_utc"] == 86400
+        assert report["partial"] and report["events"] == {}
+        db.write_bytes(b"synthetic-damage")
+        run("account", "list", expected=1)
+        assert marker.exists()
+        initial = marker.read_bytes()
+        isolated = dict(env, PYTHONPATH=str(Path("scripts").resolve()), PYTHONDONTWRITEBYTECODE="1")
+        isolated.pop("DBUS_SESSION_BUS_ADDRESS")
+        sp.run(["dbus-run-session","--","python3","-B","-c","import locale_tests; locale_tests.paused_actions()"],
+               env=isolated, check=True, timeout=40)
+        assert marker.read_bytes() == initial
+        for _ in range(2):
+            limited = json.loads(run("diagnostics"))
+            assert limited["recovery"] and not limited["state_verified"]
+            run("journal")
+            run("review", "--approve", expected=2)
+            run("sync", "run", expected=1)
+            assert marker.read_bytes() == initial
+            assert db.read_bytes() == b"synthetic-damage"
+        run("redetect")
+        assert len(list((profile / "recovery/damaged").iterdir())) == 1
+        assert b"Keep paused" in run("review", data=b"REVIEW\nAPPROVE\n")
+        assert marker.exists() and db.read_bytes() == b"synthetic-damage"
+        master, slave = pty.openpty()
+        try:
+            proc = sp.Popen([cli, "review"], env=env, stdin=slave, stdout=slave, stderr=slave)
+            try:
+                def wait_for(phrase):
+                    deadline = time.monotonic() + 15
+                    output = b""
+                    while phrase not in output:
+                        assert proc.poll() is None and time.monotonic() < deadline
+                        if select.select([master], [], [], 0.1)[0]:
+                            output += os.read(master, 4096)
+                    assert tmp.encode() not in output
+                wait_for(b"Type REVIEW")
+                os.write(master, b"REVIEW\n")
+                wait_for(b"Type APPROVE")
+                assert marker.exists() and db.read_bytes() == b"synthetic-damage"
+                os.write(master, b"APPROVE\n")
+                assert proc.wait(timeout=15) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            os.close(slave)
+            os.close(master)
+        assert not marker.exists() and db.read_bytes().startswith(b"SQLite format 3")
+        assert json.loads(run("diagnostics"))["state_verified"]
+        assert not list(home.rglob("credentials"))
+
+
+def paused_actions():
+    app = "io.github.kasiol67.RevolutionDrive"
+    gui = sp.Popen(["/target/debug/revolution-drive-gui","--gapplication-service"],
+                   stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    try:
+        sp.run(["gdbus","wait","--session","--timeout","15",app],check=True,timeout=20,capture_output=True)
+        client = ["gdbus","call","--session","--dest",app,"--object-path",
+                  "/io/github/kasiol67/RevolutionDrive","--method"]
+        names = sp.check_output(client+["org.gtk.Actions.List"],timeout=5)
+        for action,args in [("diagnostics","[]"),("open-problem","[<'invalid'>]"),("problems","[]")]:
+            assert action.encode() in names
+            result = sp.check_output(client+["org.gtk.Actions.Activate",action,args,"{}"],timeout=5)
+            assert result.strip()==b"()" and gui.poll() is None
+        assert sp.check_output(["gdbus","call","--session","--dest","org.freedesktop.DBus",
+                                "--object-path","/org/freedesktop/DBus","--method",
+                                "org.freedesktop.DBus.NameHasOwner",app+".Sync"],timeout=5).strip()==b"(false,)"
+    finally:
+        gui.terminate()
+        gui.wait(timeout=5)

@@ -61,3 +61,37 @@ Exercise the service and drive actual GTK actions under isolation. Verify visibl
 Provide a checklist from R1 through R8, J1 through J8 and U1 through U7 with actual test identifiers, observed results and missing evidence for each. Record the four invariant outcomes for every applicable branch. These are preserved data, exact identity, no premature effects and deliberate current approval. Compare baseline and final behavior for cursor-only work, pending work and the returning copy. Record diagnostic output checks without attaching real reports.
 
 Maintain [the existing test matrix](tests.md), [case assignments](../scripts/cases.json) and [Rust inventory](../scripts/rust-baseline.txt). Keep unrelated gaps visible. A new scenario needs a new, executed test. Run all old tests as well. A failing check, undocumented skip, missing input, changed tree or unverifiable report cannot be classified as a coverage-only gap.
+
+## Automated coverage
+
+These are executable checks in the development tree. The right column describes the scope of each test. Keep the full acceptance criteria above. The isolated regression report supplies the verdict for a given input digest.
+
+| Check | Rust test ID | Scope and remaining evidence |
+| --- | --- | --- |
+| R1 | `file_operations/r1_matching_snapshot_needs_review` | Matching state, read-only rendering, fresh approval, unchanged bytes and mappings |
+| R2 | `revolution_drive_adapter_sqlite/checks::r2_only_complete_loss_allows_new_locations` | Detached copies, staged data, complete loss and separate reconfiguration |
+| R3 | `file_operations/r3_background_cursor_restores_existing_root` | Background poll with manual and automatic sources, missing and corrupt state, idle restart |
+| R4 | `file_operations/r4_queued_is_not_a_poll` | Unsent exact update with intact budget. An opaque synthetic revision and an already claimed update stay paused |
+| R5 | `file_operations/r5_returned_copy_expires_prior_review` | Returned newer copy with and without restart, expiration of the old grant |
+| R6 | `revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims` | Two owners, 100 updates and 30 moves in one mixed commit. Missing owners keep their holds without exposing coordinates. Full provider combinations remain open |
+| R7 | `revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap` | Snapshot across a Stream claim, retained stage and uncertain retry. Combined migration and pin faults remain open |
+| R8 | `file_operations/r8_incomplete_root_blocks_until_rechecked` | A missing selection root reports a local access error, then allows a fresh comparison when available. Not every permission and paging race is combined |
+| J1 | `revolution_drive_adapter_sqlite/segments::tests::j1_fixed_format_rejects_bad_frames` | Fixed frame and malformed data, type, header, size, order and owner checks |
+| J2 | `revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records` | Process death across publication, claim, simulated receipt and result. Includes interruption before and after a local sibling publication. The remote receipt is a local stub |
+| J3 | `revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut` | Writer contention and exact cut, process death at manifest and retirement boundaries |
+| J4 | `revolution_drive_adapter_sqlite/segments::tests::j4_manual_anchor_pins_then_releases_old_prefix` | Manual pin, Stream pre-migration image and two floor advances over ten days. Generic history and cache cleanup remain separate |
+| J5 | `revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch` | Last-slot refusal, bounded claim and completion, short write, failed flush and sealing failure. Quota and portal faults are only simulated or pending |
+| J6 | `revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented` | Interrupted origin publication, pre-migration copy and unprovable older interval. No installed legacy executable |
+| J7 | `revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls` | Interior and final loss, truncation, substitution, returned verified cut, two active clients losing an interior segment, healthy state with a missing segment or cut row, and rolled-back marker hiding a claimed send |
+| J8 | `revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant` | Two review revisions, active client restore request, retirement of its temporary pin after approval and one successful activation. Broader races remain open |
+| U1 | `revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts` | Three decisions over two owners, deferral, restart and separate summary acknowledgment |
+| U2 | `revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation` | Excluded row, failed preview and initial save lock, lost reservation, restart, 15,000 versioned choices through activation and stale approval |
+| U3 | `revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent` | Passive reads, restart, manual and mass pauses. All desktop routes in one session remain unverified |
+| U4 | `revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup` | Actual GTK action, six sections, summary acknowledgment control and preview invalidation in limited startup. Installed accessibility pending |
+| U5 | `revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json` | Four time ranges, JSON, decoded archive equality, service save and stale preview rejection. Portal integration pending |
+| U6 | `revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races` | Private sentinels, replaced and denied destinations, archive overlap and existing file |
+| U7 | `revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence` | Four localized summaries and stable export keys. Installed keyboard and language switching pending |
+
+The supplementary `locale_tests.recovery` check uses the isolated binary on an empty account set. It compares healthy and limited CLI JSON, damages the synthetic state, exercises desktop diagnostic and notification actions over a private session bus, rejects an approval flag and redirected confirmation, and drives the two foreground confirmations through a pseudoterminal. A repeated backup search must preserve one set of originals. This supplements R1, R5, U3, U4 and U5. Live identity and installed portal tests remain separate.
+
+The existing `file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate` check now repeats each choice with a provider version, changes just the version after approval and again at the adapter’s final pre-session read, and reopens a second incident before the first approved effect. It checks the current choice, preserved copy, final bytes and absence of stale effects. The fake changes local bytes at equal length before a session and after the first part, and changes only the provider version between parts. After a partial transfer it requires one attempted part, an uncertain claim and unchanged remote content.

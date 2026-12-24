@@ -134,6 +134,11 @@ pub fn present(ctx: &Rc<Ctx>) {
     let page = adw::PreferencesPage::new();
     page.add(&group);
     page.add(&background);
+    let advanced = adw::PreferencesGroup::builder()
+        .title(i18n.tr("diag-advanced"))
+        .build();
+    advanced.add(&crate::diagnostics::button(i18n));
+    page.add(&advanced);
     let dialog = adw::PreferencesDialog::new();
     page.add(&cache_group(ctx, &dialog));
     dialog.add(&page);

@@ -3,7 +3,7 @@ use super::profile::Result;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
-const STATE_VERSION: i64 = 3;
+const STATE_VERSION: i64 = 4;
 const BUDGET: &str = "
 CREATE TABLE upload_budget(
     operation_id TEXT PRIMARY KEY NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE,
@@ -73,7 +73,15 @@ impl Kind {
     }
     fn ddl(self) -> String {
         match self {
-            Self::State => format!("{}{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS, BUDGET),
+            Self::State => format!(
+                "{}{}{}{}{}{}",
+                super::SCHEMA,
+                META,
+                DURABLE,
+                COUNTS,
+                BUDGET,
+                super::segments::DDL
+            ),
             Self::Stream => format!(
                 "{}{}{}",
                 super::drive_index::SCHEMA
@@ -316,6 +324,11 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             format!("{}{}{}", super::SCHEMA, META, DURABLE)
         } else if kind == Kind::State && v == 2 {
             format!("{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS)
+        } else if kind == Kind::State && v == 3 {
+            kind.ddl()
+                .strip_suffix(super::segments::DDL)
+                .unwrap()
+                .to_owned()
         } else {
             kind.ddl()
         };
@@ -350,7 +363,8 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             || (actual.keys().any(|(kind,name,_)|kind=="table" && name=="cursors") && invalid("SELECT 1 FROM cursors WHERE account_id IS NULL OR account_id='' OR cursor=''")?)
             || (v>0 && (invalid("SELECT 1 FROM operations WHERE account_id='' OR operation_id='' OR intent='' OR path='' OR drive_id='' OR path LIKE '/%' OR '/'||path||'/' LIKE '%/../%' OR instr(path,char(0))>0
                 OR item_id='' OR parent_id='' OR stage IN ('','.','..') OR instr(stage,'/')>0 OR instr(stage,char(0))>0 OR retry_at<0 OR (attempts>8 AND intent NOT IN ('create','update','stream-create','stream-update'))
-                OR intent NOT IN ('trash','remove-local','mkdir-local','mkdir','move','move-local','download','update','create','stream-create','stream-update','stream-trash','stream-move','stream-replace','stream-mkdir','restore')
+                OR intent NOT IN ('trash','remove-local','mkdir-local','mkdir','move','move-local','download','update','create','stream-create','stream-update','stream-trash','stream-move','stream-replace','stream-mkdir','restore','review-copy')
+                OR (intent='review-copy' AND (item_id IS NULL OR parent_id IS NULL OR digest IS NULL OR digest='' OR revision NOT LIKE '%sha256/%' OR stage IS NOT NULL))
                 OR (phase='confirmed' AND (result_id IS NULL OR result_id='' OR result_id!=item_id))
                 OR (phase!='confirmed' AND result_id IS NOT NULL) OR (phase IN ('sending','uncertain','confirmed') AND attempts=0)")?
                 ||invalid("SELECT 1 FROM synced_items WHERE local_inode<0")?
@@ -444,16 +458,20 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
                 tx.commit()?;
                 return Ok(());
             }
-            (Kind::State, old @ (1 | 2)) => {
-                if old == 1 {
-                    tx.execute_batch(COUNTS)?;
-                    record_occupancy(&tx)?;
-                }
-                tx.execute_batch(BUDGET)?;
-                // Legacy attempts may include capacity deferrals. Never grant a new
-                // automatic budget to an operation whose history is ambiguous.
-                tx.execute("INSERT INTO upload_budget(operation_id,rounds,writes,terminal,reason)
+            (Kind::State, old @ (1..=3)) => {
+                if old < 3 {
+                    if old == 1 {
+                        tx.execute_batch(COUNTS)?;
+                        record_occupancy(&tx)?;
+                    }
+                    tx.execute_batch(BUDGET)?;
+                    // Legacy attempts may include capacity deferrals. Never grant a new
+                    // automatic budget to an operation whose history is ambiguous.
+                    tx.execute("INSERT INTO upload_budget(operation_id,rounds,writes,terminal,reason)
                     SELECT operation_id,min(attempts,4),attempts,attempts>0,'legacy' FROM operations WHERE intent IN ('create','update','stream-create','stream-update')",[])?;
+                }
+                tx.execute_batch(super::segments::DDL)?;
+                super::segments::initial(&tx, profile)?;
                 #[cfg(test)]
                 if tx.path().is_some_and(|p| !p.contains("/migration/")) {
                     crate::checks::boundary("migrate");
@@ -489,6 +507,7 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
     tx.execute_batch(&kind.ddl())?;
     tx.execute("INSERT INTO identity VALUES(1,?1,0)", [profile])?;
     if kind == Kind::State {
+        super::segments::initial(&tx, profile)?;
         tx.execute("INSERT INTO occupancy VALUES(1,0)", [])?;
         record_occupancy(&tx)?;
     }

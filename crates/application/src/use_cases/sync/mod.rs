@@ -718,12 +718,33 @@ where
                 } else {
                     None
                 };
+                let mut version = None;
+                if decision.evidence.starts_with("provider/")
+                    && let Some(w) = remote.get(id)
+                {
+                    let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+                    let root = drives
+                        .iter()
+                        .find(|r| r.root.as_str() == w.drive)
+                        .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?;
+                    let (fresh, current) = self
+                        .drive
+                        .recovery_item(&token, id, root)
+                        .await
+                        .map_err(AppError::Drive)?;
+                    if fresh == w.item {
+                        version = current
+                    }
+                }
                 if let Some(w) = remote.get(id)
                     && w.path == decision.path
                     && state
                         .get(id)
                         .is_some_and(|s| s.path == w.path && s.selection == w.selection)
-                    && proof(state.get(id), w, here, hash.as_deref()) == decision.evidence
+                    && binding(&versioned_proof(
+                        version,
+                        proof(state.get(id), w, here, hash.as_deref()),
+                    )) == decision.evidence
                     && !protected
                         .iter()
                         .any(|h| h.protects(Some(id), &decision.path))
@@ -840,6 +861,7 @@ pub struct Survey {
     pub verified: Vec<SyncedItem>,
     pub unresolved: usize,
     pub metadata: Vec<(String, revolution_drive_domain::DriveItem)>,
+    pub versions: std::collections::BTreeMap<DriveItemId, u64>,
     pub roots: Vec<revolution_drive_domain::Drive>,
     /// IDs whose parent chain was validated by the Stream survey or Mirror traversal.
     pub connected: HashSet<DriveItemId>,
@@ -853,6 +875,34 @@ pub struct Discrepancy {
     pub evidence: String,
     pub eligible: bool,
     pub copy: Option<PathBuf>,
+}
+
+impl Discrepancy {
+    /// Commit the full observation without duplicating long paths and metadata
+    /// in every conflict image. Keep the provider version for a fresh GET.
+    pub fn binding(&self) -> String {
+        binding(&self.evidence)
+    }
+}
+fn binding(evidence: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let compact = format!("sha256/{:x}", Sha256::digest(evidence.as_bytes()));
+    versioned_proof(review_version(evidence), compact)
+}
+fn review_version(evidence: &str) -> Option<u64> {
+    evidence
+        .strip_prefix("provider/")?
+        .split_once('/')?
+        .0
+        .parse()
+        .ok()
+}
+
+fn versioned_proof(version: Option<u64>, proof: String) -> String {
+    match version {
+        Some(v) => format!("provider/{v}/{proof}"),
+        None => proof,
+    }
 }
 
 fn proof(
@@ -962,6 +1012,7 @@ pub async fn survey(
         connected: HashSet::new(),
         unresolved: 0,
         metadata: vec![],
+        versions: Default::default(),
         roots: drive.drives(token).await.map_err(AppError::Drive)?,
     };
     result.roots.sort_by(|a, b| a.root.cmp(&b.root));
@@ -991,6 +1042,29 @@ pub async fn survey(
         }
         token.check().await.map_err(AppError::Auth)?;
         result.connected = result.validate_stream()?;
+        for pin in settings.offline_items(&account.id) {
+            if result.roots.iter().any(|r| &r.root == pin) {
+                continue;
+            }
+            let root = result
+                .metadata
+                .iter()
+                .find(|(_, item)| &item.id == pin)
+                .and_then(|(owner, _)| result.roots.iter().find(|r| r.root.as_str() == owner))
+                .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?;
+            let (current, version) = drive
+                .recovery_item(token, pin, root)
+                .await
+                .map_err(AppError::Drive)?;
+            if let Some(v) = version {
+                result.versions.insert(pin.clone(), v);
+            }
+            if !result.connected.contains(pin)
+                || !result.metadata.iter().any(|(_, item)| item == &current)
+            {
+                return Err(AppError::Storage(crate::ports::PortError::isolation()));
+            }
+        }
         result
             .metadata
             .sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
@@ -998,6 +1072,14 @@ pub async fn survey(
     }
     let dir = settings.account_dir(account);
     fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
+    if !previous.is_empty()
+        && !fs
+            .metadata(&dir)
+            .map_err(AppError::Storage)?
+            .is_some_and(|m| m.is_dir)
+    {
+        return Err(AppError::LocalFolderMissing(dir));
+    }
     let saved = previous.into_iter().map(|s| (s.id.clone(), s)).collect();
     let mut report = SyncReport::default();
     let (remote, roots) = remote::list(
@@ -1011,6 +1093,13 @@ pub async fn survey(
     )
     .await?;
     let mut local = local::scan(fs, &dir, &roots)?;
+    for root in &roots {
+        if saved.values().any(|s| s.selection == root.selection)
+            && !local.get(&root.path).is_some_and(|m| m.is_dir)
+        {
+            return Err(AppError::LocalFolderMissing(dir.join(&root.path)));
+        }
+    }
     for (path, reason) in report.skipped {
         result.differences.push(Discrepancy {
             path,
@@ -1028,7 +1117,19 @@ pub async fn survey(
         .collect();
     for row in remote.into_values() {
         let item = &row.item;
-        if drive.item(token, &item.id).await.map_err(AppError::Drive)? != *item {
+        let root = result
+            .roots
+            .iter()
+            .find(|r| r.root.as_str() == row.drive)
+            .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?;
+        let (current, version) = drive
+            .recovery_item(token, &item.id, root)
+            .await
+            .map_err(AppError::Drive)?;
+        if let Some(v) = version {
+            result.versions.insert(item.id.clone(), v);
+        }
+        if current != *item {
             return Err(AppError::Drive(crate::ports::PortError::isolation()));
         }
         result.connected.insert(item.id.clone());
@@ -1071,7 +1172,10 @@ pub async fn survey(
             .map(|d| sibling(&row.path, d))
             .filter(|p| !names.contains(p));
         result.differences.push(Discrepancy {
-            evidence: proof(prior, &row, meta.as_ref(), digest.as_deref()),
+            evidence: versioned_proof(
+                version,
+                proof(prior, &row, meta.as_ref(), digest.as_deref()),
+            ),
             eligible,
             path: row.path,
             local: meta,

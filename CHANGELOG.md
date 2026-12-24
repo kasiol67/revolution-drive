@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Store independent binary transaction evidence with separate bookkeeping and sync counters. Bind verified backups to committed positions and preserve unresolved attempts during recovery.
+- Recheck returned backups, reconcile proven cursor-only gaps and unchanged unsent updates, and keep unknown outcomes paused. Require an inspected choice for each eligible difference, a summary review and separate current approval.
+- Add six Diagnostics sections and local, previewed two-entry ZIP reports in four languages. Include read-only CLI diagnostics. Installed desktop checks and parts of the recovery fault matrix remain open.
+
 - Limit each upload cycle to four rounds, honor longer provider delays and verify uncertain outcomes before allowing any further write. Keep moved sources associated with pending creates.
 - Group desktop alerts by problem and account. Add reminder preferences, Problems, manual retry and persistent tray indicators. Installed desktop checks remain pending.
 - Keep private recovery copies and their original account, path, side and version in separately protected metadata.

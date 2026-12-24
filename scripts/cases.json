@@ -163,7 +163,8 @@
       "revolution_drive_application/streaming::tests::rmdir_rejects_a_child_arriving_after_the_empty_listing",
       "file_operations/late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash",
       "file_operations/stale_or_duplicate_trash_selections_cannot_authorize_restore",
-      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay"
+      "file_operations/lost_or_divergent_restore_keeps_the_selected_revision_without_replay",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims"
     ],
     "gap": "Restart, restore and new edits during ambiguity"
   },
@@ -183,7 +184,8 @@
       "revolution_drive_application/streaming::tests::cached_delete_refuses_moved_and_edited_drive_items",
       "revolution_drive_application/streaming::tests::rmdir_checks_hidden_and_new_children_beyond_the_index",
       "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
-      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims"
     ],
     "gap": "Missing DB, disconnection and access loss"
   },
@@ -250,7 +252,9 @@
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
-      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation"
     ],
     "gap": "Durable file choices and protected copies have synthetic coverage. Verify installed multi-account selection, conflict previews, late edits and interruption during replacement."
   },
@@ -258,7 +262,8 @@
     "tests": [
       "revolution_drive_domain/local_name::tests::conflict_copies_keep_the_extension",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims"
     ],
     "gap": "User selection and timeout after creating copy"
   },
@@ -268,7 +273,8 @@
       "file_operations/unresolved_versions_survive_restart_and_only_hold_related_work",
       "file_operations/untracked_collision_is_not_a_new_upload_when_remote_disappears",
       "file_operations/parent_trash_and_cleanup_cannot_consume_a_child_conflict",
-      "file_operations/missing_folder_cannot_take_over_an_occupied_rename_destination"
+      "file_operations/missing_folder_cannot_take_over_an_occupied_rename_destination",
+      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation"
     ],
     "gap": "Persistent conflict and stale-choice prevention"
   },
@@ -314,7 +320,8 @@
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
-      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream"
+      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
     ],
     "gap": "Verify interrupted live sessions, provider throttling through transport and offline transitions in both mounted and Mirror workers. Controlled journal claims and workers cover initial metadata rejection, deadlines, uncertainty, permanent refusal and manual coalescing."
   },
@@ -350,7 +357,9 @@
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
-      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream"
+      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
+      "file_operations/r4_queued_is_not_a_poll",
+      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -370,7 +379,8 @@
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/journal::retry_tests::throttled_preflight_is_retryable_without_recording_a_send",
-      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts"
+      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
     ],
     "gap": "Version upgrades and pending upload evidence are covered separately. Exercise a crash across an upgrade during active offline staging and verify the restored queue."
   },
@@ -489,7 +499,10 @@
       "revolution_drive_adapter_config/settings::rejects_parent_descendant_and_redirected_storage",
       "revolution_drive_composition/stream::custom_mount_cannot_cover_another_account",
       "revolution_drive_adapter_google/drive::malformed_identity_never_reaches_diagnostics",
-      "revolution_drive_adapter_google/auth::tests::refresh_distinguishes_revocation_from_network_loss"
+      "revolution_drive_adapter_google/auth::tests::refresh_distinguishes_revocation_from_network_loss",
+      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
+      "locale_tests.recovery"
     ]
   },
   "UI01": {
@@ -505,7 +518,10 @@
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
-      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts",
+      "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
+      "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json"
     ],
     "gap": "Grouped private records, credential checks, changed files, repeated targets and reminder schedules have simulations. Verify GTK focus, supported actions, real delivery, denied portal prompts and cancellation during account changes. U1, U2, U4 and U5 require accessible review, six sections and local export preview."
   },
@@ -520,7 +536,11 @@
       "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
       "revolution_drive_adapter_sqlite/problems::tests::permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues",
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
-      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts",
+      "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
+      "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "locale_tests.recovery"
     ],
     "gap": "Verify installed activation on Wayland, live watcher loss and return, settings reopening and assistive technology. Simulations exercise priority, pixmaps, cold service activation and invalid targets. U3, U4 and U7 require recovery access without a daemon or tray and service-side enforcement."
   },
@@ -543,7 +563,8 @@
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
       "revolution_drive_adapter_sqlite/problems::tests::mount_failure_survives_restart_until_the_owner_recovers",
-      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts"
+      "revolution_drive_composition/stream::refresh_warnings_track_revocation_and_clear_independently_of_mounts",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
     ],
     "gap": "Large listing and combined pin smoke"
   },
@@ -592,13 +613,15 @@
       "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
       "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
-      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream"
+      "file_operations/first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
     ],
     "gap": "Remount under pressure with dirty content"
   },
   "PK01": {
     "tests": [
-      "inputs.package"
+      "inputs.package",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races"
     ]
   },
   "DC01": {
@@ -611,13 +634,15 @@
       "catalogs/lc01_catalog_contract",
       "revolution_drive_i18n/tests::all_locales_define_the_same_messages",
       "locale_tests.lc01_report",
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ]
   },
   "LC02": {
     "tests": [
       "locale_tests.lc02",
-      "revolution_drive_i18n/tests::negotiates_supported_locale"
+      "revolution_drive_i18n/tests::negotiates_supported_locale",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ],
     "gap": "Per-ID formatting fallback and fail-closed warnings"
   },
@@ -631,7 +656,10 @@
       "revolution_drive_i18n/tests::renders_names_and_formats_literally",
       "revolution_drive_i18n/tests::formats_dates_per_locale",
       "revolution_drive_i18n/tests::formats_sizes_per_locale",
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ],
     "gap": "GTK markup and accessible rendering"
   },
@@ -650,7 +678,9 @@
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
       "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
       "revolution_drive_adapter_sqlite/problems::tests::automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ],
     "gap": "GTK setup, keyboard navigation, dialogs and actions beyond guarded startup"
   },
@@ -658,13 +688,15 @@
     "tests": [
       "file_operations/lc07_replay_actions_under_two_languages",
       "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ],
     "gap": "Saved override, two paused accounts, queue and export policies"
   },
   "LC08": {
     "tests": [
-      "workflow_tests.lc08"
+      "workflow_tests.lc08",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence"
     ],
     "gap": "Hardcoded GTK binding and stale description detection"
   },
@@ -849,7 +881,9 @@
       "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
       "revolution_drive_adapter_sqlite/checks::mixed_occupancy_changes_never_select_a_backup",
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
-      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
+      "revolution_drive_adapter_sqlite/checks::r2_only_complete_loss_allows_new_locations",
+      "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented"
     ],
     "gap": "Exercise missing markers, legacy upgrades, first setup, account addition and total loss in installed clients. J6 also needs proof of legacy installation migration and the new epoch."
   },
@@ -859,7 +893,11 @@
       "locale_tests.startup",
       "revolution_drive_adapter_sqlite/checks::verified_rotation_keeps_daily_hourly_and_manual_generations_separate",
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
-      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+      "file_operations/r1_matching_snapshot_needs_review",
+      "revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records",
+      "revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut",
+      "locale_tests.recovery"
     ],
     "gap": "Kill coverage at the unpublished manual manifest boundary complements live WAL and fallback tests. Inject I/O and directory flush faults at every publication step. J2 and J3 require verified cuts and interruption across journal and SQLite publication."
   },
@@ -869,7 +907,9 @@
       "locale_tests.reject_volatile",
       "revolution_drive_adapter_config/settings::same_device_bind_aliases_cannot_hide_private_state",
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
-      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+      "revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut",
+      "revolution_drive_adapter_sqlite/segments::tests::j4_manual_anchor_pins_then_releases_old_prefix"
     ],
     "gap": "Check clock jumps, missed periods, fault injection, fixed rotation, absence of schedule editors and independent evidence lifetimes in clients. J3 and J4 require retention of journal dependencies across rotation, including manual snapshots."
   },
@@ -877,7 +917,8 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
-      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
     ],
     "gap": "Inject busy, permission, media, disk-full and I/O faults in all backup and activation phases. J5 requires safe failure of journal reservations, completion records and durable boundaries."
   },
@@ -896,7 +937,9 @@
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "revolution_drive_application/use_cases::sync::tests::rejects_inconsistent_download_lengths_with_correct_digest",
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
-      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+      "revolution_drive_adapter_sqlite/segments::tests::j1_fixed_format_rejects_bad_frames",
+      "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls"
     ],
     "gap": "Complete application-level checks for staged data and ownership. J1 and J7 require bounded binary decoding and detection of gaps, foreign records and incomplete tails."
   },
@@ -912,7 +955,9 @@
       "revolution_drive_adapter_sqlite/checks::ambiguous_legacy_names_roll_back_the_entire_transfer",
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
-      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts"
+      "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
+      "revolution_drive_adapter_sqlite/segments::tests::j1_fixed_format_rejects_bad_frames",
+      "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented"
     ],
     "gap": "Exercise failure after individual migration statements and crash recovery during cross-file transfer. J1 and J6 require proof of format compatibility and interruption during migration."
   },
@@ -920,7 +965,11 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
       "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
-      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration"
+      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
+      "revolution_drive_adapter_sqlite/checks::r2_only_complete_loss_allows_new_locations",
+      "file_operations/r5_returned_copy_expires_prior_review",
+      "revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut",
+      "locale_tests.recovery"
     ],
     "gap": "Exercise incomplete and foreign manifests and show rejection details in clients. R5 requires redetection with an existing candidate and a newer returning backup."
   },
@@ -931,7 +980,13 @@
       "file_operations/complete_multi_file_inventory_allows_only_a_fresh_clean_approval",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "file_operations/r3_background_cursor_restores_existing_root",
+      "file_operations/r4_queued_is_not_a_poll",
+      "file_operations/r5_returned_copy_expires_prior_review",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+      "file_operations/r8_incomplete_root_blocks_until_rechecked",
+      "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls"
     ],
     "gap": "The two-account journal fixture holds pending work and the Mirror fixture compares a changed inventory. Verify both together with an exclusion across a generation gap and retained staged files. R3 and R4 must distinguish cursor-only work from queued operations. R5 to R8 and J7 require verified gap reconciliation without replay."
   },
@@ -972,7 +1027,11 @@
       "revolution_drive_adapter_sqlite/journal::retry_tests::deadlines_survive_restart_and_uncertain_rounds_cannot_write",
       "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
       "file_operations/paused_sending_reconciles_in_the_same_process_without_replay",
-      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes",
+      "file_operations/r4_queued_is_not_a_poll",
+      "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap",
+      "revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results. R4, R6, R7 and J2 require reconciliation of journal attempts across an unknown external result."
   },
@@ -980,7 +1039,8 @@
     "tests": [
       "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review",
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
-      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
+      "revolution_drive_adapter_sqlite/checks::r2_only_complete_loss_allows_new_locations"
     ],
     "gap": "Verify installed root changes and bind aliases, unavailable historical roots and user inspection of protected unacknowledged bytes. Simulations exercise read-only per-account staging inspection. Test crashes throughout setup publication. R2 requires a complete negative search. An older usable copy alone must never trigger setup."
   },
@@ -1003,7 +1063,8 @@
       "revolution_drive_adapter_sqlite/drive_index::tests::removed_before_receipt_and_damaged_projection_survive_restart",
       "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
       "revolution_drive_adapter_sqlite/checks::stream_v1_upgrade_preserves_names_and_cursor_before_receipts",
-      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes"
+      "file_operations/touch_only_requires_approval_and_never_resends_identical_bytes",
+      "revolution_drive_adapter_sqlite/checks::r7_stream_attempt_and_stage_survive_gap"
     ],
     "gap": "Test source inventory completeness, history manifests and interruption during rebuild."
   },
@@ -1024,7 +1085,12 @@
       "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "file_operations/r1_matching_snapshot_needs_review",
+      "file_operations/r3_background_cursor_restores_existing_root",
+      "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
+      "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
+      "locale_tests.recovery"
     ],
     "gap": "Verify full real client comparison and approval across all worker paths. R1, R3, U1 and U3 require explicit review even at zero differences. Reading status cannot acknowledge a report."
   },
@@ -1042,7 +1108,14 @@
       "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
       "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "file_operations/r5_returned_copy_expires_prior_review",
+      "file_operations/r8_incomplete_root_blocks_until_rechecked",
+      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant",
+      "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
+      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation",
+      "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
+      "locale_tests.recovery"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes. R5, R8, J8 and U1 to U3 require invalidation and a shared decision gate across client and worker paths."
   },
@@ -1052,7 +1125,10 @@
       "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
       "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval",
       "revolution_drive_adapter_sqlite/checks::pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client",
-      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits"
+      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
+      "file_operations/r8_incomplete_root_blocks_until_rechecked",
+      "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
+      "locale_tests.recovery"
     ],
     "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts. R8 and U3 require independent hold behavior in both approval orders."
   },
@@ -1064,7 +1140,13 @@
       "revolution_drive_adapter_sqlite/checks::missing_state_during_provisional_commit_cannot_approve_an_older_snapshot",
       "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
       "revolution_drive_adapter_sqlite/checks::maintenance_preserves_a_stop_marker_after_invalid_record_detection",
-      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback"
+      "revolution_drive_adapter_sqlite/checks::process_death_at_sqlite_publication_upgrade_activation_and_rollback",
+      "file_operations/r3_background_cursor_restores_existing_root",
+      "revolution_drive_adapter_sqlite/checks::j2_termination_across_reserved_prepared_and_sealed_records",
+      "revolution_drive_adapter_sqlite/segments::tests::j3_snapshot_and_writer_serialize_at_cut",
+      "revolution_drive_adapter_sqlite/segments::tests::j6_pre_journal_cut_is_never_invented",
+      "revolution_drive_adapter_sqlite/segments::tests::j7_gaps_torn_frames_and_marker_rollback_are_not_polls",
+      "revolution_drive_adapter_sqlite/checks::j8_second_reviewer_cannot_reuse_a_grant"
     ],
     "gap": "Extend real process death checks to every file and sidecar during initial preservation, marker publication and interrupted setup. R3 and J2, J3, J6 to J8 require fault tests for journal durability, activation and restart."
   },
@@ -1073,7 +1155,14 @@
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
       "file_operations/reviewed_files_survive_restart_and_only_current_decisions_activate",
       "file_operations/one_review_holds_renames_and_filters_incompatible_bulk_decisions",
-      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart"
+      "revolution_drive_adapter_sqlite/checks::one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart",
+      "revolution_drive_adapter_sqlite/checks::u1_three_decisions_span_two_accounts",
+      "revolution_drive_adapter_sqlite/checks::u2_exact_preview_failed_save_and_stale_activation",
+      "revolution_drive_gui/diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json",
+      "revolution_drive_composition/diagnostics::tests::u6_allowlist_and_destination_races",
+      "revolution_drive_composition/diagnostics::tests::u7_localized_reports_preserve_machine_evidence",
+      "locale_tests.recovery"
     ],
     "gap": "Verify the single review window, durable per-file and bulk choices, recovery progress, keyboard defaults, activation and client redaction. U1 to U7 require GUI-first diagnostics, all-file review, local ZIP privacy and limited startup."
   },
@@ -1112,7 +1201,8 @@
   },
   "DS06": {
     "tests": [
-      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow",
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
     ],
     "gap": "Exercise competing processes, quota and reconciliation on multiple volumes."
   },
@@ -1124,7 +1214,8 @@
       "revolution_drive_application/streaming::tests::failed_prefix_or_resize_cannot_upload_or_replay",
       "revolution_drive_adapter_sqlite/checks::premature_capacity_checks_cannot_consume_the_retry_budget",
       "file_operations/incomplete_digestless_download_preserves_the_previous_mapping_and_bytes",
-      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits"
+      "file_operations/final_mirror_publication_rechecks_pause_and_metadata_preserving_edits",
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
     ],
     "gap": "Inject short writes, failed flushes and changing quotas on every affected volume."
   },
@@ -1137,24 +1228,31 @@
     "gap": "Archive reconnect. Simulate unavailable, full, wrong and returning CIFS mounts. Interrupt each publication step. Verify one committed version and no premature local removal."
   },
   "DS10": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/segments::tests::j4_manual_anchor_pins_then_releases_old_prefix"
+    ],
     "gap": "Cleanup eligibility. Exercise startup, daily and manual passes, expiration, log rotation, fake suffixes, abandoned downloads, resumable work, hidden cleanup entries and links to sentinel files. Only proven disposable data disappears."
   },
   "DS11": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/segments::tests::j4_manual_anchor_pins_then_releases_old_prefix"
+    ],
     "gap": "Crash during cleanup. Terminate between selection and removal, restart and repeat. Recheck changed identities and new pins. No protected bytes disappear and no deletion propagates."
   },
   "DS12": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::busy_maintenance_preserves_newer_state_and_previous_backup",
       "revolution_drive_adapter_sqlite/checks::paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication",
-      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts"
+      "revolution_drive_adapter_sqlite/journal::retry_tests::capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts",
+      "revolution_drive_adapter_sqlite/segments::tests::j4_manual_anchor_pins_then_releases_old_prefix",
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
     ],
     "gap": "SQLite pressure. Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore. J4 and J5 require journal retention under pressure and partial publication."
   },
   "DS13": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::unseen_report_and_independent_pause_block_resume"
+      "revolution_drive_adapter_sqlite/checks::unseen_report_and_independent_pause_block_resume",
+      "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch"
     ],
     "gap": "Exercise actual capacity recovery during independent pauses."
   },
@@ -1164,7 +1262,8 @@
   },
   "DS15": {
     "tests": [
-      "catalogs/protection_messages_preserve_review_choices_and_private_notifications"
+      "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
+      "revolution_drive_composition/diagnostics::tests::u5_four_ranges_exact_zip_and_json"
     ],
     "gap": "Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings and recovery actions."
   }

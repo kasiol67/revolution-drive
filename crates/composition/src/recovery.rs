@@ -17,6 +17,7 @@ pub struct Session {
     drive: GoogleDrive,
     valid: AccountRevision,
     report: Option<Review>,
+    independent_pause: bool,
 }
 impl Session {
     pub fn needs_setup() -> bool {
@@ -43,7 +44,15 @@ impl Session {
             &Filesystem,
         )
         .await
-        .map_err(|_| i18n.tr("analysis-incomplete"))
+        .map_err(|cause| {
+            use recovery::InventoryError;
+            i18n.tr(match cause {
+                InventoryError::Local => "review-access",
+                InventoryError::Drive => "review-provider",
+                InventoryError::Account => "review-owner",
+                InventoryError::Changed => "review-changed",
+            })
+        })
     }
     pub async fn analyze(i18n: &Localizer) -> Result<Self, String> {
         let blocked = || i18n.tr("recovery-blocked");
@@ -60,14 +69,17 @@ impl Session {
             tokens: recovery_tokens(i18n)?,
             drive: GoogleDrive::new(http_client()),
             report: None,
+            independent_pause: true,
         };
         session.settings.load().map_err(|_| blocked())?;
         let inputs = session.gather(i18n).await?;
         session.report = Some(recovery::compare(&session.root, inputs).map_err(|_| blocked())?);
+        session.independent_pause =
+            recovery::health(&session.root).map_or(true, |h| h.manual || h.mass || h.storage);
         Ok(session)
     }
-    pub fn details(&mut self, i18n: &Localizer) -> String {
-        let Some(report) = self.report.as_mut() else {
+    pub fn details(&self, i18n: &Localizer) -> String {
+        let Some(report) = self.report.as_ref() else {
             return i18n.tr("recovery-blocked");
         };
         let (accounts, matched) = report.coverage();
@@ -77,7 +89,7 @@ impl Session {
             .and_then(|v| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(v)))
             .map(|t| i18n.date_time(t))
             .unwrap_or_else(|| "-".into());
-        i18n.tr_args(
+        let summary = i18n.tr_args(
             "analysis-report",
             [
                 ("incident", r.incident.clone().into()),
@@ -88,9 +100,19 @@ impl Session {
                 ("verified", matched.to_string().into()),
                 ("differences", count.to_string().into()),
             ],
-        )
+        );
+        let interval = r.restored_commits.map_or_else(
+            || i18n.tr("review-generation"),
+            |n| i18n.tr_args("diag-recovered", [("count", n.into())]),
+        );
+        format!("{summary}\n{interval}")
     }
     pub fn description(d: &Difference, lang: &Localizer) -> String {
+        if let Some(key) = d.reason
+            && d.account.is_empty()
+        {
+            return lang.tr(key);
+        }
         let version = |size, time| format!("{} B · {}", size, lang.date_time(time));
         let local = d
             .detail
@@ -150,6 +172,21 @@ impl Session {
     pub fn unresolved(&self) -> usize {
         self.report.as_ref().map_or(0, Review::unresolved)
     }
+    pub fn inspect(&mut self, indices: &[usize], choice: Choice) -> Vec<usize> {
+        self.report
+            .as_mut()
+            .map_or_else(Vec::new, |r| r.inspect(indices, choice))
+    }
+    pub fn acknowledge(&mut self) {
+        if (self.valid)()
+            && let Some(r) = &mut self.report
+        {
+            r.acknowledge()
+        }
+    }
+    pub fn other_hold(&self) -> bool {
+        self.independent_pause
+    }
     pub fn decide(&mut self, indices: &[usize], choice: Choice) -> Result<usize, PortError> {
         if !(self.valid)() {
             return Err(PortError::isolation());
@@ -162,7 +199,7 @@ impl Session {
     pub fn ready(&self) -> bool {
         self.report.as_ref().is_some_and(Review::ready)
     }
-    pub async fn approve(mut self, i18n: &Localizer) -> Result<(), String> {
+    pub async fn approve(mut self, i18n: &Localizer) -> Result<Option<String>, String> {
         let blocked = || i18n.tr("analysis-incomplete");
         let inputs = self.gather(i18n).await?;
         let _guard = self.accounts.begin_change().map_err(|_| blocked())?;
@@ -176,10 +213,7 @@ impl Session {
             .ok_or_else(blocked)?
             .approve(&self.root, inputs)
             .map_err(|_| blocked())?;
-        if let Some(message) = LocalServices::pause_status(i18n) {
-            return Err(message);
-        }
-        Ok(())
+        Ok(LocalServices::pause_status(i18n))
     }
 }
 

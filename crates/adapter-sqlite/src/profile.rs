@@ -32,6 +32,8 @@ pub(crate) struct Installation {
     pub had_index: bool,
     pub generation: i64,
     pub committing: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<super::segments::Book>,
     pub state_inode: Option<u64>,
     pub mass_paused: bool,
     pub observations: Vec<(String, u8, u64)>,
@@ -49,7 +51,7 @@ pub(crate) struct Lease {
     failed_pause: Mutex<Option<File>>,
     pausing: std::sync::atomic::AtomicBool,
 }
-fn manual_marker(root: &Path, owner: &str) -> Result<bool> {
+pub(crate) fn manual_marker(root: &Path, owner: &str) -> Result<bool> {
     let path = root.join("manual-pause.json");
     if !storage::inspect(&path)? {
         return Ok(false);
@@ -111,6 +113,7 @@ impl Lease {
                     return Err("profile.rollback".into());
                 }
                 schema::occupancy(&snapshot)?;
+                super::segments::verify(&snapshot, &self.root, &record)?;
             }
         }
         if !allow_manual {
@@ -276,6 +279,7 @@ pub(crate) fn start(
             had_index: has_index,
             generation: 0,
             committing: None,
+            journal: None,
             state_inode: None,
             mass_paused: false,
             observations: Vec::new(),
@@ -296,7 +300,8 @@ pub(crate) fn start(
         }
         fresh = installation.fresh && !has_state;
     }
-    let owner = &installation.id;
+    let owner_id = installation.id.clone();
+    let owner = &owner_id;
     if !setup && exclusive && (!has_state || state_path.metadata()?.len() == 0) {
         recovery::isolate(root, owner)?;
         return Err("recovery.review".into());
@@ -366,7 +371,12 @@ pub(crate) fn start(
             return Err("profile.paused".into());
         }
         let current = schema::generation(&source)?;
-        if let Some(reserved) = installation.committing {
+        if installation.journal.is_some() && state_version != Some(Kind::State.version()) {
+            return Err("journal.downgrade".into());
+        }
+        if installation.journal.is_none()
+            && let Some(reserved) = installation.committing
+        {
             if !exclusive
                 || (current != installation.generation && current != reserved)
                 || installation.generation.checked_add(1) != Some(reserved)
@@ -412,7 +422,8 @@ pub(crate) fn start(
     } else {
         storage::connect(&index_path, false, false)?
     };
-    if state_version.is_some_and(|v| v < Kind::State.version()) {
+    let migrated = state_version.is_some_and(|v| v < Kind::State.version());
+    if migrated {
         backup::migrate(&mut state, root, Kind::State, owner)?
     }
     if index_version == Some(0) {
@@ -436,28 +447,29 @@ pub(crate) fn start(
     }
     let locks = root.join("locks");
     storage::directory(&locks, true)?;
+    drop(storage::lock(&locks.join("authority"))?);
     if setup {
         installation.initialized = true;
         installation.state_inode = Some(storage::identity(&state_path)?.1);
         installation.generation = schema::generation(&state)?;
         storage::json(&marker, &installation, true)?;
     }
+    super::segments::watch(&state)?;
     if exclusive {
+        super::segments::start(&state, root, &mut installation)?;
+        // Repeat the origin check even after an interrupted migration.
+        // Old same-period manifests must never suppress the first v4 image.
+        super::segments::ensure_origin(&state, root, &installation)?;
         // Exclusive acquisition proves no process retains an active dispatch.
         let tx = state.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         schema::verify_pin(&tx, Kind::State, owner, pins[0])?;
         schema::occupancy(&tx)?;
         tx.execute("UPDATE upload_budget SET terminal=rounds>=4,reason='unconfirmed' WHERE operation_id IN (SELECT operation_id FROM operations WHERE phase='sending')",[])?;
-        if tx.execute(
+        tx.execute(
             "UPDATE operations SET phase='uncertain' WHERE phase='sending'",
             [],
-        )? != 0
-        {
-            tx.execute("UPDATE identity SET generation=generation+1", [])?;
-        }
-        tx.commit()?;
-        installation.generation = schema::generation(&state)?;
-        storage::json(&marker, &installation, true)?;
+        )?;
+        super::segments::commit(tx, root, &mut installation, false, None)?;
         backup::due(&state, root, owner, now()?)?;
         if interrupted {
             if storage::read::<String>(&maintenance)? != *owner {
@@ -481,6 +493,9 @@ pub(crate) fn start(
         ],
     });
     lease.validate(true)?;
+    if !exclusive {
+        super::segments::audit(root)?;
+    }
     let reader = storage::connect(&index_path, false, true)?;
     let state = SqliteSyncState {
         connection: Arc::new(Mutex::new(state)),
@@ -515,12 +530,15 @@ impl Profile {
         }
         let record: Installation =
             storage::read(&root.join("installation.json")).map_err(PortError::new)?;
-        Ok(record.mass_paused
-            || record.storage_paused
-            || record.manual_paused
-            || manual_marker(root, &record.id).map_err(PortError::new)?
-            || record.committing.is_some()
-            || storage::inspect(&root.join("maintenance.json")).map_err(PortError::new)?)
+        Ok(
+            storage::inspect(&root.join("recovery.json")).map_err(PortError::new)?
+                || record.mass_paused
+                || record.storage_paused
+                || record.manual_paused
+                || manual_marker(root, &record.id).map_err(PortError::new)?
+                || record.committing.is_some()
+                || storage::inspect(&root.join("maintenance.json")).map_err(PortError::new)?,
+        )
     }
     /// Explicit first setup. Requires an empty private application directory.
     pub fn initialize(
@@ -615,7 +633,11 @@ impl SqliteSyncState {
         Ok(())
     }
     pub fn check_dispatch(&self) -> std::result::Result<(), PortError> {
-        self.lease.check().map_err(|_| PortError::isolation())
+        self.lease
+            .check()
+            .and_then(|_| super::segments::audit(&self.lease.root))
+            .and_then(|_| self.lease.check())
+            .map_err(|_| PortError::isolation())
     }
     pub fn maintain(&self) -> std::result::Result<(), PortError> {
         fn run(state: &SqliteSyncState) -> Result<()> {
@@ -632,7 +654,9 @@ impl SqliteSyncState {
             let c = storage::connect(&root.join(Kind::State.file()), false, true)?;
             schema::validate(&c, Kind::State, owner)?;
             existing(&root.join(Kind::Stream.file()), Kind::Stream, owner)?;
+            super::segments::audit(root)?;
             backup::due(&c, root, owner, now()?)?;
+            super::segments::retire(root, &c)?;
             fs::remove_file(marker)?;
             state.lease.guard.sync_all()?;
             state.lease.validate(true)

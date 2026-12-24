@@ -206,6 +206,12 @@ pub struct FakeDrive {
     inner: Arc<Mutex<DriveState>>,
     scoped: bool,
     pub changes_calls: AtomicUsize,
+    pub recovery_version: AtomicUsize,
+    pub bump_before_session: std::sync::atomic::AtomicBool,
+    pub bump_after_chunk: std::sync::atomic::AtomicBool,
+    pub before_session: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_chunk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub sent_parts: AtomicUsize,
     pub throttle_item: std::sync::atomic::AtomicBool,
     pub throttled_reads: std::sync::Arc<AtomicUsize>,
     /// Calls to `children`, to check which listings ask Drive.
@@ -339,6 +345,12 @@ impl FakeDrive {
             metadata_barrier: None,
             scoped: false,
             changes_calls: AtomicUsize::new(0),
+            recovery_version: Default::default(),
+            bump_before_session: Default::default(),
+            bump_after_chunk: Default::default(),
+            before_session: Default::default(),
+            after_chunk: Default::default(),
+            sent_parts: Default::default(),
             throttle_item: Default::default(),
             throttled_reads: Default::default(),
             children_calls: AtomicUsize::new(0),
@@ -631,6 +643,17 @@ impl DriveService for FakeDrive {
         Ok(children)
     }
 
+    async fn recovery_item(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        _root: &Drive,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        let current = self.item(token, id).await?;
+        let revision = self.recovery_version.load(Ordering::Relaxed) as u64;
+        Ok((current, (revision != 0).then_some(revision)))
+    }
+
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.check(token)?;
         if id.as_str() == "sample" && self.throttle_item.load(Ordering::Relaxed) {
@@ -809,7 +832,18 @@ impl DriveService for FakeDrive {
     ) -> Result<DriveItem, PortError> {
         match target {
             UploadTarget::New { parent, .. } => self.record("create", parent),
-            UploadTarget::Existing(prior) => {
+            UploadTarget::Existing(prior, _) => {
+                if self.bump_before_session.swap(false, Ordering::Relaxed) {
+                    self.recovery_version.fetch_add(1, Ordering::Relaxed);
+                }
+                target
+                    .check_reviewed(self, token)
+                    .await
+                    .map_err(PortError::before_upload)?;
+                if let Some(hook) = self.before_session.lock().unwrap().take() {
+                    hook()
+                }
+                content.check_source().map_err(PortError::before_upload)?;
                 if self.change_before_session.swap(false, Ordering::Relaxed) {
                     let mut state = self.state();
                     state.item_mut(prior.id.as_str()).kind = file_kind(b"other");
@@ -838,7 +872,16 @@ impl DriveService for FakeDrive {
             if read == 0 {
                 break;
             }
+            target.check_reviewed(self, token).await?;
+            content.check_source()?;
             bytes.extend_from_slice(&buf[..read]);
+            self.sent_parts.fetch_add(1, Ordering::Relaxed);
+            if self.bump_after_chunk.swap(false, Ordering::Relaxed) {
+                self.recovery_version.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(hook) = self.after_chunk.lock().unwrap().take() {
+                hook()
+            }
         }
         if bytes.len() as u64 != size {
             return Err(PortError::new("size mismatch"));
@@ -863,7 +906,7 @@ impl DriveService for FakeDrive {
                 state.items.insert(item.id.clone(), item.clone());
                 item
             }
-            UploadTarget::Existing(prior) => {
+            UploadTarget::Existing(prior, _) => {
                 let item = state
                     .items
                     .get_mut(&prior.id)

@@ -187,3 +187,9 @@ The main header and tray open Problems. The notification action opens a reusable
 The profile stores notification references, reminder selection and review history separately from backup generations. GTK polls for current groups and coalesces changes before normal-priority delivery. Disabling notifications leaves in-app records available. The tray uses the highest current warning and separate activity text. These are local simulations and implementation paths. Delivery, activation through exported desktop files, Do Not Disturb, assistive technology and watcher behavior on installed GNOME and KDE Plasma Wayland sessions still require package tests.
 
 A persistent mass incident has a separate read-only warning and a tray state even when the ordinary host cannot start. It shows the distinct observed count and overlapping categories. The pause remains in force. Detailed transfer outcomes and one-use batch clearance remain pending. A hidden start with an ordinary initialization failure leaves the window closed.
+
+## Diagnostics in the development build
+
+Open Advanced in Settings and choose [Diagnostics](diagnostics.md). Use Problems or the recovery screen when normal startup is unavailable. Recheck after returning a backup. A manual selection with active clients pauses the profile. Close all clients and reopen to prepare the private comparison. Review each file, check the exact preview before saving choices, then review the summary and approve separately. Unexplained operations remain paused.
+
+The CLI commands `diagnostics` and `journal` print the sanitized last-day JSON and a readable redacted history respectively. Use `redetect` to search again. Interactive `review` requires a terminal and distinct REVIEW and APPROVE answers. Redirecting input cannot approve recovery.

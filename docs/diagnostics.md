@@ -91,3 +91,7 @@ The CLI may also display a readable journal and export the same sanitized JSON l
 ## Localization and verification
 
 Follow [localization](localization.md). Translate every visible message, plural, keyboard hint, status, explanation, accessible label and summary into all four catalogs. Machine keys remain stable. Exercise the [GUI and export checks](recovery-tests.md#desktop-and-export) with isolated services. Separately record installed Flatpak evidence on GNOME and KDE Plasma Wayland when a build is authorized.
+
+## Development build limits
+
+The Activity and Operation journal pages share a filtered read-only projection of retained events. There is no clear-journal action. Displayed counts cover recorded changes, which can include multiple transitions for one file. Coverage is always marked partial. Device versions, unsupported component checks and unavailable history remain unknown. Custom ranges use UTC with an exclusive upper boundary. ZIP creation requires a verified local destination, readable root settings and private anonymous file support. The chooser can return an unsupported portal mount. In that case select a verifiable location. No report is sent. Startup handles index repair under its existing checks. Installed portal behavior, native keyboard and screen-reader operation, tray integration and Wayland layout on GNOME and KDE Plasma need separate verification.

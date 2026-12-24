@@ -202,6 +202,7 @@ impl GoogleDrive {
         &self,
         token: &AccessToken,
         session: &str,
+        target: UploadTarget<'_>,
         size: u64,
         content: &mut R,
     ) -> Result<LiveFile, PortError> {
@@ -227,8 +228,12 @@ impl GoogleDrive {
                 0 => return Err(PortError::new("file shrank during upload")),
                 n => format!("bytes {sent}-{}/{size}", sent + n as u64 - 1),
             };
+            // The session may already have accepted some bytes. A
+            // rejected continuation must retain its uncertain outcome.
+            target.check_reviewed(self, token).await?;
             token.check().await?;
             self.check_dispatch()?;
+            content.check_source()?;
             let response = self
                 .http
                 .put(session)
@@ -412,6 +417,36 @@ struct LiveFile {
     file: File,
 }
 impl LiveFile {
+    fn recovery(
+        self,
+        id: &DriveItemId,
+        root: &Drive,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        let expected = match root.kind {
+            DriveKind::MyDrive => None,
+            DriveKind::Shared { .. } => Some(root.root.as_str()),
+        };
+        let version = self
+            .file
+            .version
+            .as_ref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0);
+        if self.file.drive_id.as_deref() != expected
+            || version.is_none()
+            || self.file.modified_time.is_none()
+            || self.file.capabilities.is_none()
+        {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        let download = self.file.capabilities.as_ref().and_then(|c| c.can_download);
+        let item = self.matching(id)?;
+        if matches!(item.kind, ItemKind::File { .. }) && download != Some(true) {
+            return Err(PortError::new("drive.request_failed"));
+        }
+        Ok((item, version))
+    }
+
     fn active(self) -> Result<DriveItem, PortError> {
         if self.trashed || self.file.id.is_empty() {
             return Err(PortError::new("drive.identity_mismatch"));
@@ -429,6 +464,8 @@ impl LiveFile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct File {
+    drive_id: Option<String>,
+    version: Option<String>,
     id: String,
     name: String,
     mime_type: String,
@@ -628,6 +665,23 @@ impl DriveService for GoogleDrive {
             .await
     }
 
+    async fn recovery_item(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        let fields = format!("{FILE_FIELDS},driveId,version");
+        let file: LiveFile = self
+            .get(
+                token,
+                endpoint(&["files", id.as_str()]),
+                &[("fields", &fields), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        file.recovery(id, root)
+    }
+
     async fn changes_since(
         &self,
         token: &AccessToken,
@@ -775,7 +829,7 @@ impl DriveService for GoogleDrive {
         async {
             let parent = match target {
                 UploadTarget::New { parent, .. } => parent,
-                UploadTarget::Existing(prior) => {
+                UploadTarget::Existing(prior, _) => {
                     let [parent] = prior.parents.as_slice() else {
                         return Err(PortError::new("drive.identity_mismatch"));
                     };
@@ -787,9 +841,10 @@ impl DriveService for GoogleDrive {
             {
                 return Err(PortError::new("drive.identity_mismatch"));
             }
-            if let UploadTarget::Existing(prior) = target {
+            if let UploadTarget::Existing(prior, None) = target {
                 target.check_existing(&self.item(token, &prior.id).await?)?;
             }
+            target.check_reviewed(self, token).await?;
             Ok::<_, PortError>(())
         }
         .await
@@ -801,7 +856,7 @@ impl DriveService for GoogleDrive {
                 upload_endpoint(&["files"]),
                 serde_json::json!({ "name": name, "parents": [parent.as_str()], "modifiedTime": modified }),
             ),
-            UploadTarget::Existing(prior) => (
+            UploadTarget::Existing(prior, _) => (
                 Method::PATCH,
                 upload_endpoint(&["files", prior.id.as_str()]),
                 serde_json::json!({ "modifiedTime": modified }),
@@ -814,6 +869,7 @@ impl DriveService for GoogleDrive {
         ];
         token.check().await.map_err(PortError::before_upload)?;
         self.check_dispatch().map_err(PortError::before_upload)?;
+        content.check_source().map_err(PortError::before_upload)?;
         let response = self
             .http
             .request(method, url)
@@ -835,9 +891,11 @@ impl DriveService for GoogleDrive {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| PortError::new("upload session without location"))?
             .to_owned();
-        let receipt = self.send_content(token, &session, size, content).await?;
+        let receipt = self
+            .send_content(token, &session, target, size, content)
+            .await?;
         match target {
-            UploadTarget::Existing(prior) => receipt.matching(&prior.id),
+            UploadTarget::Existing(prior, _) => receipt.matching(&prior.id),
             UploadTarget::New { .. } => receipt.active(),
         }
     }
@@ -1302,6 +1360,31 @@ mod tests {
 
     #[test]
     fn reads_what_the_user_may_do() {
+        let root = Drive {
+            root: DriveItemId::new("shared"),
+            kind: DriveKind::Shared {
+                name: "team".into(),
+            },
+        };
+        let id = DriveItemId::new("item");
+        let live = serde_json::json!({"trashed":false,"id":"item","name":"x","size":"42","mimeType":"text/plain","modifiedTime":"2024-01-01T00:00:00Z","driveId":"shared","version":"17","capabilities":{"canDownload":true}});
+        let check = |value| {
+            serde_json::from_value::<LiveFile>(value)
+                .unwrap()
+                .recovery(&id, &root)
+        };
+        assert_eq!(check(live.clone()).unwrap().1, Some(17));
+        for key in ["driveId", "version", "capabilities", "modifiedTime"] {
+            let mut missing = live.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(check(missing).is_err());
+        }
+        let mut wrong = live.clone();
+        wrong["driveId"] = "other".into();
+        assert!(check(wrong).is_err());
+        let mut denied = live;
+        denied["capabilities"] = serde_json::json!({});
+        assert!(check(denied).is_err());
         let mine = item(
             r#"{"id":"1","name":"a","mimeType":"text/plain","size":"1",
                 "capabilities":{"canEdit":true,"canTrash":true,"canRemoveMyDriveParent":true}}"#,

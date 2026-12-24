@@ -3,6 +3,7 @@
 
 #[cfg(all(feature = "isolated-fixtures", not(debug_assertions)))]
 compile_error!("isolated-fixtures is restricted to regression debug builds");
+pub mod diagnostics;
 pub mod host;
 pub mod recovery;
 pub mod stream;

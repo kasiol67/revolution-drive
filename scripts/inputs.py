@@ -25,12 +25,16 @@ RULES = {
     "credential-json": rb'(?i)"(?:client_id|client_secret|api_key|refresh_token|access_token|password|private_key)"\s*:\s*"[^"]{8,}"',
 }
 PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqlite3",
-           "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials", "vault.v1"}
+           "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials", "vault.v1",
+           "installation.json", "recovery.json", "choices.json", "pending-choices.json", "versions.sqlite3",
+           "diagnostics.json", "diagnostics.zip", "archive.json"}
 
 
 def scan(root):
     for path in root.rglob("*"):
-        if path.name in PROFILE:
+        if (path.name in PROFILE or (path.is_dir() and path.name == "journal")
+                or re.fullmatch(r"[0-9]{20}\.(bin|prepare|aborted|branch)", path.name)
+                or re.fullmatch(r"(state|drive-index|versions)\.sqlite3-(wal|shm|journal)", path.name)):
             raise ValueError(f"{path}: profile")
         if path.is_symlink():
             if not path.resolve().is_relative_to(root.resolve()):
@@ -277,7 +281,8 @@ def protection_sources():
     roles = {p.stem: tomllib.loads(p.read_text()) for p in Path(".codex/agents").glob("*.toml")}
     assert set(roles) == set("impact_analysis contract_review database filesystem sync_engine "
                              "google_drive_api gui security integration_tests flatpak github_ci".split())
-    for name in ("versioning", "mass-change-protection", "sqlite-recovery", "storage-management"):
+    for name in ("versioning", "mass-change-protection", "sqlite-recovery", "storage-management",
+                 "operation-journal", "diagnostics", "recovery-tests"):
         path = f"docs/{name}.md"
         assert Path(path).is_file()
         assert all(f"]({path})" in section for section in (sources, mandatory))

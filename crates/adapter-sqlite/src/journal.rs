@@ -396,6 +396,7 @@ impl Journal for SqliteSyncState {
         self.with(|c|c.prepare("SELECT 1 FROM operations JOIN upload_budget USING(operation_id) WHERE operation_id=?1 AND attempts=?2 AND phase=?3 AND retry_at<=?4 AND terminal=0 AND rounds<4")?.exists(params![op.id,op.attempts,op.phase,now]))
     }
     fn verify_upload(&self, op: &Operation) -> Result<(), PortError> {
+        self.check_dispatch()?;
         self.claim_upload_at(op, clock()?, true)
     }
     fn upload_failed(
@@ -411,6 +412,17 @@ impl Journal for SqliteSyncState {
         account: &AccountId,
     ) -> Result<Vec<revolution_drive_application::ports::Reviewed>, PortError> {
         self.with(|c|c.prepare("SELECT item_id,path,decision,revision FROM conflicts WHERE account_id=?1 AND reason='review' AND decision IN ('both','local','drive')")?.query_map([account.as_str()],|r|Ok(revolution_drive_application::ports::Reviewed{id:DriveItemId::new(r.get::<_,String>(0)?),path:r.get::<_,String>(1)?.into(),effect:r.get(2)?,evidence:r.get(3)?}))?.collect())
+    }
+    fn review_copy_confirmed(&self, intent: &Intent) -> Result<bool, PortError> {
+        self.with(|c| {
+            verified(intent.action=="review-copy" && intent.item.is_some())?;
+            let mut query=c.prepare("SELECT * FROM operations WHERE intent='review-copy'
+              AND phase='confirmed' AND account_id=?1 AND item_id=?2 AND result_id=item_id AND revision=?3")?;
+            for record in query.query_map(params![intent.account.as_str(), intent.item.as_ref().map(DriveItemId::as_str),intent.revision], read)? {
+                if record?.intent==*intent {return Ok(true)}
+            }
+            Ok(false)
+        })
     }
     fn displaced(
         &self,
@@ -530,6 +542,7 @@ impl Journal for SqliteSyncState {
     }
 
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
+        self.check_dispatch()?;
         let now = clock()?;
         if op.intent.is_upload() {
             return self.claim_upload_at(op, now, false);

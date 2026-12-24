@@ -111,6 +111,7 @@ def execute():
     command("cargo build --workspace --locked --offline --features revolution-drive-composition/isolated-fixtures")
     check("locale_tests.lc01_report",locale_tests.lc01_report)
     check("locale_tests.startup",locale_tests.startup)
+    check("locale_tests.recovery",locale_tests.recovery)
     check("locale_tests.authentication",locale_tests.authentication)
     check("locale_tests.lc02",locale_tests.lc02)
     check("locale_tests.lc05",locale_tests.lc05)

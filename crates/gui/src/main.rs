@@ -8,6 +8,7 @@ mod account_page;
 mod accounts_page;
 mod autostart;
 mod ctx;
+mod diagnostics;
 mod folders_page;
 mod notifications;
 mod offline_page;
@@ -34,6 +35,7 @@ fn main() -> glib::ExitCode {
     let hidden = std::env::args().any(|arg| arg == autostart::BACKGROUND_FLAG);
     let app = adw::Application::builder().application_id(APP_ID).build();
     notifications::register(&app);
+    diagnostics::register(&app);
     if std::env::args().any(|arg| arg == "--gapplication-service") {
         app.set_flags(gtk::gio::ApplicationFlags::IS_SERVICE);
     }
@@ -49,7 +51,7 @@ fn activate(app: &adw::Application, hidden: bool) {
     if let Some(window) = app
         .windows()
         .into_iter()
-        .find(|w| w.widget_name() != "problem-view")
+        .find(|w| !matches!(w.widget_name().as_str(), "problem-view" | "diagnostics"))
     {
         window.present();
         return;
@@ -277,6 +279,7 @@ fn show_review(
         }
     });
     actions.append(&keep);
+    actions.append(&diagnostics::button(i18n));
     if revolution_drive_composition::recovery::Session::needs_setup() {
         return show_setup(window, i18n, message);
     }
@@ -296,7 +299,7 @@ fn show_review(
             move |result| {
                 if let Some(window) = weak.upgrade() {
                     match result {
-                        Ok(mut review) => {
+                        Ok(review) => {
                             show_review(&window, &view, &review.details(&view), Some(review))
                         }
                         Err(error) => show_review(&window, &view, &error, None),
@@ -306,12 +309,66 @@ fn show_review(
         );
     });
     actions.append(&run);
+    let rescan = gtk::Button::with_label(&i18n.tr("diag-rescan"));
+    let owner = window.downgrade();
+    let language = i18n.clone();
+    rescan.connect_clicked(move |b| {
+        b.set_sensitive(false);
+        let lang = language.clone();
+        let worker = lang.clone();
+        let weak = owner.clone();
+        ctx::spawn(
+            async move { revolution_drive_composition::recovery::Session::redetect(&worker) },
+            move |result| {
+                if let Some(w) = weak.upgrade() {
+                    show_review(
+                        &w,
+                        &lang,
+                        &result.err().unwrap_or_else(|| lang.tr("recovery-paused")),
+                        None,
+                    )
+                }
+            },
+        );
+    });
+    actions.append(&rescan);
     if let Some(review) = session {
         let ready = review.ready();
+        let other = review.other_hold();
         let review = std::rc::Rc::new(std::cell::RefCell::new(Some(review)));
-        let accept = gtk::Button::with_label(&i18n.tr("recovery-approve"));
+        let accept = gtk::Button::with_label(&i18n.tr(if other {
+            "diag-held"
+        } else {
+            "recovery-approve"
+        }));
+        accept.set_tooltip_text(Some(&i18n.tr("diag-require")));
+        actions.append(
+            &gtk::Label::builder()
+                .label(i18n.tr("diag-require"))
+                .wrap(true)
+                .build(),
+        );
         accept.set_sensitive(ready);
-        review_rows(&actions, i18n, &review, &accept);
+        let summary = FinalSummary::new(i18n);
+        if let Some(current) = review.borrow().as_ref() {
+            summary.update(current, i18n)
+        }
+        review_rows(&actions, i18n, &review, &accept, &summary);
+        let session = review.clone();
+        let target = accept.downgrade();
+        actions.append(&summary.panel);
+        actions.append(&summary.ack);
+        summary.ack.connect_clicked(move |button| {
+            if !button.is_sensitive() {
+                return;
+            }
+            let mut slot = session.borrow_mut();
+            let Some(current) = slot.as_mut() else { return };
+            current.acknowledge();
+            if let Some(target) = target.upgrade() {
+                target.set_sensitive(current.ready())
+            }
+        });
         let once = review;
 
         let weak = window.downgrade();
@@ -330,7 +387,20 @@ fn show_review(
                 move |result| {
                     if let Some(window) = weak.upgrade() {
                         match result {
-                            Ok(()) => {
+                            Ok(Some(hold)) => {
+                                let message = format!("{}\n{hold}", view.tr("diag-approved"));
+                                let layout = adw::ToolbarView::new();
+                                layout.add_top_bar(&adw::HeaderBar::new());
+                                layout.set_content(Some(
+                                    &adw::StatusPage::builder()
+                                        .title(view.tr("app-name"))
+                                        .description(glib::markup_escape_text(&message))
+                                        .child(&diagnostics::button(&view))
+                                        .build(),
+                                ));
+                                window.set_content(Some(&layout));
+                            }
+                            Ok(None) => {
                                 if let Some(app) = window
                                     .application()
                                     .and_then(|a| a.downcast::<adw::Application>().ok())
@@ -376,6 +446,7 @@ fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
         .build();
     window.set_widget_name("mass-incident");
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    actions.append(&diagnostics::button(lang));
     let detail = gtk::Expander::new(Some(&lang.tr("mass-details")));
     detail.set_child(Some(
         &gtk::Label::builder().label(message).wrap(true).build(),
@@ -403,6 +474,7 @@ fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
 }
 fn show_error(window: &adw::ApplicationWindow, message: &str) {
     let toolbar = adw::ToolbarView::new();
+    toolbar.add_bottom_bar(&diagnostics::button(&Localizer::from_system()));
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(
         &adw::StatusPage::builder()
@@ -472,6 +544,7 @@ fn show_setup(window: &adw::ApplicationWindow, i18n: &Localizer, message: &str) 
         .placeholder_text(i18n.tr("setup-folder"))
         .build();
     let close = gtk::Button::with_label(&i18n.tr("mass-close"));
+    actions.append(&diagnostics::button(i18n));
     let retry = gtk::Button::with_label(&i18n.tr("setup-retry"));
     let preview = gtk::Button::with_label(&i18n.tr("reconstruct-start"));
     let results = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -606,6 +679,43 @@ fn show_setup(window: &adw::ApplicationWindow, i18n: &Localizer, message: &str) 
     close.grab_focus();
 }
 
+#[derive(Clone)]
+struct FinalSummary {
+    panel: gtk::ScrolledWindow,
+    text: gtk::TextBuffer,
+    ack: gtk::Button,
+}
+impl FinalSummary {
+    fn new(lang: &Localizer) -> Self {
+        let view = gtk::TextView::builder()
+            .editable(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .build();
+        let panel = gtk::ScrolledWindow::builder()
+            .child(&view)
+            .min_content_height(120)
+            .build();
+        let ack = gtk::Button::with_label(&lang.tr("diag-ack"));
+        ack.set_sensitive(false);
+        Self {
+            panel,
+            text: view.buffer(),
+            ack,
+        }
+    }
+    fn display(&self, content: &str) {
+        self.text.set_text(content);
+        self.ack.set_sensitive(!content.is_empty());
+    }
+    fn update(&self, current: &revolution_drive_composition::recovery::Session, lang: &Localizer) {
+        if current.unresolved() != 0 {
+            return self.display("");
+        }
+        let decisions = current.decisions(lang).join("\n");
+        self.display(&format!("{}\n{decisions}", current.details(lang)));
+    }
+}
+
 fn review_rows(
     actions: &gtk::Box,
     lang: &Localizer,
@@ -613,6 +723,7 @@ fn review_rows(
         std::cell::RefCell<Option<revolution_drive_composition::recovery::Session>>,
     >,
     accept: &gtk::Button,
+    final_report: &FinalSummary,
 ) {
     use revolution_drive_composition::recovery::Choice;
     let summary = gtk::Label::new(None);
@@ -779,9 +890,15 @@ fn review_rows(
         let preview = preview.clone();
         let pending = pending.clone();
         let confirm = confirm.clone();
+        let accept = accept.downgrade();
+        let final_report = final_report.clone();
+        let summary = summary.clone();
         b.connect_clicked(move |_| {
-            let state = session.borrow();
-            let Some(review) = state.as_ref() else { return };
+            let mut state = session.borrow_mut();
+            let Some(review) = state.as_mut() else { return };
+            if let Some(accept) = accept.upgrade() {
+                accept.set_sensitive(false)
+            }
             let ids: Vec<_> = rows
                 .iter()
                 .filter(|(_, c, _, _, _)| c.is_active())
@@ -792,6 +909,42 @@ fn review_rows(
                 .copied()
                 .filter(|&i| review.rows()[i].allows(choice))
                 .collect();
+            confirm.set_sensitive(false);
+            pending.take();
+            if eligible.is_empty() {
+                preview.set_text(&lang.tr("diag-skipped"));
+                return;
+            }
+            final_report.display("");
+            let offered = review.inspect(&eligible, choice);
+            if offered != eligible {
+                preview.set_text(&lang.tr("analysis-incomplete"));
+                return;
+            }
+            for &i in &eligible {
+                rows[i].2.set_text(&lang.tr("review-later"))
+            }
+            summary.set_text(&lang.tr_args(
+                "review-count",
+                [("count", review.unresolved().to_string().into())],
+            ));
+            let who = ids
+                .iter()
+                .map(|&i| {
+                    let row = &review.rows()[i];
+                    let prefix = if row.allows(choice) {
+                        lang.tr(choice_name(choice))
+                    } else {
+                        lang.tr("diag-skipped")
+                    };
+                    format!(
+                        "{} · {}",
+                        prefix,
+                        revolution_drive_composition::recovery::Session::description(row, &lang)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             let copies = if choice == Choice::Both {
                 eligible
                     .iter()
@@ -810,7 +963,7 @@ fn review_rows(
                 ],
             );
             preview.set_text(&format!(
-                "{} {} {}",
+                "{} {} {}\n{who}",
                 msg,
                 lang.tr(match choice {
                     Choice::Local => "review-local-body",
@@ -829,6 +982,7 @@ fn review_rows(
     let accept = accept.clone();
     let lang = lang.clone();
     let info = preview.clone();
+    let final_report = final_report.clone();
     confirm.connect_clicked(move |b| {
         let Some((choice, ids)) = pending.take() else {
             return;
@@ -837,6 +991,13 @@ fn review_rows(
         let Some(review) = state.as_mut() else { return };
         b.set_sensitive(false);
         if review.decide(&ids, choice).is_err() {
+            for &i in &ids {
+                rows[i].2.set_text(&lang.tr("analysis-incomplete"))
+            }
+            summary.set_text(&lang.tr_args(
+                "review-count",
+                [("count", review.unresolved().to_string().into())],
+            ));
             accept.set_sensitive(false);
             info.set_text(&lang.tr("analysis-incomplete"));
             return;
@@ -850,6 +1011,7 @@ fn review_rows(
             [("count", review.unresolved().to_string().into())],
         ));
         accept.set_sensitive(review.ready());
+        final_report.update(review, &lang);
         info.set_text("");
     });
     actions.append(&search);

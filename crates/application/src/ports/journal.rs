@@ -125,6 +125,9 @@ pub trait Journal: Send + Sync {
     fn reviewed(&self, _account: &AccountId) -> Result<Vec<Reviewed>, PortError> {
         Ok(vec![])
     }
+    fn review_copy_confirmed(&self, _intent: &Intent) -> Result<bool, PortError> {
+        Err(PortError::isolation())
+    }
     fn displaced(
         &self,
         _owner: &AccountId,

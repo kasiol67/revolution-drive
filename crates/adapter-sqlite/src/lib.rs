@@ -10,6 +10,7 @@ pub use journal::UploadStatus;
 mod profile;
 pub mod recovery;
 mod schema;
+pub mod segments;
 mod storage;
 pub use profile::Profile;
 use std::sync::Arc;
@@ -60,11 +61,18 @@ impl SqliteSyncState {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
-        self.check_dispatch()?;
+        self.publish(false, f)
+    }
+    fn publish<T>(
+        &self,
+        technical: bool,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
+        self.lease.check().map_err(|_| PortError::isolation())?;
         let mut connection = self.connection.lock().map_err(|_| PortError::isolation())?;
         let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
         writer.try_lock().map_err(PortError::new)?;
-        self.check_dispatch()?;
+        self.lease.check().map_err(|_| PortError::isolation())?;
         let marker = self.lease.root.join("installation.json");
         let mut profile: profile::Installation = storage::read(&marker).map_err(PortError::new)?;
         if schema::generation(&connection).map_err(PortError::new)? < profile.generation {
@@ -78,22 +86,9 @@ impl SqliteSyncState {
             .map_err(PortError::new)?;
         schema::occupancy(&tx).map_err(PortError::new)?;
         let result = f(&tx).map_err(PortError::new)?;
-        schema::record_occupancy(&tx).map_err(PortError::new)?;
-        tx.execute("UPDATE identity SET generation=generation+1", [])
+        self.lease.check().map_err(|_| PortError::isolation())?;
+        segments::commit(tx, &self.lease.root, &mut profile, technical, None)
             .map_err(PortError::new)?;
-        let next = schema::generation(&tx).map_err(PortError::new)?;
-        self.check_dispatch()?;
-        // Reserve separately. Until both the database and marker are durable
-        // no dispatcher can use this generation. Exclusive startup can prove
-        // which side of COMMIT survived a crash.
-        profile.committing = Some(next);
-        storage::json(&marker, &profile, true).map_err(PortError::new)?;
-        tx.commit().map_err(PortError::new)?;
-        #[cfg(test)]
-        crate::checks::boundary("commit");
-        profile.committing = None;
-        profile.generation = next;
-        storage::json(&marker, &profile, true).map_err(PortError::new)?;
         Ok(result)
     }
 
@@ -201,14 +196,14 @@ impl SyncStateStore for SqliteSyncState {
         if account.as_str().trim().is_empty() || cursor.trim().is_empty() {
             return Err(PortError::isolation());
         }
-        self.change(|c| {
+        self.publish(true,|c| {
             if c.prepare("SELECT 1 FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
                 UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1 AND decision IS NULL")?
                 .exists([account.as_str()])?
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            c.prepare_cached("INSERT OR REPLACE INTO cursors (account_id, cursor) VALUES (?1, ?2)")?
+            c.prepare_cached("INSERT INTO cursors (account_id, cursor) VALUES (?1, ?2) ON CONFLICT(account_id) DO UPDATE SET cursor=excluded.cursor WHERE cursor!=excluded.cursor")?
                 .execute([account.as_str(), cursor])
                 .map(drop)
         })

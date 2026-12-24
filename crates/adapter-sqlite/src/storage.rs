@@ -120,14 +120,24 @@ pub(crate) fn fresh(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+fn metadata_limit(path: &Path) -> u64 {
+    match path.file_name().and_then(|v| v.to_str()) {
+        Some("choices.json" | "pending-choices.json") => 32 << 20,
+        _ => 1 << 20,
+    }
+}
 pub(crate) fn json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
     let parent = path.parent().ok_or("storage.parent")?;
     let dir = directory(parent, false)?;
     if inspect(path)? && !replace {
         return Err("storage.occupied".into());
     }
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() as u64 > metadata_limit(path) {
+        return Err("storage.metadata".into());
+    }
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&serde_json::to_vec(value)?)?;
+    temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
     if replace {
         temp.persist(path)?;
@@ -138,10 +148,16 @@ pub(crate) fn json(path: &Path, value: &impl Serialize, replace: bool) -> Result
     Ok(())
 }
 pub(crate) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    if !inspect(path)? || path.metadata()?.len() > 1 << 20 {
+    let limit = metadata_limit(path);
+    if !inspect(path)? || path.metadata()?.len() > limit {
         return Err("storage.metadata".into());
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("storage.metadata".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub(crate) fn digest(path: &Path) -> Result<String> {

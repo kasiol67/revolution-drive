@@ -1640,10 +1640,12 @@ async fn restored_mirror_requires_live_identity_bytes_and_fresh_consent() {
     let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert!(!review.ready());
     assert_eq!(review.details().1, 0);
+    assert!(!review.ready());
+    review.acknowledge();
     assert!(review.ready());
     fs::write(original, b"later").unwrap();
     assert!(review.approve(&root, capture().await.unwrap()).is_err());
-    let mut changed = recovery::compare(&root, capture().await.unwrap()).unwrap();
+    let changed = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert!(changed.details().1 > 0);
     assert!(!changed.ready());
     assert!(Profile::open(&root).is_err());
@@ -1851,6 +1853,8 @@ async fn complete_multi_file_inventory_allows_only_a_fresh_clean_approval() {
     let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert!(!report.ready());
     assert_eq!(report.details().1, 0);
+    assert!(!report.ready());
+    report.acknowledge();
     report.approve(&root, capture().await.unwrap()).unwrap();
     f.idle().await;
     assert_eq!(f.mapped("copy3"), prior);
@@ -2031,6 +2035,8 @@ async fn verified_restore_retires_only_the_matching_deletion_prompt() {
     let mut review = recovery::compare(&root, inputs).unwrap();
     assert!(!review.ready());
     assert_eq!(review.details().1, 0);
+    assert!(!review.ready());
+    review.acknowledge();
     assert!(review.ready());
     assert!(Profile::open(&root).is_err());
     assert!(f.drive.requests().is_empty());
@@ -2131,6 +2137,8 @@ async fn recreated_folder_retires_deletion_prompts_without_resuming_recovery() {
         let mut review = recovery::compare(&root, inputs).unwrap();
         assert!(!review.ready());
         assert_eq!(review.details().1, 0);
+        assert!(!review.ready());
+        review.acknowledge();
         assert!(review.ready());
         assert!(Profile::open(&root).is_err());
         assert!(f.drive.requests().is_empty());
@@ -2164,6 +2172,8 @@ async fn confirmed_subtree_retires_each_matching_member_prompt() {
     .unwrap();
     let mut review = recovery::compare(&root, inputs).unwrap();
     assert_eq!(review.details().1, 0);
+    assert!(!review.ready());
+    review.acknowledge();
     assert!(review.ready());
     assert!(Profile::open(&root).is_err());
     assert_eq!(f.drive.requests(), [("A".into(), "trash", "sub".into())]);
@@ -2216,6 +2226,8 @@ async fn renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress() {
         .unwrap();
         let mut review = recovery::compare(&root, inputs).unwrap();
         assert_eq!(review.details().1, 0);
+        assert!(!review.ready());
+        review.acknowledge();
         assert!(review.ready());
         assert!(Profile::open(&root).is_err());
     }
@@ -2254,6 +2266,8 @@ async fn recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_p
     .unwrap();
     let mut review = recovery::compare(&root, inputs).unwrap();
     assert_eq!(review.details().1, 0);
+    assert!(!review.ready());
+    review.acknowledge();
     assert!(review.ready());
     assert!(Profile::open(&root).is_err());
     assert!(f.drive.requests().is_empty());
@@ -2428,6 +2442,8 @@ async fn parent_repath_carries_the_exact_child_prompt_to_restore() {
     .unwrap();
     let mut review = recovery::compare(&root, inputs).unwrap();
     assert_eq!(review.details().1, 0);
+    assert!(!review.ready());
+    review.acknowledge();
     assert!(review.ready());
     assert!(Profile::open(&root).is_err());
 }
@@ -3226,6 +3242,8 @@ async fn manual_reappearance_and_verified_digestless_restore_retire_stale_prompt
         // Without a provider digest the inventory and the saved row are
         // still unmatched. No additional unanswered deletion may remain.
         assert_eq!(review.details().1, if manual { 0 } else { 2 });
+        assert!(!review.ready());
+        review.acknowledge();
         assert_eq!(review.ready(), manual);
         assert!(f.drive.requests().is_empty());
     }
@@ -3279,6 +3297,8 @@ async fn unchanged_returned_file_and_subtree_close_only_verified_prompts() {
         let mut review = recovery::compare(&root, inputs).unwrap();
         assert!(!review.ready());
         assert_eq!(review.details().1, 0);
+        assert!(!review.ready());
+        review.acknowledge();
         assert!(review.ready());
         assert!(Profile::open(&root).is_err());
         assert!(f.drive.requests().is_empty());
@@ -3440,6 +3460,7 @@ async fn stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_ali
         let mut review = recovery::compare(&root, inputs.unwrap()).unwrap();
         assert!(!review.ready());
         assert_eq!(review.details().1, usize::from(mode == 2));
+        review.acknowledge();
         assert_eq!(review.ready(), mode == 0);
     }
     assert!(f.drive.requests().is_empty());
@@ -3682,7 +3703,7 @@ async fn contradictory_mirror_membership_or_length_cannot_approve_recovery() {
     }
     f.drive.declare_size("sample", 6);
     for _ in 0..2 {
-        let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
+        let report = recovery::compare(&root, capture().await.unwrap()).unwrap();
         assert!(report.details().1 > 0);
         assert_eq!(report.rows().len(), report.unresolved());
         assert!(report.rows().iter().all(|d| d.reason.is_some()));
@@ -3691,6 +3712,8 @@ async fn contradictory_mirror_membership_or_length_cannot_approve_recovery() {
     f.drive.declare_size("sample", 5);
     let mut clean = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert_eq!(clean.details().1, 0);
+    assert!(!clean.ready());
+    clean.acknowledge();
     assert!(clean.ready());
     f.drive.declare_size("sample", 4);
     assert!(clean.approve(&root, capture().await.unwrap()).is_err());
@@ -3704,8 +3727,26 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         Profile,
         recovery::{self, Choice},
     };
-    for choice in [Choice::Local, Choice::Drive, Choice::Both] {
+    for (choice, version, change) in [
+        (Choice::Local, 0, false),
+        (Choice::Drive, 0, false),
+        (Choice::Both, 0, false),
+        (Choice::Local, 17, false),
+        (Choice::Drive, 17, false),
+        (Choice::Both, 17, false),
+        (Choice::Drive, 18, false),
+        (Choice::Local, 19, false),
+        (Choice::Local, 20, false),
+        (Choice::Local, 21, false),
+        (Choice::Local, 22, false),
+        (Choice::Local, 17, true),
+        (Choice::Drive, 17, true),
+        (Choice::Both, 17, true),
+    ] {
         let f = Fixture::new();
+        f.drive
+            .recovery_version
+            .store(version, std::sync::atomic::Ordering::Relaxed);
         f.pass().await;
         let path = f.mapped("sample");
         let root = f.tmp.path().join("profile");
@@ -3729,27 +3770,114 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
         assert!(review.decide(&root, &[0], choice).is_err());
         assert_eq!(review.details().1, 1);
+        assert_eq!(review.inspect(&[0], choice), vec![0]);
         assert_eq!(review.decide(&root, &[0], choice).unwrap(), 1);
+        assert!(!review.ready());
+        review.acknowledge();
         assert!(review.ready());
         drop(review);
         assert!(Profile::open(&root).is_err());
         let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
         assert_eq!(review.rows()[0].choice, choice);
         assert!(!review.ready());
-        review.details();
+        review.acknowledge();
         fs::write(&path, b"other edit").unwrap();
         assert!(review.approve(&root, capture().await.unwrap()).is_err());
         let mut review = recovery::compare(&root, capture().await.unwrap()).unwrap();
         assert_eq!(review.details().1, 1);
         assert_eq!(review.rows()[0].choice, Choice::Later);
         assert!(!review.ready());
+        review.inspect(&[0], choice);
         review.decide(&root, &[0], choice).unwrap();
+        review.acknowledge();
         let copy = review.rows()[0].detail.copy.clone().unwrap();
         assert_eq!(review.unresolved(), 0);
         review.approve(&root, capture().await.unwrap()).unwrap();
         assert!(f.drive.requests().is_empty());
         assert_eq!(fs::read(&path).unwrap(), b"other edit");
-        if choice == Choice::Local {
+        if change {
+            f.drive
+                .recovery_version
+                .store(version + 1, std::sync::atomic::Ordering::Relaxed);
+            f.idle().await;
+            assert_eq!(fs::read(&path).unwrap(), b"other edit");
+            assert_eq!(f.drive.content("sample").unwrap(), "cloud");
+            assert!(!root.join("recovery/displaced").exists());
+            continue;
+        }
+        if (20..=22).contains(&version) {
+            use std::sync::atomic::Ordering;
+            let source = path.clone();
+            let replace = move || fs::write(&source, b"newer edit").unwrap();
+            match version {
+                20 => *f.drive.before_session.lock().unwrap() = Some(Box::new(replace)),
+                21 => *f.drive.after_chunk.lock().unwrap() = Some(Box::new(replace)),
+                _ => f.drive.bump_after_chunk.store(true, Ordering::Relaxed),
+            }
+            f.drive.sent_parts.store(0, Ordering::Relaxed);
+            let held =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                    .await
+                    .unwrap();
+            assert_eq!(held.failures.len(), 1);
+            let started = version != 20;
+            assert_eq!(
+                f.drive.sent_parts.load(Ordering::Relaxed),
+                usize::from(started)
+            );
+            assert_eq!(f.drive.requests().len(), usize::from(started));
+            let status = f.state().uploads().unwrap().remove(0);
+            assert_eq!(status.writes, u32::from(started));
+            if started {
+                assert_eq!(status.operation.phase, "uncertain")
+            }
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                if version == 22 {
+                    b"other edit"
+                } else {
+                    b"newer edit"
+                }
+            );
+            assert_eq!(f.drive.content("sample").unwrap(), "cloud");
+            continue;
+        }
+        if version == 19 {
+            use std::sync::atomic::Ordering;
+            f.drive.bump_before_session.store(true, Ordering::Relaxed);
+            let held =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                    .await
+                    .unwrap();
+            assert_eq!(held.failures.len(), 1);
+            assert_eq!(f.drive.recovery_version.load(Ordering::Relaxed), 20);
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.state().uploads().unwrap()[0].writes, 0);
+            assert_eq!(fs::read(&path).unwrap(), b"other edit");
+            assert_eq!(f.drive.content("sample").unwrap(), "cloud");
+            continue;
+        }
+        if version == 18 && choice == Choice::Drive {
+            use ports::Journal;
+            f.state().create_backup().unwrap();
+            fs::remove_file(root.join("state.sqlite3")).unwrap();
+            assert!(Profile::open(&root).is_err());
+            let mut next = recovery::compare(&root, capture().await.unwrap()).unwrap();
+            assert_eq!(next.rows().len(), 1);
+            next.inspect(&[0], Choice::Local);
+            next.decide(&root, &[0], Choice::Local).unwrap();
+            next.acknowledge();
+            next.approve(&root, capture().await.unwrap()).unwrap();
+            let active = f.state().reviewed(&f.owner.id).unwrap();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].effect, "local");
+            f.pass().await;
+            assert_eq!(f.drive.content("sample").unwrap(), "other edit");
+            continue;
+        }
+        if choice == Choice::Local && version == 0 {
             use std::{sync::atomic::Ordering, time::SystemTime};
             let before = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -3784,6 +3912,12 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         if choice == Choice::Both {
             let full = f.settings.load().unwrap().account_dir(&f.owner).join(&copy);
             assert_eq!(fs::read(full).unwrap(), b"other edit");
+            let db = rusqlite::Connection::open_with_flags(
+                root.join("state.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM operations WHERE intent='review-copy' AND path=?1 AND attempts=1 AND phase='confirmed' AND result_id='sample' AND digest IS NOT NULL AND revision LIKE '%sha256/%'",[copy.to_str().unwrap()],|r|r.get::<_,i64>(0)).unwrap(),1);
             let private = fs::read_dir(root.join("recovery/displaced"))
                 .unwrap()
                 .next()
@@ -3876,6 +4010,7 @@ async fn one_review_holds_renames_and_filters_incompatible_bulk_decisions() {
     let historical = report.details().1;
     assert!(historical >= 131);
     let all: Vec<_> = (0..report.rows().len()).collect();
+    assert_eq!(report.inspect(&all, Choice::Drive).len(), 1);
     assert_eq!(report.decide(&root, &all, Choice::Drive).unwrap(), 1);
     assert_eq!(report.details().1, historical);
     assert_eq!(report.unresolved(), historical - 1);
@@ -3987,12 +4122,16 @@ async fn touch_only_requires_approval_and_never_resends_identical_bytes() {
     touch(500);
     let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert_eq!(report.details().1, 0);
+    assert!(!report.ready());
+    report.acknowledge();
     assert!(report.ready());
     touch(600);
     assert!(report.approve(&root, capture().await.unwrap()).is_err());
     assert!(Profile::open(&root).is_err());
     let mut report = recovery::compare(&root, capture().await.unwrap()).unwrap();
     assert_eq!(report.details().1, 0);
+    assert!(!report.ready());
+    report.acknowledge();
     report.approve(&root, capture().await.unwrap()).unwrap();
     assert_eq!(
         f.evidence("sample").1.local_modified,
@@ -4101,4 +4240,224 @@ async fn first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream()
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert_eq!(staged.read_at("edit", 0, 6).unwrap(), b"edited");
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    Matching,
+    Cursor,
+    Queued,
+    Claimed,
+    Stale,
+    Returned,
+    Offline,
+}
+async fn recovery_gap(gap: Gap, missing: bool, automatic: bool) {
+    use ports::{Intent, Journal};
+    use revolution_drive_adapter_sqlite::{
+        Profile,
+        recovery::{self, Incident},
+        segments,
+    };
+    use revolution_drive_application::background::{BackgroundSync, SyncEvent, TickOptions};
+    let f = Fixture::new();
+    f.pass().await;
+    let root = f.tmp.path().join("profile");
+    let file = f.mapped("sample");
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+    let credentials = f.tokens();
+    let state = f.state();
+    let original = state.items(&f.owner.id).unwrap();
+    let before = segments::status(&root).unwrap();
+    if !automatic {
+        state.create_backup().unwrap()
+    }
+    let mut op = None;
+    if matches!(gap, Gap::Queued | Gap::Claimed | Gap::Stale) {
+        let item = original
+            .iter()
+            .find(|row| row.id.as_str() == "sample")
+            .unwrap();
+        let intent = Intent {
+            account: f.owner.id.clone(),
+            drive: "root".into(),
+            item: Some(item.id.clone()),
+            parent: None,
+            replacement: None,
+            provider_name: None,
+            action: "update".into(),
+            path: item.path.clone(),
+            revision: if gap == Gap::Stale {
+                "synthetic".into()
+            } else {
+                item.revision()
+            },
+            stage: None,
+            digest: item.remote_md5.clone(),
+            version: None,
+        };
+        let saved = state.enqueue(intent).unwrap();
+        if gap == Gap::Claimed {
+            state.dispatch(&saved).unwrap()
+        }
+        let after = segments::status(&root).unwrap();
+        assert_eq!(before.technical_generation, after.technical_generation);
+        assert!(after.sync_generation > before.sync_generation);
+        op = Some(saved.id);
+    } else if gap != Gap::Matching {
+        let service = BackgroundSync::new(
+            &credentials,
+            &f.drive,
+            &Filesystem,
+            &f.settings,
+            &state,
+            &accounts,
+        );
+        service
+            .tick(&TickOptions::default(), &|ev| match ev {
+                SyncEvent::CheckFailed(_, _) => panic!("poll failed"),
+                SyncEvent::Finished(_, result) => {
+                    let r = result.as_ref().unwrap();
+                    assert_eq!(
+                        (
+                            r.downloaded,
+                            r.uploaded,
+                            r.removed,
+                            r.trashed,
+                            r.conflicts.len(),
+                            r.failures.len()
+                        ),
+                        (0, 0, 0, 0, 0, 0)
+                    )
+                }
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert!(state.cursor(&f.owner.id).unwrap().is_some());
+        let after = segments::status(&root).unwrap();
+        assert_eq!(before.technical_generation + 1, after.technical_generation);
+        assert_eq!(before.sync_generation, after.sync_generation);
+        assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    }
+    assert_eq!(original, state.items(&f.owner.id).unwrap());
+    let manual = root.join("backups/manual");
+    let held = f.tmp.path().join("held");
+    if gap == Gap::Returned {
+        state.create_backup().unwrap();
+        fs::create_dir(&held).unwrap();
+        let recent = recovery::health(&root).unwrap().backups[0].id.clone();
+        for ext in ["json", "sqlite3"] {
+            let name = format!("{recent}.{ext}");
+            fs::rename(manual.join(&name), held.join(name)).unwrap()
+        }
+    }
+    drop(state);
+    let path = root.join("state.sqlite3");
+    if missing {
+        fs::remove_file(&path).unwrap()
+    } else {
+        fs::write(&path, b"broken").unwrap()
+    }
+    assert!(Profile::open(&root).is_err());
+    let incident = Incident::status(&root).unwrap().unwrap();
+    assert!(!incident.needs_setup());
+    assert!(incident.restored_commits.is_some());
+    let gather = || {
+        recovery::inventory(
+            &root,
+            &accounts,
+            &f.settings,
+            &credentials,
+            &f.drive,
+            &Filesystem,
+        )
+    };
+    if gap == Gap::Offline {
+        let detached = f.tmp.path().join("detached");
+        fs::rename(&f.root, &detached).unwrap();
+        assert_eq!(gather().await.unwrap_err(), recovery::InventoryError::Local);
+        assert!(Profile::open(&root).is_err());
+        fs::rename(detached, &f.root).unwrap();
+    }
+    if gap == Gap::Returned {
+        let mut old = recovery::compare(&root, gather().await.unwrap()).unwrap();
+        old.acknowledge();
+        for entry in fs::read_dir(&held).unwrap() {
+            let e = entry.unwrap();
+            fs::rename(e.path(), manual.join(e.file_name())).unwrap()
+        }
+        if missing {
+            assert!(Profile::open(&root).is_err())
+        }
+        Incident::redetect(&root).unwrap();
+        let newer = Incident::status(&root).unwrap().unwrap();
+        assert!(newer.generation > incident.generation);
+        assert_ne!(newer.incident, incident.incident);
+        assert!(old.approve(&root, gather().await.unwrap()).is_err());
+    }
+    let mut r = recovery::compare(&root, gather().await.unwrap()).unwrap();
+    assert!(!r.ready());
+    let differences = r.details().1;
+    assert!(!r.ready());
+    assert!(Profile::open(&root).is_err());
+    r.acknowledge();
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(fs::read(&file).unwrap(), b"first");
+    if matches!(gap, Gap::Claimed | Gap::Stale) {
+        assert!(
+            r.rows()
+                .iter()
+                .any(|row| row.reason == Some("review-operation"))
+        );
+        assert!(!r.ready());
+        assert!(r.approve(&root, gather().await.unwrap()).is_err());
+        return;
+    }
+    assert_eq!(differences, 0);
+    assert!(r.ready());
+    r.approve(&root, gather().await.unwrap()).unwrap();
+    let state = Profile::open(&root).unwrap().0;
+    state.check_dispatch().unwrap();
+    assert_eq!(state.items(&f.owner.id).unwrap(), original);
+    assert!(state.cursor(&f.owner.id).unwrap().is_none());
+    if let Some(id) = op {
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let ok=db.prepare("SELECT 1 FROM operations JOIN upload_budget USING(operation_id) WHERE operation_id=?1 AND account_id='A' AND drive_id='root' AND item_id='sample' AND phase='preserved' AND attempts=0 AND writes=0 AND rounds=0 AND probes=0 AND retry_at=0 AND result_id IS NULL").unwrap().exists([&id]).unwrap();
+        assert!(ok);
+    }
+    drop(state);
+    f.idle().await;
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(fs::read(file).unwrap(), b"first");
+}
+#[tokio::test]
+async fn r1_matching_snapshot_needs_review() {
+    recovery_gap(Gap::Matching, false, false).await
+}
+#[tokio::test]
+async fn r3_background_cursor_restores_existing_root() {
+    for missing in [true, false] {
+        for automatic in [false, true] {
+            recovery_gap(Gap::Cursor, missing, automatic).await
+        }
+    }
+}
+#[tokio::test]
+async fn r4_queued_is_not_a_poll() {
+    for gap in [Gap::Queued, Gap::Claimed, Gap::Stale] {
+        recovery_gap(gap, false, false).await
+    }
+}
+#[tokio::test]
+async fn r5_returned_copy_expires_prior_review() {
+    for missing in [true, false] {
+        recovery_gap(Gap::Returned, missing, false).await
+    }
+}
+#[tokio::test]
+async fn r8_incomplete_root_blocks_until_rechecked() {
+    recovery_gap(Gap::Offline, true, false).await
 }

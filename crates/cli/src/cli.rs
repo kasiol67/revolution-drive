@@ -11,6 +11,8 @@ pub enum Command {
     Daemon,
     Initialize,
     Review,
+    Diagnostics,
+    Journal,
     Reconfigure(PathBuf),
     Redetect,
     Problems,
@@ -146,6 +148,8 @@ fn command(i18n: &Localizer) -> clap::Command {
                 .arg(Arg::new("operation").required(true)),
         )
         .subcommand(clap::Command::new("redetect").about(i18n.tr("setup-retry")))
+        .subcommand(clap::Command::new("diagnostics").about(i18n.tr("diag-report")))
+        .subcommand(clap::Command::new("journal").about(i18n.tr("diag-journal")))
         .subcommand(clap::Command::new("review").about(i18n.tr("analysis-run")))
         .subcommand(clap::Command::new("status").about(i18n.tr("cli-status-about")))
         .subcommand(clap::Command::new("daemon").about(i18n.tr("cli-daemon-about")))
@@ -412,6 +416,8 @@ fn from_matches(matches: &ArgMatches) -> Command {
         }
         Some(("redetect", _)) => Command::Redetect,
         Some(("review", _)) => Command::Review,
+        Some(("diagnostics", _)) => Command::Diagnostics,
+        Some(("journal", _)) => Command::Journal,
         Some(("problems", _)) => Command::Problems,
         Some(("retry-upload", m)) => {
             Command::RetryUpload(m.get_one::<String>("operation").unwrap().clone())

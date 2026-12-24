@@ -109,14 +109,77 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             setup.confirm(i18n)?;
             println!("{}", i18n.tr("setup-done"));
         }
+        Command::Diagnostics | Command::Journal => {
+            use revolution_drive_composition::diagnostics::{Span, inspect};
+            let view = inspect();
+            if matches!(command, Command::Diagnostics) {
+                let report = Span::last(1, view.checked)
+                    .and_then(|span| view.preview(i18n, span))
+                    .ok_or_else(|| i18n.tr("diag-failed"))?;
+                println!("{}", report.json());
+            } else {
+                println!("{}", view.state(i18n));
+                for (_, _, _, _, line) in view.lines(i18n) {
+                    println!("{line}")
+                }
+            }
+        }
         Command::Review => {
             let mut session =
                 revolution_drive_composition::recovery::Session::analyze(i18n).await?;
             println!("{}", session.details(i18n));
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if interactive {
-                for description in session.decisions(i18n) {
-                    println!("{description}")
+                use revolution_drive_composition::recovery::Choice;
+                for (index, description) in session.decisions(i18n).into_iter().enumerate() {
+                    println!("{description}");
+                    if !session.rows()[index].detail.eligible {
+                        continue;
+                    }
+                    for (token, choice, name, effect) in [
+                        ("1", Choice::Local, "review-local", "review-local-body"),
+                        ("2", Choice::Drive, "review-drive", "review-drive-body"),
+                        ("3", Choice::Both, "review-both", "review-both-body"),
+                        ("4", Choice::Later, "review-later", "recovery-keep"),
+                    ] {
+                        if session.rows()[index].allows(choice) {
+                            println!("{token} · {} — {}", i18n.tr(name), i18n.tr(effect));
+                            if choice == Choice::Both
+                                && let Some(path) = &session.rows()[index].detail.copy
+                            {
+                                println!("{path:?}")
+                            }
+                        }
+                    }
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() {
+                        return Err(i18n.tr("recovery-keep"));
+                    }
+                    let choice = match answer.trim() {
+                        "1" => Choice::Local,
+                        "2" => Choice::Drive,
+                        "3" => Choice::Both,
+                        "4" => Choice::Later,
+                        _ => return Err(i18n.tr("recovery-keep")),
+                    };
+                    if session.inspect(&[index], choice) != [index]
+                        || !matches!(session.decide(&[index], choice), Ok(1))
+                    {
+                        return Err(i18n.tr("analysis-incomplete"));
+                    }
+                }
+                if session.unresolved() == 0 {
+                    println!("{}", session.details(i18n));
+                    for decision in session.decisions(i18n) {
+                        println!("{decision}")
+                    }
+                    println!("{}", i18n.tr("diag-ack-cli"));
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_ok()
+                        && answer.trim_end() == "REVIEW"
+                    {
+                        session.acknowledge()
+                    }
                 }
             }
             if session.ready() && interactive {
@@ -124,7 +187,9 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 let mut answer = String::new();
                 if std::io::stdin().read_line(&mut answer).is_ok() && answer.trim_end() == "APPROVE"
                 {
-                    session.approve(i18n).await?;
+                    if let Some(hold) = session.approve(i18n).await? {
+                        println!("{}\n{hold}", i18n.tr("diag-approved"))
+                    }
                     return Ok(());
                 }
             }

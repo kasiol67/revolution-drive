@@ -898,6 +898,36 @@ where
         );
     }
 
+    // The local callback is synchronous and may run under a filesystem
+    // lock. Provider checks must finish before entering that callback.
+    async fn review_version(
+        &self,
+        id: &DriveItemId,
+    ) -> Result<Option<(revolution_drive_domain::Drive, u64)>, AppError> {
+        let Some(decision) = self.reviewed.get(id) else {
+            return Ok(None);
+        };
+        let Some(version) = super::review_version(&decision.evidence) else {
+            return Ok(None);
+        };
+        let row = self.wanted(id)?;
+        let token = self.tokens.access_token(self.account).await?;
+        let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+        let root = drives
+            .iter()
+            .find(|r| r.root.as_str() == row.drive)
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let (live, current) = self
+            .drive
+            .recovery_item(&token, id, root)
+            .await
+            .map_err(AppError::Drive)?;
+        if live != row.item || current != Some(version) {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        Ok(Some((root.clone(), version)))
+    }
+
     fn check_review(&self, id: &DriveItemId) -> Result<(), AppError> {
         let Some(decision) = self.reviewed.get(id) else {
             return Ok(());
@@ -910,8 +940,11 @@ where
         } else {
             None
         };
-        if super::proof(self.state.get(id), row, meta.as_ref(), hash.as_deref())
-            != decision.evidence
+        let current = super::proof(self.state.get(id), row, meta.as_ref(), hash.as_deref());
+        if super::binding(&super::versioned_proof(
+            super::review_version(&decision.evidence),
+            current,
+        )) != decision.evidence
             || self.fs.metadata(&path).map_err(AppError::Storage)? != meta
         {
             return Err(AppError::Storage(PortError::isolation()));
@@ -926,6 +959,7 @@ where
             return Ok(());
         };
         self.check_review(id)?;
+        self.review_version(id).await?;
         let invalid = || AppError::Storage(PortError::isolation());
         let journal = self.store.journal().ok_or_else(invalid)?;
         journal.check().map_err(AppError::Storage)?;
@@ -990,6 +1024,37 @@ where
         self.check_review(id)?;
         if decision.effect == "both" {
             let copy = super::sibling(&row.path, &digest);
+            let publication = Intent {
+                account: self.account.id.clone(),
+                drive: row.drive.clone(),
+                item: Some(id.clone()),
+                parent: row.item.parents.first().cloned(),
+                replacement: None,
+                provider_name: Some(row.item.name.clone()),
+                action: "review-copy".into(),
+                path: copy.clone(),
+                revision: decision.evidence.clone(),
+                stage: None,
+                digest: Some(digest.clone()),
+                version: None,
+            };
+            let sibling = self.dir.join(&copy);
+            if journal
+                .review_copy_confirmed(&publication)
+                .map_err(AppError::Storage)?
+            {
+                // Publication committed before a previous interruption. Do
+                // not create a second copy, or replace a missing/edited one.
+                if self
+                    .fs
+                    .cleanup_digest(&sibling)
+                    .map_err(AppError::Storage)?
+                    != digest
+                {
+                    return Err(invalid());
+                }
+                return self.check_review(id);
+            }
             if self.remote.values().any(|w| w.path == copy)
                 || self.state.values().any(|s| s.path == copy)
             {
@@ -1004,7 +1069,6 @@ where
             journal.check().map_err(AppError::Storage)?;
             // Keep the private recovery copy even after publishing a sibling.
             // A user may remove the sibling before the next pass.
-            let sibling = self.dir.join(copy);
             if self
                 .fs
                 .metadata(&sibling)
@@ -1034,7 +1098,11 @@ where
             if out.written() != size || out.md5_hex() != digest {
                 return Err(invalid());
             }
-            self.fs
+            self.review_version(id).await?;
+            let op = journal.enqueue(publication).map_err(AppError::Storage)?;
+            journal.dispatch(&op).map_err(AppError::Storage)?;
+            let result = self
+                .fs
                 .commit_checked(out, modified, || {
                     journal.check()?;
                     if self.fs.metadata(&sibling)?.is_some() {
@@ -1042,8 +1110,12 @@ where
                     }
                     self.check_review(id).map_err(|_| PortError::isolation())
                 })
-                .await
-                .map_err(AppError::Storage)?;
+                .await;
+            if result.is_err() || self.fs.cleanup_digest(&sibling).ok().as_ref() != Some(&digest) {
+                journal.uncertain(&op).map_err(AppError::Storage)?;
+                return Err(invalid());
+            }
+            journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
         }
         Ok(())
     }
@@ -1137,6 +1209,7 @@ where
             }
             _ => return Err(AppError::NotAFolder(id.clone())),
         }
+        self.review_version(id).await?;
         if !self.safe_to_replace(id, &path, existing)? {
             self.report.conflict(path, ConflictReason::LocalVersion);
             return Ok(());
@@ -1236,7 +1309,7 @@ where
             UploadKind::New => None,
         };
         let target = match (&original, &parent) {
-            (Some(item), _) => UploadTarget::Existing(item),
+            (Some(item), _) => UploadTarget::Existing(item, None),
             (None, Some(parent)) => UploadTarget::New {
                 parent,
                 name: &name,
@@ -1288,9 +1361,39 @@ where
                 return Ok(());
             }
         }
-        if let Some(id) = id {
+        let binding = if let Some(id) = id {
+            let pin = self.review_version(id).await?;
             self.check_review(id)?;
-        }
+            pin
+        } else {
+            None
+        };
+        let target = match (target, &binding) {
+            (UploadTarget::Existing(item, _), Some((root, version))) => {
+                UploadTarget::Existing(item, Some((root, *version)))
+            }
+            _ => target,
+        };
+        let guarded = if let Some(id) = id.filter(|id| self.reviewed.contains_key(*id)) {
+            let source = self
+                .fs
+                .open_read(&self.dir.join(path))
+                .await
+                .map_err(AppError::Storage)?;
+            let hashes = reviewed_blocks(
+                source,
+                meta.size,
+                digest
+                    .as_deref()
+                    .ok_or_else(|| AppError::Storage(PortError::isolation()))?,
+            )
+            .await
+            .map_err(AppError::Storage)?;
+            self.check_review(id)?;
+            Some((id, hashes))
+        } else {
+            None
+        };
         self.begin(
             if id.is_some() { "update" } else { "create" },
             id,
@@ -1298,11 +1401,23 @@ where
             path,
             digest.clone(),
         )?;
-        let item = self
-            .drive
-            .upload(&token, target, meta.size, meta.modified, &mut reader)
-            .await
-            .map_err(AppError::Drive)?;
+        let item = if let Some((id, hashes)) = guarded {
+            let mut source = ReviewedSource {
+                inner: reader,
+                hashes,
+                buffer: Vec::new(),
+                at: 0,
+                check: || self.check_review(id).map_err(|_| PortError::isolation()),
+            };
+            self.drive
+                .upload(&token, target, meta.size, meta.modified, &mut source)
+                .await
+        } else {
+            self.drive
+                .upload(&token, target, meta.size, meta.modified, &mut reader)
+                .await
+        }
+        .map_err(AppError::Drive)?;
         let matches_target = if let Some(id) = id {
             let original = &self.wanted(id)?.item;
             item.id == *id
@@ -1329,6 +1444,83 @@ where
         self.report.uploaded_bytes += meta.size;
         self.track_remote(&item, path, selection);
         self.record(&item, selection, path, &meta)
+    }
+}
+
+// A live file descriptor is mutable. Verify complete blocks against a
+// preflight pass over the approved content before exposing any of their
+// bytes to the provider, even if an edit preserves length and timestamps.
+struct ReviewedSource<R, C> {
+    inner: R,
+    check: C,
+    hashes: std::collections::VecDeque<[u8; 32]>,
+    buffer: Vec<u8>,
+    at: usize,
+}
+const REVIEW_BLOCK: usize = 1024 * 1024;
+async fn reviewed_blocks(
+    mut source: impl crate::ports::FileReader,
+    size: u64,
+    digest: &str,
+) -> Result<std::collections::VecDeque<[u8; 32]>, PortError> {
+    use sha2::{Digest, Sha256};
+    let mut list = std::collections::VecDeque::new();
+    let mut buffer = vec![0; REVIEW_BLOCK];
+    use md5::Digest as _;
+    let mut full = md5::Md5::new();
+    let mut left = size;
+    while left > 0 {
+        let n = source.read(&mut buffer).await?;
+        if n == 0 || n as u64 > left || (n < REVIEW_BLOCK && n as u64 != left) {
+            return Err(PortError::isolation());
+        }
+        list.try_reserve(1).map_err(|_| PortError::isolation())?;
+        list.push_back(Sha256::digest(&buffer[..n]).into());
+        full.update(&buffer[..n]);
+        left -= n as u64;
+    }
+    if source.read(&mut buffer).await? != 0
+        || full
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != digest
+    {
+        return Err(PortError::isolation());
+    }
+    Ok(list)
+}
+impl<R: crate::ports::FileReader, C: Fn() -> Result<(), PortError> + Send> crate::ports::FileReader
+    for ReviewedSource<R, C>
+{
+    fn check_source(&self) -> Result<(), PortError> {
+        (self.check)()
+    }
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
+        use sha2::{Digest, Sha256};
+        self.check_source()?;
+        let mut copied = 0;
+        while copied < buf.len() {
+            if self.at == self.buffer.len() {
+                let Some(expected) = self.hashes.pop_front() else {
+                    break;
+                };
+                self.buffer.resize(REVIEW_BLOCK, 0);
+                let read = self.inner.read(&mut self.buffer).await?;
+                self.buffer.truncate(read);
+                if read == 0 || <[u8; 32]>::from(Sha256::digest(&self.buffer)) != expected {
+                    return Err(PortError::isolation());
+                }
+                self.at = 0;
+            }
+            let n = (buf.len() - copied).min(self.buffer.len() - self.at);
+            buf[copied..copied + n].copy_from_slice(&self.buffer[self.at..self.at + n]);
+            self.at += n;
+            copied += n;
+        }
+        self.check_source()?;
+        Ok(copied)
     }
 }
 

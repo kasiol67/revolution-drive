@@ -23,6 +23,10 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Incident {
     pub incident: String,
+    #[serde(default)]
+    original: Option<String>,
+    #[serde(default)]
+    before_restore: Option<String>,
     pub profile: String,
     pub phase: String,
     pub revision: u64,
@@ -32,6 +36,16 @@ pub struct Incident {
     pub missing: bool,
     pub candidate_digest: Option<String>,
     pub activation_digest: Option<String>,
+    #[serde(default)]
+    previous_journal: Option<super::segments::Book>,
+    #[serde(default)]
+    source_cut: Option<super::segments::Cut>,
+    #[serde(default)]
+    pub(crate) activation_cut: Option<super::segments::Cut>,
+    #[serde(default)]
+    cursor_owners: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub restored_commits: Option<usize>,
     previous_generation: i64,
     previous_commit: Option<i64>,
     previous_inode: Option<u64>,
@@ -62,6 +76,11 @@ impl Incident {
     fn save(&self, root: &Path) -> Result<()> {
         storage::json(&root.join("recovery.json"), self, true)
     }
+    fn damaged(&self, root: &Path) -> Result<PathBuf> {
+        let id = self.original.as_ref().unwrap_or(&self.incident);
+        id.parse::<u128>()?;
+        Ok(root.join("recovery/damaged").join(id))
+    }
     fn path(&self, root: &Path) -> Result<PathBuf> {
         self.incident.parse::<u128>()?;
         Ok(root.join("recovery").join(&self.incident))
@@ -78,13 +97,19 @@ impl Incident {
     }
 }
 
-pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
-    let installation: Installation = storage::read(&root.join("installation.json"))?;
-    let mut report = Incident {
+fn initial_incident(root: &Path, installation: &Installation, owner: &str) -> Result<Incident> {
+    Ok(Incident {
         previous_generation: installation.generation,
+        previous_journal: installation.journal.clone(),
+        source_cut: None,
+        activation_cut: None,
+        cursor_owners: Default::default(),
+        restored_commits: None,
         previous_commit: installation.committing,
         previous_inode: installation.state_inode,
         incident: id()?,
+        original: None,
+        before_restore: None,
         profile: owner.into(),
         phase: "preserving".into(),
         revision: 1,
@@ -95,27 +120,12 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
         candidate_digest: None,
         activation_digest: None,
         captured_at: None,
-    };
-    // A previous attempt may have stopped while copying evidence or
-    // trying to open a transiently inaccessible snapshot. Preserve its record.
-    let marker = root.join("recovery.json");
-    let retry = storage::inspect(&marker)?;
-    if retry {
-        let prior: Incident = storage::read(&marker)?;
-        if prior.profile != owner
-            || !(matches!(prior.phase.as_str(), "preserving" | "selecting") || prior.needs_setup())
-        {
-            return Err("recovery.phase".into());
-        }
-        let dir = prior.path(root)?;
-        storage::directory(&dir, true)?;
-        storage::json(
-            &dir.join(format!("incomplete-{}.json", id()?)),
-            &prior,
-            false,
-        )?;
-    }
-    storage::json(&marker, &report, retry)?;
+    })
+}
+pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
+    select(root, owner, None, None)
+}
+fn preserve(root: &Path, report: &mut Incident, automatic: bool) -> Result<()> {
     let damaged = root.join("recovery/damaged").join(&report.incident);
     let dir = storage::directory(&damaged, true)?;
     for suffix in storage::SUFFIXES {
@@ -135,15 +145,68 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
     storage::json(&damaged.join("unverified.json"), &report, false)?;
     dir.sync_all()?;
     report.phase = "selecting".into();
-    report.save(root)?;
+    if automatic {
+        report.save(root)?;
+    }
+    Ok(())
+}
+fn select(
+    root: &Path,
+    owner: &str,
+    prior_choice: Option<&Incident>,
+    specific: Option<&str>,
+) -> Result<()> {
+    let installation: Installation = storage::read(&root.join("installation.json"))?;
+    let mut report = initial_incident(root, &installation, owner)?;
+    // A previous attempt may have stopped while copying evidence or
+    // trying to open a transiently inaccessible snapshot. Preserve its record.
+    let marker = root.join("recovery.json");
+    let retry = storage::inspect(&marker)?;
+    if retry && prior_choice.is_none() {
+        let prior: Incident = storage::read(&marker)?;
+        if prior.profile != owner
+            || !(matches!(
+                prior.phase.as_str(),
+                "preserving" | "selecting" | "requested"
+            ) || prior.needs_setup())
+        {
+            return Err("recovery.phase".into());
+        }
+        let dir = prior.path(root)?;
+        storage::directory(&dir, true)?;
+        storage::json(
+            &dir.join(format!("incomplete-{}.json", id()?)),
+            &prior,
+            false,
+        )?;
+    }
+    if prior_choice.is_none() && specific.is_none() {
+        storage::json(&marker, &report, retry)?;
+    }
+    let automatic = prior_choice.is_none() && specific.is_none();
+    if automatic {
+        preserve(root, &mut report, true)?;
+    }
+    // An incident already has a verified set of originals. Search before
+    // allocating another one, including on repeated read-only checks.
     let mut candidates = vec![];
     for path in backup::snapshots(
         root,
         &["hourly", "daily", "pre-migration", "pre-recovery", "manual"],
     )? {
         match backup::verified(&path, Kind::State, owner) {
-            Ok((meta, _)) => candidates.push((meta.generation, meta.utc, path)),
+            Ok((meta, _))
+                if meta.generation <= installation.generation
+                    && specific.is_none_or(|id| id == meta.snapshot) =>
+            {
+                candidates.push((meta.generation, meta.cut.is_some(), meta.utc, path))
+            }
+            Ok((meta, _)) if specific.is_some() && meta.generation <= installation.generation => {
+                continue;
+            }
+            Ok(_) => return Err("recovery.marker_rollback".into()),
             Err(error) if transient(&*error) => return Err(error),
+            Err(_) if backup::verified(&path, Kind::Stream, owner).is_ok() => continue,
             Err(_) => report.rejected.push(format!(
                 "{}: invalid identity, digest or schema",
                 path.file_stem().unwrap_or_default().to_string_lossy()
@@ -151,11 +214,50 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
         }
     }
     candidates.sort();
-    let Some((_, _, path)) = candidates.pop() else {
+    let Some((generation, _, _, path)) = candidates.pop() else {
+        if specific.is_some() || prior_choice.is_some_and(|r| r.selected.is_some()) {
+            return Err("recovery.no_better_copy".into());
+        }
         report.phase = "setup-required".into();
         return report.save(root);
     };
     let (meta, db) = backup::verified(&path, Kind::State, owner)?;
+    if let Some(old) = prior_choice
+        && old.selected.is_some()
+        && specific.is_none()
+        && (old.generation.is_some_and(|n| n > generation)
+            || (old.selected.as_ref() == Some(&meta.snapshot)
+                && old.restored_commits.is_some()
+                && old.candidate_digest.as_ref().is_some_and(|expected| {
+                    old.path(root)
+                        .ok()
+                        .and_then(|d| storage::digest(&d.join("candidate/state.sqlite3")).ok())
+                        .as_ref()
+                        == Some(expected)
+                })))
+    {
+        return Ok(());
+    }
+    if let Some(old) = prior_choice {
+        old.check_original(root)?;
+        report.original = Some(old.original.clone().unwrap_or_else(|| old.incident.clone()));
+        report.missing = old.missing;
+        report.before_restore = old.before_restore.clone();
+    } else if !automatic {
+        // Only a healthy, verified lineage can create a new source. When
+        // just the journal is damaged, preserve the original set as evidence
+        // and compare an independently verified existing snapshot instead.
+        let live = storage::connect(&root.join(Kind::State.file()), false, true)?;
+        if super::segments::verify(&live, root, &installation).is_ok()
+            && super::segments::audit(root).is_ok()
+        {
+            let manifest = backup::capture(&live, root, Kind::State, owner, "pre-recovery")?;
+            report.before_restore =
+                Some(backup::verified(&manifest, Kind::State, owner)?.0.snapshot);
+        }
+        drop(live);
+        preserve(root, &mut report, false)?;
+    }
     let folder = report.path(root)?.join("candidate");
     let dir = storage::directory(&folder, true)?;
     let path = folder.join(Kind::State.file());
@@ -165,6 +267,15 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
         schema::upgrade(&mut candidate, Kind::State, owner, false)?;
     }
     report.generation = Some(schema::generation(&candidate)?);
+    report.restored_commits = super::segments::restore(
+        root,
+        &installation,
+        &mut candidate,
+        meta.cut.is_none(),
+        &mut report.cursor_owners,
+    )
+    .ok();
+    report.source_cut = meta.cut.map(|(at, _)| at);
     report.selected = Some(meta.snapshot);
     report.captured_at = Some(meta.utc);
     candidate.close().map_err(|(_, e)| e)?;
@@ -219,6 +330,7 @@ impl Difference {
 type Choices = std::collections::BTreeMap<String, Choice>;
 #[derive(Debug)]
 pub struct Review {
+    root: PathBuf,
     rows: Vec<Difference>,
 
     choices: Choices,
@@ -226,6 +338,9 @@ pub struct Review {
     inputs: Inventory,
     differences: usize,
     viewed: bool,
+    inspected: Option<(Vec<usize>, Choice)>,
+    unsaved: std::collections::BTreeSet<usize>,
+    redundant: Vec<String>,
 }
 impl Inventory {
     pub fn matches_settings(&self, settings: &Settings) -> bool {
@@ -236,8 +351,54 @@ impl Review {
     pub fn coverage(&self) -> (usize, usize) {
         (self.inputs.accounts.len(), self.inputs.files.len())
     }
-    pub fn details(&mut self) -> (&Incident, usize) {
-        self.viewed = true;
+    pub fn inspect(&mut self, indices: &[usize], choice: Choice) -> Vec<usize> {
+        self.viewed = false;
+        self.inspected = None;
+        let mut seen = std::collections::BTreeSet::new();
+        let allowed: Vec<_> = indices
+            .iter()
+            .copied()
+            .filter(|&i| self.rows.get(i).is_some_and(|r| r.allows(choice)) && seen.insert(i))
+            .collect();
+        if allowed.is_empty() {
+            // An entirely excluded group is a reviewed no-op. It has no
+            // replacements to reserve and cannot acknowledge any row.
+            if indices.iter().all(|i| *i < self.rows.len()) {
+                self.inspected = Some((indices.to_vec(), choice));
+            }
+            return allowed;
+        }
+        // Reserve replacements before the UI can offer Save. A rejected
+        // preview cannot be submitted. Once offered, even failure to acquire
+        // the first save lock cannot revive the superseded choice on restart.
+        let mut reserve = || -> Result<()> {
+            let dir = storage::directory(&self.root, false)?;
+            dir.try_lock()?;
+            if storage::read::<Incident>(&self.root.join("recovery.json"))? != self.report {
+                return Err("review.stale".into());
+            }
+            let mut next = self.unsaved.clone();
+            next.extend(allowed.iter().copied());
+            let keys: std::collections::BTreeSet<_> =
+                next.iter().map(|&i| &self.rows[i].key).collect();
+            let pending = self.report.path(&self.root)?.join("pending-choices.json");
+            storage::json(&pending, &keys, true)?;
+            self.unsaved = next;
+            for &i in &allowed {
+                self.rows[i].choice = Choice::Later;
+            }
+            Ok(())
+        };
+        if reserve().is_err() {
+            return Vec::new();
+        }
+        self.inspected = Some((indices.to_vec(), choice));
+        allowed
+    }
+    pub fn acknowledge(&mut self) {
+        self.viewed = self.inspected.is_none() && self.inputs.complete && self.unresolved() == 0;
+    }
+    pub fn details(&self) -> (&Incident, usize) {
         (&self.report, self.differences)
     }
     pub fn ready(&self) -> bool {
@@ -249,7 +410,10 @@ impl Review {
     pub fn unresolved(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| r.choice == Choice::Later || !r.allows(r.choice))
+            .enumerate()
+            .filter(|(index, r)| {
+                self.unsaved.contains(index) || r.choice == Choice::Later || !r.allows(r.choice)
+            })
             .count()
     }
     pub fn decide(
@@ -258,16 +422,34 @@ impl Review {
         indices: &[usize],
         choice: Choice,
     ) -> std::result::Result<usize, PortError> {
+        self.viewed = false;
         let mut run = || -> Result<usize> {
             let dir = storage::directory(root, false)?;
             dir.try_lock()?;
-            if !self.viewed
+            self.viewed = false;
+            if root != self.root
+                || self.inspected.take() != Some((indices.to_vec(), choice))
                 || storage::read::<Incident>(&root.join("recovery.json"))? != self.report
             {
                 return Err("review.stale".into());
             }
-            let path = self.report.path(root)?.join("choices.json");
-            if storage::read::<Choices>(&path)? != self.choices {
+            if indices
+                .iter()
+                .all(|&i| self.rows.get(i).is_some_and(|r| !r.allows(choice)))
+            {
+                return Ok(0);
+            }
+            let folder = self.report.path(root)?;
+            let path = folder.join("choices.json");
+            let pending_path = folder.join("pending-choices.json");
+            let mut pending: std::collections::BTreeSet<_> = self
+                .unsaved
+                .iter()
+                .map(|&i| self.rows[i].key.clone())
+                .collect();
+            if storage::read::<std::collections::BTreeSet<String>>(&pending_path)? != pending
+                || storage::read::<Choices>(&path)? != self.choices
+            {
                 return Err("review.changed".into());
             }
             let mut next = self.choices.clone();
@@ -280,8 +462,13 @@ impl Review {
                 }
             }
             storage::json(&path, &next, true)?;
+            for &i in &accepted {
+                pending.remove(&self.rows[i].key);
+            }
+            storage::json(&pending_path, &pending, true)?;
             self.choices = next;
             for &i in &accepted {
+                self.unsaved.remove(&i);
                 self.rows[i].choice = choice;
             }
             Ok(accepted.len())
@@ -311,11 +498,15 @@ impl Review {
             || incident.previous_commit.is_some()
             || profile.generation != incident.previous_generation
             || profile.state_inode != incident.previous_inode
+            || profile.journal != incident.previous_journal
         {
             return Err("recovery.identity".into());
         }
         let folder = incident.path(root)?;
-        if storage::read::<Choices>(&folder.join("choices.json"))? != self.choices {
+        let pending = folder.join("pending-choices.json");
+        if !storage::read::<std::collections::BTreeSet<String>>(&pending)?.is_empty()
+            || storage::read::<Choices>(&folder.join("choices.json"))? != self.choices
+        {
             return Err("review.changed".into());
         }
         let candidate = folder.join("candidate/state.sqlite3");
@@ -325,26 +516,45 @@ impl Review {
         }
         let original = storage::connect(&candidate, false, true)?;
         schema::validate(&original, Kind::State, &profile.id)?;
+        if incident.restored_commits.is_none()
+            || !super::segments::covered(root, &profile, &original, incident.source_cut.as_ref())
+        {
+            return Err("journal.interval".into());
+        }
+        // A newer verified image may cover an already damaged prefix.
+        // Leave the entire old lineage on disk and preserve its original floor
+        // in the incident for rollback. Never skip a gap after this image.
+        super::segments::continuation(root, &mut profile, incident.source_cut.as_ref())?;
         let candidate = folder.join(format!("activation-{}.sqlite3", id()?));
         backup::copy(&original, &candidate)?;
         drop(original);
         let c = storage::connect(&candidate, false, false)?;
         schema::validate(&c, Kind::State, &profile.id)?;
         // A restored cursor must never skip the comparison gap.
+        super::segments::watch(&c)?;
         let tx = c.unchecked_transaction()?;
         schema::occupancy(&tx)?;
         tx.execute("DELETE FROM cursors", [])?;
         // Matched IDs, paths, selections, inodes and bytes are unchanged.
         // Adopt the verified timestamp in the private activation copy only.
         for ((account, _), observed) in &current.files {
-            super::store_item(
-                &tx,
-                &revolution_drive_domain::AccountId::new(account.clone()),
-                observed,
-            )?;
+            let nanos = super::to_nanos(observed.local_modified);
+            tx.prepare_cached("UPDATE synced_items SET local_modified=?3 WHERE account_id=?1 AND item_id=?2 AND local_modified!=?3")?.execute(rusqlite::params![account,observed.id.as_str(),nanos])?;
         }
+        // The freshly compared versions agree and no attempt ever escaped.
+        // Retire only that exact intent. Never manufacture a successful upload.
+        for id in &self.redundant {
+            if tx.execute("UPDATE operations SET phase='preserved' WHERE operation_id=?1 AND phase='queued' AND attempts=0 AND intent='update' AND stage IS NULL AND result_id IS NULL",[id])?!=1{return Err("review.operation".into())}
+        }
+        // An approval belongs to one incident. Supersede unexecuted
+        // decisions from an older activation, retaining their evidence.
+        tx.execute("UPDATE conflicts SET decision='superseded' WHERE reason='review' AND decision IN ('both','local','drive')",[])?;
+        let mut granted = std::collections::BTreeSet::new();
         for row in &self.rows {
             let remote = row.detail.remote.as_ref().ok_or("review.identity")?;
+            if !granted.insert((&row.account, &remote.id)) {
+                return Err("review.duplicate".into());
+            }
             let action = match row.choice {
                 Choice::Local => "local",
                 Choice::Drive => "drive",
@@ -352,23 +562,18 @@ impl Review {
                 Choice::Later => return Err("review.later".into()),
             };
             tx.execute("INSERT INTO conflicts(account_id,item_id,path,reason,revision,decision) VALUES(?1,?2,?3,'review',?4,?5)",
-                rusqlite::params![row.account,remote.id.as_str(),row.detail.path.to_str(),row.detail.evidence,action])?;
+                rusqlite::params![row.account,remote.id.as_str(),row.detail.path.to_str(),row.detail.binding(),action])?;
         }
-        schema::record_occupancy(&tx)?;
-        tx.execute(
-            "UPDATE identity SET generation=max(generation,?1)+1",
-            [profile.generation],
-        )?;
-        profile.generation = schema::generation(&tx)?;
-        tx.commit()?;
+        super::segments::commit(tx, root, &mut profile, false, Some(&incident.incident))?;
         c.close().map_err(|(_, e)| e)?;
         storage::standalone(&candidate)?;
+        incident.activation_cut = profile.journal.as_ref().map(|b| b.cut.clone());
         incident.activation_digest = Some(storage::digest(&candidate)?);
         incident.phase = "activating".into();
         incident.save(root)?;
         let old = folder.join("previous");
         let previous = storage::directory(&old, true)?;
-        let damaged = root.join("recovery/damaged").join(&incident.incident);
+        let damaged = incident.damaged(root)?;
         for suffix in storage::SUFFIXES {
             let name = format!("state.sqlite3{suffix}");
             let path = root.join(&name);
@@ -415,8 +620,43 @@ impl Review {
         #[cfg(test)]
         crate::checks::boundary("verified");
         fs::rename(root.join("recovery.json"), folder.join("approved.json"))?;
-        File::open(folder)?.sync_all()?;
+        File::open(&folder)?.sync_all()?;
         dir.sync_all()?;
+        // After durable approval retire only this incident's temporary pin.
+        // Leave the bytes with the preserved originals. Cleanup failure may
+        // retain a redundant pin but must never reverse approval.
+        let _ = incident.archive_previous(root);
+        Ok(())
+    }
+}
+impl Incident {
+    fn archive_previous(&self, root: &Path) -> Result<()> {
+        let Some(id) = &self.before_restore else {
+            return Ok(());
+        };
+        id.parse::<u128>()?;
+        let source = root.join("backups/pre-recovery");
+        let manifest = source.join(format!("{id}.json"));
+        let (meta, db) = backup::verified(&manifest, Kind::State, &self.profile)?;
+        if meta.snapshot != *id
+            || meta.generation != self.previous_generation
+            || db
+                .prepare("SELECT 1 FROM operations WHERE phase NOT IN ('confirmed','preserved')")?
+                .exists([])?
+        {
+            return Ok(());
+        }
+        drop(db);
+        let folder = self.path(root)?;
+        for ext in ["json", "sqlite3"] {
+            let to = folder.join(format!("pre-recovery.{ext}"));
+            if storage::inspect(&to)? {
+                return Err("recovery.exists".into());
+            }
+            fs::rename(manifest.with_extension(ext), to)?;
+            File::open(&folder)?.sync_all()?;
+            File::open(&source)?.sync_all()?;
+        }
         Ok(())
     }
 }
@@ -463,6 +703,9 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
             },
         });
     };
+    for id in report.cursor_owners.difference(&inputs.accounts) {
+        block(id.clone(), PathBuf::new(), "review-owner")
+    }
     if has_staging(root)? {
         block(String::new(), "staging".into(), "review-operation")
     }
@@ -524,7 +767,9 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     }
     if report.previous_commit.is_some()
         || profile.committing.is_some()
-        || report.generation.is_none_or(|g| g < profile.generation)
+        || report.restored_commits.is_none()
+        || profile.journal != report.previous_journal
+        || !super::segments::covered(root, &profile, &db, report.source_cut.as_ref())
     {
         // A missing generation can also contain a pending operation, a
         // Stream name decision or conflict absent from every live listing.
@@ -535,13 +780,23 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         );
     }
     let choice_path = report.path(root)?.join("choices.json");
-    let previous: Choices = if storage::inspect(&choice_path)? {
+    let mut previous: Choices = if storage::inspect(&choice_path)? {
         storage::read(&choice_path)?
     } else {
         Choices::default()
     };
+    let pending = report.path(root)?.join("pending-choices.json");
+    if storage::inspect(&pending)? {
+        for key in storage::read::<std::collections::BTreeSet<String>>(&pending)? {
+            previous.remove(&key);
+        }
+    } else {
+        // Loss of the replacement reservation cannot revive old choices.
+        previous.clear();
+    }
     let mut choices = Choices::default();
     let mut changes = Vec::new();
+    let mut redundant = Vec::new();
     let mut represented = std::collections::BTreeSet::new();
     for (account, survey) in &inputs.surveys {
         for detail in &survey.differences {
@@ -584,12 +839,18 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     })?{
         use sha2::{Digest,Sha256};
         let (account,path,proof)=row?;
+        if proof.1=="queued" && proof.0=="update" && report.restored_commits.is_some() &&
+           checked_unsent(&db,&inputs,&account,&proof.2,&path)?{
+            redundant.push(proof.2);
+            continue
+        }
         let key=format!("{:x}",Sha256::digest(format!("{:?}",(&report.incident,&account,&path,&proof))));
         changes.push(Difference{account,key,choice:Choice::Later,reason:Some("review-operation"),detail:revolution_drive_application::use_cases::Discrepancy{
             path:path.into(),local:None,remote:None,evidence:format!("{proof:?}"),eligible:false,copy:None,
         }});
     }
     storage::json(&choice_path, &choices, true)?;
+    storage::json(&pending, &Vec::<String>::new(), true)?;
     let mut files = inputs.files.clone();
     let mut stmt = db.prepare("SELECT * FROM synced_items")?;
     let mut rows = stmt.query([])?;
@@ -618,15 +879,37 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     for pending in &inputs.pending {
         block(String::new(), pending.into(), "review-operation")
     }
+    if !inputs.complete {
+        block(String::new(), PathBuf::new(), "review-changed");
+    }
     changes.extend(held);
+    for row in &mut changes {
+        if !row.account.is_empty() && !inputs.accounts.contains(&row.account) {
+            // Keep the hold and count. The verified candidate remains private.
+            row.account.clear();
+            row.detail.path.clear();
+            row.detail.evidence.clear();
+            row.detail.remote = None;
+            row.detail.local = None;
+            row.detail.copy = None;
+            row.detail.eligible = false;
+            row.key.clear();
+            row.reason = Some("review-owner");
+            row.choice = Choice::Later;
+        }
+    }
     changes.sort_by(|a, b| (&a.account, &a.detail.path).cmp(&(&b.account, &b.detail.path)));
     Ok(Review {
+        root: root.to_owned(),
         report,
         inputs,
         differences: changes.len(),
         rows: changes,
         choices,
         viewed: false,
+        inspected: None,
+        unsaved: Default::default(),
+        redundant,
     })
 }
 
@@ -639,6 +922,21 @@ pub(crate) fn resume(root: &Path) -> Result<()> {
         return Err("recovery.identity".into());
     }
     match report.phase.as_str() {
+        "requested" => {
+            if report.previous_generation != profile.generation
+                || report.previous_journal != profile.journal
+                || profile.committing.is_some()
+                || profile.state_inode != report.previous_inode
+            {
+                return Err("recovery.changed".into());
+            }
+            return choose_quiet(
+                root,
+                &profile,
+                None,
+                report.selected.as_deref().ok_or("recovery.selection")?,
+            );
+        }
         "preserving" | "selecting" => return isolate(root, &profile.id),
         "activating" | "verifying" | "approved" => {}
         _ => return Ok(()),
@@ -646,7 +944,7 @@ pub(crate) fn resume(root: &Path) -> Result<()> {
     let folder = report.path(root)?;
     let previous = folder.join("previous");
     let old = storage::directory(&previous, true)?;
-    let original = root.join("recovery/damaged").join(&report.incident);
+    let original = report.damaged(root)?;
     let active = root.join(Kind::State.file());
     let dir = storage::directory(root, false)?;
     if storage::inspect(&active)? && Some(storage::digest(&active)?) == report.activation_digest {
@@ -692,6 +990,7 @@ pub(crate) fn resume(root: &Path) -> Result<()> {
     original_profile.state_inode = report.previous_inode;
     original_profile.generation = report.previous_generation;
     original_profile.committing = report.previous_commit;
+    original_profile.journal = report.previous_journal.clone();
     storage::json(&root.join("installation.json"), &original_profile, true)?;
     report.activation_digest = None;
     report.save(root)
@@ -744,6 +1043,14 @@ fn prior(root: &Path) -> Result<(String, PriorMappings)> {
     Ok((digest, items))
 }
 
+/// Public recovery errors never expose adapter responses or private coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryError {
+    Account,
+    Local,
+    Drive,
+    Changed,
+}
 /// Collect fresh evidence using only read operations on the configured adapters.
 pub async fn inventory<A: Authenticator, C: CredentialStore>(
     root: &Path,
@@ -752,15 +1059,15 @@ pub async fn inventory<A: Authenticator, C: CredentialStore>(
     tokens: &TokenProvider<A, C>,
     drive: &impl DriveService,
     fs: &impl LocalFileSystem,
-) -> std::result::Result<Inventory, PortError> {
-    let (digest, previous) = prior(root).map_err(PortError::new)?;
-    let revision = accounts.revision()?;
-    let options = settings.load()?;
+) -> std::result::Result<Inventory, InventoryError> {
+    let (digest, previous) = prior(root).map_err(|_| InventoryError::Changed)?;
+    let revision = accounts.revision().map_err(|_| InventoryError::Account)?;
+    let options = settings.load().map_err(|_| InventoryError::Local)?;
     if !settings.valid_root(&options.sync_root)
         || root.starts_with(&options.sync_root)
         || options.sync_root.starts_with(root)
     {
-        return Err(PortError::isolation());
+        return Err(InventoryError::Local);
     }
     let mut inputs = Inventory {
         accounts: Default::default(),
@@ -771,15 +1078,15 @@ pub async fn inventory<A: Authenticator, C: CredentialStore>(
         candidate: Some(digest),
         complete: false,
     };
-    for account in accounts.list()? {
+    for account in accounts.list().map_err(|_| InventoryError::Account)? {
         let owner = account.id.as_str().to_owned();
         if owner.is_empty() || !inputs.accounts.insert(owner.clone()) {
-            return Err(PortError::isolation());
+            return Err(InventoryError::Account);
         }
         let token = tokens
             .access_token(&account)
             .await
-            .map_err(|_| PortError::isolation())?;
+            .map_err(|_| InventoryError::Account)?;
         let saved = previous
             .iter()
             .filter(|(id, _)| id == &owner)
@@ -787,20 +1094,42 @@ pub async fn inventory<A: Authenticator, C: CredentialStore>(
             .collect();
         let data = survey(drive, fs, &token, &account, &options, saved)
             .await
-            .map_err(|_| PortError::isolation())?;
+            .map_err(|err| {
+                use revolution_drive_application::AppError;
+                match err {
+                    AppError::Auth(_)
+                    | AppError::Credentials(_)
+                    | AppError::MissingCredentials(_) => InventoryError::Account,
+                    AppError::Drive(e) if e.is_revoked() || e.is_locked() => {
+                        InventoryError::Account
+                    }
+                    AppError::Drive(_) => InventoryError::Drive,
+                    AppError::LocalFolderMissing(_)
+                    | AppError::Storage(_)
+                    | AppError::InvalidSyncRoot(_) => InventoryError::Local,
+                    _ => InventoryError::Changed,
+                }
+            })?;
         for file in &data.verified {
             if inputs
                 .files
                 .insert((owner.clone(), file.id.to_string()), file.clone())
                 .is_some()
             {
-                return Err(PortError::isolation());
+                return Err(InventoryError::Changed);
             }
         }
         inputs.surveys.push((account, data));
     }
     inputs.surveys.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    inputs.complete = revision() && settings.load()? == options;
+    inputs.complete = revision()
+        && settings.load().map_err(|_| InventoryError::Local)? == options
+        && options
+            .selections
+            .keys()
+            .chain(options.streamed.iter())
+            .chain(options.offline.keys())
+            .all(|id| inputs.accounts.contains(id.as_str()));
     Ok(inputs)
 }
 
@@ -824,21 +1153,32 @@ impl Incident {
             dir.try_lock()?;
             let report: Incident = storage::read(&root.join("recovery.json"))?;
             let owner: Installation = storage::read(&root.join("installation.json"))?;
+            if report.phase == "requested" && report.profile == owner.id && owner.initialized {
+                // A failed manual selection can be replaced by a newly
+                // verified snapshot, never by an automatic return to sync.
+                let backup = health_under_lock(root)?
+                    .backups
+                    .into_iter()
+                    .next()
+                    .ok_or("recovery.source")?;
+                return choose_quiet(root, &owner, None, &backup.id);
+            }
             if !owner.initialized
                 || report.profile != owner.id
-                || !report.needs_setup()
+                || !(report.needs_setup()
+                    || (report.phase == "comparison-required" && report.selected.is_some()))
                 || storage::inspect(&root.join("successor.json"))?
             {
                 return Err("recovery.phase".into());
             }
             report.check_original(root)?;
-            isolate(root, &owner.id)
+            select(root, &owner.id, Some(&report), None)
         }
         run(root).map_err(PortError::new)
     }
     fn check_original(&self, root: &Path) -> Result<()> {
         self.path(root)?;
-        let damaged = root.join("recovery/damaged").join(&self.incident);
+        let damaged = self.damaged(root)?;
         for suffix in storage::SUFFIXES {
             let name = format!("state.sqlite3{suffix}");
             let source = root.join(&name);
@@ -988,4 +1328,177 @@ pub fn replace(
         storage::json(&root.join("successor.json"), &link, false)
     };
     run().map_err(PortError::new)
+}
+
+fn checked_unsent(
+    db: &rusqlite::Connection,
+    inputs: &Inventory,
+    account: &str,
+    operation: &str,
+    path: &str,
+) -> Result<bool> {
+    let mut stmt=db.prepare("SELECT o.drive_id,o.item_id,o.digest,o.parent_id,o.revision,o.provider_name FROM operations o JOIN upload_budget b USING(operation_id)
+    WHERE o.operation_id=?1 AND o.account_id=?2 AND o.path=?3 AND o.phase='queued' AND o.intent='update'
+    AND o.attempts=0 AND o.stage IS NULL AND o.version_id IS NULL AND o.replacement_id IS NULL
+    AND o.result_id IS NULL AND o.revision!='' AND o.retry_at=0 AND b.writes=0 AND b.rounds=0 AND b.probes=0 AND b.terminal=0 AND b.last_at=0
+    AND o.item_id IS NOT NULL AND o.digest IS NOT NULL")?;
+    let mut rows = stmt.query([operation, account, path])?;
+    let Some(r) = rows.next()? else {
+        return Ok(false);
+    };
+    let drive: String = r.get(0)?;
+    let id: String = r.get(1)?;
+    let digest: String = r.get(2)?;
+    let parent: Option<String> = r.get(3)?;
+    let Some(local) = inputs.files.get(&(account.into(), id.clone())) else {
+        return Ok(false);
+    };
+    let revision: String = r.get(4)?;
+    let name: Option<String> = r.get(5)?;
+    let saved = db.query_row(
+        "SELECT * FROM synced_items WHERE account_id=? AND item_id=?",
+        [account, &id],
+        super::row_to_item,
+    )?;
+    Ok(revision==saved.revision() && revision==local.revision() && !digest.is_empty() && local.local_inode!=0 && local.path==Path::new(path)
+        && local.remote_md5.as_ref()==Some(&digest) && inputs.surveys.iter().any(|(a,s)|
+         a.id.as_str()==account && s.metadata.iter().any(|(root,item)|root==&drive && name.as_ref().is_none_or(|n|n==&item.name) && item.id.as_str()==id && item.capabilities.edit && item.parents.len()==1 && parent.as_ref().is_none_or(|p|item.parents[0].as_str()==p)
+            && matches!(&item.kind,revolution_drive_domain::ItemKind::File{md5:Some(hash),size,..} if hash==&digest && *size==local.local_size))))
+}
+
+/// A database inspection never opens an ordinary profile or starts a worker.
+#[derive(Clone, Debug, Default)]
+pub struct Health {
+    pub state: Option<u64>,
+    pub index: Option<u64>,
+    pub recovery: bool,
+    pub interval: Option<(i64, i64)>,
+    pub review_revision: Option<u64>,
+    pub manual: bool,
+    pub mass: bool,
+    pub storage: bool,
+    pub backups: Vec<CopyInfo>,
+    pub rejected: usize,
+}
+#[derive(Clone, Debug)]
+pub struct CopyInfo {
+    pub id: String,
+    pub class: &'static str,
+    pub utc: u64,
+    pub size: u64,
+    pub generation: i64,
+}
+pub fn health(root: &Path) -> Result<Health> {
+    let dir = storage::directory(root, false)?;
+    dir.try_lock_shared()?;
+    health_under_lock(root)
+}
+fn health_under_lock(root: &Path) -> Result<Health> {
+    let p: Installation = storage::read(&root.join("installation.json"))?;
+    if !p.initialized || p.id.is_empty() {
+        return Err("profile.incomplete".into());
+    }
+    let recovery = storage::inspect(&root.join("recovery.json"))?;
+    let mut health = Health {
+        recovery,
+        interval: p.journal.as_ref().map(super::segments::interval),
+        review_revision: Incident::status(root).ok().flatten().map(|r| r.revision),
+        manual: p.manual_paused || storage::inspect(&root.join("manual-pause.json"))?,
+        mass: p.mass_paused || p.incident.is_some(),
+        storage: p.storage_paused
+            || p.committing.is_some()
+            || storage::inspect(&root.join("maintenance.json"))?,
+        ..Default::default()
+    };
+    for kind in [Kind::State, Kind::Stream] {
+        if recovery && kind == Kind::State {
+            continue;
+        }
+        let file = root.join(kind.file());
+        if let Ok(db) = storage::connect(&file, false, true)
+            && let Ok(tx) = db.unchecked_transaction()
+            && schema::validate(&tx, kind, &p.id).ok() == Some(kind.version())
+        {
+            let size = Some(file.metadata()?.len());
+            if kind == Kind::State {
+                if storage::identity(&file)?.1 == p.state_inode.ok_or("profile.identity")?
+                    && super::segments::verify(&tx, root, &p).is_ok()
+                {
+                    health.state = size
+                }
+            } else {
+                health.index = size
+            }
+        }
+    }
+    for class in ["hourly", "daily", "manual", "pre-migration", "pre-recovery"] {
+        for path in backup::snapshots(root, &[class])? {
+            match backup::verified(&path, Kind::State, &p.id) {
+                Ok((m, _)) if m.generation <= p.generation => health.backups.push(CopyInfo {
+                    id: m.snapshot,
+                    class,
+                    utc: m.utc,
+                    size: m.length,
+                    generation: m.generation,
+                }),
+                Err(_) if backup::verified(&path, Kind::Stream, &p.id).is_ok() => continue,
+                _ => health.rejected += 1,
+            }
+        }
+    }
+    health
+        .backups
+        .sort_by_key(|m| std::cmp::Reverse((m.generation, m.utc)));
+    Ok(health)
+}
+/// Active clients hold a shared lease. Publish the pause under the
+/// same gates as dispatch, then defer copying to exclusive startup.
+pub fn choose(root: &Path, id: &str) -> Result<()> {
+    let dir = storage::directory(root, false)?;
+    let quiet = match dir.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            dir.try_lock_shared()?;
+            false
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let manual = storage::lock(&root.join("locks/manual"))?;
+    manual.try_lock()?;
+    let writer = storage::lock(&root.join("locks/authority"))?;
+    writer.try_lock()?;
+    let p: Installation = storage::read(&root.join("installation.json"))?;
+    if !p.initialized || p.committing.is_some() || storage::inspect(&root.join("successor.json"))? {
+        return Err("profile.paused".into());
+    }
+    let current = Incident::status(root)?;
+    if !quiet {
+        if current.is_some() || !health_under_lock(root)?.backups.iter().any(|b| b.id == id) {
+            return Err("recovery.selection".into());
+        }
+        let mut request = initial_incident(root, &p, &p.id)?;
+        request.phase = "requested".into();
+        request.selected = Some(id.into());
+        return storage::json(&root.join("recovery.json"), &request, false);
+    }
+    choose_quiet(root, &p, current.as_ref(), id)
+}
+fn choose_quiet(root: &Path, p: &Installation, current: Option<&Incident>, id: &str) -> Result<()> {
+    if let Some(incident) = current {
+        if incident.phase != "comparison-required" || incident.profile != p.id {
+            return Err("recovery.phase".into());
+        }
+        incident.check_original(root)?;
+    } else {
+        let path = root.join(Kind::State.file());
+        if Some(storage::identity(&path)?.1) != p.state_inode {
+            return Err("recovery.identity".into());
+        }
+        let db = storage::connect(&path, false, true)?;
+        schema::validate(&db, Kind::State, &p.id)?;
+        if schema::generation(&db)? != p.generation {
+            return Err("recovery.generation".into());
+        }
+    }
+    select(root, &p.id, current, Some(id))
 }

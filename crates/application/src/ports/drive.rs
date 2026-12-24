@@ -62,13 +62,31 @@ pub enum UploadTarget<'a> {
         name: &'a str,
     },
     /// The exact provider revision selected for replacement, including its identity.
-    Existing(&'a DriveItem),
+    /// Reviewed updates also bind the drive and monotonic version through
+    /// the provider adapter's final pre-session read.
+    Existing(&'a DriveItem, Option<(&'a Drive, u64)>),
 }
 
 impl UploadTarget<'_> {
+    /// Keep a reviewed update bound to its provider coordinates across
+    /// resumable session creation and every content request.
+    pub async fn check_reviewed(
+        self,
+        drive: &impl DriveService,
+        token: &AccessToken,
+    ) -> Result<(), PortError> {
+        if let Self::Existing(prior, Some((root, expected))) = self {
+            let (fresh, current) = drive.recovery_item(token, &prior.id, root).await?;
+            if current != Some(expected) {
+                return Err(PortError::isolation());
+            }
+            self.check_existing(&fresh)?;
+        }
+        Ok(())
+    }
     /// Compare the last provider read before opening an update session.
     pub fn check_existing(self, observed: &DriveItem) -> Result<(), PortError> {
-        let Self::Existing(expected) = self else {
+        let Self::Existing(expected, _) = self else {
             return Err(PortError::isolation());
         };
         if expected != observed
@@ -162,6 +180,17 @@ pub trait DriveService: Sync {
         token: &AccessToken,
         id: &DriveItemId,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
+
+    /// Positive membership and a provider revision for a recovery inventory.
+    /// Adapters without a version counter still compare the entire item.
+    fn recovery_item(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        _root: &Drive,
+    ) -> impl Future<Output = Result<(DriveItem, Option<u64>), PortError>> + Send {
+        async move { self.item(token, id).await.map(|item| (item, None)) }
+    }
 
     /// Reads the change feed from `cursor`, or just gets the current position
     /// when there is no cursor yet.

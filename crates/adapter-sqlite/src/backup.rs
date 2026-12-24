@@ -23,6 +23,8 @@ pub(crate) struct Snapshot {
     pub generation: i64,
     pub length: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<(super::segments::Cut, String)>,
 }
 
 pub(crate) fn copy(from: &Connection, path: &Path) -> Result<()> {
@@ -86,6 +88,7 @@ pub(crate) fn verified(path: &Path, kind: Kind, owner: &str) -> Result<(Snapshot
     let c = storage::connect(&file, false, true)?;
     if schema::validate(&c, kind, owner)? != meta.schema
         || schema::generation(&c)? != meta.generation
+        || super::segments::snapshot(&c, kind)? != meta.cut
     {
         return Err("backup.invalid".into());
     }
@@ -143,6 +146,7 @@ fn capture_at(
         database: kind.file().into(),
         schema: schema::validate(&check, kind, owner)?,
         snapshot,
+        cut: super::segments::snapshot(&check, kind)?,
         utc,
         generation: schema::generation(&check)?,
         length: file.metadata()?.len(),
@@ -156,6 +160,10 @@ fn capture_at(
     }
     storage::json(&manifest, &meta, false)?;
     verified(&manifest, kind, owner)?;
+    #[cfg(test)]
+    if class == "manual" {
+        crate::checks::boundary("manifest");
+    }
     if class == "pre-migration" {
         let mut valid = Vec::new();
         for path in snapshots(root, &[class])? {
@@ -171,6 +179,7 @@ fn capture_at(
             fs::remove_file(path)?;
             fs::remove_file(path.with_extension("sqlite3"))?;
         }
+        storage::directory(&dir, false)?.sync_all()?;
     }
     Ok(manifest)
 }
@@ -197,6 +206,7 @@ pub(crate) fn due(c: &Connection, root: &Path, owner: &str, at: u64) -> Result<(
             fs::remove_file(path)?;
             fs::remove_file(path.with_extension("sqlite3"))?;
         }
+        storage::directory(&root.join("backups").join(class), false)?.sync_all()?;
     }
     Ok(())
 }

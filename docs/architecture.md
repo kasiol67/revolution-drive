@@ -95,3 +95,11 @@ Composition must establish a verified local profile and check [recovery state](s
 6. Bind exports and per-account replacement policies to source revisions. Test separate uploads, conversion failure and retries.
 7. Complete the language selector, account switcher, progress, settings and bandwidth controls. Retain and verify the review, notifications and tray fallback required in phase 3.1. Verify localized consequences for all safety flows.
 8. Verify real Stream and permissions on Fedora Atomic and both packaged architectures. Check installed recovery, GNOME and KDE Plasma on Wayland, offline access and separately authorized CIFS behavior. Exercise preview, beta and RC only after both verdicts pass. Only the owner promotes and publishes.
+
+## Recovery and support paths
+
+State publication in [the SQLite adapter](../crates/adapter-sqlite/src/lib.rs) wraps queue and mapping writes with [binary evidence](database.md#state-v4-and-binary-format-1). The [recovery service](../crates/composition/src/recovery.rs) obtains independent inventories. A read of the report does not acknowledge it. The adapter checks the inspected set, persisted choices, incident revision and fresh inventory before switching generations. A restore request made with an active lease publishes a pause and waits for exclusive startup.
+
+[GTK Diagnostics](../crates/gui/src/diagnostics.rs) and CLI use the [same inspection and report builder](../crates/composition/src/diagnostics.rs). Read-only diagnostics use no worker or authorization flow. Revealing local activity names is a separate access check. The export projection has no path, account, error-text or identifier fields. Both ZIP entries come from one immutable preview. Publication rechecks source, settings, mount, directory identity and available space before linking an anonymous private file without replacement.
+
+The Google recovery GET requests driveId and version. The current item must match its expected root and live ID. A binary file needs positive download capability. Each Mirror item and each pinned Stream item contributes a provider revision to the comparison. A saved Mirror choice includes that revision in its evidence. The planner rechecks it against Drive before admitting the reviewed operation. Simulated providers without a monotonic revision use structural equality of the complete item.

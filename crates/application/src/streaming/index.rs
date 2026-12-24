@@ -388,7 +388,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
         let mut intent = match target {
-            UploadTarget::Existing(source) => {
+            UploadTarget::Existing(source, _) => {
                 let id = &source.id;
                 Intent::provider(
                     &self.account,
@@ -416,7 +416,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        if let UploadTarget::Existing(source) = target {
+        if let UploadTarget::Existing(source, _) = target {
             intent.provider_name = Some(source.name.clone());
             intent.revision = super::update_revision(
                 size,
@@ -433,7 +433,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                         .await
                         .map_err(PortError::before_upload)?,
                 ),
-                UploadTarget::Existing(source) => {
+                UploadTarget::Existing(source, _) => {
                     let current = self
                         .drive
                         .item(token, &source.id)
@@ -467,14 +467,14 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         let item=intent.send(self.journal(),upload,|item|{
             if !matches!(&item.kind,revolution_drive_domain::ItemKind::File{size:n,md5:Some(hash)} if *n==size && expected.as_ref()==Some(hash)){return Err(PortError::isolation())}
             match target{
-                UploadTarget::Existing(prior)=>{
+                UploadTarget::Existing(prior, _)=>{
                     if item.id!=prior.id || item.parents!=prior.parents || item.name!=prior.name{return Err(PortError::isolation())}
                     Ok(item.id.clone())
                 },
                 UploadTarget::New{parent,name}=>destination(item,parent,name)
             }
         }).await?;
-        if matches!(target, UploadTarget::Existing(_)) {
+        if matches!(target, UploadTarget::Existing(_, _)) {
             self.record(token, ItemChange::Changed(item.clone())).await;
         }
         Ok(item)

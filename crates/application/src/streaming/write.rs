@@ -1209,7 +1209,7 @@ where
         };
         let target = match (&created, &existing) {
             (Some((parent, name)), _) => UploadTarget::New { parent, name },
-            (None, Some(item)) => UploadTarget::Existing(item),
+            (None, Some(item)) => UploadTarget::Existing(item, None),
             (None, None) => unreachable!("one of them is set"),
         };
         if self
