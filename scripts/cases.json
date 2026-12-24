@@ -86,7 +86,8 @@
       "revolution_drive_composition/stream::custom_mount_cannot_cover_another_account",
       "revolution_drive_adapter_cache/tests::cache_paths_do_not_alias_or_follow_links",
       "revolution_drive_adapter_localfs/staging::tests::staging_rejects_traversal_and_linked_data",
-      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow"
+      "revolution_drive_adapter_sqlite/storage::tests::rejects_unknown_mounts_links_and_overflow",
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
     "gap": "User-defined filename and extension filters"
   },
@@ -177,7 +178,8 @@
       "file_operations/stale_or_incomplete_subtree_holds_every_mapping",
       "revolution_drive_application/streaming::tests::cached_delete_refuses_moved_and_edited_drive_items",
       "revolution_drive_application/streaming::tests::rmdir_checks_hidden_and_new_children_beyond_the_index",
-      "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings"
+      "file_operations/provider_absence_after_ask_preserves_local_copies_and_mappings",
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
     "gap": "Missing DB, disconnection and access loss"
   },
@@ -784,7 +786,9 @@
       "locale_tests.startup",
       "revolution_drive_adapter_sqlite/checks::legacy_upgrade_preserves_stream_evidence_before_creating_an_index",
       "revolution_drive_adapter_sqlite/checks::logical_loss_cannot_be_adopted_as_a_first_sync",
-      "revolution_drive_adapter_sqlite/checks::mixed_occupancy_changes_never_select_a_backup"
+      "revolution_drive_adapter_sqlite/checks::mixed_occupancy_changes_never_select_a_backup",
+      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
     "gap": "Exercise missing markers, legacy upgrades, first setup, account addition and total loss in installed clients."
   },
@@ -848,7 +852,8 @@
   "DB07": {
     "tests": [
       "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
-      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement"
+      "revolution_drive_adapter_sqlite/checks::partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement",
+      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration"
     ],
     "gap": "Exercise incomplete and foreign manifests and show rejection details in clients."
   },
@@ -897,7 +902,9 @@
   },
   "DB10": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review"
+      "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review",
+      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
     "gap": "Verify explicit reconfiguration after total loss, new empty roots, preservation, interruption and rejection of former roots and legacy reconstruction."
   },
@@ -949,7 +956,9 @@
       "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
       "revolution_drive_adapter_sqlite/checks::no_backup_requires_deliberate_reconstruction_and_a_separate_review",
       "revolution_drive_adapter_sqlite/checks::failed_maintenance_stops_other_clients_until_exclusive_validation",
-      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery"
+      "file_operations/contradictory_mirror_membership_or_length_cannot_approve_recovery",
+      "revolution_drive_adapter_sqlite/checks::inaccessible_backup_and_returned_copy_prevent_reconfiguration",
+      "revolution_drive_composition/recovery::fresh_locations_are_checked_again_for_every_account"
     ],
     "gap": "Cover GUI dismissal, CLI, persisted analysis and concurrent remote revision changes."
   },

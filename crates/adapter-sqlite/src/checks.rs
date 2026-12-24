@@ -547,14 +547,24 @@ fn no_backup_requires_deliberate_reconstruction_and_a_separate_review() {
     assert!(Profile::open(root).is_err());
     assert_eq!(
         recovery::Incident::status(root).unwrap().unwrap().phase,
-        "reconstruction-required"
+        "setup-required"
     );
     assert!(recovery::compare(root, empty()).is_err());
-    recovery::reconstruct(root).unwrap();
     assert!(recovery::reconstruct(root).is_err());
-    let mut review = recovery::compare(root, empty()).unwrap();
-    assert!(review.details().1 > 0);
-    assert!(review.approve(root, empty()).is_err());
+    let report = recovery::Incident::status(root).unwrap().unwrap();
+    assert!(report.needs_setup());
+    assert!(
+        !root
+            .join("recovery")
+            .join(&report.incident)
+            .join("candidate")
+            .exists()
+    );
+    assert!(recovery::compare(root, empty()).is_err());
+    assert!(Profile::open(root).is_err());
+    assert!(recovery::reconstruct(root).is_err());
+    assert_eq!(report, recovery::Incident::status(root).unwrap().unwrap());
+    assert!(root.join("detached/hourly").exists());
     assert!(!root.join("state.sqlite3").exists());
     assert!(Profile::open(root).is_err());
 }
@@ -1282,4 +1292,39 @@ fn paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publicatio
     }
     assert_eq!(backup::snapshots(root, &["hourly"]).unwrap().len(), 2);
     assert_eq!(backup::snapshots(root, &["daily"]).unwrap().len(), 2);
+}
+
+#[test]
+fn inaccessible_backup_and_returned_copy_prevent_reconfiguration() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    drop(Profile::initialize(root).unwrap());
+    fs::rename(root.join("backups"), root.join("held")).unwrap();
+    std::os::unix::fs::symlink("held", root.join("backups")).unwrap();
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    assert_eq!(
+        recovery::Incident::status(root).unwrap().unwrap().phase,
+        "selecting"
+    );
+    fs::remove_file(root.join("backups")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let report = recovery::Incident::status(root).unwrap().unwrap();
+    assert!(report.needs_setup());
+    fs::rename(root.join("held"), root.join("backups")).unwrap();
+    assert!(recovery::replace(root, &report, |_| panic!("usable copy")).is_err());
+    recovery::Incident::redetect(root).unwrap();
+    assert!(
+        recovery::Incident::status(root)
+            .unwrap()
+            .unwrap()
+            .selected
+            .is_some()
+    );
+    assert!(
+        recovery::compare(root, empty())
+            .unwrap()
+            .approve(root, empty())
+            .is_err()
+    );
 }

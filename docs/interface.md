@@ -164,12 +164,12 @@ When a PR changes a screen or action, update the affected description, localized
 
 ## Implemented phase 3 entry points
 
-This section records the baseline at `e346c93`. Refresh it as the approved phase 3.1 behavior lands.
+Use **Set up accounts again** or the interactive CLI command `reconfigure /absolute/empty/folder`. Confirm every binding. Use `redetect` to check for a returned backup. A new profile starts with no folder selected. The prior account trees and staging remain in place.
 
 Only a deliberate first-setup action in GTK or the CLI initialize command creates an empty profile. A headless start never supplies consent. The CLI backup command requests a verified manual state snapshot. CLI status can show a recovery pause without a daemon, database connection or keyring. GTK shows a translated blocking status before opening normal services. The original phase 3 build lacks the combined decision flow. The schedule editor has been removed from the requirements.
 
 On a prepared candidate the GTK recovery page and CLI review command can request a read-only survey. They show incident and revision, capture time, rejected copy count, accounts, checked records and unresolved differences. Keep paused is the default. Only a viewed, complete report without differences enables explicit approval. The CLI requires an interactive terminal and the exact confirmation word APPROVE. A second survey rechecks the input. Losing account access, changing settings, a pending stage or a stale report blocks activation. Detailed per-item resolutions remain outstanding.
 
-The phase 3 baseline included GTK and CLI reconstruction requests. Phase 3.1 replaces these entry points with explicit setup in new empty roots. Preserve old profiles and do not silently initialize or infer their mappings.
+The legacy reconstruction request is rejected. Fresh settings, SQLite files, cache and staging belong to the successor profile. Directory picking through a portal, safe export of preserved pending work and installed-client verification remain pending.
 
 The Restore action uses the Trash row selected for this account. The CLI looks up the requested ID in the current account before restoring. The desktop Trash retains the entry verified after the original request. A changed or ambiguous entry stops restoration. Check the current listing again before making another decision.

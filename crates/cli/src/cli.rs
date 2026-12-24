@@ -11,7 +11,8 @@ pub enum Command {
     Daemon,
     Initialize,
     Review,
-    Reconstruct,
+    Reconfigure(PathBuf),
+    Redetect,
     Backup,
     Status,
     Account(AccountCommand),
@@ -126,7 +127,17 @@ fn command(i18n: &Localizer) -> clap::Command {
         )
         .subcommand(clap::Command::new("initialize").about(i18n.tr("profile-create")))
         .subcommand(clap::Command::new("backup").about(i18n.tr("backup-create")))
-        .subcommand(clap::Command::new("reconstruct").about(i18n.tr("reconstruct-start")))
+        .subcommand(
+            clap::Command::new("reconfigure")
+                .about(i18n.tr("reconstruct-start"))
+                .arg(
+                    Arg::new("folder")
+                        .required(true)
+                        .value_parser(value_parser!(PathBuf))
+                        .help(i18n.tr("setup-folder")),
+                ),
+        )
+        .subcommand(clap::Command::new("redetect").about(i18n.tr("setup-retry")))
         .subcommand(clap::Command::new("review").about(i18n.tr("analysis-run")))
         .subcommand(clap::Command::new("status").about(i18n.tr("cli-status-about")))
         .subcommand(clap::Command::new("daemon").about(i18n.tr("cli-daemon-about")))
@@ -388,7 +399,10 @@ fn from_matches(matches: &ArgMatches) -> Command {
         Some(("daemon", _)) => Command::Daemon,
         Some(("initialize", _)) => Command::Initialize,
         Some(("backup", _)) => Command::Backup,
-        Some(("reconstruct", _)) => Command::Reconstruct,
+        Some(("reconfigure", m)) => {
+            Command::Reconfigure(m.get_one::<PathBuf>("folder").unwrap().clone())
+        }
+        Some(("redetect", _)) => Command::Redetect,
         Some(("review", _)) => Command::Review,
         Some(("status", _)) => Command::Status,
         Some(("account", m)) => Command::Account(match m.subcommand() {

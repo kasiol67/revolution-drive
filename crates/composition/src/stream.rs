@@ -269,6 +269,16 @@ impl StreamBackend for AccountStream {
 pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, String> {
     let dir = revolution_drive_adapter_config::cache_dir()
         .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
+    let active = super::active_data().ok_or_else(|| i18n.tr("recovery-blocked"))?;
+    let dir = if Some(&active) == revolution_drive_adapter_config::data_dir().as_ref() {
+        dir
+    } else {
+        dir.join("profiles").join(
+            active
+                .file_name()
+                .ok_or_else(|| i18n.tr("recovery-blocked"))?,
+        )
+    };
     DiskBlockCache::open(dir.join("blocks-v2"), limit)
         .map(Arc::new)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
@@ -478,8 +488,7 @@ pub fn mount(
 /// The account's streamed files not uploaded yet. One folder per account:
 /// its pending files belong to its Drive.
 pub fn open_staging(i18n: &Localizer, account: &Account) -> Result<DiskStaging, String> {
-    let data = revolution_drive_adapter_config::data_dir()
-        .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
+    let data = super::active_data().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
     DiskStaging::open(&data.join("staging"), &account.id)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }

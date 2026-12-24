@@ -409,5 +409,15 @@ analysis-incomplete = Analysis is incomplete or out of date. Synchronization rem
 analysis-report = Incident { $incident }, revision { $revision }. Backup from { $date }. Rejected copies { $rejected }. Accounts { $accounts }. Verified file records { $verified }. Differences or unresolved checks { $differences }. Synchronization is paused.
 analysis-prompt = Type APPROVE to approve this report and allow synchronization after rechecking. Press Enter to stay paused.
 
-reconstruct-start = Start reconstruction
-reconstruct-needed = No usable backup was found. Reconstruction prepares an isolated comparison. Files may remain unidentified. Synchronization stays paused until a separate review and explicit approval.
+reconstruct-start = Set up accounts again
+reconstruct-needed = Choose a new empty sync folder. Previous files and unsent changes stay in their original locations.
+setup-missing = The sync database and matching backups are missing.
+setup-rejected = The sync database is missing. No backup passed verification.
+setup-damaged = The sync database is damaged. No usable backup was found.
+setup-retry = Retry detection
+setup-folder = Full path to a new empty folder
+setup-invalid = Check the accounts and folder. Use an accessible, empty location outside all previous folders and app storage.
+setup-summary = Confirm each old and new location. Pending work stays in the old profile. Nothing downloads until you select folders again.
+setup-confirm = Type SETUP to confirm this account.
+setup-apply = Confirm new locations
+setup-done = Setup saved. Reopen the app and select folders for each account.

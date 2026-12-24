@@ -52,9 +52,24 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             .state
             .create_backup()
             .map_err(|_| i18n.tr("backup-failed"))?,
-        Command::Reconstruct => {
-            revolution_drive_composition::recovery::Session::reconstruct(i18n)?;
-            println!("{}", i18n.tr("analysis-run"));
+        Command::Redetect => revolution_drive_composition::recovery::Session::redetect(i18n)?,
+        Command::Reconfigure(folder) => {
+            if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                return Err(i18n.tr("recovery-keep"));
+            }
+            let setup = revolution_drive_composition::recovery::Setup::preview(folder, i18n)?;
+            println!("{}", i18n.tr("setup-summary"));
+            for binding in setup.bindings() {
+                println!("{binding:?}");
+                println!("{}", i18n.tr("setup-confirm"));
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim_end() != "SETUP"
+                {
+                    return Err(i18n.tr("recovery-keep"));
+                }
+            }
+            setup.confirm(i18n)?;
+            println!("{}", i18n.tr("setup-done"));
         }
         Command::Review => {
             let mut session =

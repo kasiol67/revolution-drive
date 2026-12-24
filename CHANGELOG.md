@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Replace reconstruction with confirmed setup of distinct account folders in an empty location. Preserve the previous profile and keep its work out of new queues.
+
 - Detect partial SQLite row loss, quarantine damaged Stream projections, guard late creation receipts and keep automatic backups running during a manual pause.
 
 - Specify phase 3.1 recovery in new folders, combined review, automatic database backup rules, bounded upload retries and desktop alerts. Implementation and installed verification are tracked separately.

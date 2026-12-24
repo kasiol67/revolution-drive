@@ -102,7 +102,9 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
     let retry = storage::inspect(&marker)?;
     if retry {
         let prior: Incident = storage::read(&marker)?;
-        if prior.profile != owner || !matches!(prior.phase.as_str(), "preserving" | "selecting") {
+        if prior.profile != owner
+            || !(matches!(prior.phase.as_str(), "preserving" | "selecting") || prior.needs_setup())
+        {
             return Err("recovery.phase".into());
         }
         let dir = prior.path(root)?;
@@ -150,7 +152,7 @@ pub(crate) fn isolate(root: &Path, owner: &str) -> Result<()> {
     }
     candidates.sort();
     let Some((_, _, path)) = candidates.pop() else {
-        report.phase = "reconstruction-required".into();
+        report.phase = "setup-required".into();
         return report.save(root);
     };
     let (meta, db) = backup::verified(&path, Kind::State, owner)?;
@@ -215,7 +217,11 @@ impl Review {
         let dir = storage::directory(root, false)?;
         dir.try_lock()?;
         let mut incident: Incident = storage::read(&root.join("recovery.json"))?;
-        if !self.ready() || incident != self.report || current != self.inputs || has_staging(root)?
+        if incident.selected.is_none()
+            || !self.ready()
+            || incident != self.report
+            || current != self.inputs
+            || has_staging(root)?
         {
             return Err("recovery.stale".into());
         }
@@ -315,7 +321,7 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
     let dir = storage::directory(root, false)?;
     dir.try_lock()?;
     let mut report: Incident = storage::read(&root.join("recovery.json"))?;
-    if report.phase != "comparison-required" {
+    if report.phase != "comparison-required" || report.selected.is_none() {
         return Err("recovery.phase".into());
     }
     report.revision = report.revision.checked_add(1).ok_or("recovery.revision")?;
@@ -335,11 +341,6 @@ fn analysis(root: &Path, inputs: Inventory) -> Result<Review> {
         return Err("recovery.identity".into());
     }
     let mut differences = usize::from(has_staging(root)?);
-    if report.selected.is_none() && !inputs.accounts.is_empty() {
-        // Without prior identity even a byte match cannot safely recreate
-        // links or approve the absence of unknown queued work.
-        differences += 1;
-    }
     differences += inputs
         .surveys
         .iter()
@@ -519,7 +520,7 @@ fn prior(root: &Path) -> Result<(String, PriorMappings)> {
     let dir = storage::directory(root, false)?;
     dir.try_lock_shared()?;
     let report: Incident = storage::read(&root.join("recovery.json"))?;
-    if report.phase != "comparison-required" {
+    if report.phase != "comparison-required" || report.selected.is_none() {
         return Err("recovery.phase".into());
     }
     let path = report.path(root)?.join("candidate/state.sqlite3");
@@ -599,51 +600,149 @@ pub async fn inventory<A: Authenticator, C: CredentialStore>(
     Ok(inputs)
 }
 
-/// Explicit reconstruction request. Prepare a separate comparison baseline.
-/// Never guess lost mappings or operation results from a filename or digest.
-pub fn reconstruct(root: &Path) -> std::result::Result<(), PortError> {
-    fn prepare(root: &Path) -> Result<()> {
-        let dir = storage::directory(root, false)?;
-        dir.try_lock()?;
-        let mut incident: Incident = storage::read(&root.join("recovery.json"))?;
-        let profile: Installation = storage::read(&root.join("installation.json"))?;
-        if incident.phase != "reconstruction-required"
-            || incident.profile != profile.id
-            || !profile.initialized
-            || incident.selected.is_some()
-            || incident.candidate_digest.is_some()
+/// Compatibility barrier for older clients. A blank candidate can never
+/// re-establish identity or ownership of unsent operations.
+pub fn reconstruct(_root: &Path) -> std::result::Result<(), PortError> {
+    Err(PortError::isolation())
+}
+
+impl Incident {
+    pub fn needs_setup(&self) -> bool {
+        self.selected.is_none()
+            && matches!(
+                self.phase.as_str(),
+                "setup-required" | "reconstruction-required" | "comparison-required"
+            )
+    }
+    pub fn redetect(root: &Path) -> std::result::Result<(), PortError> {
+        fn run(root: &Path) -> Result<()> {
+            let dir = storage::directory(root, false)?;
+            dir.try_lock()?;
+            let report: Incident = storage::read(&root.join("recovery.json"))?;
+            let owner: Installation = storage::read(&root.join("installation.json"))?;
+            if !owner.initialized
+                || report.profile != owner.id
+                || !report.needs_setup()
+                || storage::inspect(&root.join("successor.json"))?
+            {
+                return Err("recovery.phase".into());
+            }
+            report.check_original(root)?;
+            isolate(root, &owner.id)
+        }
+        run(root).map_err(PortError::new)
+    }
+    fn check_original(&self, root: &Path) -> Result<()> {
+        self.path(root)?;
+        let damaged = root.join("recovery/damaged").join(&self.incident);
+        for suffix in storage::SUFFIXES {
+            let name = format!("state.sqlite3{suffix}");
+            let source = root.join(&name);
+            let held = damaged.join(name);
+            if storage::inspect(&source)? != storage::inspect(&held)?
+                || (storage::inspect(&source)?
+                    && storage::digest(&source)? != storage::digest(&held)?)
+            {
+                return Err("recovery.changed".into());
+            }
+        }
+        Ok(())
+    }
+    fn check_loss(&self, root: &Path) -> Result<Installation> {
+        let prior: Installation = storage::read(&root.join("installation.json"))?;
+        if !self.needs_setup()
+            || self.phase != "setup-required"
+            || !prior.initialized
+            || prior.id != self.profile
+            || storage::inspect(&root.join("successor.json"))?
+            || storage::read::<Incident>(&root.join("recovery.json"))? != *self
         {
             return Err("recovery.phase".into());
         }
-        let folder = incident.path(root)?;
-        let candidate = folder.join("candidate");
-        if candidate.try_exists()? {
-            storage::directory(&candidate, false)?;
-            fs::rename(&candidate, folder.join(format!("incomplete-{}", id()?)))?;
-            File::open(&folder)?.sync_all()?;
+        self.check_original(root)?;
+        for path in backup::snapshots(
+            root,
+            &["hourly", "daily", "pre-migration", "pre-recovery", "manual"],
+        )? {
+            match backup::verified(&path, Kind::State, &prior.id) {
+                Ok(_) => return Err("recovery.backup_returned".into()),
+                Err(error) if transient(&*error) => return Err(error),
+                _ => {}
+            }
         }
-        let private = storage::directory(&candidate, true)?;
-        storage::reserve(root, 4 << 20)?;
-        let path = candidate.join(Kind::State.file());
-        let mut c = storage::connect(&path, true, false)?;
-        schema::upgrade(&mut c, Kind::State, &profile.id, true)?;
-        c.close().map_err(|(_, e)| e)?;
-        storage::standalone(&path)?;
-        schema::validate(
-            &storage::connect(&path, false, true)?,
-            Kind::State,
-            &profile.id,
-        )?;
-        File::open(&path)?.sync_all()?;
-        private.sync_all()?;
-        incident.generation = Some(0);
-        incident.candidate_digest = Some(storage::digest(&path)?);
-        incident.phase = "comparison-required".into();
-        incident.revision = incident
-            .revision
-            .checked_add(1)
-            .ok_or("recovery.revision")?;
-        incident.save(root)
+        Ok(prior)
     }
-    prepare(root).map_err(PortError::new)
+}
+
+/// A successor is unreachable by services until its single durable publication.
+/// Each preserved profile stays locked in recovery and retains its own queue.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Successor {
+    previous: String,
+    child: String,
+    owner: String,
+}
+
+pub fn current(base: &Path) -> std::result::Result<PathBuf, PortError> {
+    fn resolve(base: &Path) -> Result<PathBuf> {
+        let mut path = base.to_owned();
+        if !base.try_exists()? {
+            return Ok(path);
+        }
+        while storage::inspect(&path.join("successor.json"))? {
+            let next: Successor = storage::read(&path.join("successor.json"))?;
+            let old: Installation = storage::read(&path.join("installation.json"))?;
+            let incident: Incident = storage::read(&path.join("recovery.json"))?;
+            next.child.parse::<u128>()?;
+            if old.id != next.previous || !incident.needs_setup() || incident.profile != old.id {
+                return Err("recovery.lineage".into());
+            }
+            path = path.join("profiles").join(next.child);
+            let new: Installation = storage::read(&path.join("installation.json"))?;
+            if !new.initialized || new.id != next.owner || new.id == old.id {
+                return Err("recovery.successor".into());
+            }
+        }
+        Ok(path)
+    }
+    resolve(base).map_err(PortError::new)
+}
+
+/// Publish only after the client has secured distinct empty roots, saved
+/// separate settings and rechecked the entire reviewed account list.
+pub fn replace(
+    root: &Path,
+    report: &Incident,
+    prepare: impl FnOnce(&Path) -> std::result::Result<(), PortError>,
+) -> std::result::Result<(), PortError> {
+    let run = || -> Result<()> {
+        let dir = storage::directory(root, false)?;
+        dir.try_lock()?;
+        let previous = report.check_loss(root)?;
+        let child = id()?;
+        let path = root.join("profiles").join(&child);
+        if path.try_exists()? {
+            return Err("recovery.occupied".into());
+        }
+        drop(super::Profile::initialize(&path)?);
+        let marker = path.join("installation.json");
+        let mut next: Installation = storage::read(&marker)?;
+        next.mass_paused = previous.mass_paused;
+        next.incident = previous.incident.clone();
+        next.observations = previous.observations.clone();
+        next.storage_paused = previous.storage_paused;
+        next.manual_paused =
+            previous.manual_paused || storage::inspect(&root.join("manual-pause.json"))?;
+        storage::json(&marker, &next, true)?;
+        let link = Successor {
+            previous: previous.id.clone(),
+            child,
+            owner: next.id,
+        };
+        report.check_loss(root)?;
+        prepare(&path)?;
+        storage::json(&root.join("successor.json"), &link, false)
+    };
+    run().map_err(PortError::new)
 }

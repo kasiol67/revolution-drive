@@ -1,7 +1,8 @@
 //! No normal services, planner or change dispatch during a recovery review.
 use super::{
     Filesystem, GoogleDrive, LocalServices, Localizer, Tokens, TomlAccountRepository,
-    TomlSettingsRepository, client_storage, default_settings, http_client, recovery_tokens,
+    TomlSettingsRepository, active_data, active_settings, client_storage, http_client,
+    recovery_tokens,
 };
 use revolution_drive_adapter_sqlite::recovery::{self, Incident, Inventory, Review};
 use revolution_drive_application::ports::{AccountRepository, AccountRevision, SettingsRepository};
@@ -17,22 +18,16 @@ pub struct Session {
     report: Option<Review>,
 }
 impl Session {
-    pub fn requires_reconstruction() -> bool {
-        revolution_drive_adapter_config::data_dir().is_some_and(|root|client_storage(&root).is_ok() &&
-            matches!(Incident::status(&root),Ok(Some(r)) if r.phase=="reconstruction-required"))
+    pub fn needs_setup() -> bool {
+        active_data()
+            .is_some_and(|root| matches!(Incident::status(&root),Ok(Some(r)) if r.needs_setup()))
     }
-    pub fn reconstruct(i18n: &Localizer) -> Result<(), String> {
+    pub fn redetect(i18n: &Localizer) -> Result<(), String> {
         let blocked = || i18n.tr("recovery-blocked");
-        let root = revolution_drive_adapter_config::data_dir().ok_or_else(blocked)?;
-        client_storage(&root).map_err(|_| blocked())?;
-        TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
-            .ok_or_else(blocked)?
-            .load()
-            .map_err(|_| blocked())?;
-        recovery::reconstruct(&root).map_err(|_| blocked())
+        Incident::redetect(&active_data().ok_or_else(blocked)?).map_err(|_| blocked())
     }
     pub fn available() -> bool {
-        revolution_drive_adapter_config::data_dir().is_some_and(|root| {
+        active_data().is_some_and(|root| {
             client_storage(&root).is_ok()
                 && matches!(Incident::status(&root),Ok(Some(r)) if r.phase=="comparison-required")
         })
@@ -57,11 +52,10 @@ impl Session {
         let accounts = TomlAccountRepository::in_config_dir().ok_or_else(blocked)?;
         let valid = accounts.revision().map_err(|_| blocked())?;
         let mut session = Self {
-            root: revolution_drive_adapter_config::data_dir().ok_or_else(blocked)?,
+            root: active_data().ok_or_else(blocked)?,
             accounts,
             valid,
-            settings: TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
-                .ok_or_else(blocked)?,
+            settings: active_settings(i18n)?,
             tokens: recovery_tokens(i18n)?,
             drive: GoogleDrive::new(http_client()),
             report: None,
@@ -117,4 +111,243 @@ impl Session {
         }
         Ok(())
     }
+}
+
+use revolution_drive_application::ports::{LocalFileSystem, PortError};
+use revolution_drive_domain::{Account, Settings};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+pub(super) fn settings_path(data: &Path) -> Option<PathBuf> {
+    Some(
+        revolution_drive_adapter_config::config_dir()?
+            .join(format!("settings-{}.toml", data.file_name()?.to_str()?)),
+    )
+}
+
+/// Pin the reviewed folder. No service, keyring, cache or Drive is opened here.
+pub struct Setup {
+    root: PathBuf,
+    report: Incident,
+    accounts: TomlAccountRepository,
+    settings: TomlSettingsRepository,
+    valid: AccountRevision,
+    before: Settings,
+    users: Vec<Account>,
+    folder: PathBuf,
+    held: File,
+}
+impl Setup {
+    pub fn preview(folder: PathBuf, i18n: &Localizer) -> Result<Self, String> {
+        let blocked = || i18n.tr("setup-invalid");
+        Self::plan(
+            active_data().ok_or_else(blocked)?,
+            TomlAccountRepository::in_config_dir().ok_or_else(blocked)?,
+            active_settings(i18n)?,
+            folder,
+        )
+        .map_err(|_| blocked())
+    }
+    fn plan(
+        root: PathBuf,
+        accounts: TomlAccountRepository,
+        settings: TomlSettingsRepository,
+        folder: PathBuf,
+    ) -> Result<Self, PortError> {
+        let report = Incident::status(&root)?
+            .filter(Incident::needs_setup)
+            .ok_or_else(PortError::isolation)?;
+        let valid = accounts.revision()?;
+        let before = settings.load()?;
+        let users = accounts.list()?;
+        if users.is_empty() || !valid() {
+            return Err(PortError::isolation());
+        }
+        settings.check_destination(&folder)?;
+        Filesystem.ensure_unmounted(&folder)?;
+        let held = Self::empty(&folder)?;
+        Ok(Self {
+            root,
+            report,
+            accounts,
+            settings,
+            valid,
+            before,
+            users,
+            folder,
+            held,
+        })
+    }
+    fn empty(path: &Path) -> Result<File, PortError> {
+        if path.canonicalize().map_err(PortError::new)? != path
+            || std::fs::read_dir(path)
+                .map_err(PortError::new)?
+                .next()
+                .is_some()
+        {
+            return Err(PortError::isolation());
+        }
+        File::open(path).map_err(PortError::new)
+    }
+    pub fn bindings(&self) -> Vec<String> {
+        self.users
+            .iter()
+            .map(|user| {
+                format!(
+                    "{}  {}  →  {}",
+                    user.email,
+                    self.before.account_dir(user).display(),
+                    self.folder.join(user.storage_name()).display()
+                )
+            })
+            .collect()
+    }
+    pub fn confirm(self, i18n: &Localizer) -> Result<(), String> {
+        let blocked = || i18n.tr("setup-invalid");
+        if Some(&self.root) != active_data().as_ref() {
+            return Err(blocked());
+        }
+        self.commit(settings_path).map_err(|_| blocked())
+    }
+    fn commit(self, path_for: impl FnOnce(&Path) -> Option<PathBuf>) -> Result<(), PortError> {
+        let _lock = self.accounts.begin_change()?;
+        let verify = || -> Result<(), PortError> {
+            if !(self.valid)()
+                || self.accounts.list()? != self.users
+                || self.settings.load()? != self.before
+            {
+                return Err(PortError::isolation());
+            }
+            self.settings.check_destination(&self.folder)?;
+            Filesystem.ensure_unmounted(&self.folder)?;
+            let held = self.held.metadata().map_err(PortError::new)?;
+            let actual = File::open(&self.folder)
+                .and_then(|f| f.metadata())
+                .map_err(PortError::new)?;
+            if (held.dev(), held.ino()) != (actual.dev(), actual.ino()) {
+                return Err(PortError::isolation());
+            }
+            Ok(())
+        };
+        verify()?;
+        recovery::replace(&self.root, &self.report, |next| {
+            verify()?;
+            Self::empty(&self.folder)?;
+            let mut fresh = self.before.clone();
+            fresh.sync_root = self.folder.clone();
+            fresh.selections.clear();
+            fresh.streamed.clear();
+            fresh.offline.clear();
+            let path = path_for(next).ok_or_else(PortError::isolation)?;
+            self.settings.save_successor(&path, &fresh)?;
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::DirBuilderExt;
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}", self.held.as_raw_fd()));
+            let mut created = Vec::new();
+            for user in &self.users {
+                let child = pinned.join(user.storage_name());
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&child)
+                    .map_err(PortError::new)?;
+                created.push((
+                    fresh.account_dir(user),
+                    File::open(child).map_err(PortError::new)?,
+                ));
+            }
+            self.held.sync_all().map_err(PortError::new)?;
+            verify()?;
+            if std::fs::read_dir(&pinned).map_err(PortError::new)?.count() != created.len() {
+                return Err(PortError::isolation());
+            }
+            for (child, file) in created {
+                let a = Self::empty(&child)?.metadata().map_err(PortError::new)?;
+                let b = file.metadata().map_err(PortError::new)?;
+                if (a.dev(), a.ino()) != (b.dev(), b.ino())
+                    || a.dev() != self.held.metadata().map_err(PortError::new)?.dev()
+                {
+                    return Err(PortError::isolation());
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn fresh_locations_are_checked_again_for_every_account() {
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_domain::{AccountId, Email};
+    use std::fs;
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let old = t.path().join("old");
+    let new = t.path().join("new");
+    let link = t.path().join("link");
+    let a = TomlAccountRepository::new(t.path().join("accounts.toml"));
+    for id in ["one", "two"] {
+        a.save(&Account {
+            id: AccountId::new(id),
+            display_name: None,
+            email: Email::parse(&format!("{id}@example.invalid")).unwrap(),
+        })
+        .unwrap();
+    }
+    let mut defaults = super::default_settings(&Localizer::from_system()).unwrap();
+    defaults.sync_root = old.clone();
+    let plan = |folder: &Path| {
+        Setup::plan(
+            data.clone(),
+            TomlAccountRepository::new(a.path()),
+            TomlSettingsRepository::new(t.path().join("settings.toml"), defaults.clone()),
+            folder.to_owned(),
+        )
+    };
+    drop(Profile::initialize(&data).unwrap());
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    fs::create_dir(data.join("staging")).unwrap();
+    fs::write(data.join("staging/unsent"), b"only copy").unwrap();
+    fs::remove_dir_all(data.join("backups")).unwrap();
+    fs::remove_file(data.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(&data).is_err());
+    std::os::unix::fs::symlink(&new, &link).unwrap();
+    for path in [
+        &old,
+        &link,
+        &old.join("child"),
+        &t.path().to_owned(),
+        &t.path().join("absent"),
+    ] {
+        assert!(plan(path).is_err())
+    }
+    fs::write(old.join("work"), b"old").unwrap();
+    fs::write(new.join("file"), b"unknown").unwrap();
+    assert!(plan(&new).is_err());
+    fs::remove_file(new.join("file")).unwrap();
+    drop(plan(&new).unwrap());
+    assert!(Profile::open(&data).is_err());
+    let preview = plan(&new).unwrap();
+    fs::rename(&new, t.path().join("swapped")).unwrap();
+    fs::create_dir(&new).unwrap();
+    assert!(preview.commit(|_| None).is_err());
+    assert_eq!(recovery::current(&data).unwrap(), data);
+    let next = plan(&new).unwrap();
+    assert_eq!(next.bindings().len(), 2);
+    let settings = t.path().join("fresh.toml");
+    next.commit(|_| Some(settings.clone())).unwrap();
+    let current = recovery::current(&data).unwrap();
+    assert_ne!(current, data);
+    assert!(!current.join("staging").exists());
+    drop(Profile::open(&current).unwrap());
+    assert!(Profile::open(&data).is_err());
+    let fresh = TomlSettingsRepository::new(settings, defaults)
+        .load()
+        .unwrap();
+    for user in a.list().unwrap() {
+        assert!(Setup::empty(&fresh.account_dir(&user)).is_ok())
+    }
+    assert_eq!(fs::read(old.join("work")).unwrap(), b"old");
+    assert_eq!(fs::read(data.join("staging/unsent")).unwrap(), b"only copy");
 }

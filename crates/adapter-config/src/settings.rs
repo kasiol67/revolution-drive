@@ -17,6 +17,9 @@ pub struct TomlSettingsRepository {
 #[derive(Default, Serialize, Deserialize)]
 struct SettingsFile {
     sync_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    former: Vec<RootIdentity>,
+    binding: Option<RootIdentity>,
     my_drive_folder: Option<String>,
     shared_drives_folder: Option<String>,
     poll_interval_secs: Option<u64>,
@@ -52,6 +55,46 @@ impl TomlSettingsRepository {
         }
     }
 
+    fn stored(&self) -> Result<SettingsFile, PortError> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| self.error(e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SettingsFile::default()),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    pub fn check_destination(&self, path: &Path) -> Result<(), PortError> {
+        let current = self.load()?;
+        let location = identity(path)?;
+        if !self.valid_root(path)
+            || !disjoint(path, &current.sync_root)
+            || self
+                .stored()?
+                .former
+                .iter()
+                .any(|old| !old.separate(&location))
+        {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+
+    pub fn save_successor(&self, path: &Path, settings: &Settings) -> Result<(), PortError> {
+        self.check_destination(&settings.sync_root)?;
+        let mut old = self.stored()?.former;
+        old.push(identity(&self.load()?.sync_root)?);
+        if path.try_exists().map_err(PortError::new)? {
+            return Err(PortError::isolation());
+        }
+        let new = Self::new(path, settings.clone());
+        new.save(settings)?;
+        let mut file = new.stored()?;
+        file.former = old;
+        file.binding = Some(identity(&settings.sync_root)?);
+        crate::write_atomically(path, &toml::to_string(&file).map_err(PortError::new)?)
+            .map_err(PortError::new)
+    }
+
     /// Uses `settings.toml` in the default config directory.
     pub fn in_config_dir(defaults: Settings) -> Option<Self> {
         crate::config_dir().map(|dir| Self::new(dir.join("settings.toml"), defaults))
@@ -77,6 +120,12 @@ impl SettingsRepository for TomlSettingsRepository {
             Err(e) if e.kind() == io::ErrorKind::NotFound => SettingsFile::default(),
             Err(e) => return Err(self.error(e)),
         };
+        if let Some(binding) = &file.binding {
+            let path = file.sync_root.as_deref().ok_or_else(PortError::isolation)?;
+            if binding != &identity(path)? {
+                return Err(PortError::isolation());
+            }
+        }
         let defaults = self.defaults.clone();
         let settings = Settings {
             sync_root: file.sync_root.unwrap_or(defaults.sync_root),
@@ -121,6 +170,14 @@ impl SettingsRepository for TomlSettingsRepository {
             crate::config_dir(),
             crate::cache_dir(),
         ];
+        let Ok(file) = self.stored() else {
+            return false;
+        };
+        if file.binding.is_some()
+            && !identity(root).is_ok_and(|new| file.former.iter().all(|old| old.separate(&new)))
+        {
+            return false;
+        }
         private
             .into_iter()
             .all(|p| p.is_some_and(|p| disjoint(root, &p)))
@@ -130,7 +187,24 @@ impl SettingsRepository for TomlSettingsRepository {
     /// (translated) on first save do not change with the language later.
     fn save(&self, settings: &Settings) -> Result<(), PortError> {
         self.validate(settings)?;
+        let saved = self.stored()?;
+        let mut former = saved.former;
+        let old = saved
+            .sync_root
+            .unwrap_or_else(|| self.defaults.sync_root.clone());
+        if old != settings.sync_root {
+            let prior = identity(&old)?;
+            if !former.contains(&prior) {
+                former.push(prior);
+            }
+        }
         let file = SettingsFile {
+            former,
+            binding: if saved.binding.is_some() {
+                Some(identity(&settings.sync_root)?)
+            } else {
+                None
+            },
             sync_root: Some(settings.sync_root.clone()),
             my_drive_folder: Some(settings.my_drive_folder.clone()),
             shared_drives_folder: Some(settings.shared_drives_folder.clone()),
@@ -382,4 +456,37 @@ fn rejects_parent_descendant_and_redirected_storage() {
         assert!(!disjoint(&path, &vault));
     }
     assert!(disjoint(&t.path().join("independent"), &vault));
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RootIdentity {
+    path: PathBuf,
+    backing: (String, PathBuf),
+    inode: Option<String>,
+}
+impl RootIdentity {
+    fn separate(&self, other: &Self) -> bool {
+        !self.path.starts_with(&other.path)
+            && !other.path.starts_with(&self.path)
+            && isolated(&self.backing, &other.backing)
+            && (self.inode.is_none() || self.inode != other.inode)
+    }
+}
+fn identity(path: &Path) -> Result<RootIdentity, PortError> {
+    use std::os::unix::fs::MetadataExt;
+    let backing = backing_location(
+        path,
+        &fs::read("/proc/self/mountinfo").map_err(PortError::new)?,
+    )
+    .ok_or_else(PortError::isolation)?;
+    let inode = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Some(format!("{}-{}", m.dev(), m.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return Err(PortError::isolation()),
+    };
+    Ok(RootIdentity {
+        path: path.to_owned(),
+        backing,
+        inode,
+    })
 }

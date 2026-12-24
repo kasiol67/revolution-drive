@@ -97,7 +97,7 @@ fn activate(app: &adw::Application, hidden: bool) {
         Ok(services) => Arc::new(services),
         Err(message)
             if revolution_drive_composition::recovery::Session::available()
-                || revolution_drive_composition::recovery::Session::requires_reconstruction() =>
+                || revolution_drive_composition::recovery::Session::needs_setup() =>
         {
             return show_review(&window, &i18n, &message, None);
         }
@@ -258,12 +258,10 @@ fn show_review(
         }
     });
     actions.append(&keep);
-    let reconstruct = revolution_drive_composition::recovery::Session::requires_reconstruction();
-    let run = gtk::Button::with_label(&if reconstruct {
-        i18n.tr("reconstruct-start")
-    } else {
-        i18n.tr("analysis-run")
-    });
+    if revolution_drive_composition::recovery::Session::needs_setup() {
+        return show_setup(window, i18n, message);
+    }
+    let run = gtk::Button::with_label(&i18n.tr("analysis-run"));
     let weak = window.downgrade();
     let language = i18n.clone();
     let group = actions.downgrade();
@@ -275,12 +273,7 @@ fn show_review(
         let view = language.clone();
         let worker = view.clone();
         ctx::spawn(
-            async move {
-                if reconstruct {
-                    revolution_drive_composition::recovery::Session::reconstruct(&worker)?
-                }
-                revolution_drive_composition::recovery::Session::analyze(&worker).await
-            },
+            async move { revolution_drive_composition::recovery::Session::analyze(&worker).await },
             move |result| {
                 if let Some(window) = weak.upgrade() {
                     match result {
@@ -404,4 +397,116 @@ mod release_tests {
             )));
         }
     }
+}
+
+fn show_setup(window: &adw::ApplicationWindow, i18n: &Localizer, message: &str) {
+    use revolution_drive_composition::recovery::{Session, Setup};
+    let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let entry = gtk::Entry::builder()
+        .placeholder_text(i18n.tr("setup-folder"))
+        .build();
+    let close = gtk::Button::with_label(&i18n.tr("mass-close"));
+    let retry = gtk::Button::with_label(&i18n.tr("setup-retry"));
+    let preview = gtk::Button::with_label(&i18n.tr("reconstruct-start"));
+    let results = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let weak = window.downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.close()
+        }
+    });
+    let weak = window.downgrade();
+    let lang = i18n.clone();
+    retry.connect_clicked(move |button| {
+        button.set_sensitive(false);
+        let weak = weak.clone();
+        let lang = lang.clone();
+        ctx::spawn(async move { Session::redetect(&lang) }, move |_| {
+            if let Some(w) = weak.upgrade()
+                && let Some(app) = w
+                    .application()
+                    .and_then(|a| a.downcast::<adw::Application>().ok())
+            {
+                w.close();
+                activate(&app, false);
+            }
+        });
+    });
+    let lang = i18n.clone();
+    let input = entry.clone();
+    let list = results.clone();
+    preview.connect_clicked(move |_| {
+        while let Some(c) = list.first_child() {
+            list.remove(&c);
+        }
+        let Ok(setup) = Setup::preview(input.text().as_str().into(), &lang) else {
+            list.append(
+                &gtk::Label::builder()
+                    .label(lang.tr("setup-invalid"))
+                    .wrap(true)
+                    .build(),
+            );
+            return;
+        };
+        list.append(
+            &gtk::Label::builder()
+                .label(lang.tr("setup-summary"))
+                .wrap(true)
+                .build(),
+        );
+        let choices = setup
+            .bindings()
+            .into_iter()
+            .map(|s| {
+                let row = gtk::CheckButton::new();
+                row.set_child(Some(&gtk::Label::builder().label(s).wrap(true).build()));
+                list.append(&row);
+                row
+            })
+            .collect::<Vec<_>>();
+        let apply = gtk::Button::with_label(&lang.tr("setup-apply"));
+        let once = std::cell::RefCell::new(Some(setup));
+        let result = gtk::Label::new(None);
+        result.set_wrap(true);
+        list.append(&apply);
+        list.append(&result);
+        let lang = lang.clone();
+        apply.connect_clicked(move |b| {
+            if !choices.iter().all(|c| c.is_active()) {
+                result.set_text(&lang.tr("setup-summary"));
+                return;
+            }
+            let Some(setup) = once.take() else { return };
+            b.set_sensitive(false);
+            let worker = lang.clone();
+            let lang = lang.clone();
+            let result = result.clone();
+            ctx::spawn(async move { setup.confirm(&worker) }, move |r| {
+                result.set_text(&r.err().unwrap_or_else(|| lang.tr("setup-done")))
+            });
+        });
+    });
+    let clear = results.clone();
+    entry.connect_changed(move |_| {
+        while let Some(c) = clear.first_child() {
+            clear.remove(&c)
+        }
+    });
+    actions.append(&close);
+    actions.append(&retry);
+    actions.append(&entry);
+    actions.append(&preview);
+    actions.append(&results);
+    let page = adw::StatusPage::builder()
+        .title(i18n.tr("reconstruct-start"))
+        .description(glib::markup_escape_text(message))
+        .child(&actions)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    window.set_content(Some(&toolbar));
+    window.set_default_widget(Some(&close));
+    window.present();
+    close.grab_focus();
 }

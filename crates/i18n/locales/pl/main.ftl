@@ -436,5 +436,15 @@ analysis-incomplete = Analiza jest niepełna lub nieaktualna. Synchronizacja poz
 analysis-report = Zdarzenie { $incident }, wersja raportu { $revision }. Kopia z { $date }. Odrzucone kopie { $rejected }. Konta { $accounts }. Zweryfikowane wpisy plików { $verified }. Różnice lub nierozstrzygnięte kontrole { $differences }. Synchronizacja jest wstrzymana.
 analysis-prompt = Wpisz APPROVE, aby zatwierdzić raport i zezwolić na synchronizację po ponownej weryfikacji. Naciśnięcie Enter pozostawi synchronizację wstrzymaną.
 
-reconstruct-start = Rozpocznij odbudowę
-reconstruct-needed = Nie znaleziono prawidłowej kopii. Odbudowa przygotuje odizolowane porównanie. Część plików może pozostać niezidentyfikowana. Synchronizacja pozostanie wstrzymana do osobnego przeglądu i wyraźnego zatwierdzenia.
+reconstruct-start = Skonfiguruj konta ponownie
+reconstruct-needed = Wybierz nowy, pusty folder synchronizacji. Stare pliki i niewysłane zmiany pozostaną na miejscu.
+setup-missing = Brakuje bazy synchronizacji i pasujących kopii.
+setup-rejected = Brakuje bazy synchronizacji. Żadna kopia nie przeszła weryfikacji.
+setup-damaged = Baza synchronizacji jest uszkodzona. Nie znaleziono sprawnej kopii.
+setup-retry = Ponów wykrywanie
+setup-folder = Pełna ścieżka do nowego pustego folderu
+setup-invalid = Sprawdź konta i folder. Wybierz dostępne, puste miejsce poza wcześniejszymi folderami i danymi aplikacji.
+setup-summary = Potwierdź wszystkie stare i nowe lokalizacje. Oczekujące zmiany pozostaną w starym profilu. Pobieranie zacznie się po ponownym wyborze folderów.
+setup-confirm = Wpisz SETUP, aby potwierdzić to konto.
+setup-apply = Potwierdź nowe lokalizacje
+setup-done = Zapisano konfigurację. Otwórz ponownie aplikację i wybierz foldery dla każdego konta.

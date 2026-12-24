@@ -65,6 +65,26 @@ fn client_storage(
     Profile::require_durable(path)
 }
 
+fn active_data() -> Option<std::path::PathBuf> {
+    let base = revolution_drive_adapter_config::data_dir()?;
+    client_storage(&base).ok()?;
+    revolution_drive_adapter_sqlite::recovery::current(&base).ok()
+}
+fn active_settings(i18n: &Localizer) -> Result<TomlSettingsRepository, String> {
+    let blocked = || i18n.tr("recovery-blocked");
+    let base = revolution_drive_adapter_config::data_dir().ok_or_else(blocked)?;
+    let active = active_data().ok_or_else(blocked)?;
+    let defaults = default_settings(i18n)?;
+    if active == base {
+        return TomlSettingsRepository::in_config_dir(defaults).ok_or_else(blocked);
+    }
+    let path = recovery::settings_path(&active).ok_or_else(blocked)?;
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(blocked());
+    }
+    Ok(TomlSettingsRepository::new(path, defaults))
+}
+
 impl LocalServices {
     pub fn new(i18n: &Localizer) -> Result<Self, String> {
         Self::open(i18n, false)
@@ -94,20 +114,26 @@ impl LocalServices {
     pub fn pause_status(i18n: &Localizer) -> Option<String> {
         use revolution_drive_adapter_sqlite::recovery::Incident;
         let blocked = || Some(i18n.tr("recovery-blocked"));
-        let Some(data) = revolution_drive_adapter_config::data_dir() else {
+        let Some(data) = active_data() else {
             return blocked();
         };
         if client_storage(&data).is_err() {
             return blocked();
         }
         match Incident::status(&data) {
-            Ok(Some(incident)) if incident.phase == "reconstruction-required" => {
-                Some(i18n.tr("reconstruct-needed"))
-            }
-            Ok(Some(incident))
-                if incident.phase == "comparison-required" && incident.selected.is_none() =>
-            {
-                Some(i18n.tr("analysis-incomplete"))
+            Ok(Some(incident)) if incident.needs_setup() => {
+                let reason = if !incident.missing {
+                    "setup-damaged"
+                } else if incident.rejected.is_empty() {
+                    "setup-missing"
+                } else {
+                    "setup-rejected"
+                };
+                Some(format!(
+                    "{} {}",
+                    i18n.tr(reason),
+                    i18n.tr("reconstruct-needed")
+                ))
             }
             Ok(Some(incident)) if incident.phase == "comparison-required" => {
                 Some(i18n.tr("recovery-paused"))
@@ -118,11 +144,10 @@ impl LocalServices {
     }
     fn open(i18n: &Localizer, setup: bool) -> Result<Self, String> {
         let no_config_dir = || i18n.tr("error-no-config-dir");
-        let data = revolution_drive_adapter_config::data_dir().ok_or_else(no_config_dir)?;
+        let data = active_data().ok_or_else(|| i18n.tr("recovery-blocked"))?;
         client_storage(&data).map_err(|_| i18n.tr("recovery-blocked"))?;
         let accounts = TomlAccountRepository::in_config_dir().ok_or_else(no_config_dir)?;
-        let settings = TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
-            .ok_or_else(no_config_dir)?;
+        let settings = active_settings(i18n)?;
         let current = settings.load().map_err(|_| i18n.tr("error-isolation"))?;
         let stream_evidence = !current.streamed.is_empty() || !current.offline.is_empty();
         let root = current.sync_root;

@@ -37,6 +37,7 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
+    fs::File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
     Ok(())
 }
 

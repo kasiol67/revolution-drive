@@ -409,5 +409,15 @@ analysis-incomplete = A análise está incompleta ou desatualizada. A sincroniza
 analysis-report = Incidente { $incident }, revisão { $revision }. Cópia de { $date }. Cópias rejeitadas { $rejected }. Contas { $accounts }. Registros verificados { $verified }. Diferenças ou verificações pendentes { $differences }. Sincronização pausada.
 analysis-prompt = Digite APPROVE para aprovar o relatório e permitir a sincronização após nova verificação. Pressione Enter para manter a pausa.
 
-reconstruct-start = Iniciar reconstrução
-reconstruct-needed = Nenhuma cópia válida foi encontrada. A reconstrução prepara uma comparação isolada. Alguns arquivos podem ficar sem identificação. A sincronização continuará pausada até uma revisão separada e aprovação explícita.
+reconstruct-start = Configurar as contas novamente
+reconstruct-needed = Escolha uma pasta de sincronização nova e vazia. Os arquivos anteriores e as alterações não enviadas permanecerão no local original.
+setup-missing = O banco de sincronização e os backups correspondentes estão ausentes.
+setup-rejected = O banco de sincronização está ausente. Nenhum backup passou na verificação.
+setup-damaged = O banco de sincronização está danificado. Não há backup válido.
+setup-retry = Repetir detecção
+setup-folder = Caminho completo de uma pasta nova e vazia
+setup-invalid = Verifique as contas e a pasta. Use um local acessível e vazio fora das pastas anteriores e dos dados do aplicativo.
+setup-summary = Confirme cada local anterior e novo. O trabalho pendente fica no perfil anterior. Nada será baixado até você selecionar pastas novamente.
+setup-confirm = Digite SETUP para confirmar esta conta.
+setup-apply = Confirmar novos locais
+setup-done = Configuração salva. Reabra o aplicativo e escolha as pastas de cada conta.
