@@ -809,6 +809,7 @@ impl DriveService for FakeDrive {
         self.check(token)?;
         if self.fail_uploads.load(Ordering::Relaxed) {
             return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
                 rejected: true,
                 permanent: false,
                 delay: 0,

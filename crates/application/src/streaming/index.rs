@@ -390,7 +390,6 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         let mut intent = match target {
             UploadTarget::Existing(source) => {
                 let id = &source.id;
-                target.check_existing(&self.drive.item(token, id).await?)?;
                 Intent::provider(
                     &self.account,
                     "stream-update",
@@ -427,20 +426,41 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             ));
         }
         let observed = self.index.feed_revision()?;
-        let known = match target {
-            UploadTarget::New { parent, .. } => Some(self.before_create(token, parent).await?),
-            UploadTarget::Existing(_) => None,
-        };
         let upload = async {
-            if let UploadTarget::Existing(source) = target {
-                target.check_existing(&self.drive.item(token, &source.id).await?)?;
-            }
+            let known = match target {
+                UploadTarget::New { parent, .. } => Some(
+                    self.before_create(token, parent)
+                        .await
+                        .map_err(PortError::before_upload)?,
+                ),
+                UploadTarget::Existing(source) => {
+                    let current = self
+                        .drive
+                        .item(token, &source.id)
+                        .await
+                        .map_err(PortError::before_upload)?;
+                    target
+                        .check_existing(&current)
+                        .map_err(PortError::before_upload)?;
+                    None
+                }
+            };
             let item = self
                 .drive
                 .upload(token, target, size, modified, content)
                 .await?;
             if let Some(ids) = &known {
                 self.verify_create(token, ids, &item).await?;
+                if !matches!(&item.kind,revolution_drive_domain::ItemKind::File{size:n,md5:Some(hash)} if *n==size && expected.as_ref()==Some(hash))
+                {
+                    return Err(PortError::isolation());
+                }
+                if let UploadTarget::New { parent, name } = target {
+                    destination(&item, parent, name)?;
+                }
+                // Confirm the journal only after the projection has accepted
+                // this revision. A stale receipt stays visible for verification.
+                self.publish_creation(observed, token, &item).await?;
             }
             Ok(item)
         };
@@ -454,9 +474,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                 UploadTarget::New{parent,name}=>destination(item,parent,name)
             }
         }).await?;
-        if known.is_some() {
-            self.publish_creation(observed, token, &item).await?
-        } else {
+        if matches!(target, UploadTarget::Existing(_)) {
             self.record(token, ItemChange::Changed(item.clone())).await;
         }
         Ok(item)

@@ -20,6 +20,8 @@ struct SettingsFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     former: Vec<RootIdentity>,
     binding: Option<RootIdentity>,
+    /// Retain the identity of the original root if its path later moves.
+    anchor: Option<RootIdentity>,
     my_drive_folder: Option<String>,
     shared_drives_folder: Option<String>,
     poll_interval_secs: Option<u64>,
@@ -66,13 +68,20 @@ impl TomlSettingsRepository {
     pub fn check_destination(&self, path: &Path) -> Result<(), PortError> {
         let current = self.load()?;
         let location = identity(path)?;
+        let file = self.stored()?;
         if !self.valid_root(path)
             || !disjoint(path, &current.sync_root)
-            || self
-                .stored()?
+            || file
                 .former
                 .iter()
-                .any(|old| !old.separate(&location))
+                .chain(file.anchor.iter())
+                .chain(file.binding.iter())
+                .any(|old| {
+                    !old.separate(&location)
+                        || path.ancestors().skip(1).any(|p| {
+                            old.inode.is_some() && identity(p).is_ok_and(|i| i.inode == old.inode)
+                        })
+                })
         {
             return Err(PortError::isolation());
         }
@@ -81,7 +90,10 @@ impl TomlSettingsRepository {
 
     pub fn save_successor(&self, path: &Path, settings: &Settings) -> Result<(), PortError> {
         self.check_destination(&settings.sync_root)?;
-        let mut old = self.stored()?.former;
+        let saved = self.stored()?;
+        let mut old = saved.former;
+        old.extend(saved.anchor);
+        old.extend(saved.binding);
         old.push(identity(&self.load()?.sync_root)?);
         if path.try_exists().map_err(PortError::new)? {
             return Err(PortError::isolation());
@@ -198,7 +210,15 @@ impl SettingsRepository for TomlSettingsRepository {
                 former.push(prior);
             }
         }
+        let current = identity(&settings.sync_root)?;
+        if let Some(anchor) = saved.anchor
+            && current != anchor
+            && !former.contains(&anchor)
+        {
+            former.push(anchor);
+        }
         let file = SettingsFile {
+            anchor: current.inode.is_some().then_some(current),
             former,
             binding: if saved.binding.is_some() {
                 Some(identity(&settings.sync_root)?)

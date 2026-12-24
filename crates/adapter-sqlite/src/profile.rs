@@ -418,6 +418,8 @@ pub(crate) fn start(
     if index_version == Some(0) {
         schema::transfer_names(&mut state, &index)?;
         backup::capture(&state, root, Kind::State, owner, "pre-migration")?;
+    }
+    if index_version.is_some_and(|v| v < Kind::Stream.version()) {
         backup::migrate(&mut index, root, Kind::Stream, owner)?;
     }
     let pins = [

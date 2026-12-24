@@ -96,6 +96,15 @@ pub struct Reviewed {
     pub evidence: String,
 }
 impl Intent {
+    pub fn local_source(&self) -> Option<u64> {
+        self.revision
+            .strip_prefix("source:")?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()
+            .filter(|n| *n != 0)
+    }
     pub fn is_upload(&self) -> bool {
         matches!(
             self.action.as_str(),
@@ -104,6 +113,9 @@ impl Intent {
     }
 }
 pub trait Journal: Send + Sync {
+    /// Only a new worker holding the same exclusive account or stage claim may
+    /// retire the abandoned sending state. It cannot grant dispatch permission.
+    fn abandoned(&self, op: &Operation) -> Result<(), PortError>;
     fn due(&self, op: &Operation) -> Result<bool, PortError>;
     /// Claims a read-only round. Never return an uncertain request to dispatch.
     fn verify_upload(&self, op: &Operation) -> Result<(), PortError>;
@@ -113,7 +125,13 @@ pub trait Journal: Send + Sync {
     fn reviewed(&self, _account: &AccountId) -> Result<Vec<Reviewed>, PortError> {
         Ok(vec![])
     }
-    fn displaced(&self, _bytes: u64) -> Result<PathBuf, PortError> {
+    fn displaced(
+        &self,
+        _owner: &AccountId,
+        _row: &Reviewed,
+        _bytes: u64,
+        _digest: &str,
+    ) -> Result<PathBuf, PortError> {
         Err(PortError::isolation())
     }
 

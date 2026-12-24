@@ -177,8 +177,6 @@ impl GoogleDrive {
         query: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<T, PortError> {
-        token.check().await?;
-        self.check_dispatch()?;
         let response = self
             .http
             .request(method, url)
@@ -318,29 +316,28 @@ async fn upload_status(
     if status.is_success() || status == StatusCode::UNAUTHORIZED {
         return check_status(token, response).await;
     }
-    let delay = response
-        .headers()
-        .get(header::RETRY_AFTER)
-        .map_or(Some(0), |header| {
-            header
-                .to_str()
-                .ok()
-                .and_then(|value| backoff(value, jiff::Timestamp::now().as_second()))
-        });
+    Err(request_failure(status, response.headers(), opening))
+}
+fn request_failure(status: StatusCode, headers: &header::HeaderMap, opening: bool) -> PortError {
+    let delay = headers.get(header::RETRY_AFTER).map_or(Some(0), |header| {
+        header
+            .to_str()
+            .ok()
+            .and_then(|value| backoff(value, jiff::Timestamp::now().as_second()))
+    });
     // Only a refused session opening proves that no content was dispatched.
     let rejected = opening && status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT;
-    Err(PortError::new(
-        revolution_drive_application::ports::UploadFailure {
-            rejected,
-            permanent: delay.is_none()
-                || (status.is_client_error()
-                    && !matches!(
-                        status,
-                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
-                    )),
-            delay: delay.unwrap_or(0),
-        },
-    ))
+    PortError::new(revolution_drive_application::ports::UploadFailure {
+        before_send: false,
+        rejected,
+        permanent: delay.is_none()
+            || (status.is_client_error()
+                && !matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                )),
+        delay: delay.unwrap_or(0),
+    })
 }
 
 async fn check_status(
@@ -355,6 +352,14 @@ async fn check_status(
     if status.is_success() {
         token.accepted();
         return Ok(response);
+    }
+    if response.headers().contains_key(header::RETRY_AFTER)
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        )
+    {
+        return Err(request_failure(status, response.headers(), false));
     }
     Err(PortError::new(format!("HTTP {status}")))
 }
@@ -765,21 +770,29 @@ impl DriveService for GoogleDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
-        let parent = match target {
-            UploadTarget::New { parent, .. } => parent,
-            UploadTarget::Existing(prior) => {
-                let [parent] = prior.parents.as_slice() else {
-                    return Err(PortError::new("drive.identity_mismatch"));
-                };
-                parent
+        async {
+            let parent = match target {
+                UploadTarget::New { parent, .. } => parent,
+                UploadTarget::Existing(prior) => {
+                    let [parent] = prior.parents.as_slice() else {
+                        return Err(PortError::new("drive.identity_mismatch"));
+                    };
+                    parent
+                }
+            };
+            if parent.as_str().is_empty()
+                || self.item(token, parent).await?.kind != ItemKind::Folder
+            {
+                return Err(PortError::new("drive.identity_mismatch"));
             }
-        };
-        if parent.as_str().is_empty() || self.item(token, parent).await?.kind != ItemKind::Folder {
-            return Err(PortError::new("drive.identity_mismatch"));
+            if let UploadTarget::Existing(prior) = target {
+                target.check_existing(&self.item(token, &prior.id).await?)?;
+            }
+            token.check().await?;
+            self.check_dispatch()
         }
-        if let UploadTarget::Existing(prior) = target {
-            target.check_existing(&self.item(token, &prior.id).await?)?;
-        }
+        .await
+        .map_err(PortError::before_upload)?;
         let modified = humantime::format_rfc3339_millis(modified).to_string();
         let (method, url, metadata) = match target {
             UploadTarget::New { parent, name } => (
@@ -1598,6 +1611,18 @@ fn malformed_identity_never_reaches_diagnostics() {
 
 #[test]
 fn retry_after_accepts_seconds_and_provider_dates() {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("71"));
+    for opening in [false, true] {
+        let error =
+            request_failure(StatusCode::TOO_MANY_REQUESTS, &headers, opening).upload_failure();
+        assert_eq!(
+            (error.delay, error.rejected, error.permanent),
+            (71, opening, false)
+        );
+        let before = PortError::new(error).before_upload().upload_failure();
+        assert!(before.before_send && before.rejected && before.delay == 71);
+    }
     assert_eq!(backoff("47", 0), Some(47));
     assert_eq!(backoff("Thu, 01 Jan 1970 00:01:00 GMT", 1), Some(59));
     assert_eq!(backoff("Thu, 01 Jan 1970 00:01:00 GMT", 80), Some(0));

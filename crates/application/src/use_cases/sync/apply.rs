@@ -284,7 +284,15 @@ where
             .map(|w| w.drive.clone())
             .or_else(|| saved.map(|s| s.selection.to_string()))
             .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
-        let revision = saved.map(revision).unwrap_or_default();
+        let revision = if action == "create" {
+            let meta = self.local_meta(path)?;
+            if meta.is_dir || meta.inode == 0 {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            format!("source:{}:{}:{:?}", meta.inode, meta.size, meta.modified)
+        } else {
+            saved.map(revision).unwrap_or_default()
+        };
         let remote = id
             .and_then(|id| self.remote.get(id))
             .map(|entry| &entry.item);
@@ -933,7 +941,9 @@ where
         } else {
             return Ok(());
         };
-        let target = journal.displaced(size).map_err(AppError::Storage)?;
+        let target = journal
+            .displaced(&self.account.id, decision, size, &digest)
+            .map_err(AppError::Storage)?;
         let mut out = self
             .fs
             .begin_write(&target)

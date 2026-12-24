@@ -112,7 +112,7 @@ fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
         schema::version(&state.connection.lock().unwrap()).unwrap(),
         3
     );
-    assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 1);
+    assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 2);
     assert_eq!(
         backup::snapshots(root, &["pre-migration"]).unwrap().len(),
         3
@@ -1512,4 +1512,29 @@ fn one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart(
     assert!(report.approve(root, inputs).is_err());
     assert!(!root.join("state.sqlite3").exists());
     assert!(Profile::open(root).is_err());
+}
+
+#[test]
+fn stream_v1_upgrade_preserves_names_and_cursor_before_receipts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let (state, index) = Profile::initialize(root).unwrap();
+    let a = AccountId::new("one");
+    let folder = DriveItemId::new("root");
+    let names = std::collections::HashMap::from([(DriveItemId::new("known"), "kept".to_owned())]);
+    index
+        .compare_local_names(&a, &folder, &Default::default(), &names)
+        .unwrap();
+    let owner = state.lease.owner.clone();
+    drop((state, index));
+    let db = storage::connect(&root.join("drive-index.sqlite3"), false, false).unwrap();
+    db.execute_batch("DROP TABLE feed_observations;INSERT INTO index_status VALUES('one','before',1);PRAGMA user_version=1;").unwrap();
+    assert_eq!(schema::validate(&db, Kind::Stream, &owner).unwrap(), 1);
+    drop(db);
+    let (_state, index) = Profile::open(root).unwrap();
+    assert_eq!(schema::version(&index.reader.lock().unwrap()).unwrap(), 2);
+    assert_eq!(index.local_names(&a, &folder).unwrap(), names);
+    assert_eq!(index.status(&a).unwrap().unwrap().cursor, "before");
+    index.apply_batch(&a, &[], Some("next"), None).unwrap();
+    assert_eq!(index.status(&a).unwrap().unwrap().cursor, "next");
 }

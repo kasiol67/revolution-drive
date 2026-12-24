@@ -172,7 +172,8 @@ where
         // Advance in the change feed only once everything up to it is synced;
         // otherwise the next tick tries again.
         let result = result.and_then(|report| {
-            if !report.failures.is_empty() || !report.conflicts.is_empty() {
+            if !report.failures.is_empty() || !report.conflicts.is_empty()
+                || matches!(self.state.journal(),Some(j) if !j.pending(&account.id).map_err(AppError::Storage)?.is_empty()) {
                 return Ok(report);
             }
             self.state

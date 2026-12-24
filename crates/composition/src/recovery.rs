@@ -287,8 +287,8 @@ impl Setup {
             if std::fs::read_dir(&pinned).map_err(PortError::new)?.count() != created.len() {
                 return Err(PortError::isolation());
             }
-            for (child, file) in created {
-                let a = Self::empty(&child)?.metadata().map_err(PortError::new)?;
+            for (child, file) in &created {
+                let a = Self::empty(child)?.metadata().map_err(PortError::new)?;
                 let b = file.metadata().map_err(PortError::new)?;
                 if (a.dev(), a.ino()) != (b.dev(), b.ino())
                     || a.dev() != self.held.metadata().map_err(PortError::new)?.dev()
@@ -296,7 +296,7 @@ impl Setup {
                     return Err(PortError::isolation());
                 }
             }
-            Ok(())
+            Ok(created)
         })
     }
 }
@@ -333,6 +333,9 @@ fn fresh_locations_are_checked_again_for_every_account() {
     drop(Profile::initialize(&data).unwrap());
     fs::create_dir(&old).unwrap();
     fs::create_dir(&new).unwrap();
+    TomlSettingsRepository::new(t.path().join("settings.toml"), defaults.clone())
+        .save(&defaults)
+        .unwrap();
     fs::create_dir(data.join("staging")).unwrap();
     fs::write(data.join("staging/unsent"), b"only copy").unwrap();
     fs::remove_dir_all(data.join("backups")).unwrap();
@@ -348,6 +351,13 @@ fn fresh_locations_are_checked_again_for_every_account() {
     ] {
         assert!(plan(path).is_err())
     }
+    let moved = t.path().join("moved");
+    fs::rename(&old, &moved).unwrap();
+    assert!(plan(&moved).is_err());
+    let child = moved.join("inside");
+    fs::create_dir(&child).unwrap();
+    assert!(plan(&child).is_err());
+    fs::rename(&moved, &old).unwrap();
     fs::write(old.join("work"), b"old").unwrap();
     fs::write(new.join("file"), b"unknown").unwrap();
     assert!(plan(&new).is_err());

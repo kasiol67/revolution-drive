@@ -1043,7 +1043,7 @@ where
             let digest = Some(self.fingerprint(key, len)?);
             (len, digest)
         };
-        let pending = if let Some(journal) = self.drive.journal() {
+        let mut pending = if let Some(journal) = self.drive.journal() {
             journal
                 .pending(&self.account.id)
                 .map_err(AppError::Storage)?
@@ -1053,6 +1053,13 @@ where
         } else {
             None
         };
+        if let Some((journal, op)) = &mut pending
+            && op.intent.is_upload()
+            && op.phase == "sending"
+        {
+            journal.abandoned(op).map_err(AppError::Storage)?;
+            op.phase = "uncertain".into();
+        }
         if let Some((journal, op)) = &pending
             && (op.intent.digest != digest
                 || !op.intent.is_upload()
@@ -1066,6 +1073,10 @@ where
             && op.phase == "uncertain"
         {
             journal.verify_upload(&op).map_err(AppError::Storage)?;
+            let probe_error = |e: PortError| match journal.upload_failed(&op, e.upload_failure()) {
+                Ok(()) => AppError::Drive(e),
+                Err(err) => AppError::Storage(err),
+            };
             let target = &op.intent;
             let stamp = file
                 .modified
@@ -1082,8 +1093,8 @@ where
                         && target.parent.is_some()
                         && target.parent == file.expected_parent =>
                 {
-                    if let Ok(item) = self.drive.item(&token, id).await
-                        && item.id == *id
+                    let item = self.drive.item(&token, id).await.map_err(probe_error)?;
+                    if item.id == *id
                         && crate::ports::revision_evidence(&item)
                         && target.provider_name.as_ref() == Some(&item.name)
                         && file.name == item.name
@@ -1108,7 +1119,10 @@ where
                     }
                 }
                 StagedTarget::New { parent } if target.parent.as_ref() == Some(parent) => {
-                    let _ = self.drive.fresh_children(&token, parent).await;
+                    self.drive
+                        .fresh_children(&token, parent)
+                        .await
+                        .map_err(probe_error)?;
                 }
                 _ => {}
             }

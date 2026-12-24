@@ -351,6 +351,7 @@ impl LocalFileSystem for Filesystem {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&partial)
             .await
             .map_err(|e| error(&partial, e))?;

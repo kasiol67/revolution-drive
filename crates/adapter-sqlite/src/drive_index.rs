@@ -233,6 +233,14 @@ fn write_drives(tx: &Transaction<'_>, account: &str, drives: &[Drive]) -> rusqli
 }
 
 fn delete_account(tx: &Transaction<'_>, account: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_observations WHERE account_id=?1",
+        [account],
+    )?;
+    tx.execute(
+        "INSERT INTO feed_observations SELECT ?1,'',generation FROM identity",
+        [account],
+    )?;
     for table in [
         "index_status",
         "index_drives",
@@ -271,7 +279,8 @@ impl DriveIndex for SqliteDriveIndex {
             match get_item(&tx, owner, &item.id)? {
                 Some(current) if &current != item => return Err(rusqlite::Error::InvalidQuery),
                 Some(_) => {}
-                None if crate::schema::generation(&tx)? == observed => {
+                None if crate::schema::generation(&tx)? >= observed &&
+                    !tx.prepare("SELECT 1 FROM feed_observations WHERE account_id=?1 AND item_id IN ('',?2) AND generation>?3")?.exists(params![owner,item.id.as_str(),observed])?=>{
                     insert_item(&tx, owner, item)?
                 }
                 None => return Err(rusqlite::Error::InvalidQuery),
@@ -396,6 +405,7 @@ impl DriveIndex for SqliteDriveIndex {
                     ItemChange::Changed(item) => (&item.id, Some(item)),
                     ItemChange::Removed(id) => (id, None),
                 };
+                tx.execute("INSERT OR REPLACE INTO feed_observations SELECT ?1,?2,generation FROM identity",params![account,id.as_str()])?;
                 if id.as_str().is_empty() {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -591,6 +601,25 @@ mod tests {
             .rebuild(&a, &drives(), &[], "before", SystemTime::now())
             .unwrap();
         let seen = index.feed_revision().unwrap();
+        let b = AccountId::new("bob");
+        index
+            .rebuild(&b, &drives(), &[], "other", SystemTime::now())
+            .unwrap();
+        index.apply_batch(&b, &[], Some("empty"), None).unwrap();
+        index
+            .apply_batch(
+                &a,
+                &[ItemChange::Removed(DriveItemId::new("different"))],
+                Some("poll"),
+                None,
+            )
+            .unwrap();
+        let independent = item("independent", "root", ItemKind::Folder);
+        index.publish_creation(&a, &independent, seen).unwrap();
+        assert_eq!(
+            index.projected(&a, &independent.id).unwrap(),
+            Some(independent)
+        );
         index
             .apply_batch(
                 &a,

@@ -1599,6 +1599,16 @@ async fn lost_response_survives_reopen_without_duplicate_create_or_trash() {
             assert!(!report.conflicts.is_empty());
             assert_eq!(fs::read(f.root.join("new.txt")).unwrap(), b"new");
             assert!(f.drive.find("docs", "new.txt").is_some());
+            fs::rename(f.root.join("new.txt"), f.root.join("renamed.txt")).unwrap();
+            for _ in 0..3 {
+                f.advance_upload_deadline();
+                assert!(!f.pass().await.conflicts.is_empty());
+                assert_eq!(f.drive.requests(), requests);
+                assert!(f.drive.find("docs", "renamed.txt").is_none());
+                assert_eq!(fs::read(f.root.join("renamed.txt")).unwrap(), b"new");
+            }
+            let u = f.state().uploads().unwrap().remove(0);
+            assert_eq!((u.writes, u.probes, u.terminal), (1, 3, true));
         }
         f.idle().await;
         assert_eq!(f.drive.requests(), requests);
@@ -3754,6 +3764,22 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
                 .unwrap()
                 .unwrap()
                 .path();
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&private).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let record = fs::read_to_string(
+                root.join("recovery/displaced-metadata")
+                    .join(private.file_name().unwrap()),
+            )
+            .unwrap();
+            assert!(
+                record.contains(f.owner.id.as_str())
+                    && record.contains("sample")
+                    && record.contains("local")
+                    && record.contains("version")
+            );
             assert_eq!(fs::read(private).unwrap(), b"other edit");
             f.pass().await;
             let created = f
@@ -3873,4 +3899,33 @@ async fn rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_ret
     assert!(f.state().uploads().unwrap().is_empty());
     assert_eq!(f.drive.requests().len(), 5);
     assert_eq!(f.drive.raw("sample"), b"keep this revision");
+}
+
+#[tokio::test]
+async fn paused_sending_reconciles_in_the_same_process_without_replay() {
+    use ports::{Intent, Journal};
+    let f = Fixture::new();
+    f.pass().await;
+    let state = f.state();
+    let mut intent = Intent::provider(
+        &f.owner.id,
+        "create",
+        None,
+        Some(&DriveItemId::new("docs")),
+        "cancelled",
+    );
+    intent.path = "My Drive/Docs/cancelled".into();
+    let op = state.enqueue(intent).unwrap();
+    state.dispatch(&op).unwrap();
+    state.manual_pause(true).unwrap();
+    assert_eq!(state.pending(&f.owner.id).unwrap()[0].phase, "sending");
+    state.manual_pause(false).unwrap();
+    SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    let current = state.pending(&f.owner.id).unwrap().remove(0);
+    assert_eq!(current.phase, "uncertain");
+    assert_eq!(op.id, current.id);
+    assert!(f.drive.requests().is_empty());
 }

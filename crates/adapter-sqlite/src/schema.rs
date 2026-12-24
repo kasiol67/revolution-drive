@@ -22,7 +22,12 @@ CREATE TABLE record_counts(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
 ";
 const TOTALS: &str = "(SELECT count(*) FROM synced_items), (SELECT count(*) FROM cursors),
     (SELECT count(*) FROM stream_names), (SELECT count(*) FROM operations), (SELECT count(*) FROM conflicts)";
-const STREAM_VERSION: i64 = 1;
+const STREAM_VERSION: i64 = 2;
+const OBSERVED: &str = "
+CREATE TABLE feed_observations (
+    account_id TEXT NOT NULL, item_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY (account_id,item_id)
+);";
 const META:&str="
 CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),profile TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>=0));
 ";
@@ -70,12 +75,13 @@ impl Kind {
         match self {
             Self::State => format!("{}{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS, BUDGET),
             Self::Stream => format!(
-                "{}{}",
+                "{}{}{}",
                 super::drive_index::SCHEMA
                     .split("-- Names mounts")
                     .next()
                     .unwrap(),
-                META
+                META,
+                OBSERVED
             ),
         }
     }
@@ -304,7 +310,9 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             }
         }
     } else {
-        let ddl = if kind == Kind::State && v == 1 {
+        let ddl = if kind == Kind::Stream && v == 1 {
+            kind.ddl().strip_suffix(OBSERVED).unwrap().to_owned()
+        } else if kind == Kind::State && v == 1 {
             format!("{}{}{}", super::SCHEMA, META, DURABLE)
         } else if kind == Kind::State && v == 2 {
             format!("{}{}{}{}", super::SCHEMA, META, DURABLE, COUNTS)
@@ -429,6 +437,13 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !new {
         match (kind, validate(&tx, kind, profile)?) {
+            (Kind::Stream, 1) => {
+                tx.execute_batch(OBSERVED)?;
+                tx.pragma_update(None, "user_version", kind.version())?;
+                validate(&tx, kind, profile)?;
+                tx.commit()?;
+                return Ok(());
+            }
             (Kind::State, old @ (1 | 2)) => {
                 if old == 1 {
                     tx.execute_batch(COUNTS)?;

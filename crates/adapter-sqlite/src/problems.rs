@@ -490,6 +490,7 @@ mod tests {
             .upload_failed(
                 &op,
                 UploadFailure {
+                    before_send: false,
                     permanent: true,
                     delay: 0,
                     rejected: false,

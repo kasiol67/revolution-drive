@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Limit each upload cycle to four rounds, honor longer provider delays and verify uncertain outcomes before allowing any further write. Keep moved sources associated with pending creates.
+- Group desktop alerts by problem and account. Add reminder preferences, Problems, manual retry and persistent tray indicators. Installed desktop checks remain pending.
+- Keep private recovery copies and their original account, path, side and version in separately protected metadata.
+
 - Save compatible recovery choices in a single review, revalidate at approval and on the next sync, and secure displaced file contents before replacement.
 
 - Replace reconstruction with confirmed setup of distinct account folders in an empty location. Preserve the previous profile and keep its work out of new queues.

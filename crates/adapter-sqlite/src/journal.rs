@@ -206,6 +206,12 @@ fn allow_operation(c: &Connection, intent: &Intent) -> rusqlite::Result<()> {
     for entry in statement.query_map([intent.account.as_str()], read)? {
         let other = entry?.intent;
         if other != *intent {
+            if other.action == "create"
+                && intent.action == "create"
+                && other.local_source().is_some()
+            {
+                verified(other.local_source() != intent.local_source())?;
+            }
             let prior = tree(&other)?;
             verified(
                 !intersects(&members, &other)
@@ -352,11 +358,14 @@ impl SqliteSyncState {
                 [&op.id],
                 |r| r.get(0),
             )?;
+            if failure.before_send && op.phase!="uncertain"{
+                verified(c.execute("UPDATE upload_budget SET writes=writes-1 WHERE operation_id=?1 AND writes>0",[&op.id])?==1)?;
+            }
             let retry = failure.rejected && op.phase != "uncertain";
             let phase = if retry { "retry" } else { "uncertain" };
             let reason = if failure.permanent {
                 "permission"
-            } else if retry {
+            } else if failure.before_send && retry {"preflight"}else if retry {
                 "rejected"
             } else {
                 "unconfirmed"
@@ -375,6 +384,13 @@ impl SqliteSyncState {
     }
 }
 impl Journal for SqliteSyncState {
+    fn abandoned(&self, op: &Operation) -> Result<(), PortError> {
+        self.change(|c|{
+            verified(op.intent.is_upload() && op.phase=="sending" && lookup(c,op)?==*op)?;
+            verified(c.execute("UPDATE upload_budget SET terminal=rounds>=4,reason='unconfirmed' WHERE operation_id=?1",[&op.id])?==1)?;
+            verified(c.execute("UPDATE operations SET phase='uncertain' WHERE operation_id=?1",[&op.id])?==1)
+        })
+    }
     fn due(&self, op: &Operation) -> Result<bool, PortError> {
         let now = clock()?;
         self.with(|c|c.prepare("SELECT 1 FROM operations JOIN upload_budget USING(operation_id) WHERE operation_id=?1 AND attempts=?2 AND phase=?3 AND retry_at<=?4 AND terminal=0 AND rounds<4")?.exists(params![op.id,op.attempts,op.phase,now]))
@@ -396,12 +412,28 @@ impl Journal for SqliteSyncState {
     ) -> Result<Vec<revolution_drive_application::ports::Reviewed>, PortError> {
         self.with(|c|c.prepare("SELECT item_id,path,decision,revision FROM conflicts WHERE account_id=?1 AND reason='review' AND decision IN ('both','local','drive')")?.query_map([account.as_str()],|r|Ok(revolution_drive_application::ports::Reviewed{id:DriveItemId::new(r.get::<_,String>(0)?),path:r.get::<_,String>(1)?.into(),effect:r.get(2)?,evidence:r.get(3)?}))?.collect())
     }
-    fn displaced(&self, bytes: u64) -> Result<std::path::PathBuf, PortError> {
+    fn displaced(
+        &self,
+        owner: &AccountId,
+        row: &revolution_drive_application::ports::Reviewed,
+        bytes: u64,
+        digest: &str,
+    ) -> Result<std::path::PathBuf, PortError> {
         self.check_dispatch()?;
         let dir = self.lease.root.join("recovery/displaced");
         super::storage::directory(&dir, true).map_err(PortError::new)?;
         super::storage::reserve(&dir, bytes).map_err(PortError::new)?;
-        Ok(dir.join(profile::id().map_err(PortError::new)?))
+        let id = profile::id().map_err(PortError::new)?;
+        let metadata = self.lease.root.join("recovery/displaced-metadata");
+        super::storage::directory(&metadata, true).map_err(PortError::new)?;
+        // An interrupted preservation may leave a reservation. Only a
+        // separately verified payload is evidence of a complete copy.
+        let record = serde_json::json!({"account":owner.as_str(),"item":row.id.as_str(),
+            "path":row.path.to_str().ok_or_else(PortError::isolation)?,
+            "version":row.evidence,"side":if row.effect=="local"{"drive"}else{"local"},
+            "bytes":bytes,"md5":digest});
+        super::storage::json(&metadata.join(&id), &record, false).map_err(PortError::new)?;
+        Ok(dir.join(id))
     }
 
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError> {
@@ -646,7 +678,11 @@ impl Journal for SqliteSyncState {
             let mut original_path=None;
             if !mappings.is_empty(){
                 let original=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),result.as_str()],super::row_to_item).optional()?;
+                if op.intent.action=="create" && let Some(inode)=op.intent.local_source(){
+                verified(original.is_none() && matches!(mappings,[Mapping::Save(item)] if item.local_inode==inode && item.path==op.intent.path && item.remote_md5==op.intent.digest))?;
+            }else{
                 verified(original.as_ref().map(|s|s.revision()).unwrap_or_default()==op.intent.revision)?;
+            }
                 if op.intent.action=="mkdir-local"{
                     verified(original.as_ref().is_none_or(|previous|previous.kind==super::SyncedKind::Folder))?;
                 }
@@ -742,6 +778,52 @@ mod retry_tests {
     use revolution_drive_application::ports::UploadFailure;
 
     #[test]
+    fn throttled_preflight_is_retryable_without_recording_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let owner = AccountId::new("one");
+        let op = state
+            .enqueue(Intent::provider(
+                &owner,
+                "stream-create",
+                None,
+                Some(&DriveItemId::new("parent")),
+                "name",
+            ))
+            .unwrap();
+        let limited = UploadFailure {
+            before_send: false,
+            rejected: false,
+            permanent: false,
+            delay: 120,
+        };
+        state.claim_upload_at(&op, 100, false).unwrap();
+        state
+            .failed_at(
+                &op,
+                PortError::new(limited).before_upload().upload_failure(),
+                101,
+            )
+            .unwrap();
+        let u = state.uploads().unwrap().remove(0);
+        assert_eq!(
+            (u.writes, u.probes, u.deadline, u.operation.phase.as_str()),
+            (0, 0, 221, "retry")
+        );
+        assert!(state.claim_upload_at(&u.operation, 220, false).is_err());
+        state.claim_upload_at(&u.operation, 221, false).unwrap();
+        state.failed_at(&u.operation, limited, 222).unwrap();
+        let op = state.pending(&owner).unwrap().remove(0);
+        state.claim_upload_at(&op, 342, true).unwrap();
+        state.failed_at(&op, limited, 343).unwrap();
+        let u = state.uploads().unwrap().remove(0);
+        assert_eq!(
+            (u.writes, u.probes, u.deadline, u.operation.phase.as_str()),
+            (1, 1, 463, "uncertain")
+        );
+        assert!(state.claim_upload_at(&u.operation, 463, false).is_err());
+    }
+    #[test]
     fn deadlines_survive_restart_and_uncertain_rounds_cannot_write() {
         let dir = tempfile::tempdir().unwrap();
         let owner = AccountId::new("one");
@@ -775,6 +857,7 @@ mod retry_tests {
                 .failed_at(
                     &op,
                     UploadFailure {
+                        before_send: false,
                         rejected: probe,
                         permanent: false,
                         delay: if i == 1 { 21 } else { 0 },
@@ -849,6 +932,7 @@ mod retry_tests {
             .failed_at(
                 &op,
                 UploadFailure {
+                    before_send: false,
                     rejected: true,
                     permanent: true,
                     delay: 900,

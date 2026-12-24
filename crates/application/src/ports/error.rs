@@ -66,16 +66,26 @@ impl PortError {
 #[derive(Debug, Error, Clone, Copy)]
 #[error("upload.request")]
 pub struct UploadFailure {
+    pub before_send: bool,
     pub rejected: bool,
     pub permanent: bool,
     pub delay: u64,
 }
 impl PortError {
+    /// The provider adapter has not tried to open a session or send content.
+    pub fn before_upload(self) -> Self {
+        Self::new(UploadFailure {
+            before_send: true,
+            rejected: true,
+            ..self.upload_failure()
+        })
+    }
     pub fn upload_failure(&self) -> UploadFailure {
         self.0
             .downcast_ref::<UploadFailure>()
             .copied()
             .unwrap_or(UploadFailure {
+                before_send: false,
                 rejected: false,
                 permanent: self.is_revoked() || self.is_locked(),
                 delay: 0,

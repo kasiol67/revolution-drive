@@ -846,7 +846,11 @@ pub fn current(base: &Path) -> std::result::Result<PathBuf, PortError> {
         if !base.try_exists()? {
             return Ok(path);
         }
-        while storage::inspect(&path.join("successor.json"))? {
+        while match fs::symlink_metadata(path.join("successor.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+            Ok(_) => storage::inspect(&path.join("successor.json"))?,
+        } {
             let next: Successor = storage::read(&path.join("successor.json"))?;
             let old: Installation = storage::read(&path.join("installation.json"))?;
             let incident: Incident = storage::read(&path.join("recovery.json"))?;
@@ -870,7 +874,7 @@ pub fn current(base: &Path) -> std::result::Result<PathBuf, PortError> {
 pub fn replace(
     root: &Path,
     report: &Incident,
-    prepare: impl FnOnce(&Path) -> std::result::Result<(), PortError>,
+    prepare: impl FnOnce(&Path) -> std::result::Result<Vec<(PathBuf, File)>, PortError>,
 ) -> std::result::Result<(), PortError> {
     let run = || -> Result<()> {
         let dir = storage::directory(root, false)?;
@@ -897,7 +901,10 @@ pub fn replace(
             owner: next.id,
         };
         report.check_loss(root)?;
-        prepare(&path)?;
+        let destinations = prepare(&path)?;
+        if destinations.is_empty() {
+            return Err("recovery.no_destinations".into());
+        }
         // A returned disk or an independent incident invalidates authorization
         // even if it appeared while the destination was being prepared.
         let current = report.check_loss(root)?;
@@ -909,6 +916,26 @@ pub fn replace(
             || current.committing != previous.committing
         {
             return Err("recovery.changed".into());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let mut identities = std::collections::BTreeSet::new();
+        let parent = destinations[0].0.parent().ok_or("recovery.root")?;
+        if fs::read_dir(parent)?.count() != destinations.len() {
+            return Err("recovery.contents".into());
+        }
+        for (child, pin) in &destinations {
+            let a = pin.metadata()?;
+            let b = fs::symlink_metadata(child)?;
+            if child.parent() != Some(parent)
+                || child.canonicalize()? != *child
+                || !b.is_dir()
+                || b.mode() & 0o077 != 0
+                || (a.dev(), a.ino()) != (b.dev(), b.ino())
+                || !identities.insert((a.dev(), a.ino()))
+                || fs::read_dir(child)?.next().is_some()
+            {
+                return Err("recovery.changed".into());
+            }
         }
         storage::json(&root.join("successor.json"), &link, false)
     };

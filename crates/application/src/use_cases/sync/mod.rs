@@ -388,7 +388,14 @@ where
                     });
                 }
             }
-            for operation in journal.pending(&account.id).map_err(AppError::Storage)? {
+            for mut operation in journal.pending(&account.id).map_err(AppError::Storage)? {
+                if operation.intent.is_upload()
+                    && operation.intent.stage.is_none()
+                    && operation.phase == "sending"
+                {
+                    journal.abandoned(&operation).map_err(AppError::Storage)?;
+                    operation.phase = "uncertain".into();
+                }
                 let target = &operation.intent;
                 if protected
                     .iter()
@@ -404,6 +411,30 @@ where
                     inode: 0,
                     digest: target.digest.clone(),
                 };
+                if target.action == "create" {
+                    let source = target.local_source();
+                    let at_origin = source.is_some_and(|inode| {
+                        local.get(&target.path).is_some_and(|m| m.inode == inode)
+                    });
+                    for (path, meta) in &local {
+                        if meta.is_dir || path == &target.path {
+                            continue;
+                        }
+                        // A moved source remains part of the same intent. If no
+                        // identity survives, hold all otherwise unassigned files.
+                        if Some(meta.inode) == source
+                            || (!at_origin && !state.values().any(|s| s.path == *path))
+                        {
+                            protected.push(crate::ports::ConflictHold {
+                                path: path.clone(),
+                                ..protect()
+                            });
+                        }
+                    }
+                    if !at_origin {
+                        protected.push(protect());
+                    }
+                }
                 if upload {
                     if target.stage.is_some() {
                         continue;
@@ -425,8 +456,14 @@ where
                         // a listing, even when it contains exactly one matching name.
                         if target.action == "create"
                             && let Some(parent) = &target.parent
+                            && let Err(e) = self.drive.fresh_children(&token, parent).await
                         {
-                            let _ = self.drive.fresh_children(&token, parent).await;
+                            journal
+                                .upload_failed(&operation, e.upload_failure())
+                                .map_err(AppError::Storage)?;
+                            protected.push(protect());
+                            report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                            continue;
                         }
                     }
                 }
@@ -494,6 +531,15 @@ where
                     Ok(None) => {}
                     Err(e) => {
                         if upload {
+                            if let AppError::Drive(error) = &e {
+                                journal
+                                    .upload_failed(&operation, error.upload_failure())
+                                    .map_err(AppError::Storage)?;
+                                protected.push(protect());
+                                report
+                                    .conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                                continue;
+                            }
                             journal.uncertain(&operation).map_err(AppError::Storage)?
                         }
                         return Err(e);
