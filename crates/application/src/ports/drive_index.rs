@@ -19,6 +19,27 @@ pub struct IndexStatus {
 /// content), so its folders can be listed without asking Drive. Kept up to
 /// date from Drive's change feed and by what this computer changes there.
 pub trait DriveIndex: Sync {
+    fn journal(&self) -> Option<&dyn super::Journal>;
+    /// Capture before the provider request. A newer event can remove even an unseen ID.
+    fn feed_revision(&self) -> Result<i64, PortError>;
+    /// Publish only if the projection is still absent or already identical.
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        observed: i64,
+    ) -> Result<(), PortError>;
+    /// Identities already observed before dispatching a create.
+    fn known_ids(
+        &self,
+        account: &AccountId,
+    ) -> Result<std::collections::HashSet<DriveItemId>, PortError>;
+    /// A concurrent feed event may have arrived before the creation receipt.
+    fn projected(
+        &self,
+        account: &AccountId,
+        id: &DriveItemId,
+    ) -> Result<Option<DriveItem>, PortError>;
     /// `None` until the whole Drive was listed into it once.
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError>;
 
@@ -40,9 +61,18 @@ pub trait DriveIndex: Sync {
         account: &AccountId,
         changes: &[ItemChange],
         cursor: Option<&str>,
-    ) -> Result<Vec<DriveItemId>, PortError>;
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        self.apply_batch(account, changes, cursor, None)
+    }
 
-    fn set_drives(&self, account: &AccountId, drives: &[Drive]) -> Result<(), PortError>;
+    /// The drive roots, ordered changes and cursor belong to the same feed batch.
+    fn apply_batch(
+        &self,
+        account: &AccountId,
+        changes: &[ItemChange],
+        cursor: Option<&str>,
+        drives: Option<&[Drive]>,
+    ) -> Result<Vec<DriveItemId>, PortError>;
 
     /// My Drive first, then shared drives, as `DriveService::drives`.
     fn drives(&self, account: &AccountId) -> Result<Vec<Drive>, PortError>;
@@ -60,26 +90,60 @@ pub trait DriveIndex: Sync {
         folder: &DriveItemId,
     ) -> Result<HashMap<DriveItemId, String>, PortError>;
 
-    /// Records the local names a mount shows in `folder` where numbering
-    /// alone would not tell them (same-name siblings), replacing those
-    /// recorded before, so they stay the same after a restart and every
-    /// process names those items alike. Kept across rebuilds. It may skip
-    /// recording while the index is busy (rebuilding): callers record again
-    /// whenever what they show differs from what is recorded.
+    /// Store the full assignment, including plain names. Reject stale listings
+    /// so an older reader cannot replace a newer naming decision.
+    fn compare_local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+        expected: &HashMap<DriveItemId, String>,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError>;
+
+    /// Replace the current assignments if there is no intervening writer.
     fn set_local_names(
         &self,
         account: &AccountId,
         folder: &DriveItemId,
         names: &HashMap<DriveItemId, String>,
-    ) -> Result<(), PortError>;
+    ) -> Result<(), PortError> {
+        self.compare_local_names(account, folder, &self.local_names(account, folder)?, names)
+    }
 
     /// Deletes the account's index (when the account is removed).
     fn forget(&self, account: &AccountId) -> Result<(), PortError>;
 }
 
 impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
+    fn feed_revision(&self) -> Result<i64, PortError> {
+        (**self).feed_revision()
+    }
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        observed: i64,
+    ) -> Result<(), PortError> {
+        (**self).publish_creation(account, item, observed)
+    }
+    fn journal(&self) -> Option<&dyn super::Journal> {
+        (**self).journal()
+    }
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError> {
         (**self).status(account)
+    }
+    fn known_ids(
+        &self,
+        account: &AccountId,
+    ) -> Result<std::collections::HashSet<DriveItemId>, PortError> {
+        (**self).known_ids(account)
+    }
+    fn projected(
+        &self,
+        account: &AccountId,
+        id: &DriveItemId,
+    ) -> Result<Option<DriveItem>, PortError> {
+        (**self).projected(account, id)
     }
 
     fn rebuild(
@@ -93,17 +157,14 @@ impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
         (**self).rebuild(account, drives, items, cursor, built)
     }
 
-    fn apply(
+    fn apply_batch(
         &self,
         account: &AccountId,
         changes: &[ItemChange],
         cursor: Option<&str>,
+        drives: Option<&[Drive]>,
     ) -> Result<Vec<DriveItemId>, PortError> {
-        (**self).apply(account, changes, cursor)
-    }
-
-    fn set_drives(&self, account: &AccountId, drives: &[Drive]) -> Result<(), PortError> {
-        (**self).set_drives(account, drives)
+        (**self).apply_batch(account, changes, cursor, drives)
     }
 
     fn drives(&self, account: &AccountId) -> Result<Vec<Drive>, PortError> {
@@ -126,13 +187,14 @@ impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
         (**self).local_names(account, folder)
     }
 
-    fn set_local_names(
+    fn compare_local_names(
         &self,
         account: &AccountId,
         folder: &DriveItemId,
+        expected: &HashMap<DriveItemId, String>,
         names: &HashMap<DriveItemId, String>,
     ) -> Result<(), PortError> {
-        (**self).set_local_names(account, folder, names)
+        (**self).compare_local_names(account, folder, expected, names)
     }
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {

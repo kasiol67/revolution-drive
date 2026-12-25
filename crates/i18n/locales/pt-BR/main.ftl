@@ -1,4 +1,6 @@
 app-name = Revolution Drive
+desktop-comment = Cliente do Google Drive em desenvolvimento
+desktop-description = Cliente independente do Google Drive para Linux com configuração local do OAuth. Use apenas dados de teste descartáveis.
 
 ## Shared
 
@@ -8,7 +10,7 @@ account-removed = Conta { $email } desvinculada. Os arquivos locais foram mantid
 account-added = Conta { $email } vinculada.
 quota-used = { $used } de { $total } usados ({ $free } livres)
 quota-used-unlimited = { $used } usados
-auth-callback-success = Login concluído. Você pode fechar esta aba e voltar ao Revolution Drive.
+auth-callback-success = Volte ao Revolution Drive para conferir o resultado do login. Você pode fechar esta guia.
 auth-callback-failure = O login não foi concluído. Volte ao Revolution Drive e tente novamente.
 
 # Folders created inside each account folder. Chosen once, on first use.
@@ -43,6 +45,9 @@ sync-part-nothing = nada mudou
 sync-conflict-copy = Alterado aqui e no Google Drive; a sua versão foi mantida como { $path }
 conflict-type-clash = Mantido como está: um arquivo e uma pasta têm o mesmo nome
 conflict-read-only = As suas alterações ficam neste computador: você não pode editar este arquivo no Google Drive
+conflict-local-version = Não foi possível verificar a cópia local. As duas versões foram preservadas. Confira as duas antes de sincronizar este item.
+conflict-remote-deletion = O original não está no Google Drive. A cópia local está segura. Confira o conflito antes de enviá-la.
+conflict-deletion-unconfirmed = O item local não foi encontrado. Confira o local original antes de movê-lo para a lixeira do Google Drive.
 conflict-cannot-delete = Restaurado: você não pode apagar este item no Google Drive
 sync-started = { $email }: sincronizando…
 # Inserted in file names, e.g. "report (conflict copy 2026-10-23 14-30).pdf".
@@ -101,7 +106,7 @@ cache-cleared = { $freed } liberados. Os arquivos são baixados novamente ao ser
 
 ## CLI
 
-cli-about = Sincronize suas contas do Google Drive com pastas locais.
+cli-about = Cliente independente do Google Drive para Linux com configuração local do OAuth. Use apenas dados de teste descartáveis.
 cli-heading-usage = Uso:
 cli-heading-commands = Comandos
 cli-heading-arguments = Argumentos
@@ -112,7 +117,7 @@ cli-account-about = Gerenciar contas Google vinculadas
 cli-account-list-about = Listar contas vinculadas
 cli-account-remove-about = Desvincular uma conta (os arquivos locais são mantidos)
 cli-account-remove-email = E-mail da conta a desvincular
-cli-account-add-about = Vincular uma conta Google (abre o navegador para fazer login)
+cli-account-add-about = Vincular uma conta do Google no navegador
 cli-account-status-about = Mostrar o uso de armazenamento das contas vinculadas
 cli-account-status-email = Apenas esta conta (padrão: todas)
 cli-account-add-waiting = Aguardando o login…
@@ -126,7 +131,7 @@ cli-sync-about = Escolher o que sincronizar
 cli-sync-folders-about = Listar os drives, ou as subpastas de uma pasta, marcando as selecionadas com [x]
 cli-sync-folders-folder = Id da pasta (padrão: listar os drives da conta)
 cli-sync-select-about = Sincronizar uma pasta e tudo o que há dentro dela
-cli-sync-deselect-about = Parar de sincronizar uma pasta
+cli-sync-deselect-about = Excluir uma pasta da sincronização (indisponível nesta versão)
 cli-sync-folder-id = Id da pasta ou do drive, como mostrado por "sync folders"
 cli-account-email = E-mail da conta
 cli-settings-sync-root = Pasta de sincronização: { $path }
@@ -142,8 +147,8 @@ cli-no-folders = Nenhuma subpasta.
 cli-sync-run-about = Baixar as pastas selecionadas de uma ou de todas as contas
 cli-sync-run-email = Apenas esta conta (padrão: todas)
 cli-sync-nothing-selected = { $email }: nada selecionado. Escolha pastas com "revolution-drive sync select".
-cli-sync-keep-local = Manter os arquivos baixados como arquivos comuns, sem atualizações
-cli-sync-remove-local = Remover os arquivos baixados deste computador (eles continuam no Google Drive)
+cli-sync-keep-local = Opção antiga indisponível nesta versão
+cli-sync-remove-local = A remoção de cópias locais está indisponível nesta versão
 cli-folder-deselected-removed = Pasta desmarcada. { $removed ->
     [one] 1 item removido deste computador.
    *[other] { $removed } itens removidos deste computador.
@@ -192,6 +197,11 @@ cli-cache-limit-set = O cache agora pode usar até { $limit }.
 
 ## GUI
 
+gui-files-left = { $count ->
+    [one] Falta { $count } arquivo
+   *[other] Faltam { $count } arquivos
+}
+gui-export-replace-body = O aplicativo converterá o arquivo { $format } de volta e substituirá todo o conteúdo do documento original do Google. Quem tiver acesso ao documento também verá a alteração. Parte da formatação ou alguns recursos podem ser perdidos.
 gui-accounts-title = Contas
 gui-no-accounts-title = Nenhuma conta
 gui-no-accounts-description = As contas Google vinculadas aparecerão aqui.
@@ -211,7 +221,7 @@ gui-main-menu = Menu principal
 gui-preferences = Preferências
 gui-about = Sobre o Revolution Drive
 gui-quit = Sair
-gui-about-comments = Seu Google Drive no Linux: sincronize pastas nos dois sentidos, ou transmita o Drive inteiro e baixe os arquivos só quando abri-los.
+gui-about-comments = Cliente independente do Google Drive para Linux com configuração local do OAuth. Use apenas dados de teste descartáveis.
 gui-about-contributors = Contribuidores do Revolution Drive
 gui-storage = Armazenamento
 gui-sync-group = Sincronização
@@ -249,10 +259,10 @@ gui-open-folder = Abrir pasta
 gui-sync-root = Pasta de sincronização
 gui-sync-root-change = Alterar…
 gui-sync-root-note = Cada conta ganha a sua própria pasta dentro dela. Ao alterá-la, os arquivos sincronizados são movidos.
-gui-deselect-title = Parar de sincronizar “{ $name }”?
-gui-deselect-body = Os arquivos baixados podem ser removidos deste computador, continuando disponíveis no Google Drive, ou mantidos como arquivos comuns que não serão mais atualizados. Arquivos que você alterou neste computador são sempre mantidos.
-gui-deselect-keep = Manter arquivos
-gui-deselect-remove = Remover arquivos
+gui-deselect-title = Excluir a pasta “{ $name }” da sincronização
+gui-deselect-body = A exclusão de pastas da sincronização está desativada nesta versão. Os arquivos neste computador e no Google Drive permanecerão inalterados.
+gui-deselect-keep = Opção indisponível
+gui-deselect-remove = Remoção indisponível
 gui-deselect-removed = { $removed ->
     [one] 1 item removido deste computador
    *[other] { $removed } itens removidos deste computador
@@ -327,11 +337,11 @@ error-invalid-email = Endereço de e-mail inválido: { $email }
 error-storage = Não foi possível acessar os dados armazenados: { $details }
 error-no-config-dir = Não foi possível determinar o diretório de configuração ($HOME está definido?).
 error-missing-credentials = Não há credenciais salvas para { $email }. Adicione a conta novamente.
-error-auth = Falha no login: { $details }
+error-auth = Falha na autorização. Verifique a conexão e tente de novo. Se o acesso foi revogado, vincule a conta novamente.
 error-credentials = Não foi possível acessar o chaveiro do sistema: { $details }
 error-drive = Falha na requisição ao Google Drive: { $details }
-error-oauth-client-missing = O login do Google está desativado nesta versão de desenvolvimento até que a configuração local segura esteja disponível.
-error-invalid-sync-root = A pasta de sincronização precisa ser um caminho absoluto: { $path }
+error-oauth-client-missing = Importe um cliente de computador com account import ou escolha um perfil salvo com account add --profile.
+error-invalid-sync-root = Escolha um caminho absoluto sem links simbólicos e separado dos dados privados do aplicativo. { $path }
 error-not-a-folder = Não é uma pasta: { $id }
 error-sync-in-progress = Esta conta já está sendo sincronizada, por este ou por outro processo do Revolution Drive.
 error-dbus = Não foi possível usar o barramento da sessão (D-Bus): { $details }
@@ -344,3 +354,249 @@ error-pending-uploads = { $count ->
    *[other] { $count } arquivos gravados na pasta transmitida ainda não estão no Google Drive. Tente de novo depois que forem enviados.
 }
 error-mount-not-empty = A pasta { $path } não está vazia, então o Google Drive transmitido não pode ser mostrado nela. Mova o conteúdo dela para outro lugar.
+
+# First-run accessibility labels for installed application checks.
+gui-oauth-setup-title = Configurar o login do Google
+gui-language-label = Idioma
+gui-language-system = Idioma do sistema
+gui-language-name = Português (Brasil)
+gui-apply = Aplicar
+gui-oauth-setup-body = Selecione + para importar o JSON de um cliente OAuth para computador ou inserir os dados dele. Digite sua senha do Google somente no site do Google no navegador.
+gui-oauth-saved = Usar perfil salvo
+gui-oauth-custom = Salvar cliente e continuar
+gui-oauth-import = Importar JSON
+gui-oauth-client-id = ID do cliente OAuth
+gui-oauth-client-secret = Chave secreta do cliente OAuth
+gui-keyring-title = Armazenamento seguro indisponível
+gui-keyring-body = Desbloqueie o chaveiro do sistema e tente novamente. O acesso está pausado até o armazenamento estar disponível.
+gui-retry = Tentar novamente
+cli-oauth-import = Salvar um cliente OAuth para computador de um arquivo JSON ou digitar os dois valores em um terminal privado
+cli-oauth-forget = Remover um perfil local de cliente OAuth sem uso
+error-oauth-remove = Não foi possível remover este perfil. Verifique o chaveiro e desconecte as contas vinculadas primeiro.
+error-oauth-input = Cliente inválido. Verifique o arquivo JSON ou digite os dois valores em um terminal ou no aplicativo.
+oauth-input-guidance = Importe um cliente OAuth para computador ou insira os dados dele. Digite sua senha do Google somente no site do Google no navegador.
+error-isolation = Confira a conta, as pastas montadas e a seleção off-line. Tente novamente quando as outras alterações terminarem.
+error-vault-durability = A alteração das credenciais está ativa. Ela pode ser perdida se ocorrer uma falha. Confira o perfil e a conta antes de tentar novamente.
+
+# Safety review actions. Keep the desktop notification free of private details.
+mass-notification = Atividade incomum em arquivos detectada. A sincronização de todas as contas está pausada.
+mass-details = Mostrar detalhes das alterações
+mass-close = Fechar aplicativo
+mass-approve = Tenho a situação sob controle
+recovery-paused = Banco de dados restaurado. A sincronização ficará pausada até você analisar e aprovar o relatório atual, mesmo sem diferenças.
+recovery-keep = Manter em pausa
+recovery-approve = Aprovar e retomar a sincronização
+history-privacy = O Revolution Drive armazena o conteúdo dos arquivos e os metadados no histórico sem criptografá-los.
+history-restore = Restaurar como uma nova versão e sincronizar
+history-copy = Restaurar como arquivo separado. A cópia será enviada se estiver em uma pasta sincronizada.
+history-save = Salvar como. O arquivo será enviado se você o salvar em uma pasta sincronizada.
+space-shortfall = São necessários { $required }. Há { $available } disponíveis. Libere mais { $missing }. O arquivo atual permanece inalterado.
+mass-count =
+    { $count ->
+        [one] { $count } arquivo
+       *[other] { $count } arquivos
+    }
+
+recovery-blocked = A sincronização está pausada. Verifique o armazenamento local privado, a compatibilidade dos bancos de dados e a recuperação. Preserve os bancos de dados e os arquivos pendentes.
+
+profile-create = Criar um novo perfil local
+profile-needed = Em uma instalação nova, crie aqui um perfil local ou execute revolution-drive initialize. Se já usou esta instalação, pare e verifique onde estão os dados.
+backup-failed = Falha ao criar a cópia do banco de dados. Preserve as cópias existentes e verifique o armazenamento local.
+
+analysis-run = Executar análise de recuperação
+analysis-incomplete = A análise está incompleta ou desatualizada. A sincronização continua pausada. Verifique o acesso e repita a análise.
+analysis-report = Incidente { $incident }, revisão { $revision }. Cópia de { $date }. Cópias rejeitadas { $rejected }. Contas { $accounts }. Registros verificados { $verified }. Diferenças ou verificações pendentes { $differences }. Sincronização pausada.
+analysis-prompt = Digite APPROVE para aprovar o relatório e permitir a sincronização após nova verificação. Pressione Enter para manter a pausa.
+
+reconstruct-start = Configurar as contas novamente
+reconstruct-needed = Escolha uma pasta de sincronização nova e vazia. Os arquivos anteriores e as alterações não enviadas permanecerão no local original.
+setup-missing = O banco de sincronização e os backups correspondentes estão ausentes.
+setup-rejected = O banco de sincronização está ausente. Nenhum backup passou na verificação.
+setup-damaged = O banco de sincronização está danificado. Não há backup válido.
+setup-retry = Repetir detecção
+setup-folder = Caminho completo de uma pasta nova e vazia
+setup-invalid = Verifique as contas e a pasta. Use um local acessível e vazio fora das pastas anteriores e dos dados do aplicativo.
+setup-summary = Confirme cada local anterior e novo. Configurações antigas podem não identificar a pasta original. Escolha uma pasta nova e vazia. O trabalho pendente fica no perfil anterior. Os downloads só começam após selecionar as pastas novamente.
+setup-confirm = Digite SETUP para confirmar esta conta.
+setup-apply = Confirmar novos locais
+setup-done = Configuração salva. Reabra o aplicativo e escolha as pastas de cada conta.
+review-count = Bloqueios pendentes { $count }
+review-select = Selecionar arquivos visíveis
+review-sort = Inverter ordem de contas e caminhos
+review-local = Usar local
+review-drive = Usar Drive
+review-both = Manter ambas
+review-later = Mais tarde
+review-preview = Compatíveis { $apply } · Ignorados por segurança { $skip }
+review-save = Salvar estas decisões
+review-queued = Esta edição local está na fila. O envio ainda não começou.
+review-queued-local = Após a aprovação, o aplicativo salvará uma cópia privada da versão do Drive. A atualização na fila substituirá essa versão para todos os colaboradores.
+review-queued-drive = A aprovação cancela o envio na fila. O aplicativo salvará a edição local em uma cópia privada de recuperação antes de baixar a versão do Drive.
+review-queued-both = A aprovação cancela a atualização na fila. O Drive mantém o original. O aplicativo salvará uma cópia privada da edição e enviará outro arquivo com o nome a seguir. Os colaboradores poderão vê-lo.
+review-queued-later = A edição continuará na fila. A recuperação e a sincronização continuarão pausadas.
+review-local-body = O arquivo local substituirá a versão do Drive para todos após salvar uma cópia protegida.
+review-drive-body = Baixar a versão do Drive. As alterações locais ficam em uma cópia privada.
+review-both-body = O Drive mantém o nome. A edição local será sincronizada com o nome a seguir e poderá ser vista por colaboradores. Uma cópia particular da edição também será salva.
+problems-title = Problemas
+problem-retry = Tentar transferência novamente
+problem-retry-all = Tentar novamente todas as transferências permitidas
+problem-stale = O problema está indisponível ou mudou. Confira os problemas atuais.
+problem-empty = Não há problemas no momento
+problem-queued = Na fila para verificação na próxima sincronização permitida.
+problem-unconfirmed = Não foi possível confirmar o envio
+problem-allocation = Não foi possível reservar identificadores no Drive. Os arquivos continuam no dispositivo. Verifique o acesso e tente novamente após o prazo do provedor.
+problem-failed = Falha no envio
+problem-wait = Envio pendente
+problem-rounds = Envios { $writes } · Verificações { $checks } · Última tentativa { $time } · Próxima tentativa a partir de { $next }
+problem-permissions = Confira o acesso e o espaço disponível antes de tentar novamente.
+problem-verify = Resultado desconhecido. Mantenha as duas versões. A nova tentativa verifica a transferência original sem reenviar.
+problem-rejected = O serviço recusou a solicitação. Tente novamente após a espera.
+problem-offline = Verifique a conexão
+problem-conflict = Confira os conflitos antes de continuar
+problem-download = Verifique o download e o espaço disponível
+problem-signin = Verifique o login e desbloqueie o chaveiro
+problem-storage = Confira o espaço, as permissões e os backups
+problem-technical = Mostrar detalhes técnicos
+problem-copy = Copiar erro sem dados privados
+tray-active = Sincronizando
+reminder-label = Lembretes de problemas
+reminder-auto = Automático
+reminder-5 = A cada 5 minutos
+reminder-15 = A cada 15 minutos
+reminder-30 = A cada 30 minutos
+reminder-60 = A cada 60 minutos
+reminder-once = Apenas a primeira notificação
+review-accounts = Todas as contas
+review-types = Todas as diferenças
+review-competing = Ambas as versões
+review-local-only = Somente local
+review-drive-only = Somente no Drive
+review-pending = Operações pendentes
+review-identity = Não foi possível verificar o item original e as duas versões. Mantenha todas as cópias e verifique o acesso. Depois, compare novamente ou procure outro backup.
+review-generation = O backup pode não incluir operações recentes. Preserve os dados e procure um backup verificado mais recente.
+review-operation = Uma operação ou conflito está sem confirmação. Preserve os dados pendentes.
+review-access = Verifique a pasta local, a montagem e as permissões de leitura e compare novamente.
+review-provider = O Drive não conseguiu verificar os arquivos atuais. Verifique a conexão e o acesso e compare novamente.
+review-changed = O perfil ou a seleção mudou. Verifique as contas e compare novamente.
+review-owner = A conta original está indisponível. Verifique a lista de contas e o acesso.
+mass-breakdown = Um arquivo pode ter várias alterações. Adicionados { $add } · Substituídos { $replace } · Removidos { $remove } · Renomeados { $rename } · Extensão alterada { $extension }. Preserve os arquivos pendentes e verifique todos os dispositivos antes de retomar.
+problem-schedule = Solicitações ao Drive pausadas
+problem-schedule-detail = Não foi possível verificar o intervalo até a próxima solicitação. Mantenha os arquivos do perfil e peça ajuda para verificar a programação. Abrir esta mensagem não retoma as solicitações.
+problem-mount = Não foi possível iniciar o Stream. Verifique a pasta de montagem e o cache privado.
+setup-protected = Os dados pendentes ficam no perfil anterior. A lista inclui apenas entradas verificadas do Stream. Outros arquivos ainda podem precisar de recuperação.
+setup-inspect = Ver arquivos pendentes do Stream
+
+## Diagnostics and recovery review
+diag-title = Diagnóstico
+diag-advanced = Avançado
+diag-status = Estado do aplicativo
+diag-activity = Histórico de atividades
+diag-databases = Bancos de dados
+diag-backups = Backups
+diag-journal = Registro de operações
+diag-report = Relatório de diagnóstico
+diag-check = Verificar a integridade novamente
+diag-checked = Última verificação
+diag-stable = Estado local verificado. Consulte o histórico de mudanças e veja o acesso às contas em Problemas.
+diag-limited = Algumas verificações estão indisponíveis. Confira o armazenamento e tente de novo. A sincronização não foi autorizada.
+diag-verified = Verificado
+diag-unavailable = Indisponível
+diag-state = Registros e operações pendentes
+diag-index = Índice de navegação do Stream
+diag-versions = Índice de versões
+diag-automatic = O Revolution Drive salva pontos de recuperação automaticamente. Escolha um backup verificado para revisar as alterações antes de retomar a sincronização.
+diag-point = Ponto de recuperação automático
+diag-audit = Última verificação completa do registro
+diag-active = Dados ativos do registro
+diag-snapshot-size = Backups dos bancos de dados
+diag-incident-files = Arquivos de incidentes de recuperação
+diag-incident-allocated = Espaço em disco usado pelos arquivos de recuperação
+diag-reserved-here = Espaço reservado para esta instalação
+diag-space-shortfall = Espaço adicional necessário para a maior operação em espera
+diag-reserved-volume = Total reservado neste volume, incluindo esta instalação
+diag-allocated = Espaço em disco usado pelos backups e pelo registro
+diag-wal = Registro de gravação do banco de dados
+diag-growth = O espaço de recuperação está crescendo de forma inesperada. Verifique os backups incompletos e o espaço disponível.
+diag-retention-waiting = Cópias extras são mantidas enquanto um leitor ou ponto de restauração precisar delas ou até a manutenção terminar.
+diag-pinned = As alterações pendentes ainda precisam do histórico anterior. Os dados protegidos foram mantidos.
+diag-hourly = Por hora
+diag-daily = Diário
+diag-pre-migration = Antes da atualização
+diag-pre-recovery = Antes da recuperação
+diag-copies = Backups verificados { $valid } · Recusados na verificação de identidade ou integridade { $bad }
+diag-restore = Restaurar em isolamento
+diag-restore-body = O original será mantido. A sincronização ficará pausada até nova comparação e aprovação. Feche os outros clientes.
+diag-done = Verifique novamente para ver o novo estado.
+diag-rescan = Procurar backups mais recentes
+diag-interval = Intervalo verificado { $start } – { $end } · { $size } B. Backups e operações pendentes protegem registros anteriores.
+diag-technical = Detalhes técnicos
+diag-reveal = Verificar acesso e mostrar nomes locais
+diag-search = Pesquisar atividade
+diag-date = Data ou hora
+diag-action = Ação
+diag-result = Resultado
+diag-next = Próxima página
+diag-prev = Página anterior
+diag-empty = Nenhum registro correspondente no histórico disponível.
+diag-hour = Última hora
+diag-day = Últimas 24 horas
+diag-week = Últimos 7 dias
+diag-custom = Intervalo personalizado
+diag-from = De, por exemplo 2026-01-01T10:00:00Z
+diag-until = Até (sem incluir), por exemplo 2026-01-01T12:00:00+01:00
+diag-preview = Visualizar os dois arquivos
+diag-save = Salvar ZIP local
+diag-saved = ZIP salvo localmente.
+diag-total = Mudanças registradas no período { $count }
+diag-partial = Cobertura parcial. Eventos antigos, versões do sistema e verificações indisponíveis podem faltar.
+diag-private = Sem nomes, caminhos ou registros brutos. Escolha um novo arquivo fora das pastas gerenciadas. Nada é enviado. Você decide se quer compartilhar.
+diag-failed = Confira datas, espaço e acesso. Atualize a prévia e escolha um novo arquivo local.
+diag-ack = Revisei o resumo final
+diag-ack-cli = Digite REVIEW após revisar o resumo atual.
+diag-held = Aprovar recuperação e manter a pausa
+diag-require = Salve todas as decisões e revise o resumo final. Outras pausas continuam em vigor.
+diag-skipped = Excluído desta escolha
+diag-cursor = Verificação em segundo plano
+diag-name = Nome do Stream
+diag-mapping = Associação de arquivo
+diag-operation = Operação de arquivo
+diag-upload = Envio
+diag-download = Download
+diag-trash = Mover para a lixeira
+diag-conflict = Conflito
+diag-queued = Na fila
+diag-sending = Em andamento
+diag-uncertain = Resultado desconhecido
+diag-confirmed = Confirmado
+diag-preserved = Preservado
+diag-retry = Nova tentativa pendente
+diag-recorded = Registrado
+diag-blocked = Bloqueado
+diag-class-manual = Manual
+diag-reopen = A sincronização está pausada. Feche todos os clientes do Revolution Drive e abra o aplicativo novamente para revisar esta cópia.
+diag-recovered-creates = Operações do Drive verificadas após a perda da resposta · { $count }
+diag-recovered = Transações verificadas desde o backup { $count }
+diag-approved = Recuperação aprovada. A sincronização continua pausada.
+diag-gap = Não é possível verificar o intervalo { $start } – { $end }. Mantenha a pausa. Confira o armazenamento e procure um backup verificado mais recente.
+diag-coverage = Histórico disponível · { $dates }
+diag-advice = Confira o armazenamento e o acesso às contas em Problemas. Revise a recuperação antes de retomar.
+
+temporary-title = Sincronizar arquivos temporários
+temporary-help = Vale para todas as contas. Aplique as alterações abaixo. Documentos finalizados são sincronizados mesmo com a opção desativada. Ativá-la pode compartilhar arquivos incompletos e excluir uma cópia sincronizada pode mover o arquivo para a lixeira do Drive. Desativá-la mantém as cópias existentes.
+temporary-patterns = Nomes temporários, um padrão por linha. Por exemplo, *.tmp corresponde a nomes que terminam em .tmp. Use ? para um caractere e * para qualquer quantidade. Maiúsculas e minúsculas são diferentes.
+temporary-reset = Restaurar padrões
+temporary-invalid = Use até 64 padrões de nome com no máximo 255 bytes cada. Remova linhas vazias, caminhos, caracteres de controle e padrões formados apenas por curingas.
+temporary-saved = Configurações de arquivos temporários salvas.
+temporary-failed = Não foi possível salvar. Aguarde o fim da sincronização e reabra as configurações.
+review-search = Pesquisar arquivos e contas
+diag-protection-deferred = Não há espaço livre suficiente para continuar. Libere espaço na unidade afetada. O Revolution Drive fará uma nova verificação automaticamente.
+diag-protection-held = Não foi possível verificar a proteção. As alterações estão pausadas. Verifique o espaço livre e o relatório de recuperação. Feche todos os clientes e reinicie para verificar novamente.
+diag-protection-check = Abra o diagnóstico e verifique a proteção automática.
+diag-interrupted-trial = Restaram arquivos de um teste de migração ou recuperação. Preserve esses arquivos para análise e verifique novamente.
+diag-incomplete-copy = Um backup incompleto impede a limpeza do histórico. Restaure os arquivos ausentes e verifique novamente.
+diag-before-repair = Antes do reparo
+diag-epoch = Geração do registro
+diag-archive-chain = Histórico arquivado
+diag-copy-chain = Histórico desde esta cópia
+diag-broken-chain = Falha na verificação
+problem-parent-access = O Drive não confirmou a permissão para adicionar itens a uma pasta. Confira o acesso e tente de novo após o período de espera.

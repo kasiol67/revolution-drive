@@ -83,6 +83,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -346,6 +355,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -379,6 +397,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -435,6 +462,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -466,6 +504,18 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "endi"
@@ -2034,6 +2084,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2327,6 +2389,7 @@ version = "0.1.0"
 dependencies = [
  "revolution-drive-application",
  "revolution-drive-domain",
+ "rustix",
  "tempfile",
 ]
 
@@ -2368,25 +2431,36 @@ name = "revolution-drive-adapter-google"
 version = "0.1.0"
 dependencies = [
  "humantime",
+ "jiff",
+ "oauth2",
  "revolution-drive-application",
  "revolution-drive-domain",
- "oauth2",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
 name = "revolution-drive-adapter-keyring"
 version = "0.1.0"
 dependencies = [
+ "oo7",
  "revolution-drive-application",
  "revolution-drive-domain",
- "oo7",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -2394,9 +2468,10 @@ name = "revolution-drive-adapter-localfs"
 version = "0.1.0"
 dependencies = [
  "md-5 0.11.0",
+ "notify",
  "revolution-drive-application",
  "revolution-drive-domain",
- "notify",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2407,9 +2482,15 @@ dependencies = [
 name = "revolution-drive-adapter-sqlite"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
+ "postcard",
  "revolution-drive-application",
  "revolution-drive-domain",
  "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -2419,20 +2500,24 @@ version = "0.1.0"
 dependencies = [
  "md-5 0.11.0",
  "revolution-drive-domain",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "revolution-drive-cli"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "clap",
  "revolution-drive-adapter-dbus",
  "revolution-drive-application",
  "revolution-drive-composition",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "rustix",
  "tokio",
 ]
 
@@ -2441,6 +2526,7 @@ name = "revolution-drive-composition"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "md-5 0.11.0",
  "revolution-drive-adapter-cache",
  "revolution-drive-adapter-config",
  "revolution-drive-adapter-dbus",
@@ -2452,8 +2538,14 @@ dependencies = [
  "revolution-drive-application",
  "revolution-drive-domain",
  "revolution-drive-i18n",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "zbus",
+ "zip",
 ]
 
 [[package]]
@@ -2484,6 +2576,7 @@ dependencies = [
 name = "revolution-drive-i18n"
 version = "0.1.0"
 dependencies = [
+ "fluent-syntax",
  "fluent-templates",
  "jiff",
  "revolution-drive-application",
@@ -3776,6 +3869,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "zip"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb2a05c7c36fde6c09b08576c9f7fb4cda705990f73b58fe011abf7dfb24168b"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "indexmap",
+ "memchr",
 ]
 
 [[package]]

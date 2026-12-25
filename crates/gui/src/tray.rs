@@ -7,42 +7,108 @@ use gtk::{gdk_pixbuf, gio, glib};
 use ksni::menu::StandardItem;
 use ksni::{MenuItem, ToolTip, TrayMethods};
 use revolution_drive_adapter_dbus::{HostStatus, STATE_PAUSED, STATE_SYNCING};
-use revolution_drive_composition::host::{self, SyncHost};
+use revolution_drive_composition::host::SyncHost;
 use revolution_drive_i18n::Localizer;
 use tokio::sync::mpsc;
 
-use crate::APP_ID;
 use crate::ctx::runtime;
+use crate::{
+    APP_ID,
+    notifications::{Badge, CATEGORY_COUNT},
+};
+use revolution_drive_composition::problems::{Category, title as issue_title};
 
 /// The project's tray icon, drawn in its own color while idle or syncing.
 const ICON: &str = include_str!("../../../data/icons/tray.svg");
 const ICON_COLOR: &str = "#38BDF8";
 const PAUSED_COLOR: &str = "#9CA3AF";
+#[cfg(test)]
 const PROBLEM_COLOR: &str = "#F59E0B";
 /// Sizes offered to the panel, which picks the closest.
 const ICON_SIZES: [i32; 6] = [16, 22, 24, 32, 48, 64];
 
-/// The tray icon per state, as pixmaps: an icon name would need the icon
-/// installed in the theme. Empty if SVG could not be loaded.
-struct Icons {
-    normal: Vec<ksni::Icon>,
-    paused: Vec<ksni::Icon>,
-    problem: Vec<ksni::Icon>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Symbol {
+    Normal,
+    Sync,
+    Paused,
+    Offline,
+    Warning,
+    Decision,
+    Critical,
+    Mass,
 }
-
-impl Icons {
-    /// Uses gdk-pixbuf, so it must run where GTK is initialized.
-    fn render() -> Self {
-        Self {
-            normal: render(ICON_COLOR),
-            paused: render(PAUSED_COLOR),
-            problem: render(PROBLEM_COLOR),
+fn symbol(badge: Badge, state: &str) -> Symbol {
+    match badge.0 {
+        Some(Category::Mass) => Symbol::Mass,
+        Some(Category::SignIn | Category::Storage | Category::Schedule | Category::Mount) => {
+            Symbol::Critical
+        }
+        Some(Category::Conflict) => Symbol::Decision,
+        Some(Category::Transfer | Category::Unconfirmed | Category::Download) => Symbol::Warning,
+        Some(Category::Offline) => Symbol::Offline,
+        _ if state == STATE_PAUSED => Symbol::Paused,
+        _ if state == STATE_SYNCING => Symbol::Sync,
+        _ => Symbol::Normal,
+    }
+}
+impl Symbol {
+    fn fallback(self) -> &'static str {
+        match self {
+            Self::Sync => "emblem-synchronizing-symbolic",
+            Self::Paused => "media-playback-pause-symbolic",
+            Self::Offline => "network-offline-symbolic",
+            Self::Mass | Self::Critical => "dialog-error-symbolic",
+            Self::Warning | Self::Decision => "dialog-warning-symbolic",
+            Self::Normal => "folder-remote-symbolic",
         }
     }
 }
 
+struct Icons(Vec<Vec<ksni::Icon>>);
+impl Icons {
+    fn render() -> Self {
+        use Symbol::*;
+        Self(
+            [
+                Normal, Sync, Paused, Offline, Warning, Decision, Critical, Mass,
+            ]
+            .map(paint)
+            .into(),
+        )
+    }
+}
+fn paint(symbol: Symbol) -> Vec<ksni::Icon> {
+    let fill = match symbol {
+        Symbol::Mass | Symbol::Critical => "#ff5045",
+        Symbol::Decision => "#ff8c19",
+        Symbol::Warning => "#ffe047",
+        _ => "#ffffff",
+    };
+    let shape = if symbol == Symbol::Mass {
+        r#"<path d="M17.5 9.5 24 23H11Z"/>"#
+    } else {
+        r#"<circle cx="17.5" cy="17.5" r="6"/>"#
+    };
+    let mark = match symbol {
+        Symbol::Normal => return render(ICON_COLOR),
+        Symbol::Offline => return render(PAUSED_COLOR),
+        Symbol::Paused => r#"<path d="M14.4 14h2.3v7h-2.3zM18.3 14h2.3v7h-2.3z"/>"#,
+        Symbol::Sync => {
+            r#"<path d="M13.5 17a4 4 0 0 1 7-2v-2h1v4h-4v-1.6h1a2.6 2.6 0 0 0-3.5 1.6zM21.5 18a4 4 0 0 1-7 2v2h-1v-4h4v1.6h-1A2.6 2.6 0 0 0 20 18z"/>"#
+        }
+        _ => r#"<path d="M16.15 13.5h2.7l-.35 5h-2zM16.3 19.5h2.4v2h-2.4z"/>"#,
+    };
+    let overlay = format!(
+        r##"<g fill="{fill}" stroke="#101720" stroke-width="1">{shape}</g><g fill="#101720">{mark}</g></svg>"##
+    );
+    rasterize(ICON.replace("</svg>", &overlay))
+}
 fn render(color: &str) -> Vec<ksni::Icon> {
-    let svg = glib::Bytes::from_owned(ICON.replace(ICON_COLOR, color).into_bytes());
+    rasterize(ICON.replace(ICON_COLOR, color))
+}
+fn rasterize(svg: String) -> Vec<ksni::Icon> {
+    let svg = glib::Bytes::from_owned(svg.into_bytes());
     ICON_SIZES
         .iter()
         .filter_map(|&size| {
@@ -88,25 +154,63 @@ fn to_argb(pixbuf: &gdk_pixbuf::Pixbuf) -> ksni::Icon {
 /// Tray requests that must run on the GTK main thread.
 pub enum TrayAction {
     Open,
+    Problems,
     Quit,
 }
 
 struct Tray {
     i18n: Localizer,
-    host: Arc<SyncHost>,
+    host: Option<Arc<SyncHost>>,
     status: HostStatus,
     actions: mpsc::UnboundedSender<TrayAction>,
     icons: Icons,
+    badge: Badge,
     shown: Shown,
 }
 
 impl Tray {
     fn pixmap(&self) -> &[ksni::Icon] {
-        match self.status.state.as_str() {
-            STATE_PAUSED => &self.icons.paused,
-            STATE_SYNCING => &self.icons.normal,
-            _ if !self.status.errors.is_empty() => &self.icons.problem,
-            _ => &self.icons.normal,
+        &self.icons.0[symbol(self.badge, &self.status.state) as usize]
+    }
+    fn summary(&self) -> String {
+        let current = match self.status.state.as_str() {
+            STATE_SYNCING => "tray-active",
+            STATE_PAUSED => "status-paused",
+            _ => "status-up-to-date",
+        };
+        match self.badge.0 {
+            Some(category) => {
+                let count = |kind| {
+                    format!(
+                        "{} ({})",
+                        self.i18n.tr(issue_title(kind)),
+                        self.badge.1[kind as usize]
+                    )
+                };
+                let mut text = count(category);
+                for kind in [
+                    Category::Mass,
+                    Category::Schedule,
+                    Category::Mount,
+                    Category::Storage,
+                    Category::SignIn,
+                    Category::Conflict,
+                    Category::Download,
+                    Category::Unconfirmed,
+                    Category::Transfer,
+                    Category::Offline,
+                    Category::Pending,
+                ] {
+                    if kind != category && self.badge.1[kind as usize] > 0 {
+                        text.push_str(&format!(" · {}", count(kind)))
+                    }
+                }
+                if current != "status-up-to-date" {
+                    text.push_str(&format!(" · {}", self.i18n.tr(current)))
+                }
+                text
+            }
+            None => self.i18n.tr(current),
         }
     }
 }
@@ -125,13 +229,7 @@ impl ksni::Tray for Tray {
         if !self.pixmap().is_empty() {
             return String::new();
         }
-        match self.status.state.as_str() {
-            STATE_SYNCING => "emblem-synchronizing-symbolic",
-            STATE_PAUSED => "media-playback-pause-symbolic",
-            _ if !self.status.errors.is_empty() => "dialog-warning-symbolic",
-            _ => "folder-remote-symbolic",
-        }
-        .into()
+        symbol(self.badge, &self.status.state).fallback().into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -141,7 +239,7 @@ impl ksni::Tray for Tray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: self.i18n.tr("app-name"),
-            description: host::describe(&self.i18n, &self.status),
+            description: self.summary(),
             ..ToolTip::default()
         }
     }
@@ -163,7 +261,7 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let i18n = &self.i18n;
-        let status = host::describe(i18n, &self.status);
+        let status = self.summary();
         let mut items: Vec<MenuItem<Self>> = status
             .lines()
             .map(|line| {
@@ -175,6 +273,16 @@ impl ksni::Tray for Tray {
                 .into()
             })
             .collect();
+        items.push(
+            StandardItem {
+                label: self.i18n.tr("problems-title"),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.actions.send(TrayAction::Problems);
+                }),
+                ..StandardItem::default()
+            }
+            .into(),
+        );
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -186,30 +294,37 @@ impl ksni::Tray for Tray {
             }
             .into(),
         );
-        items.push(
-            StandardItem {
-                label: i18n.tr("tray-sync-now"),
-                enabled: self.status.state != STATE_SYNCING,
-                activate: Box::new(|t: &mut Self| t.host.sync_now()),
-                ..StandardItem::default()
-            }
-            .into(),
-        );
-        let paused = self.status.state == STATE_PAUSED;
-        items.push(
-            StandardItem {
-                label: i18n.tr(if paused { "tray-resume" } else { "tray-pause" }),
-                activate: Box::new(move |t: &mut Self| {
-                    if paused {
-                        t.host.resume();
-                    } else {
-                        t.host.pause();
-                    }
-                }),
-                ..StandardItem::default()
-            }
-            .into(),
-        );
+        if self.host.is_some() && self.badge.0 != Some(Category::Mass) {
+            items.push(
+                StandardItem {
+                    label: i18n.tr("tray-sync-now"),
+                    enabled: self.status.state != STATE_SYNCING,
+                    activate: Box::new(|t: &mut Self| {
+                        if let Some(h) = &t.host {
+                            h.sync_now()
+                        }
+                    }),
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
+            let paused = self.status.state == STATE_PAUSED;
+            items.push(
+                StandardItem {
+                    label: i18n.tr(if paused { "tray-resume" } else { "tray-pause" }),
+                    activate: Box::new(move |t: &mut Self| {
+                        let Some(host) = &t.host else { return };
+                        if paused {
+                            host.resume();
+                        } else {
+                            host.pause();
+                        }
+                    }),
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
+        }
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -249,16 +364,21 @@ impl Shown {
 /// Shows the tray icon and keeps it in step with the host's status. If no
 /// panel shows tray icons yet, it appears once one does. `None` only if the
 /// session bus failed.
-pub fn start(i18n: Localizer, host: Arc<SyncHost>) -> Option<TrayIcon> {
+pub fn start(
+    i18n: Localizer,
+    host: Arc<SyncHost>,
+    mut badge: tokio::sync::watch::Receiver<Badge>,
+) -> Option<TrayIcon> {
     let (actions, receiver) = mpsc::unbounded_channel();
     let mut status = host.status();
     let shown = Shown(Arc::new(AtomicBool::new(true)));
     let tray = Tray {
         i18n,
         status: status.borrow().clone(),
-        host,
+        host: Some(host),
         actions,
         icons: Icons::render(),
+        badge: *badge.borrow(),
         shown: shown.clone(),
     };
     // A sandbox may not own the item's well-known name; watchers accept the
@@ -271,9 +391,21 @@ pub fn start(i18n: Localizer, host: Arc<SyncHost>) -> Option<TrayIcon> {
         )
         .ok()?;
     runtime().spawn(async move {
-        while status.changed().await.is_ok() {
+        loop {
+            tokio::select! {
+                changed=status.changed()=>if changed.is_err(){break},
+                changed=badge.changed()=>if changed.is_err(){break},
+            }
             let current = status.borrow_and_update().clone();
-            if handle.update(|tray| tray.status = current).await.is_none() {
+            let severity = *badge.borrow_and_update();
+            if handle
+                .update(|tray| {
+                    tray.status = current;
+                    tray.badge = severity;
+                })
+                .await
+                .is_none()
+            {
                 return; // Tray gone.
             }
         }
@@ -284,9 +416,79 @@ pub fn start(i18n: Localizer, host: Arc<SyncHost>) -> Option<TrayIcon> {
     })
 }
 
+pub fn incident(app: &adw::Application, i18n: Localizer) {
+    use adw::prelude::*;
+    let (actions, mut events) = mpsc::unbounded_channel();
+    let tray = Tray {
+        i18n,
+        status: HostStatus {
+            state: STATE_PAUSED.into(),
+            ..Default::default()
+        },
+        host: None,
+        actions,
+        icons: Icons::render(),
+        badge: (Some(Category::Mass), {
+            let mut counts = [0; CATEGORY_COUNT];
+            counts[Category::Mass as usize] = 1;
+            counts
+        }),
+        shown: Shown(Arc::new(AtomicBool::new(true))),
+    };
+    let Ok(handle) = runtime().block_on(
+        tray.disable_dbus_name(ashpd::is_sandboxed())
+            .assume_sni_available(true)
+            .spawn(),
+    ) else {
+        return;
+    };
+    let weak = app.downgrade();
+    glib::spawn_future_local(async move {
+        let _keep = handle;
+        while let Some(action) = events.recv().await {
+            let Some(app) = weak.upgrade() else { break };
+            match action {
+                TrayAction::Quit => app.quit(),
+                TrayAction::Open | TrayAction::Problems => app.activate(),
+            }
+        }
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlays_override_activity_at_panel_sizes() {
+        let icons = Icons::render();
+        let languages = ["pl", "en-US", "es", "pt-BR"].map(Localizer::new);
+        for (kind, expected) in [
+            (Category::Mass, Symbol::Mass),
+            (Category::Transfer, Symbol::Warning),
+            (Category::Unconfirmed, Symbol::Warning),
+            (Category::Conflict, Symbol::Decision),
+            (Category::Schedule, Symbol::Critical),
+            (Category::Storage, Symbol::Critical),
+            (Category::Mount, Symbol::Critical),
+            (Category::Offline, Symbol::Offline),
+        ] {
+            for state in [STATE_PAUSED, STATE_SYNCING, ""] {
+                let actual = symbol((Some(kind), [200; CATEGORY_COUNT]), state);
+                assert_eq!(actual, expected);
+                assert_ne!(actual.fallback(), Symbol::Normal.fallback());
+                for language in &languages {
+                    assert_ne!(language.tr(issue_title(kind)), issue_title(kind))
+                }
+            }
+        }
+        for (n, size) in ICON_SIZES.iter().enumerate() {
+            let mut seen = std::collections::BTreeSet::new();
+            for state in &icons.0 {
+                assert_eq!(state[n].width, *size);
+                assert!(seen.insert(&state[n].data));
+            }
+        }
+    }
 
     #[test]
     fn the_icon_is_drawn_in_each_color() {

@@ -5,7 +5,7 @@ use crate::ports::DriveIndex;
 use crate::use_cases::fakes::{
     FakeAuth, FakeDrive, InMemoryBlocks, InMemoryCredentials, InMemorySettings, account,
 };
-use crate::use_cases::fakes::{InMemoryIndex, InMemoryStaging};
+use crate::use_cases::fakes::{InMemoryAccounts, InMemoryIndex, InMemoryStaging};
 
 type Fs<'a> = StreamingDrive<
     'a,
@@ -940,7 +940,13 @@ impl IndexWorld {
             staging,
             state,
         } = world(Duration::from_secs(60));
-        let drive = IndexedDrive::new(more(drive), InMemoryIndex::default(), account.id.clone());
+        settings.update(|s| s.set_mode(&account.id, revolution_drive_domain::SyncMode::Stream));
+        let drive = IndexedDrive::new(
+            more(drive),
+            InMemoryIndex::default(),
+            account.id.clone(),
+            InMemoryAccounts::with([account.clone()]),
+        );
         Self {
             account,
             tokens,
@@ -979,9 +985,14 @@ impl IndexWorld {
 
     /// Runs an index update as the mount's task does.
     async fn update(&self) -> Result<IndexUpdate, AppError> {
-        let update = UpdateIndex::new(&self.tokens, self.fake(), self.index())
-            .execute(&self.account)
-            .await?;
+        let update = UpdateIndex::new(
+            &self.tokens,
+            self.fake(),
+            self.index(),
+            &InMemoryAccounts::with([self.account.clone()]),
+        )
+        .execute(&self.account)
+        .await?;
         self.state.index_changed(&update);
         Ok(update)
     }
@@ -1115,10 +1126,15 @@ async fn trashed_folders_come_back_with_their_content() {
     let w = IndexWorld::new();
     w.update().await.unwrap();
     let token = w.tokens.access_token(&w.account).await.unwrap();
+    assert_eq!(w.children_calls(), 0);
     w.drive
         .trash(&token, &DriveItemId::new("docs"))
         .await
         .unwrap();
+    // Exactly two fresh safety listings before Trash. Browsing and restoration
+    // must use the existing index without making additional folder requests.
+    let before_restore = w.children_calls();
+    assert_eq!(before_restore, 2);
     w.state.table().invalidate_all();
     assert!(!w.names(&["My Drive"]).await.contains(&"Docs".to_string()));
 
@@ -1132,7 +1148,7 @@ async fn trashed_folders_come_back_with_their_content() {
         w.names(&["My Drive", "Docs"]).await,
         ["a.txt", "Budget.html"]
     );
-    assert_eq!(w.children_calls(), 0);
+    assert_eq!(w.children_calls() - before_restore, 0);
 }
 
 #[tokio::test]
@@ -1296,6 +1312,7 @@ async fn kept_names_stay_after_a_restart_and_offline_uses_them_too() {
     );
     let restart = |w: &mut IndexWorld| w.state = world(Duration::from_secs(60)).state;
     let (content, offline) = (IndexWorld::content, IndexWorld::offline_add);
+    restart(&mut w);
 
     w.fake().move_to("0a", "docs");
     w.update().await.unwrap();
@@ -1337,10 +1354,15 @@ async fn names_kept_by_background_listings_are_recorded_too() {
 
     // Changes reach the index, and the expired listing is refreshed.
     w.fake().move_to("0a", "docs");
-    UpdateIndex::new(&w.tokens, w.fake(), w.index())
-        .execute(&w.account)
-        .await
-        .unwrap();
+    UpdateIndex::new(
+        &w.tokens,
+        w.fake(),
+        w.index(),
+        &InMemoryAccounts::with([w.account.clone()]),
+    )
+    .execute(&w.account)
+    .await
+    .unwrap();
     w.names(&["My Drive", "Docs"]).await;
     while w.fs().refresh_next().await {}
 
@@ -1350,6 +1372,698 @@ async fn names_kept_by_background_listings_are_recorded_too() {
         .unwrap();
     assert_eq!(
         recorded,
-        HashMap::from([(DriveItemId::new("0a"), "a (2).txt".to_owned())])
+        HashMap::from([
+            (DriveItemId::new("0a"), "a (2).txt".to_owned()),
+            (DriveItemId::new("a"), "a.txt".into()),
+            (DriveItemId::new("sheet"), "Budget.html".into())
+        ])
+    );
+}
+
+#[tokio::test]
+async fn interrupted_or_unchanged_prefill_never_replays_as_an_edit() {
+    for interrupt in [true, false] {
+        let mut w = world(Duration::from_secs(60));
+        let a = w.node("a.txt").await;
+        let original = "0123456789abcdefghij";
+        if interrupt {
+            w.drive.set_content("a", "short");
+            assert!(w.fs().open_write(a, false).await.is_err());
+            w.drive.set_content("a", original);
+        } else {
+            w.fs().open_write(a, false).await.unwrap();
+            w.fs().write(a, 0, b"").unwrap();
+        }
+        w.state = StreamState::new(w.state.config);
+        assert_eq!(w.fs().recover().unwrap(), 0);
+        assert!(w.fs().upload_pending().await.is_empty());
+        assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 0);
+        assert_eq!(w.drive.content("a").as_deref(), Some(original));
+    }
+}
+
+#[tokio::test]
+async fn editing_a_prefill_survives_restart() {
+    let mut w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, false).await.unwrap();
+    w.fs().write(a, 0, b"XYZ").unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 1);
+    let results = w.fs().upload_pending().await;
+    assert!(matches!(results.as_slice(), [(_, Ok(_))]));
+    assert_eq!(
+        w.drive.content("a").as_deref(),
+        Some("XYZ3456789abcdefghij")
+    );
+}
+
+#[tokio::test]
+async fn late_index_rebuild_or_delta_cannot_restore_a_disconnected_index() {
+    use crate::ports::{AccountRepository, CredentialStore, RefreshToken};
+    use crate::use_cases::RemoveAccount;
+    use crate::use_cases::fakes::InMemorySyncState;
+    for delta in [false, true] {
+        for relink in [false, true] {
+            let mut w = world(Duration::ZERO);
+            let b = account("2", "b@example.invalid");
+            let repo = InMemoryAccounts::with([w.account.clone(), b.clone()]);
+            let index = InMemoryIndex::default();
+            index
+                .rebuild(&b.id, &[], &[], "other", SystemTime::now())
+                .unwrap();
+            let other = index.status(&b.id).unwrap();
+            if delta {
+                UpdateIndex::new(&w.tokens, &w.drive, &index, &repo)
+                    .execute(&w.account)
+                    .await
+                    .unwrap();
+            }
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            w.drive.metadata_barrier = Some(barrier.clone());
+            let update = UpdateIndex::new(&w.tokens, &w.drive, &index, &repo);
+            let disconnect = async {
+                barrier.wait().await;
+                RemoveAccount::new(
+                    &w.tokens,
+                    &repo,
+                    &w.settings,
+                    &index,
+                    &InMemorySyncState::default(),
+                )
+                .disconnect(&w.account)
+                .await
+                .unwrap();
+                if relink {
+                    repo.save(&w.account).unwrap();
+                    w.tokens
+                        .credentials()
+                        .store(&w.account.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+                        .await
+                        .unwrap();
+                }
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(update.execute(&w.account), disconnect)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            assert!(index.status(&w.account.id).unwrap().is_none());
+            assert_eq!(index.status(&b.id).unwrap(), other);
+            assert!(w.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_delete_refuses_moved_and_edited_drive_items() {
+    for moved in [true, false] {
+        let w = world(Duration::from_secs(60));
+        let docs = w.docs().await;
+        w.fs().lookup(docs, "a.txt").await.unwrap().unwrap();
+        if moved {
+            w.drive.move_to("a", "root")
+        } else {
+            w.drive.set_content("a", "newer")
+        }
+        assert!(matches!(
+            w.fs().unlink(docs, "a.txt").await,
+            Err(StreamError::NotPermitted)
+        ));
+        assert!(w.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stale_source_cannot_replace_another_file() {
+    for moved in [true, false] {
+        let w = world(Duration::from_secs(60));
+        let docs = w.docs().await;
+        w.fs().list(docs).await.unwrap();
+        if moved {
+            w.drive.move_to("a", "root")
+        } else {
+            w.drive.set_content("a", "changed")
+        }
+        assert!(matches!(
+            w.fs().rename(docs, "a.txt", docs, "Budget.html").await,
+            Err(StreamError::NotPermitted)
+        ));
+        assert!(w.drive.requests().is_empty());
+        assert!(w.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rmdir_checks_hidden_and_new_children_beyond_the_index() {
+    for hidden in [true, false] {
+        let w = IndexWorld::with(|drive| {
+            let drive = drive.with_folder("root", "empty", "Empty");
+            if hidden {
+                drive.with_item("empty", "hidden", "hidden", ItemKind::Shortcut)
+            } else {
+                drive
+            }
+        });
+        w.update().await.unwrap();
+        let root = w
+            .fs()
+            .lookup(ROOT, "My Drive")
+            .await
+            .unwrap()
+            .unwrap()
+            .attr
+            .id;
+        let folder = w.fs().lookup(root, "Empty").await.unwrap().unwrap().attr.id;
+        assert!(w.fs().list(folder).await.unwrap().is_empty());
+        if !hidden {
+            w.fake().move_to("a", "empty")
+        }
+        assert!(matches!(
+            w.fs().rmdir(root, "Empty").await,
+            Err(StreamError::NotEmpty)
+        ));
+        assert!(w.children_calls() > 0);
+        assert!(w.fake().requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn detached_stage_rejects_writes_and_resize() {
+    let w = world(Duration::from_secs(60));
+    let node = w.node("a.txt").await;
+    w.fs().open_write(node, false).await.unwrap();
+    let Some(Content::Staged(key)) = w.state.table().content(node) else {
+        panic!("stage missing")
+    };
+    w.state.table().staged.remove(&key);
+    assert!(w.fs().write(node, 0, b"new").is_err());
+    assert!(w.fs().set_len(node, 2).await.is_err());
+    assert_eq!(
+        w.staging.read_at(&key, 0, 20).unwrap(),
+        b"0123456789abcdefghij"
+    );
+}
+
+#[tokio::test]
+async fn failed_prefix_or_resize_cannot_upload_or_replay() {
+    for resize in [false, true] {
+        let mut w = world(Duration::from_secs(60));
+        let node = w.node("a.txt").await;
+        w.fs().open_write(node, false).await.unwrap();
+        if resize {
+            w.fs().write(node, 0, b"previous").unwrap();
+        }
+        let Some(Content::Staged(key)) = w.state.table().content(node) else {
+            panic!("stage missing")
+        };
+        w.staging.fail_next_edit();
+        if resize {
+            assert!(w.fs().set_len(node, 3).await.is_err());
+            assert_eq!(w.staging.read_at(&key, 0, 20).unwrap(), b"pre");
+        } else {
+            assert!(w.fs().write(node, 0, b"abcdef").is_err());
+            assert_eq!(
+                w.staging.read_at(&key, 0, 20).unwrap(),
+                b"ab23456789abcdefghij"
+            );
+        }
+        assert!(w.fs().flush(node).await.is_err());
+        assert!(w.fs().upload_pending().await.is_empty());
+        assert!(w.fs().drop_staged(&key).is_err());
+        w.state = StreamState::new(w.state.config);
+        assert!(w.fs().recover().is_err());
+        assert!(w.fs().upload_pending().await.is_empty());
+        assert_eq!(w.staging.count(), 1);
+        assert!(w.drive.requests().is_empty());
+        assert_eq!(
+            w.drive.content("a").as_deref(),
+            Some("0123456789abcdefghij")
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacement_keeps_the_original_destination_across_a_listing_refresh() {
+    let w = same_names();
+    let docs = w.docs().await;
+    w.fs().list(docs).await.unwrap();
+    w.drive.yield_item.store(true, Ordering::Relaxed);
+    let fs = w.fs();
+    let (result, ()) = tokio::join!(biased;fs.rename(docs,"Budget.html",docs,"a.txt"),async{
+        w.drive.move_to("a","other");
+        w.drive.move_to("0a","docs");
+        w.state.table().invalidate(docs);
+        fs.list(docs).await.unwrap();
+    });
+    assert!(result.is_err());
+    assert!(w.drive.requests().is_empty());
+    assert!(w.drive.trashed().is_empty());
+    assert_eq!(w.drive.content("0a").as_deref(), Some("theirs"));
+}
+
+#[tokio::test]
+async fn temporary_save_cannot_update_a_moved_target_before_or_after_restart() {
+    for offline in [false, true] {
+        let mut w = world(Duration::from_secs(60));
+        let docs = w.docs().await;
+        let name = ".goutputstream-ABC123";
+        let temp = w.fs().create(docs, name).await.unwrap();
+        w.fs().write(temp.attr.id, 0, b"saved").unwrap();
+        w.fs().list(docs).await.unwrap();
+        if offline {
+            w.drive.fail_uploads.store(true, Ordering::Relaxed);
+            w.fs().rename(docs, name, docs, "a.txt").await.unwrap();
+            w.drive.fail_uploads.store(false, Ordering::Relaxed);
+            w.state = StreamState::new(w.state.config);
+            assert_eq!(w.fs().recover().unwrap(), 1);
+        }
+        w.drive.move_to("a", "root");
+        let before = w.drive.requests();
+        if offline {
+            assert!(matches!(
+                w.fs().upload_pending().await.as_slice(),
+                [(_, Err(_))]
+            ));
+        } else {
+            assert!(w.fs().rename(docs, name, docs, "a.txt").await.is_err());
+        }
+        assert_eq!(w.drive.requests(), before);
+        assert_eq!(w.staging.count(), 1);
+        assert_eq!(
+            w.drive.content("a").as_deref(),
+            Some("0123456789abcdefghij")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pending_create_and_a_same_name_remote_block_ambiguous_unlink() {
+    let mut w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "ambiguous").await.unwrap();
+    w.fs().write(file.attr.id, 0, b"pending").unwrap();
+    w.drive.lose_response.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        w.fs().upload_pending().await.as_slice(),
+        [(_, Err(_))]
+    ));
+    let before = w.drive.requests();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 1);
+    let docs = w.docs().await;
+    assert!(matches!(
+        w.fs().unlink(docs, "ambiguous").await,
+        Err(StreamError::NotPermitted)
+    ));
+    assert_eq!(w.drive.requests(), before);
+    assert!(w.drive.trashed().is_empty());
+    assert_eq!(w.staging.count(), 1);
+}
+
+#[tokio::test]
+async fn replacement_cannot_move_a_folder_into_its_descendant() {
+    let mut w = world(Duration::from_secs(60));
+    w.drive = w
+        .drive
+        .with_folder("docs", "child", "Child")
+        .with_folder("child", "target", "Empty");
+    let root = w.path(&["My Drive"]).await.attr.id;
+    let child = w.path(&["My Drive", "Docs", "Child"]).await.attr.id;
+    let log = w.drive.mutation_log();
+    assert!(w.fs().rename(root, "Docs", child, "Empty").await.is_err());
+    assert!(log().is_empty());
+    assert!(w.drive.has("target"));
+    assert!(w.drive.trashed().is_empty());
+}
+
+#[tokio::test]
+async fn missing_revisions_hold_stream_trash_and_staged_bytes_after_restart() {
+    for empty in [true, false] {
+        let mut w = world(Duration::from_secs(60));
+        w.drive.undigested("a", "first", false, empty);
+        let docs = w.docs().await;
+        let node = w.node("a.txt").await;
+        w.drive.undigested("a", "other", false, empty);
+        assert!(w.fs().unlink(docs, "a.txt").await.is_err());
+        let (files, _) = trash_folders(&w).await;
+        let root = w.path(&["My Drive"]).await.attr.id;
+        assert!(w.fs().rename(root, "Docs", files, "Docs").await.is_err());
+        w.fs().open_write(node, true).await.unwrap();
+        w.fs().write(node, 0, b"pending").unwrap();
+        let Some(Content::Staged(key)) = w.state.table().content(node) else {
+            panic!("stage missing")
+        };
+        assert!(w.fs().flush(node).await.is_err());
+        w.state = StreamState::new(w.state.config);
+        assert_eq!(w.fs().recover().unwrap(), 1);
+        assert!(matches!(
+            w.fs().upload_pending().await.as_slice(),
+            [(_, Err(_))]
+        ));
+        assert_eq!(w.staging.read_at(&key, 0, 7).unwrap(), b"pending");
+        assert_eq!(w.drive.raw("a"), b"other");
+        assert!(w.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn digestless_size_change_blocks_trash_with_the_same_time() {
+    let w = world(Duration::from_secs(60));
+    w.drive.undigested("a", "first", true, false);
+    let docs = w.docs().await;
+    w.node("a.txt").await;
+    w.drive.undigested("a", "longer", true, false);
+    assert!(w.fs().unlink(docs, "a.txt").await.is_err());
+    assert!(w.drive.requests().is_empty());
+    assert_eq!(w.drive.raw("a"), b"longer");
+}
+
+#[tokio::test]
+async fn rmdir_rejects_a_child_arriving_after_the_empty_listing() {
+    let w = IndexWorld::with(|drive| {
+        drive.with_folder("root", "deep", "Empty").with_content(
+            "docs",
+            "leaf",
+            "child",
+            "preserved",
+        )
+    });
+    w.update().await.unwrap();
+    let root = w
+        .fs()
+        .lookup(ROOT, "My Drive")
+        .await
+        .unwrap()
+        .unwrap()
+        .attr
+        .id;
+    let folder = w.fs().lookup(root, "Empty").await.unwrap().unwrap().attr.id;
+    assert!(w.fs().list(folder).await.unwrap().is_empty());
+    w.fake().subtree_race.store(4, Ordering::Relaxed);
+    assert!(w.fs().rmdir(root, "Empty").await.is_err());
+    assert!(w.fake().find("deep", "child").is_some());
+    assert!(w.fake().has("deep"));
+    assert!(w.fake().requests().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_digestless_pin_survives_cleanup_but_never_seeds_an_edit() {
+    let mut w = IndexWorld::new();
+    w.fake().undigested("a", "first", true, false);
+    w.update().await.unwrap();
+    assert_eq!(w.offline_add("My Drive/Docs/a.txt").await, "a");
+    let key = BlockKey {
+        account: w.account.id.clone(),
+        file: DriveItemId::new("a"),
+        version: "t60000000000".into(),
+        index: 0,
+    };
+    w.cache.put(&key, b"first").unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.content("a.txt").await, "first");
+    assert_eq!(w.fake().range_calls.load(Ordering::Relaxed), 0);
+    let offline =
+        crate::use_cases::Offline::new(&w.tokens, w.fake(), &w.cache, &w.settings, w.index(), 8);
+    assert_eq!(
+        offline
+            .clear_cache(std::slice::from_ref(&w.account))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(w.cache.contains(&key));
+    w.fake().undigested("a", "other", true, false);
+    let fs = w.fs();
+    let mut node = ROOT;
+    for name in ["My Drive", "Docs", "a.txt"] {
+        node = fs.lookup(node, name).await.unwrap().unwrap().attr.id;
+    }
+    fs.open_write(node, false).await.unwrap();
+    assert_eq!(fs.read(node, 0, 5).await.unwrap(), b"other");
+    assert_eq!(w.fake().range_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn pin_before_mount_reserves_the_plain_name_across_a_rebuild() {
+    let w = IndexWorld::with(|d| {
+        d.with_folder("root", "other", "Other")
+            .with_content("other", "0a", "a.txt", "theirs")
+    });
+    assert_eq!(w.offline_add("My Drive/Docs/a.txt").await, "a");
+    w.fake().move_to("0a", "docs");
+    w.update().await.unwrap();
+    assert_eq!(w.content("a.txt").await, "0123456789abcdefghij");
+    assert_eq!(w.content("a (2).txt").await, "theirs");
+
+    let mut w = IndexWorld::with(|d| {
+        d.with_folder("root", "other", "Other")
+            .with_content("other", "z", "report", "mine")
+            .with_content("other", "b", "report", "later")
+    });
+    w.update().await.unwrap();
+    w.fake().move_to("z", "docs");
+    assert_eq!(w.offline_add("My Drive/Docs/report").await, "z");
+    w.fake().fail_listing("docs");
+    assert!(
+        !w.names(&["My Drive", "Docs"])
+            .await
+            .contains(&"report".to_owned())
+    );
+    w.fake().resume_listing("docs");
+    w.fake().move_to("b", "docs");
+    w.update().await.unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.content("report").await, "mine");
+    assert_eq!(w.content("report (2)").await, "later");
+    assert_eq!(w.offline_add("My Drive/Docs/report").await, "z");
+    w.fake().move_to("z", "other");
+    w.update().await.unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert!(
+        !w.names(&["My Drive", "Docs"])
+            .await
+            .contains(&"report".to_owned())
+    );
+    assert!(
+        !w.index()
+            .local_names(&w.account.id, &DriveItemId::new("docs"))
+            .unwrap()
+            .contains_key(&DriveItemId::new("z"))
+    );
+}
+
+#[tokio::test]
+async fn refreshed_versions_cannot_adopt_an_old_prefill_or_a_competing_truncation() {
+    let w = IndexWorld::new();
+    w.update().await.unwrap();
+    assert_eq!(w.content("a.txt").await, "0123456789abcdefghij");
+    let fs = w.fs();
+    let mut node = ROOT;
+    for name in ["My Drive", "Docs", "a.txt"] {
+        node = fs.lookup(node, name).await.unwrap().unwrap().attr.id;
+    }
+    let changed = "abcdefghijklmnopqrst";
+    w.fake().yield_item.store(true, Ordering::Relaxed);
+    let (result, ()) = tokio::join!(biased;fs.open_write(node,false),async{
+        w.fake().set_content("a",changed);
+        w.update().await.unwrap();
+        w.names(&["My Drive","Docs"]).await;
+    });
+    assert!(result.is_err());
+    assert_eq!(w.fake().raw("a"), changed.as_bytes());
+    assert!(fs.upload_pending().await.is_empty());
+    assert_eq!(w.content("a.txt").await, changed);
+    let Some(Content::File { id, version, .. }) = w.state.table().content(node) else {
+        panic!("expected file")
+    };
+    let key = BlockKey {
+        account: w.account.id.clone(),
+        file: id,
+        version,
+        index: 0,
+    };
+    w.cache.put(&key, b"badbytes").unwrap();
+    assert!(fs.open_write(node, false).await.is_err());
+    w.fake().yield_item.store(true, Ordering::Relaxed);
+    let (loser, winner) = tokio::join!(biased;fs.open_write(node,true),async{
+        fs.open_write(node,true).await.unwrap();
+        fs.write(node,0,b"winner").unwrap();
+        fs.read(node,0,6).await.unwrap()
+    });
+    assert!(loser.is_err());
+    assert_eq!(winner, b"winner");
+    assert_eq!(fs.read(node, 0, 6).await.unwrap(), b"winner");
+    assert_eq!(w.fake().raw("a"), changed.as_bytes());
+    assert!(w.fake().requests().is_empty());
+}
+
+#[tokio::test]
+async fn stale_mount_cannot_displace_a_newer_pin_with_its_previous_owner() {
+    for offline in [false, true] {
+        let w = IndexWorld::with(|d| {
+            d.with_folder("root", "other", "Other")
+                .with_content("docs", "b", "report", "old")
+                .with_content("other", "z", "report", "pinned")
+        });
+        w.update().await.unwrap();
+        assert_eq!(w.content("report").await, "old");
+        w.fake().move_to("b", "other");
+        w.fake().move_to("z", "docs");
+        assert_eq!(w.offline_add("My Drive/Docs/report").await, "z");
+        w.fake().move_to("b", "docs");
+        if offline {
+            w.fake().fail_listing("docs");
+            w.state.table().listings.clear();
+            assert!(
+                !w.names(&["My Drive", "Docs"])
+                    .await
+                    .contains(&"report".to_owned())
+            );
+            w.fake().resume_listing("docs");
+        }
+        w.update().await.unwrap();
+        assert_eq!(w.content("report").await, "pinned");
+        assert_eq!(w.content("report (2)").await, "old");
+        assert_eq!(w.offline_add("My Drive/Docs/report").await, "z");
+    }
+}
+
+#[tokio::test]
+async fn desktop_trash_retains_nested_stages_even_after_restart() {
+    for create in [true, false] {
+        let mut w = world(Duration::from_secs(60));
+        w.drive = w
+            .drive
+            .with_folder("docs", "deep", "Deep")
+            .with_content("deep", "child", "inner", "remote");
+        let deep = w.path(&["My Drive", "Docs", "Deep"]).await.attr.id;
+        let node = if create {
+            w.fs().create(deep, "new").await.unwrap().attr.id
+        } else {
+            let id = w.path(&["My Drive", "Docs", "Deep", "inner"]).await.attr.id;
+            w.fs().open_write(id, true).await.unwrap();
+            id
+        };
+        w.fs().write(node, 0, b"pending").unwrap();
+        w.state = StreamState::new(w.state.config);
+        assert_eq!(w.fs().recover().unwrap(), 1);
+        let root = w.path(&["My Drive"]).await.attr.id;
+        let (files, _) = trash_folders(&w).await;
+        assert!(w.fs().rename(root, "Docs", files, "Docs").await.is_err());
+        assert!(w.drive.requests().is_empty());
+        assert!(w.drive.has("child"));
+        let stage = w.staging.list().unwrap().pop().unwrap();
+        assert_eq!(w.staging.read_at(&stage.key, 0, 7).unwrap(), b"pending");
+    }
+}
+
+#[tokio::test]
+async fn temporarily_hidden_owner_keeps_its_plain_name_after_restart_and_pinning() {
+    let mut w = IndexWorld::with(|d| {
+        d.with_folder("root", "other", "Other")
+            .with_content("other", "0a", "a.txt", "later")
+    });
+    assert_eq!(w.offline_add("My Drive/Docs/a.txt").await, "a");
+    w.fake().hide_content("a");
+    w.fake().move_to("0a", "docs");
+    w.update().await.unwrap();
+    for _ in 0..2 {
+        w.state = StreamState::new(w.state.config);
+        let names = w.names(&["My Drive", "Docs"]).await;
+        assert!(!names.contains(&"a.txt".to_owned()));
+        assert_eq!(w.content("a (2).txt").await, "later");
+        let offline = crate::use_cases::Offline::new(
+            &w.tokens,
+            w.fake(),
+            &w.cache,
+            &w.settings,
+            w.index(),
+            8,
+        );
+        assert!(
+            offline
+                .add(&w.account, std::path::Path::new("My Drive/Docs/a.txt"))
+                .await
+                .is_err()
+        );
+        assert_eq!(w.offline_add("My Drive/Docs/a (2).txt").await, "0a");
+    }
+    w.fake().set_content("a", "restored");
+    w.update().await.unwrap();
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.content("a.txt").await, "restored");
+    assert_eq!(w.content("a (2).txt").await, "later");
+}
+
+#[tokio::test]
+async fn file_trash_and_open_cannot_retire_a_new_edit_or_publish_a_late_truncation() {
+    for desktop in [false, true] {
+        let w = world(Duration::from_secs(60));
+        let docs = w.docs().await;
+        let node = w.node("a.txt").await;
+        let (files, _) = trash_folders(&w).await;
+        let fs = w.fs();
+        fs.open_write(node, false).await.unwrap();
+        w.drive.yield_item.store(true, Ordering::Relaxed);
+        let (result, ()) = tokio::join!(biased; async{
+            if desktop{fs.rename(docs,"a.txt",files,"a.txt").await}else{fs.unlink(docs,"a.txt").await}
+        },async{fs.write(node,0,b"edit").unwrap();});
+        assert!(result.is_err());
+        assert_eq!(fs.read(node, 0, 4).await.unwrap(), b"edit");
+        assert!(w.drive.requests().is_empty());
+    }
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let node = w.node("a.txt").await;
+    let fs = w.fs();
+    w.drive.yield_item.store(true, Ordering::Relaxed);
+    let (open, trash) = tokio::join!(biased;fs.open_write(node,true),fs.unlink(docs,"a.txt"));
+    trash.unwrap();
+    assert!(open.is_err());
+    assert!(w.staging.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn t05_working_copy_receipt_racing_a_save_never_trashes_either_id() {
+    let w = world(Duration::from_secs(60));
+    w.settings.update(|s| s.temporary.enabled = true);
+    let docs = w.docs().await;
+    let temp = w.fs().create(docs, "draft.tmp").await.unwrap();
+    w.fs().write(temp.attr.id, 0, b"new version").unwrap();
+
+    // Its upload as a new file starts, then it is renamed over a.txt.
+    let fs = w.fs();
+    let (results, renamed) = tokio::join!(
+        fs.upload_pending(),
+        fs.rename(docs, "draft.tmp", docs, "a.txt")
+    );
+    renamed.unwrap();
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    let working = w.drive.find("docs", "draft.tmp").unwrap();
+    assert_eq!(
+        w.drive.content(working.id.as_str()).as_deref(),
+        Some("new version")
+    );
+    assert_eq!(w.staging.count(), 1);
+    let results = w.fs().upload_pending().await;
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("new version"));
+
+    assert!(fs.upload_pending().await.is_empty());
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.drive.find("docs", "draft.tmp").unwrap().id, working.id);
+    assert!(w.drive.trashed().is_empty());
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        w.drive
+            .requests()
+            .iter()
+            .map(|(_, op, id)| (*op, id.as_str()))
+            .collect::<Vec<_>>(),
+        [("create", "docs"), ("update", "a")]
     );
 }

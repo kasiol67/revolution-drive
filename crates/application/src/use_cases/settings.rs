@@ -30,6 +30,7 @@ impl<'a, S: SettingsRepository> SetNotifications<'a, S> {
     }
 
     pub fn execute(&self, enabled: bool) -> Result<(), AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.notifications = enabled;
         self.settings.save(&settings).map_err(AppError::Storage)
@@ -48,6 +49,7 @@ impl<'a, S: SettingsRepository> SetCacheLimit<'a, S> {
     }
 
     pub fn execute(&self, limit: u64) -> Result<u64, AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings.cache_limit = limit.max(Settings::MIN_CACHE_LIMIT);
         self.settings.save(&settings).map_err(AppError::Storage)?;
@@ -81,12 +83,17 @@ where
     }
 
     pub fn execute(&self, root: PathBuf) -> Result<(), AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         if !root.is_absolute() {
             return Err(AppError::InvalidSyncRoot(root));
         }
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.sync_root == root {
             return Ok(());
+        }
+        self.fs.ensure_unmounted(&root).map_err(AppError::Storage)?;
+        if !self.settings.valid_root(&root) {
+            return Err(AppError::InvalidSyncRoot(root));
         }
         let accounts = self.accounts.list().map_err(AppError::Storage)?;
         // Nothing may sync while folders move.
@@ -97,6 +104,17 @@ where
                 .try_lock(&account.id)
                 .map_err(AppError::Storage)?;
             locks.push(lock.ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?);
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
+            if let Some(journal) = self.state.journal()
+                && !journal
+                    .unresolved(&account.id)
+                    .map_err(AppError::Storage)?
+                    .is_empty()
+            {
+                return Err(AppError::Storage(crate::ports::PortError::isolation()));
+            }
         }
         // Only folders this installation synced are ours to move; a folder that
         // merely has the same name (another installation's, a backup…) is not.
@@ -110,11 +128,12 @@ where
             {
                 moves.push((
                     settings.account_dir(account),
-                    root.join(account.folder_name()),
+                    root.join(account.storage_name()),
                 ));
             }
         }
         for (from, to) in &moves {
+            self.fs.ensure_unmounted(from).map_err(AppError::Storage)?;
             let from_exists = self.fs.metadata(from).map_err(AppError::Storage)?.is_some();
             if from_exists && self.fs.metadata(to).map_err(AppError::Storage)?.is_some() {
                 return Err(AppError::FolderExists(to.clone()));
@@ -184,6 +203,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_root_inside_another_stream_before_creating_directories() {
+        let w = world();
+        let before = w.settings.load().unwrap();
+        let nested = "/mnt/custom/My Drive/new";
+        w.fs.mounted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(w.set(nested), Err(AppError::Storage(e)) if e.is_isolation()));
+        assert!(!w.fs.is_dir(nested));
+        assert_eq!(w.settings.load().unwrap(), before);
+        assert_eq!(
+            w.fs.mkdir_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
     fn sync_root_must_be_absolute() {
         let w = world();
         assert!(matches!(
@@ -214,7 +249,7 @@ mod tests {
     fn moves_account_folders_to_the_new_root() {
         let w = world();
         synced(&w);
-        w.fs.write_local("/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt", "alpha");
+        w.fs.write_local("/home/ana/GoogleDrive/account-31/My Drive/a.txt", "alpha");
 
         w.set("/data/drive").unwrap();
 
@@ -223,17 +258,18 @@ mod tests {
             PathBuf::from("/data/drive")
         );
         assert_eq!(
-            w.fs.read("/data/drive/ana@x.com/My Drive/a.txt").as_deref(),
+            w.fs.read("/data/drive/account-31/My Drive/a.txt")
+                .as_deref(),
             Some("alpha")
         );
-        assert!(!w.fs.is_dir("/home/ana/GoogleDrive/ana@x.com"));
+        assert!(!w.fs.is_dir("/home/ana/GoogleDrive/account-31"));
     }
 
     #[test]
     fn leaves_folders_it_never_synced_alone() {
         let w = world();
         w.fs.write_local(
-            "/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt",
+            "/home/ana/GoogleDrive/account-31/My Drive/a.txt",
             "someone else's",
         );
 
@@ -244,18 +280,18 @@ mod tests {
             PathBuf::from("/data/drive")
         );
         assert!(
-            w.fs.read("/home/ana/GoogleDrive/ana@x.com/My Drive/a.txt")
+            w.fs.read("/home/ana/GoogleDrive/account-31/My Drive/a.txt")
                 .is_some()
         );
-        assert!(!w.fs.is_dir("/data/drive/ana@x.com"));
+        assert!(!w.fs.is_dir("/data/drive/account-31"));
     }
 
     #[test]
     fn refuses_to_merge_into_an_existing_folder() {
         let w = world();
         synced(&w);
-        w.fs.write_local("/home/ana/GoogleDrive/ana@x.com/a.txt", "alpha");
-        w.fs.write_local("/data/drive/ana@x.com/other.txt", "other");
+        w.fs.write_local("/home/ana/GoogleDrive/account-31/a.txt", "alpha");
+        w.fs.write_local("/data/drive/account-31/other.txt", "other");
 
         assert!(matches!(
             w.set("/data/drive"),

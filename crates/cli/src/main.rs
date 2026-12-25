@@ -4,14 +4,14 @@
 mod cli;
 
 use std::io::{IsTerminal, Write};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use revolution_drive_adapter_dbus::Client;
 use revolution_drive_application::AppError;
 use revolution_drive_application::ports::{AccountRepository, PendingAuthorization};
 use revolution_drive_application::use_cases::{
-    Deletions, LocalCopies, SkipReason, SyncOptions, SyncProgress, SyncReport,
+    Deletions, SkipReason, SyncOptions, SyncProgress, SyncReport,
 };
 use revolution_drive_composition::host::{self, StartError, SyncHost};
 use revolution_drive_composition::stream::StreamEvent;
@@ -47,6 +47,154 @@ fn main() -> ExitCode {
 async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
     let app_error = |e: AppError| i18n.app_error(&e);
     match command {
+        Command::Initialize => LocalServices::initialize(i18n)?,
+        Command::Problems | Command::RetryUpload(_) => {
+            let services = LocalServices::new(i18n)?;
+            let unavailable = || i18n.tr("problem-stale");
+            let current = services.authorize_problems(None, i18n).await?;
+            for issue in &current.view.issues {
+                if !(current.valid)() {
+                    return Err(unavailable());
+                }
+                let id = issue
+                    .upload
+                    .as_ref()
+                    .map_or("", |s| s.operation.id.as_str());
+                if let Command::RetryUpload(ref wanted) = command {
+                    if id.is_empty() || id != wanted {
+                        continue;
+                    }
+                    services
+                        .request_retry(&current, issue, i18n)
+                        .map_err(|_| unavailable())?;
+                    println!("{}", i18n.tr("problem-queued"));
+                    return Ok(());
+                }
+                println!("{id} {}", services.describe_issue(&current, issue, i18n));
+            }
+            if matches!(command, Command::RetryUpload(_)) {
+                return Err(unavailable());
+            }
+        }
+        Command::Redetect => revolution_drive_composition::recovery::Session::redetect(i18n)?,
+        Command::Reconfigure(folder) => {
+            if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                return Err(i18n.tr("recovery-keep"));
+            }
+            let setup = revolution_drive_composition::recovery::Setup::preview(folder, i18n)?;
+            println!("{}", i18n.tr("setup-summary"));
+            if setup.has_pending() {
+                match setup.inspect_pending(i18n).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            println!("{row}")
+                        }
+                    }
+                    Err(error) => println!("{error}"),
+                }
+            }
+            for binding in setup.bindings() {
+                println!("{binding:?}");
+                println!("{}", i18n.tr("setup-confirm"));
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim_end() != "SETUP"
+                {
+                    return Err(i18n.tr("recovery-keep"));
+                }
+            }
+            setup.confirm(i18n)?;
+            println!("{}", i18n.tr("setup-done"));
+        }
+        Command::Diagnostics | Command::Journal => {
+            use revolution_drive_composition::diagnostics::{Span, inspect};
+            let view = inspect();
+            if matches!(command, Command::Diagnostics) {
+                let report = Span::last(1, view.checked)
+                    .and_then(|span| view.preview(i18n, span))
+                    .ok_or_else(|| i18n.tr("diag-failed"))?;
+                println!("{}", report.json());
+            } else {
+                println!("{}", view.state(i18n));
+                for (_, _, _, _, line) in view.lines(i18n) {
+                    println!("{line}")
+                }
+            }
+        }
+        Command::Review => {
+            let mut session =
+                revolution_drive_composition::recovery::Session::analyze(i18n).await?;
+            println!("{}", session.details(i18n));
+            let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if interactive {
+                use revolution_drive_composition::recovery::Choice;
+                for (index, description) in session.decisions(i18n).into_iter().enumerate() {
+                    println!("{description}");
+                    if !session.rows()[index].detail.eligible {
+                        continue;
+                    }
+                    for (token, choice, name) in [
+                        ("1", Choice::Local, "review-local"),
+                        ("2", Choice::Drive, "review-drive"),
+                        ("3", Choice::Both, "review-both"),
+                        ("4", Choice::Later, "review-later"),
+                    ] {
+                        if session.rows()[index].allows(choice) {
+                            let effect = revolution_drive_composition::recovery::choice_effect(
+                                choice,
+                                session.rows()[index].has_queued_update(),
+                            );
+                            println!("{token} · {} — {}", i18n.tr(name), i18n.tr(effect));
+                            if choice == Choice::Both
+                                && let Some(path) = &session.rows()[index].detail.copy
+                            {
+                                println!("{path:?}")
+                            }
+                        }
+                    }
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() {
+                        return Err(i18n.tr("recovery-keep"));
+                    }
+                    let choice = match answer.trim() {
+                        "1" => Choice::Local,
+                        "2" => Choice::Drive,
+                        "3" => Choice::Both,
+                        "4" => Choice::Later,
+                        _ => return Err(i18n.tr("recovery-keep")),
+                    };
+                    if session.inspect(&[index], choice) != [index]
+                        || !matches!(session.decide(&[index], choice), Ok(1))
+                    {
+                        return Err(i18n.tr("analysis-incomplete"));
+                    }
+                }
+                if session.unresolved() == 0 {
+                    println!("{}", session.details(i18n));
+                    for decision in session.decisions(i18n) {
+                        println!("{decision}")
+                    }
+                    println!("{}", i18n.tr("diag-ack-cli"));
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_ok()
+                        && answer.trim_end() == "REVIEW"
+                    {
+                        session.acknowledge()
+                    }
+                }
+            }
+            if session.ready() && interactive {
+                println!("{}", i18n.tr("analysis-prompt"));
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_ok() && answer.trim_end() == "APPROVE"
+                {
+                    if let Some(hold) = session.approve(i18n).await? {
+                        println!("{}\n{hold}", i18n.tr("diag-approved"))
+                    }
+                    return Ok(());
+                }
+            }
+            println!("{}", i18n.tr("recovery-keep"));
+        }
         Command::Daemon => daemon(i18n).await?,
         Command::Offline(command) => offline(i18n, command).await?,
         Command::Cache(command) => cache(i18n, command).await?,
@@ -90,29 +238,36 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .await
                 .map_err(app_error)?
                 .into_iter()
-                .find(|e| e.item.id.as_str() == id);
+                .find(|e| e.item.id.as_str() == id)
+                .ok_or_else(|| {
+                    app_error(AppError::Drive(
+                        revolution_drive_application::ports::PortError::isolation(),
+                    ))
+                })?;
             let item = trash
-                .restore(&account, &DriveItemId::new(id))
+                .restore_entry(&account, &entry)
                 .await
                 .map_err(app_error)?;
-            println!(
-                "{}",
-                restored_message(i18n, &item.name, entry.and_then(|e| e.location))
-            );
+            println!("{}", restored_message(i18n, &item.name, entry.location));
         }
-        Command::Status => match Client::connect().await {
-            None => println!("{}", i18n.tr("cli-status-not-running")),
-            Some(client) => {
-                let status = client
-                    .status()
-                    .await
-                    .map_err(|e| i18n.tr_args("error-dbus", [("details", e.to_string().into())]))?;
-                println!("{}", host::describe(i18n, &status));
-                for (email, message) in status.errors.iter().skip(1) {
-                    println!("{email}: {message}");
+        Command::Status => {
+            if let Some(message) = LocalServices::pause_status(i18n) {
+                println!("{message}");
+                return Ok(());
+            }
+            match Client::connect().await {
+                None => println!("{}", i18n.tr("cli-status-not-running")),
+                Some(client) => {
+                    let status = client.status().await.map_err(|e| {
+                        i18n.tr_args("error-dbus", [("details", e.to_string().into())])
+                    })?;
+                    println!("{}", host::describe(i18n, &status));
+                    for (email, message) in status.errors.iter().skip(1) {
+                        println!("{email}: {message}");
+                    }
                 }
             }
-        },
+        }
         Command::Account(AccountCommand::List) => {
             let local = LocalServices::new(i18n)?;
             let list = local.list_accounts().execute().map_err(app_error)?;
@@ -126,14 +281,89 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 }
             }
         }
-        Command::Account(AccountCommand::Add) => {
-            let services = Services::new(i18n).await?;
-            let add = services.add_account();
-            let pending = add.start().await.map_err(app_error)?;
 
-            open_in_browser(pending.url());
+        Command::Account(AccountCommand::Profiles) => {
+            let services = Services::new(i18n).await?;
+            let profiles = services
+                .tokens
+                .credentials()
+                .profiles()
+                .await
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
+            if profiles.is_empty() {
+                println!("{}", i18n.tr("error-oauth-client-missing"));
+            }
+            for profile in profiles {
+                println!("{profile}");
+            }
+        }
+        Command::Account(AccountCommand::ForgetProfile(profile)) => {
+            let services = Services::new(i18n).await?;
+            services
+                .tokens
+                .credentials()
+                .remove_profile(&profile)
+                .await
+                .map_err(|e| {
+                    if e.is_committed() || e.is_locked() {
+                        i18n.app_error(&AppError::Credentials(e))
+                    } else {
+                        i18n.tr("error-oauth-remove")
+                    }
+                })?;
+        }
+        Command::Account(AccountCommand::Import(path)) => {
+            use revolution_drive_composition::ClientConfig;
+            let services = Services::new(i18n).await?;
+            let config = match path {
+                Some(path) => ClientConfig::import(&path),
+                None => {
+                    eprintln!("{}", i18n.tr("oauth-input-guidance"));
+                    ClientConfig::manual(
+                        hidden(i18n, "gui-oauth-client-id")?,
+                        hidden(i18n, "gui-oauth-client-secret")?,
+                    )
+                }
+            }
+            .ok_or_else(|| i18n.tr("error-oauth-input"))?;
+            let name = services
+                .tokens
+                .credentials()
+                .add_profile(config.client_id, config.client_secret)
+                .await
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
+            println!("{name}");
+        }
+        Command::Account(AccountCommand::Add(profile)) => {
+            let services = Services::new(i18n).await?;
+            let profiles = services
+                .tokens
+                .credentials()
+                .profiles()
+                .await
+                .map_err(|e| i18n.app_error(&AppError::Credentials(e)))?;
+            let profile = match profile {
+                Some(p) if profiles.contains(&p) => p,
+                None if profiles.len() == 1 => profiles[0].clone(),
+                _ => return Err(i18n.tr("error-oauth-client-missing")),
+            };
+            let add = services.add_account();
+            let pending = add
+                .start_with(services.tokens.auth().start_profile(profile))
+                .await
+                .map_err(|e| i18n.app_error(&AppError::Auth(e)))?;
+            open_in_browser(pending.url())
+                .await
+                .map_err(|_| i18n.tr("auth-callback-failure"))?;
             println!("{}", i18n.tr("cli-account-add-waiting"));
-            let added = add.finish(pending).await.map_err(app_error)?;
+            let result = add.finish(pending).await;
+            if (result.is_ok()
+                || matches!(&result, Err(AppError::Credentials(e)) if e.is_committed()))
+                && let Some(client) = Client::connect().await
+            {
+                let _ = client.reconcile().await;
+            }
+            let added = result.map_err(app_error)?;
             let email = added.info.account.email.to_string();
             println!(
                 "{}",
@@ -151,10 +381,6 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                         ]
                     )
                 );
-                // The background process mounts it on its next round.
-                if let Some(client) = Client::connect().await {
-                    let _ = client.sync_now().await;
-                }
             }
         }
         Command::Account(AccountCommand::Status { email }) => {
@@ -189,11 +415,14 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         Command::Account(AccountCommand::Remove { email }) => {
             let email = Email::parse(&email).map_err(|e| i18n.domain_error(&e))?;
             let services = Services::new(i18n).await?;
-            let removed = services
-                .remove_account()
-                .execute(&email)
-                .await
-                .map_err(app_error)?;
+            let result = services.remove_account().execute(&email).await;
+            if (result.is_ok()
+                || matches!(&result, Err(revolution_drive_application::AppError::Credentials(e)) if e.is_committed()))
+                && let Some(client) = Client::connect().await
+            {
+                let _ = client.reconcile().await;
+            }
+            let removed = result.map_err(app_error)?;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -228,6 +457,10 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         }
         Command::Config(ConfigCommand::Mode { email, stream }) => {
             let local = LocalServices::new(i18n)?;
+            let revision = local
+                .accounts
+                .revision()
+                .map_err(|e| app_error(AppError::Storage(e)))?;
             let account = find_account(&local, &email, i18n)?;
             let staging = revolution_drive_composition::stream::open_staging(i18n, &account)?;
             let mode = if stream {
@@ -237,7 +470,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             };
             let change = local
                 .set_sync_mode(&staging)
-                .execute(&account, mode, &i18n.tr("kept-files-label"))
+                .execute(&account, mode, &i18n.tr("kept-files-label"), &revision)
                 .map_err(app_error)?;
             if let Some(kept) = &change.kept_folder {
                 println!(
@@ -259,7 +492,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             );
             // The background process mounts or unmounts on its next round.
             if let Some(client) = Client::connect().await {
-                let _ = client.sync_now().await;
+                let _ = client.reconcile().await;
             }
         }
         Command::Config(ConfigCommand::SyncRoot { path }) => {
@@ -392,52 +625,13 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .map_err(app_error)?;
             println!("{}", i18n.tr("cli-folder-selected"));
         }
+        // Preserve parsing for old scripts, but neither legacy choice may
+        // access a profile or remove files in this development build.
         Command::Sync(SyncCommand::Deselect {
-            email,
-            folder,
-            remove_local,
-        }) => {
-            let services = Services::new(i18n).await?;
-            let account = find_account(&services.local, &email, i18n)?;
-            let copies = if remove_local {
-                LocalCopies::Remove
-            } else {
-                LocalCopies::Keep
-            };
-            let report = services
-                .change_selection()
-                .deselect(&account, &DriveItemId::new(folder), copies)
-                .map_err(app_error)?;
-            let path = |p: &std::path::Path| FluentValue::from(p.display().to_string());
-            for kept in &report.kept {
-                eprintln!("{}", i18n.tr_args("sync-conflict", [("path", path(kept))]));
-            }
-            for (failed, error) in &report.failures {
-                eprintln!(
-                    "{}",
-                    i18n.tr_args(
-                        "sync-failed",
-                        [
-                            ("path", path(failed)),
-                            ("error", i18n.app_error(error).into())
-                        ]
-                    )
-                );
-            }
-            match copies {
-                LocalCopies::Keep => println!("{}", i18n.tr("cli-folder-deselected")),
-                LocalCopies::Remove => println!(
-                    "{}",
-                    i18n.tr_args(
-                        "cli-folder-deselected-removed",
-                        [("removed", FluentValue::from(report.removed))]
-                    )
-                ),
-            }
-            if !report.failures.is_empty() {
-                return Err(String::new());
-            }
-        }
+            email: _email,
+            folder: _folder,
+            remove_local: _remove_local,
+        }) => return Err(i18n.tr("gui-deselect-body")),
     }
     Ok(())
 }
@@ -533,15 +727,6 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
     let services = Arc::new(Services::new(i18n).await?);
     let account = find_account(&services.local, email, i18n)?;
     let mountpoint = std::path::absolute(mountpoint).unwrap_or_else(|_| mountpoint.to_owned());
-    std::fs::create_dir_all(&mountpoint).map_err(|e| {
-        i18n.tr_args(
-            "error-mount",
-            [
-                ("path", mountpoint.display().to_string().into()),
-                ("details", e.to_string().into()),
-            ],
-        )
-    })?;
     // Two mounts of one account would upload its pending files twice.
     let settings = services
         .local
@@ -560,6 +745,7 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
         StreamEvent::ConflictCopy { name, .. } => eprintln!("{name}"),
         StreamEvent::UploadFailed { name, message, .. } => eprintln!("{name}: {message}"),
     });
+    let audit = revolution_drive_composition::host::monitor_archive(services.local.state.clone());
     let mount = revolution_drive_composition::stream::mount(
         services,
         cache,
@@ -579,6 +765,10 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
+        _ = audit => {
+            drop(mount);
+            return Err(i18n.tr("diag-protection-held"));
+        }
     }
     drop(mount);
     println!("{}", i18n.tr("cli-stream-unmounted"));
@@ -622,7 +812,7 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
     let wake = || async {
         // The background process downloads (or releases) on its next round.
         if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
+            let _ = client.reconcile().await;
         }
     };
     match command {
@@ -698,7 +888,7 @@ async fn cache(i18n: &Localizer, command: CacheCommand) -> Result<(), String> {
         );
         // The background process applies it on its next round.
         if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
+            let _ = client.reconcile().await;
         }
         return Ok(());
     }
@@ -765,11 +955,44 @@ fn find_account(local: &LocalServices, email: &str, i18n: &Localizer) -> Result<
         .ok_or_else(|| i18n.app_error(&AppError::AccountNotFound(email)))
 }
 
-/// Best effort: the URL is also printed, for headless sessions.
-fn open_in_browser(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+fn hidden(i18n: &Localizer, key: &str) -> Result<String, String> {
+    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+    use std::io::{BufRead, Read};
+    struct Reset(Termios);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Flush, &self.0);
+        }
+    }
+    let input = std::io::stdin();
+    let failed = |_| i18n.tr("error-oauth-input");
+    let original = tcgetattr(&input).map_err(failed)?;
+    let mut masked = original.clone();
+    masked
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ISIG);
+    tcsetattr(&input, OptionalActions::Flush, &masked).map_err(failed)?;
+    let _reset = Reset(original);
+    eprintln!("{}", i18n.tr(key));
+    let mut line = String::new();
+    input
+        .lock()
+        .take(1026)
+        .read_line(&mut line)
+        .map_err(|_| i18n.tr("error-oauth-input"))?;
+    if !line.ends_with('\n') {
+        return Err(i18n.tr("error-oauth-input"));
+    }
+    line.pop();
+    Ok(line)
+}
+
+async fn open_in_browser(url: &str) -> Result<(), ()> {
+    let uri = ashpd::Uri::parse(url).map_err(|_| ())?;
+    ashpd::desktop::open_uri::OpenFileRequest::default()
+        .send_uri(&uri)
+        .await
+        .map_err(|_| ())?
+        .response()
+        .map_err(|_| ())
 }

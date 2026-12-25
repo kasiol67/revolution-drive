@@ -20,15 +20,20 @@ use crate::ports::{
 };
 
 #[derive(Default)]
-pub struct InMemoryAccounts(Mutex<Vec<Account>>);
+pub struct InMemoryAccounts(Mutex<Vec<Account>>, Arc<AtomicU64>);
 
 impl InMemoryAccounts {
     pub fn with(accounts: impl IntoIterator<Item = Account>) -> Self {
-        Self(Mutex::new(accounts.into_iter().collect()))
+        Self(Mutex::new(accounts.into_iter().collect()), Arc::default())
     }
 }
 
 impl AccountRepository for InMemoryAccounts {
+    fn revision(&self) -> Result<crate::ports::AccountRevision, PortError> {
+        let counter = self.1.clone();
+        let value = counter.load(Ordering::SeqCst);
+        Ok(Arc::new(move || counter.load(Ordering::SeqCst) == value))
+    }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         Ok(self.0.lock().unwrap().clone())
     }
@@ -44,6 +49,7 @@ impl AccountRepository for InMemoryAccounts {
     }
 
     fn save(&self, account: &Account) -> Result<(), PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         let mut accounts = self.0.lock().unwrap();
         match accounts.iter_mut().find(|a| a.id == account.id) {
             Some(existing) => *existing = account.clone(),
@@ -53,6 +59,7 @@ impl AccountRepository for InMemoryAccounts {
     }
 
     fn remove(&self, id: &AccountId) -> Result<(), PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.lock().unwrap().retain(|a| &a.id != id);
         Ok(())
     }
@@ -68,6 +75,7 @@ impl Default for InMemorySettings {
             shared_drives_folder: "Shared drives".into(),
             poll_interval_secs: Settings::DEFAULT_POLL_INTERVAL_SECS,
             notifications: true,
+            temporary: Default::default(),
             streamed: std::collections::BTreeSet::new(),
             offline: BTreeMap::new(),
             cache_limit: Settings::DEFAULT_CACHE_LIMIT,
@@ -136,6 +144,7 @@ impl CredentialStore for InMemoryCredentials {
 #[derive(Default)]
 pub struct FakeAuth {
     refreshes: AtomicUsize,
+    grant: Option<String>,
 }
 
 pub struct FakePending;
@@ -145,6 +154,12 @@ impl FakeAuth {
     pub const REFRESH_TOKEN: &str = "refresh";
     pub const ACCESS_TOKEN: &str = "access";
 
+    pub fn scoped(id: &str) -> Self {
+        Self {
+            grant: Some(format!("fixture-{id}")),
+            ..Self::default()
+        }
+    }
     pub fn refresh_count(&self) -> usize {
         self.refreshes.load(Ordering::Relaxed)
     }
@@ -174,7 +189,8 @@ impl Authenticator for FakeAuth {
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         if token.secret() == Self::REFRESH_TOKEN {
             Ok(AccessGrant {
-                token: AccessToken::new(Self::ACCESS_TOKEN),
+                rotated: None,
+                token: AccessToken::new(self.grant.as_deref().unwrap_or(Self::ACCESS_TOKEN)),
                 expires_in: Duration::from_secs(3600),
             })
         } else {
@@ -186,15 +202,65 @@ impl Authenticator for FakeAuth {
 /// A Drive with one account, a My Drive with root id `root`, and items added
 /// with the `with_*` builders. Only accepts [`FakeAuth::ACCESS_TOKEN`].
 pub struct FakeDrive {
+    pub metadata_barrier: Option<Arc<tokio::sync::Barrier>>,
     account: Account,
-    inner: Mutex<DriveState>,
+    inner: Arc<Mutex<DriveState>>,
+    scoped: bool,
+    pub recovery_reads: Mutex<Vec<(String, DriveItemId)>>,
+    pub root_lists: Arc<AtomicUsize>,
+    pub download_calls: AtomicUsize,
+    pub root_gets: Arc<AtomicUsize>,
+    pub fresh_reads: AtomicUsize,
+    pub generation_stalled: tokio::sync::Notify,
+    pub stall_generation: std::sync::atomic::AtomicBool,
+    pub generation_error: Mutex<Option<&'static str>>,
+    pub generated_prefix: String,
+    pub id_batches: Arc<Mutex<Vec<usize>>>,
     pub changes_calls: AtomicUsize,
+    pub recovery_version: AtomicUsize,
+    pub bump_before_session: std::sync::atomic::AtomicBool,
+    pub bump_after_chunk: std::sync::atomic::AtomicBool,
+    pub uploaded_parent_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub first_parent_after_ids: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub final_parent_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_patch_proof: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    proof_read: std::sync::atomic::AtomicBool,
+    pub before_recovery: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub during_ids: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub retry_folder: std::sync::atomic::AtomicBool,
+    pub child_permissions: AtomicUsize,
+    pub deny_children: std::sync::atomic::AtomicBool,
+    pub before_session: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_folder: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_chunk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub sent_parts: Arc<AtomicUsize>,
+    pub throttle_folder_receipt: std::sync::atomic::AtomicBool,
+    pub parent_status: AtomicUsize,
+    pub throttle_item: std::sync::atomic::AtomicBool,
+    pub on_throttled_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub throttled_reads: std::sync::Arc<AtomicUsize>,
     /// Calls to `children`, to check which listings ask Drive.
     pub children_calls: AtomicUsize,
     /// Calls to `download_range`, to check what reads actually fetch.
     pub range_calls: AtomicUsize,
     /// Makes every upload fail, as when offline.
+    pub malformed_batch: std::sync::atomic::AtomicBool,
+    pub repeat_reserved_id: std::sync::atomic::AtomicBool,
+    pub refuse_folder: std::sync::atomic::AtomicBool,
+    pub race_conflict: std::sync::atomic::AtomicBool,
+    pub create_ids: Mutex<Vec<DriveItemId>>,
     pub fail_uploads: std::sync::atomic::AtomicBool,
+    pub subtree_race: std::sync::atomic::AtomicUsize,
+    pub yield_move: std::sync::atomic::AtomicBool,
+    pub divergent_move: AtomicUsize,
+    pub divergent_upload: AtomicUsize,
+    pub alternate_inventory: AtomicUsize,
+    pub trash_listing: AtomicUsize,
+    pub divergent_restore: std::sync::atomic::AtomicBool,
+    pub yield_item: std::sync::atomic::AtomicBool,
+    pub change_before_session: std::sync::atomic::AtomicBool,
+    pub change_before_write: std::sync::atomic::AtomicBool,
+    pub lose_response: std::sync::atomic::AtomicBool,
     /// Uploads that reached Drive.
     pub uploads: AtomicUsize,
     /// Makes uploads also pause before reading the content, as a resumable
@@ -205,8 +271,13 @@ pub struct FakeDrive {
     pub next_upload_lag: AtomicUsize,
 }
 
+type Mutation = (String, &'static str, String);
+
 #[derive(Default)]
 struct DriveState {
+    personal_root: Option<DriveItemId>,
+    mutations: Vec<Mutation>,
+    patches: BTreeMap<DriveItemId, (crate::ports::PatchProof, DriveItem)>,
     items: BTreeMap<DriveItemId, DriveItem>,
     contents: BTreeMap<DriveItemId, Vec<u8>>,
     /// Folders whose listing fails, to simulate API errors.
@@ -217,6 +288,7 @@ struct DriveState {
     /// Bumped by every change, like Drive's change feed position.
     version: u64,
     next_id: u64,
+
     trashed: Vec<DriveItemId>,
     /// Trashed items, by the item the user trashed: everything hidden with it.
     bin: BTreeMap<DriveItemId, (SystemTime, Vec<DriveItem>)>,
@@ -234,6 +306,7 @@ impl DriveState {
     }
 
     fn item_mut(&mut self, id: &str) -> &mut DriveItem {
+        self.patches.remove(&DriveItemId::new(id));
         self.version += 1;
         self.items
             .get_mut(&DriveItemId::new(id))
@@ -301,11 +374,61 @@ impl FakeDrive {
         state.items.insert(root.id.clone(), root);
         Self {
             account,
-            inner: Mutex::new(state),
+            inner: Arc::new(Mutex::new(state)),
+            metadata_barrier: None,
+            scoped: false,
+            recovery_reads: Default::default(),
+            root_lists: Default::default(),
+            download_calls: Default::default(),
+            root_gets: Default::default(),
+            fresh_reads: Default::default(),
+            generation_stalled: Default::default(),
+            stall_generation: Default::default(),
+            generation_error: Default::default(),
+            generated_prefix: String::new(),
+            id_batches: Default::default(),
             changes_calls: AtomicUsize::new(0),
+            recovery_version: Default::default(),
+            bump_before_session: Default::default(),
+            bump_after_chunk: Default::default(),
+            uploaded_parent_read: Default::default(),
+            first_parent_after_ids: Default::default(),
+            final_parent_read: Default::default(),
+            after_patch_proof: Default::default(),
+            proof_read: Default::default(),
+            before_recovery: Default::default(),
+            during_ids: Default::default(),
+            retry_folder: Default::default(),
+            child_permissions: Default::default(),
+            deny_children: Default::default(),
+            before_session: Default::default(),
+            after_folder: Mutex::new(None),
+            after_chunk: Default::default(),
+            sent_parts: Default::default(),
+            throttle_folder_receipt: Default::default(),
+            parent_status: Default::default(),
+            throttle_item: Default::default(),
+            on_throttled_get: Mutex::new(None),
+            throttled_reads: Default::default(),
             children_calls: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
+            malformed_batch: Default::default(),
+            repeat_reserved_id: Default::default(),
+            refuse_folder: Default::default(),
+            race_conflict: Default::default(),
+            create_ids: Default::default(),
             fail_uploads: std::sync::atomic::AtomicBool::new(false),
+            subtree_race: std::sync::atomic::AtomicUsize::new(0),
+            yield_move: std::sync::atomic::AtomicBool::new(false),
+            divergent_move: AtomicUsize::new(0),
+            divergent_upload: AtomicUsize::new(0),
+            alternate_inventory: AtomicUsize::new(0),
+            trash_listing: AtomicUsize::new(0),
+            divergent_restore: std::sync::atomic::AtomicBool::new(false),
+            yield_item: std::sync::atomic::AtomicBool::new(false),
+            change_before_session: std::sync::atomic::AtomicBool::new(false),
+            change_before_write: std::sync::atomic::AtomicBool::new(false),
+            lose_response: std::sync::atomic::AtomicBool::new(false),
             uploads: AtomicUsize::new(0),
             slow_sessions: std::sync::atomic::AtomicBool::new(false),
             next_upload_lag: AtomicUsize::new(0),
@@ -333,6 +456,22 @@ impl FakeDrive {
         self
     }
 
+    pub fn set_personal_root(&self, canonical: &str) {
+        let mut state = self.state();
+        let alias = DriveItemId::new("root");
+        let mut root = state.items.remove(&alias).unwrap();
+        root.id = DriveItemId::new(canonical);
+        for item in state.items.values_mut() {
+            for parent in &mut item.parents {
+                if parent == &alias {
+                    *parent = root.id.clone()
+                }
+            }
+        }
+        state.personal_root = Some(root.id.clone());
+        state.items.insert(root.id.clone(), root);
+    }
+
     pub fn with_folder(self, parent: &str, id: &str, name: &str) -> Self {
         self.with_item(parent, id, name, ItemKind::Folder)
     }
@@ -350,6 +489,10 @@ impl FakeDrive {
         drive
     }
 
+    pub fn hide_content(&self, id: &str) {
+        self.state().item_mut(id).kind = ItemKind::NotDownloadable;
+    }
+
     pub fn set_content(&self, id: &str, content: &str) {
         let mut state = self.state();
         let modified = state.tick();
@@ -360,12 +503,52 @@ impl FakeDrive {
         state.contents.insert(id, content.as_bytes().to_vec());
     }
 
+    /// Synthetic provider response with an absent or empty checksum.
+    pub fn undigested(&self, id: &str, bytes: &str, dated: bool, empty: bool) {
+        let mut state = self.state();
+        let item = state.item_mut(id);
+        item.kind = ItemKind::File {
+            size: bytes.len() as u64,
+            md5: empty.then(String::new),
+        };
+        item.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(if dated { 60 } else { 0 });
+        state
+            .contents
+            .insert(DriveItemId::new(id), bytes.as_bytes().to_vec());
+    }
+
+    /// Inject an inconsistent listing without changing the provider revision.
+    pub fn observed_coordinates(&self, id: &str, name: &str, parents: &[&str]) {
+        let mut state = self.state();
+        state.version += 1;
+        let item = state.items.get_mut(&DriveItemId::new(id)).unwrap();
+        item.name = name.to_owned();
+        item.parents = parents.iter().map(|name| DriveItemId::new(*name)).collect();
+    }
     pub fn rename(&self, id: &str, name: &str) {
         self.state().item_mut(id).name = name.into();
     }
 
     pub fn move_to(&self, id: &str, parent: &str) {
-        self.state().item_mut(id).parents = vec![DriveItemId::new(parent)];
+        self.set_parents(id, &[parent]);
+    }
+
+    pub fn declare_size(&self, id: &str, value: u64) {
+        if let ItemKind::File { size, .. } = &mut self.state().item_mut(id).kind {
+            *size = value;
+        } else {
+            panic!("expected a file")
+        }
+    }
+
+    pub fn set_parents(&self, id: &str, parents: &[&str]) {
+        let name = {
+            let mut state = self.state();
+            let key = DriveItemId::new(id);
+            state.patches.remove(&key);
+            state.items[&key].name.clone()
+        };
+        self.observed_coordinates(id, &name, parents);
     }
 
     pub fn remove(&self, id: &str) {
@@ -388,6 +571,9 @@ impl FakeDrive {
             .push((DriveItemId::new(id), name.into()));
     }
 
+    pub fn resume_listing(&self, folder: &str) {
+        self.state().failing.remove(&DriveItemId::new(folder));
+    }
     pub fn fail_listing(&self, folder: &str) {
         self.state().failing.insert(DriveItemId::new(folder));
     }
@@ -416,6 +602,32 @@ impl FakeDrive {
         self.state().items.contains_key(&DriveItemId::new(id))
     }
 
+    /// Independent grant and request controls over the same simulated Drive.
+    pub fn reconnect(&self) -> Self {
+        let mut next = Self::new(self.account.clone());
+        next.inner = self.inner.clone();
+        next.scoped = self.scoped;
+        next.recovery_version.store(
+            self.recovery_version.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        next
+    }
+    pub fn mutation_log(&self) -> impl Fn() -> Vec<Mutation> + use<> {
+        let state = self.reconnect().inner;
+        move || state.lock().unwrap().mutations.clone()
+    }
+    pub fn requests(&self) -> Vec<(String, &'static str, String)> {
+        self.state().mutations.clone()
+    }
+    pub fn raw(&self, id: &str) -> Vec<u8> {
+        self.state().contents[&DriveItemId::new(id)].clone()
+    }
+    fn record(&self, op: &'static str, id: &DriveItemId) {
+        self.state()
+            .mutations
+            .push((self.account.id.as_str().to_owned(), op, id.to_string()));
+    }
     pub fn trashed(&self) -> Vec<String> {
         self.state()
             .trashed
@@ -424,7 +636,18 @@ impl FakeDrive {
             .collect()
     }
 
-    fn check(token: &AccessToken) -> Result<(), PortError> {
+    pub fn with_account_guard(mut self) -> Self {
+        self.scoped = true;
+        self
+    }
+    fn check(&self, token: &AccessToken) -> Result<(), PortError> {
+        if self.scoped {
+            assert!(
+                token.secret() == format!("fixture-{}", self.account.id.as_str()),
+                "foreign account grant"
+            );
+            return Ok(());
+        }
         if token.secret() == FakeAuth::ACCESS_TOKEN {
             Ok(())
         } else {
@@ -443,17 +666,46 @@ impl FakeDrive {
 
 impl DriveService for FakeDrive {
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         Ok(DriveAccountInfo {
             account: self.account.clone(),
             quota: Self::QUOTA,
         })
     }
 
+    async fn drive_root(&self, token: &AccessToken, id: &DriveItemId) -> Result<Drive, PortError> {
+        self.check(token)?;
+        self.root_gets.fetch_add(1, Ordering::Relaxed);
+        let state = self.state();
+        let my = state
+            .personal_root
+            .clone()
+            .unwrap_or_else(|| DriveItemId::new("root"));
+        let mut matches = state.shared_drives.iter().filter(|(root, _)| root == id);
+        let shared = matches.next();
+        let kind = match (id == &my, shared, matches.next()) {
+            (true, None, None) => DriveKind::MyDrive,
+            (false, Some((_, name)), None) => DriveKind::Shared { name: name.clone() },
+            _ => return Err(PortError::isolation()),
+        };
+        Ok(Drive {
+            root: id.clone(),
+            kind,
+        })
+    }
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
-        Self::check(token)?;
+        self.root_lists.fetch_add(1, Ordering::Relaxed);
+        self.check(token)?;
         let mut drives = vec![Drive {
-            root: DriveItemId::new("root"),
+            root: self
+                .state()
+                .personal_root
+                .clone()
+                .unwrap_or_else(|| DriveItemId::new("root")),
             kind: DriveKind::MyDrive,
         }];
         drives.extend(self.state().shared_drives.iter().map(|(root, name)| Drive {
@@ -468,7 +720,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.children_calls.fetch_add(1, Ordering::Relaxed);
         let children = {
             let state = self.state();
@@ -482,14 +734,167 @@ impl DriveService for FakeDrive {
                 .cloned()
                 .collect()
         };
+        if folder.as_str() == "deep" {
+            match self.subtree_race.swap(0, Ordering::Relaxed) {
+                1 => self.set_content("leaf", "new remote edit"),
+                2 => self.remove("leaf"),
+                3 => {
+                    self.state().failing.insert(folder.clone());
+                }
+                4 => self.move_to("leaf", "deep"),
+                _ => {}
+            }
+        }
         // Drive answers a moment later: what changed meanwhile is not in it.
         tokio::task::yield_now().await;
         Ok(children)
     }
 
+    async fn update_base(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+    ) -> Result<(DriveItem, u64), PortError> {
+        let (item, v) = self.recovery_item(token, id, root).await?;
+        Ok((item, v.unwrap_or_else(|| self.state().version.max(1))))
+    }
+    async fn verified_patch(
+        &self,
+        token: &AccessToken,
+        proof: &crate::ports::PatchProof,
+        item: &DriveItem,
+        sha256: &str,
+    ) -> Result<bool, PortError> {
+        if sha256.len() != 64 {
+            return Ok(false);
+        }
+        let [parent] = item.parents.as_slice() else {
+            return Ok(false);
+        };
+        // Exact simulator receipt including the independent mutation sequence.
+        let state = self.state();
+        self.check(token)?;
+        let valid = state
+            .patches
+            .get(&item.id)
+            .is_some_and(|(saved, accepted)| {
+                saved == proof
+                    && item == accepted
+                    && state.items.get(&item.id) == Some(item)
+                    && state.items.contains_key(parent)
+            });
+        drop(state);
+        if let Some(hook) = self.after_patch_proof.lock().unwrap().take() {
+            hook();
+        }
+        self.proof_read.store(true, Ordering::Relaxed);
+        Ok(valid)
+    }
+    async fn fresh_children(
+        &self,
+        token: &AccessToken,
+        folder: &DriveItemId,
+    ) -> Result<Vec<DriveItem>, PortError> {
+        self.fresh_reads.fetch_add(1, Ordering::Relaxed);
+        self.children(token, folder).await
+    }
+    async fn recovery_item(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        _root: &Drive,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        self.recovery_reads
+            .lock()
+            .unwrap()
+            .push((self.account.id.as_str().to_owned(), id.clone()));
+        let current = self.item(token, id).await?;
+        if let Some(hook) = self.before_recovery.lock().unwrap().take() {
+            hook()
+        }
+        self.proof_read.store(true, Ordering::Relaxed);
+        let revision = self.recovery_version.load(Ordering::Relaxed) as u64;
+        Ok((current, (revision != 0).then_some(revision)))
+    }
+
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
-        self.get(id)
+        self.check(token)?;
+        if id.as_str() == "docs"
+            && !self.id_batches.lock().unwrap().is_empty()
+            && let Some(hook) = self.first_parent_after_ids.lock().unwrap().take()
+        {
+            hook();
+        }
+        if id.as_str() == "docs"
+            && self.proof_read.swap(false, Ordering::Relaxed)
+            && let Some(hook) = self.final_parent_read.lock().unwrap().take()
+        {
+            hook();
+        }
+        let status = self.parent_status.load(Ordering::Relaxed);
+        if id.as_str() == "docs" && matches!(status, 403 | 404) {
+            self.throttled_reads.fetch_add(1, Ordering::Relaxed);
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
+                rejected: false,
+                permanent: status == 403,
+                delay: 0,
+            }));
+        }
+        if self.throttle_folder_receipt.load(Ordering::Relaxed)
+            && self.get(id).is_ok_and(|i| i.name == "paused-folder")
+            && self.throttle_folder_receipt.swap(false, Ordering::Relaxed)
+        {
+            return Err(PortError::new(crate::ports::UploadFailure {
+                delay: 120,
+                before_send: true,
+                rejected: true,
+                permanent: false,
+            }));
+        }
+        if id.as_str() == "sample" && self.throttle_item.load(Ordering::Relaxed) {
+            self.throttled_reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(record) = self.on_throttled_get.lock().unwrap().take() {
+                record();
+            }
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
+                rejected: false,
+                permanent: false,
+                delay: 120,
+            }));
+        }
+        if id.as_str() == "sample" && self.change_before_write.swap(false, Ordering::Relaxed) {
+            self.set_content("sample", "concurrent edit")
+        }
+        let reply = self.get(id).or_else(|err| {
+            let state = self.state();
+            if state
+                .personal_root
+                .as_ref()
+                .map_or(id.as_str() == "root", |root| root == id)
+                || state.shared_drives.iter().any(|(root, _)| root == id)
+            {
+                return Ok(DriveItem {
+                    id: id.clone(),
+                    name: "Drive".into(),
+                    kind: ItemKind::Folder,
+                    modified: std::time::UNIX_EPOCH,
+                    parents: vec![],
+                    capabilities: Capabilities::default(),
+                });
+            }
+            Err(err)
+        });
+        if self.yield_item.swap(false, Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        reply
     }
 
     async fn changes_since(
@@ -497,7 +902,7 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         cursor: Option<&str>,
     ) -> Result<Changes, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let current = self.state().version.to_string();
         Ok(Changes {
@@ -514,7 +919,11 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         cursor: &str,
     ) -> Result<ChangedItems, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         let current = state.version.to_string();
@@ -550,17 +959,31 @@ impl DriveService for FakeDrive {
         token: &AccessToken,
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
+        if let Some(barrier) = &self.metadata_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         let state = self.state();
         if state.failing.contains(&drive.root) {
             return Err(PortError::new("listing failed"));
         }
-        Ok(state
+        let mut entries: Vec<_> = state
             .items
             .values()
             .filter(|i| i.id != drive.root)
             .cloned()
-            .collect())
+            .collect();
+        match self.alternate_inventory.load(Ordering::Relaxed) {
+            1 => {
+                let mut duplicate = state.items[&DriveItemId::new("sample")].clone();
+                duplicate.parents = vec![DriveItemId::new("sub")];
+                entries.push(duplicate);
+            }
+            2 => entries.retain(|entry| entry.id.as_str() != "docs"),
+            _ => {}
+        }
+        Ok(entries)
     }
 
     async fn download<W: FileWriter>(
@@ -569,7 +992,9 @@ impl DriveService for FakeDrive {
         id: &DriveItemId,
         out: &mut W,
     ) -> Result<(), PortError> {
-        Self::check(token)?;
+        self.check(token)?;
+        self.download_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let content = {
             let state = self.state();
             if state.corrupt.as_ref() == Some(id) {
@@ -589,24 +1014,114 @@ impl DriveService for FakeDrive {
         Ok(())
     }
 
-    async fn create_folder(
+    async fn check_add_children(
+        &self,
+        token: &AccessToken,
+        _parent: &DriveItemId,
+    ) -> Result<(), PortError> {
+        self.check(token)?;
+        self.child_permissions.fetch_add(1, Ordering::Relaxed);
+        if self.deny_children.load(Ordering::Relaxed) {
+            return Err(PortError::new(crate::ports::UploadFailure {
+                permanent: true,
+                before_send: true,
+                rejected: true,
+                delay: 0,
+            }));
+        }
+        Ok(())
+    }
+    async fn generate_ids(
+        &self,
+        token: &AccessToken,
+        count: usize,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        self.check(token)?;
+        if !(1..=100).contains(&count) {
+            return Err(PortError::isolation());
+        }
+        if let Some(hook) = self.during_ids.lock().unwrap().take() {
+            hook()
+        }
+        self.id_batches.lock().unwrap().push(count);
+        if self.stall_generation.swap(false, Ordering::Relaxed) {
+            self.generation_stalled.notify_one();
+            return std::future::pending().await;
+        }
+        if let Some(reason) = *self.generation_error.lock().unwrap() {
+            return Err(PortError::new(reason));
+        }
+        let mut state = self.state();
+        if self.malformed_batch.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        if self.repeat_reserved_id.load(Ordering::Relaxed) {
+            let mut ids = vec![DriveItemId::new("sample")];
+            ids.extend((1..count).map(|_| state.new_id()));
+            return Ok(ids);
+        }
+        Ok((0..count)
+            .map(|_| DriveItemId::new(format!("{}{}", self.generated_prefix, state.new_id())))
+            .collect())
+    }
+
+    async fn create_reserved_folder(
         &self,
         token: &AccessToken,
         parent: &DriveItemId,
         name: &str,
+        planned: Option<&DriveItemId>,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        if let Some(hook) = self.before_session.lock().unwrap().take() {
+            hook()
+        }
+        guard().map_err(PortError::before_upload)?;
+        if self.retry_folder.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: true,
+                rejected: true,
+                permanent: false,
+                delay: 0,
+            }));
+        }
+        if self.refuse_folder.load(Ordering::Relaxed) {
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: true,
+                rejected: true,
+                permanent: true,
+                delay: 0,
+            }));
+        }
+        self.record("mkdir", parent);
+        self.check(token)?;
         let mut state = self.state();
         let modified = state.tick();
         let item = DriveItem {
-            id: state.new_id(),
+            id: planned.cloned().unwrap_or_else(|| state.new_id()),
             name: name.into(),
             kind: ItemKind::Folder,
             modified,
             parents: vec![parent.clone()],
             capabilities: Capabilities::default(),
         };
+        if state.items.contains_key(&item.id) {
+            return Err(PortError::isolation());
+        }
         state.items.insert(item.id.clone(), item.clone());
+        drop(state);
+        if let Some(hook) = self.after_folder.lock().unwrap().take() {
+            hook()
+        }
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new("drive.request_failed"));
+        }
+        if self.divergent_upload.swap(0, Ordering::Relaxed) == 3 {
+            return Ok(DriveItem {
+                id: DriveItemId::new("sub"),
+                ..item
+            });
+        }
         Ok(item)
     }
 
@@ -618,9 +1133,48 @@ impl DriveService for FakeDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        match target {
+            UploadTarget::New {
+                parent, planned, ..
+            } => {
+                if let Some(hook) = self.before_session.lock().unwrap().take() {
+                    hook()
+                }
+                content.check_source().map_err(PortError::before_upload)?;
+                if let Some(id) = planned {
+                    self.create_ids.lock().unwrap().push(id.clone());
+                }
+                self.record("create", parent)
+            }
+            UploadTarget::Existing(prior, _) => {
+                if self.bump_before_session.swap(false, Ordering::Relaxed) {
+                    self.recovery_version.fetch_add(1, Ordering::Relaxed);
+                }
+                target
+                    .check_reviewed(self, token)
+                    .await
+                    .map_err(PortError::before_upload)?;
+                if let Some(hook) = self.before_session.lock().unwrap().take() {
+                    hook()
+                }
+                content.check_source().map_err(PortError::before_upload)?;
+                if self.change_before_session.swap(false, Ordering::Relaxed) {
+                    let mut state = self.state();
+                    state.item_mut(prior.id.as_str()).kind = file_kind(b"other");
+                    state.contents.insert(prior.id.clone(), b"other".to_vec());
+                }
+                target.check_existing(&self.get(&prior.id)?)?;
+                self.record("update", &prior.id)
+            }
+        }
+        self.check(token)?;
         if self.fail_uploads.load(Ordering::Relaxed) {
-            return Err(PortError::new("offline"));
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
+                rejected: true,
+                permanent: false,
+                delay: 0,
+            }));
         }
         if self.slow_sessions.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
@@ -632,7 +1186,16 @@ impl DriveService for FakeDrive {
             if read == 0 {
                 break;
             }
+            target.check_reviewed(self, token).await?;
+            content.check_source()?;
             bytes.extend_from_slice(&buf[..read]);
+            self.sent_parts.fetch_add(1, Ordering::Relaxed);
+            if self.bump_after_chunk.swap(false, Ordering::Relaxed) {
+                self.recovery_version.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(hook) = self.after_chunk.lock().unwrap().take() {
+                hook()
+            }
         }
         if bytes.len() as u64 != size {
             return Err(PortError::new("size mismatch"));
@@ -645,22 +1208,30 @@ impl DriveService for FakeDrive {
         let mut state = self.state();
         state.version += 1;
         let item = match target {
-            UploadTarget::New { parent, name } => {
+            UploadTarget::New {
+                parent,
+                name,
+                planned,
+                ..
+            } => {
                 let item = DriveItem {
-                    id: state.new_id(),
+                    id: planned.cloned().unwrap_or_else(|| state.new_id()),
                     name: name.into(),
                     kind: file_kind(&bytes),
                     modified,
                     parents: vec![parent.clone()],
                     capabilities: Capabilities::default(),
                 };
+                if state.items.contains_key(&item.id) {
+                    return Err(PortError::isolation());
+                }
                 state.items.insert(item.id.clone(), item.clone());
                 item
             }
-            UploadTarget::Existing(id) => {
+            UploadTarget::Existing(prior, _) => {
                 let item = state
                     .items
-                    .get_mut(id)
+                    .get_mut(&prior.id)
                     .ok_or_else(|| PortError::new("no such file"))?;
                 if !item.capabilities.edit {
                     return Err(PortError::new("read-only"));
@@ -671,7 +1242,36 @@ impl DriveService for FakeDrive {
             }
         };
         state.contents.insert(item.id.clone(), bytes);
-        Ok(item)
+        if let Some(proof) = content.patch_proof() {
+            state
+                .patches
+                .insert(item.id.clone(), (proof.clone(), item.clone()));
+        }
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new("synthetic.ambiguous"));
+        }
+        // Simulate a competing completion with this exact reserved ID
+        // just before the retry receives HTTP 409. Only one object exists.
+        if self.race_conflict.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new(crate::ports::UploadFailure {
+                before_send: false,
+                rejected: false,
+                permanent: false,
+                delay: 0,
+            }));
+        }
+        let mut reply = item;
+        match self.divergent_upload.swap(0, Ordering::Relaxed) {
+            1 => reply.parents.push(DriveItemId::new("other")),
+            2 => reply.name = "other".into(),
+            3 => reply.id = DriveItemId::new("child"),
+            _ => {}
+        }
+        if let Some(hook) = self.uploaded_parent_read.lock().unwrap().take() {
+            *self.final_parent_read.lock().unwrap() = Some(hook);
+            self.proof_read.store(true, Ordering::Relaxed);
+        }
+        Ok(reply)
     }
 
     async fn move_item(
@@ -682,7 +1282,11 @@ impl DriveService for FakeDrive {
         to: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.record("move", id);
+        if self.yield_move.swap(false, Ordering::Relaxed) {
+            tokio::task::yield_now().await
+        }
+        self.check(token)?;
         let mut state = self.state();
         state.version += 1;
         let item = state
@@ -694,11 +1298,25 @@ impl DriveService for FakeDrive {
         }
         item.parents = vec![to.clone()];
         item.name = name.into();
-        Ok(item.clone())
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new("synthetic.ambiguous"));
+        }
+        let mut reply = item.clone();
+        match self.divergent_move.swap(0, Ordering::Relaxed) {
+            1 => reply.kind = file_kind(b"cloud"),
+            2 => reply.parents.push(DriveItemId::new("other")),
+            3 => reply.id = DriveItemId::new("other"),
+            4 => reply.kind = ItemKind::Folder,
+            5 => reply.name = "other".into(),
+            6 => reply.modified += Duration::from_secs(1),
+            _ => {}
+        }
+        Ok(reply)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        Self::check(token)?;
+        self.record("trash", id);
+        self.check(token)?;
         let mut state = self.state();
         if !self.get_unlocked(&state, id)?.capabilities.trash {
             return Err(PortError::new("not allowed"));
@@ -706,6 +1324,9 @@ impl DriveService for FakeDrive {
         state.version += 1;
         state.hide(id);
         state.trashed.push(id.clone());
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new("synthetic.ambiguous"));
+        }
         Ok(())
     }
 
@@ -716,7 +1337,7 @@ impl DriveService for FakeDrive {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         self.range_calls.fetch_add(1, Ordering::Relaxed);
         let state = self.state();
         let content = state
@@ -733,23 +1354,35 @@ impl DriveService for FakeDrive {
     }
 
     async fn trashed_items(&self, token: &AccessToken) -> Result<Vec<TrashedItem>, PortError> {
-        Self::check(token)?;
+        self.check(token)?;
         let state = self.state();
-        Ok(state
+        let mode = self.trash_listing.load(Ordering::Relaxed);
+        let mut entries: Vec<_> = state
             .bin
             .iter()
             .filter_map(|(id, (at, hidden))| {
                 let item = hidden.iter().find(|i| &i.id == id)?.clone();
                 Some(TrashedItem {
                     item,
-                    trashed_at: Some(*at),
+                    trashed_at: (mode != 1).then_some(*at),
                 })
             })
-            .collect())
+            .collect();
+        if matches!(mode, 2 | 3)
+            && let Some(mut entry) = entries.first().cloned()
+        {
+            if mode == 3 {
+                entry.item.name.push_str(".changed");
+                entry.item.modified += std::time::Duration::from_secs(5);
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
     }
 
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        Self::check(token)?;
+        self.record("restore", id);
+        self.check(token)?;
         let mut state = self.state();
         let (_, hidden) = state
             .bin
@@ -760,7 +1393,14 @@ impl DriveService for FakeDrive {
         for item in hidden {
             state.items.insert(item.id.clone(), item);
         }
-        restored.ok_or_else(|| PortError::new("not in the trash"))
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            return Err(PortError::new("synthetic.ambiguous"));
+        }
+        let mut reply = restored.ok_or_else(|| PortError::new("not in the trash"))?;
+        if self.divergent_restore.swap(false, Ordering::Relaxed) {
+            reply.name = "other".into();
+        }
+        Ok(reply)
     }
 }
 
@@ -793,6 +1433,8 @@ enum Node {
 /// keep inodes and every write (save) creates a new one.
 #[derive(Default)]
 pub struct FakeFileSystem {
+    pub mkdir_calls: AtomicUsize,
+    pub mounted: std::sync::atomic::AtomicBool,
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
     clock: AtomicU64,
     inodes: AtomicU64,
@@ -804,6 +1446,9 @@ pub struct FakeWriter {
 }
 
 impl FileWriter for FakeWriter {
+    fn written(&self) -> u64 {
+        self.content.len() as u64
+    }
     async fn write(&mut self, chunk: &[u8]) -> Result<(), PortError> {
         self.content.extend_from_slice(chunk);
         Ok(())
@@ -896,6 +1541,7 @@ impl FakeFileSystem {
 fn meta(node: &Node) -> LocalMetadata {
     match node {
         Node::Dir { inode } => LocalMetadata {
+            device: 1,
             is_dir: true,
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
@@ -906,6 +1552,7 @@ fn meta(node: &Node) -> LocalMetadata {
             modified,
             inode,
         } => LocalMetadata {
+            device: 1,
             is_dir: false,
             size: content.len() as u64,
             modified: *modified,
@@ -915,6 +1562,13 @@ fn meta(node: &Node) -> LocalMetadata {
 }
 
 impl LocalFileSystem for FakeFileSystem {
+    fn ensure_unmounted(&self, _: &Path) -> Result<(), PortError> {
+        if self.mounted.load(Ordering::Relaxed) {
+            Err(PortError::isolation())
+        } else {
+            Ok(())
+        }
+    }
     type Writer = FakeWriter;
     type Reader = FakeReader;
 
@@ -946,7 +1600,15 @@ impl LocalFileSystem for FakeFileSystem {
         }
     }
 
+    fn create_new_dir(&self, path: &Path) -> Result<(), PortError> {
+        if self.metadata(path)?.is_some() {
+            return Err(PortError::isolation());
+        }
+        self.create_dir_all(path)
+    }
+
     fn create_dir_all(&self, path: &Path) -> Result<(), PortError> {
+        self.mkdir_calls.fetch_add(1, Ordering::Relaxed);
         let missing: Vec<PathBuf> = {
             let nodes = self.nodes.lock().unwrap();
             let mut missing = Vec::new();
@@ -978,11 +1640,13 @@ impl LocalFileSystem for FakeFileSystem {
         }
     }
 
-    async fn commit(
+    async fn commit_checked(
         &self,
         writer: FakeWriter,
         modified: SystemTime,
+        check: impl FnOnce() -> Result<(), PortError> + Send,
     ) -> Result<LocalMetadata, PortError> {
+        check()?;
         let node = Node::File {
             content: writer.content,
             modified,
@@ -994,6 +1658,9 @@ impl LocalFileSystem for FakeFileSystem {
     }
 
     async fn md5_hex(&self, path: &Path) -> Result<String, PortError> {
+        self.cleanup_digest(path)
+    }
+    fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {
         match self.nodes.lock().unwrap().get(path) {
             Some(Node::File { content, .. }) => Ok(md5_hex(content)),
             _ => Err(PortError::new("not a file")),
@@ -1027,11 +1694,22 @@ impl LocalFileSystem for FakeFileSystem {
         Ok(())
     }
 
-    fn remove_file(&self, path: &Path) -> Result<(), PortError> {
-        match self.nodes.lock().unwrap().remove(path) {
-            Some(Node::File { .. }) => Ok(()),
-            _ => Err(PortError::new("not a file")),
+    fn remove_verified(
+        &self,
+        path: &Path,
+        expected: &LocalMetadata,
+        digest: Option<&str>,
+    ) -> Result<bool, PortError> {
+        if self.metadata(path)? != Some(*expected) {
+            return Err(PortError::new("local.replaced"));
         }
+        if expected.is_dir {
+            return self.remove_dir_if_empty(path);
+        }
+        if digest != Some(self.cleanup_digest(path)?.as_str()) {
+            return Err(PortError::new("local.changed"));
+        }
+        Ok(self.nodes.lock().unwrap().remove(path).is_some())
     }
 
     fn remove_dir_if_empty(&self, path: &Path) -> Result<bool, PortError> {
@@ -1059,6 +1737,9 @@ impl Drop for FakeLock {
 }
 
 impl SyncStateStore for InMemorySyncState {
+    fn journal(&self) -> Option<&dyn crate::ports::Journal> {
+        None
+    }
     type Lock = FakeLock;
 
     fn try_lock(&self, account: &AccountId) -> Result<Option<FakeLock>, PortError> {
@@ -1133,7 +1814,7 @@ impl BlockCache for InMemoryBlocks {
     }
 
     /// Nothing is ever evicted here, so pinning changes nothing.
-    fn pin(&self, _: &[(DriveItemId, String)]) {}
+    fn pin(&self, _: &[(AccountId, DriveItemId, String)]) {}
 
     fn usage(&self) -> u64 {
         self.0
@@ -1144,12 +1825,13 @@ impl BlockCache for InMemoryBlocks {
             .sum()
     }
 
-    fn clear_except(&self, keep: &[(DriveItemId, String)]) -> Result<u64, PortError> {
+    fn clear_except(&self, keep: &[(AccountId, DriveItemId, String)]) -> Result<u64, PortError> {
         let mut blocks = self.0.lock().unwrap();
         let before: u64 = blocks.values().map(|b| b.len() as u64).sum();
         blocks.retain(|key, _| {
-            keep.iter()
-                .any(|(id, version)| *id == key.file && *version == key.version)
+            keep.iter().any(|(account, id, version)| {
+                *account == key.account && *id == key.file && *version == key.version
+            })
         });
         Ok(before - blocks.values().map(|b| b.len() as u64).sum::<u64>())
     }
@@ -1157,9 +1839,16 @@ impl BlockCache for InMemoryBlocks {
 
 /// Staging area in memory.
 #[derive(Default)]
-pub struct InMemoryStaging(Mutex<HashMap<String, (StagedFile, Vec<u8>)>>);
+pub struct InMemoryStaging(
+    Mutex<HashMap<String, (StagedFile, Vec<u8>)>>,
+    std::sync::atomic::AtomicBool,
+    pub AtomicUsize,
+);
 
 impl InMemoryStaging {
+    pub fn fail_next_edit(&self) {
+        self.1.store(true, Ordering::Relaxed)
+    }
     fn with<T>(
         &self,
         key: &str,
@@ -1191,11 +1880,13 @@ impl StagingArea for InMemoryStaging {
     }
 
     fn list(&self) -> Result<Vec<StagedFile>, PortError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let files = self.0.lock().unwrap();
+        if files.values().any(|(file, _)| file.editing) {
+            return Err(PortError::isolation());
+        }
+        Ok(files
             .values()
+            .filter(|(f, _)| f.pending)
             .map(|(f, _)| f.clone())
             .collect())
     }
@@ -1205,6 +1896,7 @@ impl StagingArea for InMemoryStaging {
     }
 
     fn read_at(&self, key: &str, offset: u64, size: usize) -> Result<Vec<u8>, PortError> {
+        self.2.fetch_add(1, Ordering::Relaxed);
         self.with(key, |entry| {
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -1215,13 +1907,23 @@ impl StagingArea for InMemoryStaging {
     }
 
     fn write_at(&self, key: &str, offset: u64, data: &[u8]) -> Result<(), PortError> {
+        let fail = self.1.swap(false, Ordering::Relaxed);
+        let data = if fail {
+            &data[..data.len().min(2)]
+        } else {
+            data
+        };
         self.with(key, |entry| {
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             if entry.1.len() < start + data.len() {
                 entry.1.resize(start + data.len(), 0);
             }
             entry.1[start..start + data.len()].copy_from_slice(data);
-        })
+        })?;
+        if fail {
+            return Err(PortError::isolation());
+        }
+        Ok(())
     }
 
     fn set_len(&self, key: &str, len: u64) -> Result<(), PortError> {
@@ -1229,7 +1931,11 @@ impl StagingArea for InMemoryStaging {
             entry
                 .1
                 .resize(usize::try_from(len).unwrap_or(usize::MAX), 0)
-        })
+        })?;
+        if self.1.swap(false, Ordering::Relaxed) {
+            return Err(PortError::isolation());
+        }
+        Ok(())
     }
 
     fn remove(&self, key: &str) -> Result<(), PortError> {
@@ -1274,6 +1980,57 @@ impl InMemoryIndex {
 }
 
 impl DriveIndex for InMemoryIndex {
+    fn feed_revision(&self) -> Result<i64, PortError> {
+        Ok(0)
+    }
+    fn publish_creation(
+        &self,
+        account: &AccountId,
+        item: &DriveItem,
+        _observed: i64,
+    ) -> Result<(), PortError> {
+        let mut accounts = self.accounts()?;
+        let indexed = accounts.entry(account.clone()).or_default();
+        if indexed.items.get(&item.id).is_some_and(|old| old != item)
+            || indexed
+                .items
+                .values()
+                .any(|entry| entry.parents.contains(&item.id))
+            || indexed.drives.iter().any(|drive| drive.root == item.id)
+        {
+            return Err(PortError::isolation());
+        }
+        indexed.items.insert(item.id.clone(), item.clone());
+        Ok(())
+    }
+    fn known_ids(&self, account: &AccountId) -> Result<HashSet<DriveItemId>, PortError> {
+        let mut ids = HashSet::new();
+        if let Some(data) = self.accounts()?.get(account) {
+            ids.extend(data.drives.iter().map(|d| d.root.clone()));
+            for (folder, aliases) in &data.local_names {
+                ids.insert(folder.clone());
+                ids.extend(aliases.keys().cloned());
+            }
+            for item in data.items.values() {
+                ids.insert(item.id.clone());
+                ids.extend(item.parents.iter().cloned());
+            }
+        }
+        Ok(ids)
+    }
+    fn projected(
+        &self,
+        account: &AccountId,
+        id: &DriveItemId,
+    ) -> Result<Option<DriveItem>, PortError> {
+        Ok(self
+            .accounts()?
+            .get(account)
+            .and_then(|a| a.items.get(id).cloned()))
+    }
+    fn journal(&self) -> Option<&dyn crate::ports::Journal> {
+        None
+    }
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError> {
         Ok(self.accounts()?.get(account).and_then(|a| a.status.clone()))
     }
@@ -1306,14 +2063,18 @@ impl DriveIndex for InMemoryIndex {
         Ok(())
     }
 
-    fn apply(
+    fn apply_batch(
         &self,
         account: &AccountId,
         changes: &[ItemChange],
         cursor: Option<&str>,
+        drives: Option<&[Drive]>,
     ) -> Result<Vec<DriveItemId>, PortError> {
         let mut accounts = self.accounts()?;
         let indexed = accounts.entry(account.clone()).or_default();
+        if let Some(drives) = drives {
+            indexed.drives = drives.to_vec();
+        }
         let mut folders = Vec::new();
         for change in changes {
             let (id, new) = match change {
@@ -1336,11 +2097,6 @@ impl DriveIndex for InMemoryIndex {
         folders.sort();
         folders.dedup();
         Ok(folders)
-    }
-
-    fn set_drives(&self, account: &AccountId, drives: &[Drive]) -> Result<(), PortError> {
-        self.accounts()?.entry(account.clone()).or_default().drives = drives.to_vec();
-        Ok(())
     }
 
     fn drives(&self, account: &AccountId) -> Result<Vec<Drive>, PortError> {
@@ -1381,14 +2137,18 @@ impl DriveIndex for InMemoryIndex {
             .unwrap_or_default())
     }
 
-    fn set_local_names(
+    fn compare_local_names(
         &self,
         account: &AccountId,
         folder: &DriveItemId,
+        expected: &HashMap<DriveItemId, String>,
         names: &HashMap<DriveItemId, String>,
     ) -> Result<(), PortError> {
         let mut accounts = self.accounts()?;
         let recorded = &mut accounts.entry(account.clone()).or_default().local_names;
+        if recorded.get(folder).cloned().unwrap_or_default() != *expected {
+            return Err(PortError::isolation());
+        }
         if names.is_empty() {
             recorded.remove(folder);
         } else {

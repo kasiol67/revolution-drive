@@ -1,12 +1,14 @@
 [Desktop Entry]
 Type=Application
 Name=Revolution Drive
-Comment=Sync or stream your Google Drive
-Comment[pt_BR]=Sincronize ou transmita seu Google Drive
-Comment[es]=Sincroniza o transmite tu Google Drive
+Comment=Google Drive client in development
+Comment[es]=Cliente de Google Drive en desarrollo
+Comment[pl]=Klient Dysku Google w wersji rozwojowej
+Comment[pt_BR]=Cliente do Google Drive em desenvolvimento
 Exec=revolution-drive-gui
 Icon=io.github.kasiol67.RevolutionDrive
 Terminal=false
 Categories=Network;FileTransfer;GTK;
 Keywords=Google;Drive;sync;cloud;
 StartupNotify=true
+DBusActivatable=true

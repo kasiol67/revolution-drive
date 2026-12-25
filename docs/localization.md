@@ -1,6 +1,6 @@
 # Revolution Drive · Localization
 
-**Required for 0.1.0.** Ship complete US English (`en-US`) and Polish (`pl`) translations. Preserve the existing Spanish (`es`) and Brazilian Portuguese (`pt-BR`) catalogs. Users can select a language before signing in. Contributors can add a language with a single Fluent catalog. Verify implementation against the current Revolution Drive checkout.
+**Required for 0.1.0.** Ship complete US English (`en-US`) and Polish (`pl`) translations. Preserve the existing Spanish (`es`) and Brazilian Portuguese (`pt-BR`) catalogs. Users must be able to select a language before signing in. Contributors can add a language with a single Fluent catalog. Verify implementation against the current Revolution Drive checkout.
 
 ## Repository language
 
@@ -18,7 +18,7 @@ Keep translated strings in Fluent resources. Use English comments in every catal
 | `crates/i18n/src/lib.rs` | Share locale selection, lookup, fallback and formatting across the GUI, CLI and notification service. |
 | [Interface guide](interface.md) and [sync rules](synchronization.md) | Define what each action does and what the user must understand before choosing it. A translation cannot change an operation. |
 
-The initial 1.0.3 import includes a Fluent loader, a handwritten `SUPPORTED` list and a message parity test. Reuse that loader and extend the test. Work from Revolution Drive's own checkout. Record the actual module and test locations in the architecture and test maps.
+The shared loader discovers embedded catalogs. Extend the [catalog contract](../crates/i18n/tests/catalogs.rs) with each new safety message. Work from Revolution Drive's own checkout. Record the actual module and test locations in the architecture and test maps.
 
 ### Using the documentation examples
 
@@ -32,7 +32,7 @@ The [English examples](examples/locales/en-US/main.ftl) and [Polish examples](ex
 | `gui-export-replace-body` | `{ $format }` is the real export format. Warn about the effect on collaborators and potential formatting loss. |
 | `gui-language-system` | Choosing this option restores automatic language selection across accounts. |
 
-The optional single-version conflict actions remain subject to the separate [interface decision](interface.md#3-problems-and-conflicts). A sample message never enables an action.
+The [regular-file choices](interface.md#3-problems-and-conflicts) require localized consequences and protection of displaced bytes. A translation alone never authorizes an action.
 
 ## Selection and fallback
 
@@ -66,10 +66,41 @@ Follow [language preferences](interface.md#7-language-preferences). Use one sett
 3. Check long labels, keyboard access and the meaning of sign-in, exclusion, conflict, Trash and overwrite warnings. Check that the **System default** option is understandable before a user connects an account.
 4. Open a PR targeting `dev` with the catalog. Review the CI report for the exact ID and locale of any issue. Maintainers handle any required integration and generated metadata. Adding a translation requires no Rust edit, workflow edit, Google account or local Flatpak build.
 
+## Safety message contract
+
+All four shipped catalogs include initial copy for the [planned views](interface.md#8-required-protection-and-recovery-views). Keep stable IDs independent of approval tokens. Render numeric counts with Fluent plural rules and format byte arguments with binary units. Keep paths, account details and document contents out of notifications.
+
+| Message group | Acceptance |
+| --- | --- |
+| mass-* | Preserve [approved actions](mass-change-protection.md#alert-and-actions), including the exact Polish labels, distinct-file count and elapsed time. The notification takes no private arguments. |
+| recovery-* | Explain [paused recovery](sqlite-recovery.md#review-and-resume) even at zero differences. Keep approval separate from ordinary Resume. |
+| history-* | Explain [plaintext storage and restore effects](versioning.md), including watched destinations. |
+| space-* | Display [required, available and missing capacity](storage-management.md#settings-and-notifications), preserving the current file. |
+
+LC01 and the catalog rendering fixture cover resources only. Verify truncation, assistive labels, dismissal, re-rendering after restart and no operation replay in the actual clients before closing the UI and localization gaps.
+
+## Phase 3.1 messages
+
+Use Fluent in en-US, pl, es and pt-BR. Replace the reconstruction offer with [reconfiguration guidance](sqlite-recovery.md#when-no-backup-is-usable) only after confirmed loss. Distinguish an unavailable location, no matching backups and rejected copies. Name the required new empty location and explain what happens to old files. Keep the wording for first setup and Add account separate.
+
+For [notifications](interface.md#notifications-and-system-tray-behavior), translate group counts, failed versus unconfirmed uploads, remaining choices, reminder settings and accessible tray states. Use neutral desktop summaries and private details. Test Polish plural forms including 1, 2, 5, 12 and 22. Rendering, switching languages or following a notification must never decide a conflict, retry a transfer or acknowledge a safety incident.
+
 ## Verification
 
 Codex must run the entire [automated suite](tests.md#run-after-every-change) after every change. The [localization cases LC01 through LC08](tests.md#localization-tests) are mandatory parts of that suite. CI independently repeats it for every PR revision and every push to `dev`. A change to a shipped catalog counts as a [packaging input](github.md#workflow-selection). Apply the [installed package checks](flatpak.md#language-checks-for-installed-bundles) to each actual bundle.
 
+## Phase 3.2 diagnostics and review
+
+Use stable message and action IDs for the [six sections](diagnostics.md#six-sections), backup selection and rescan, interval status, durable choices, review counts, explanation of disabled actions, partial availability, range selection, preview, export and cancellation. Render the human summary in the selected language. Use the same privacy policy in every locale. Diagnostic JSON keys and journal protocol values are stable and independent of translations.
+
+Do not store rendered strings as decisions or consent. Test 0, 1, 2, 3, 5, 12 and 22 remaining files, time zone boundaries, screen-reader announcements, keyboard defaults, filtering, restart and locale changes on unapproved evidence. Test all four catalogs, including failures before the database opens. Follow [the desktop scenarios](recovery-tests.md#desktop-and-export).
+
+## Phase 3.2.2 messages
+
+Use Fluent in `en-US`, `pl`, `es` and `pt-BR` for the [temporary file switch and pattern editor](temporary-files.md), validation, restore defaults, review consequences, stale decisions and retry instructions. Reuse existing messages with the same meaning. Preserve user-entered filename patterns literally and render filenames as data. Verify accessibility, keyboard use, fallback and restart with the [new matrix](phase-3.2.2-tests.md).
+
 ## References
 
 [Fluent variables](https://projectfluent.org/fluent/guide/variables.html) · [Plural selectors](https://projectfluent.org/fluent/guide/selectors.html) · [Static resource loading](https://docs.rs/fluent-templates/0.15.1/fluent_templates/) · [Loader API](https://docs.rs/fluent-templates/0.15.1/fluent_templates/trait.Loader.html)
+
+The profile setup action, automatic protection status, recovery analysis and review controls use the same four Fluent catalogs. Keep incident IDs opaque and format capture dates with the selected locale. The interactive CLI confirmation token APPROVE is a fixed protocol input. Enter without that token leaves recovery paused.

@@ -1,228 +1,124 @@
 # Revolution Drive
 
-These instructions apply to the entire Revolution Drive repository. Revolution Drive is an independently developed Google Drive client for Linux.
+These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity except where a rule explicitly scopes commit or GitHub publication authority under [GitHub](docs/github.md#who-can-talk-to-github). Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
 
 ## Sources of Truth
 
-**MANDATORY for the coordinator and every subagent.** Before editing or reviewing, identify the question you need to answer. Follow the [lazy loading rules](#lazy-loading-and-context-management) and consult only the relevant rows and sections. Keep three kinds of evidence separate.
-
-- **Expected behavior** comes from the owner's approved decisions and the requirements for that area.
-- **Implemented behavior** comes from the current Revolution Drive working tree, including local changes.
-- **Verified behavior** is limited to what was actually observed on the identified revision, working tree or build. Mark missing evidence as unverified.
+Distinguish what the owner approved, what this checkout implements and what a specific run verified. Report gaps independently. A passing test, imported behavior, mockup or proposal cannot change an approved rule. Read the applicable sections before design, edits, tests or review.
 
 ### Source map
 
-| Question | Authoritative source and scope |
+| Question | Read the matching sections |
 | --- | --- |
-| What must the release deliver? | [docs/requirements.md](docs/requirements.md) defines scope and acceptance criteria. |
-| How must sync, conflicts, exclusions and document conversion work? | [docs/synchronization.md](docs/synchronization.md) defines file behavior. The [Trash rule](#google-drive-deletions-must-always-use-trash) applies to every code path. |
-| What should users see and be told? | [docs/interface.md](docs/interface.md) defines interaction and required explanations. Consult only the affected mockups. |
-| How are languages and translations managed? | [docs/localization.md](docs/localization.md) defines selection and fallback. Use `crates/i18n/locales/en-US/main.ftl` for reference IDs and the matching locale catalog for wording. |
-| Which safeguards and permissions apply? | This file governs [credentials](#login-data-and-local-storage), [release ownership](#development-and-release-ownership), mandatory tests and delegation. |
-| What does the application currently implement? | Inspect the relevant Rust sources, entry points, configuration and build definitions in this checkout. Trace the actual call path. |
-| How are components organized? | `docs/architecture.md` maps components and dependencies once created. Verify the map against the current workspace and entry points. |
-| What schema is intended and what is present? | `docs/database.md` records the intended schema once created. Check migrations and inspect a disposable database initialized by those migrations for the actual schema. |
-| Which checks are required and which passed? | [docs/tests.md](docs/tests.md) defines procedures and case IDs. Routine runs require no reread. Use the actual runner, executed case list and current run report for results. Record manual Google login separately. |
-| How are branches, PRs and CI managed? | [docs/github.md](docs/github.md) defines the process. Inspect the relevant workflow definitions and the run for the exact commit to establish what ran. |
-| How is a Flatpak built and verified? | [docs/flatpak.md](docs/flatpak.md) defines the shared build and verification procedure. [docs/github.md](docs/github.md#workflow-selection) determines when to build. Check the actual SHA and artifacts. |
-| Which models and reasoning levels are configured? | [.codex/config.toml](.codex/config.toml) sets project defaults. The matching `.codex/agents/<role>.toml` defines each specialist's instructions and settings. |
-| Which changes have shipped? | `CHANGELOG.md` records history once created. Confirm releases against owner-approved tags and artifacts. Entries under `Unreleased` are pending. |
-| Which repository is authoritative? | [kasiol67/revolution-drive](https://github.com/kasiol67/revolution-drive) |
+| Who owns the task, review or release? | [Agent workflow](docs/agent-workflow.md), [code reviews](docs/agent-reviews.md), [GitHub](docs/github.md), [commit and publication authority](#commit-and-github-publication-authority), [Codex configuration](.codex/config.toml), matching role or [Antigravity instructions](GEMINI.md) |
+| What is in scope and what shipped? | [Requirements](docs/requirements.md), [architecture](docs/architecture.md), [changelog](CHANGELOG.md). Check source, actual entry points and approved release tags. |
+| How do files sync? | [Synchronization](docs/synchronization.md), [file conflicts](docs/conflict-resolution.md), [atomic saves](docs/atomic-save-recovery.md), [temporary files](docs/temporary-files.md), [upload identity](docs/drive-upload-identity.md) |
+| What protects files and space? | [Versioning](docs/versioning.md), [mass changes](docs/mass-change-protection.md), [storage](docs/storage-management.md) |
+| What protects durable state? | [Database](docs/database.md), [SQLite recovery](docs/sqlite-recovery.md), [journal](docs/operation-journal.md), [format 2](docs/journal-v2.md), [recovery points](docs/recovery-points.md) |
+| What do users see? | [Interface](docs/interface.md), [diagnostics](docs/diagnostics.md), [localization](docs/localization.md) and the affected Fluent resources |
+| How do we prove behavior? | [Tests](docs/tests.md), [recovery cases](docs/recovery-tests.md), [3.2.2](docs/phase-3.2.2-tests.md), [3.2.3](docs/phase-3.2.3-tests.md), actual runner, case map and fresh verified evidence |
+| How do we build and deliver? | [Flatpak](docs/flatpak.md), [workflow selection](docs/github.md#workflow-selection), actual workflows, commit and artifacts |
 
-### Using the sources
-
-- Before implementing, locate existing or partial solutions in this repository. Verify symbols, paths and dependencies directly. Reuse compatible mechanisms and avoid duplicate logic. Treat earlier sessions and the one-time Next GDrive 1.0.3 import as historical context.
-- Until the [first development PR](#first-development-pr) creates the planned documents, use the relevant repository evidence and report gaps. Never invent file paths, schema details or results. When delegating, provide the relevant paths, sections or case IDs.
+[Detailed source map](docs/agent-workflow.md#source-map) and [product safeguards](docs/agent-safeguards.md) are binding for matching work. The canonical repository is [kasiol67/revolution-drive](https://github.com/kasiol67/revolution-drive).
 
 ### Resolving conflicts between sources
 
-1. Apply the owner's latest explicit decision within the scope it changes. Preserve all other requirements and safeguards. A proposal, mockup, existing implementation or passing test cannot authorize a policy change.
-2. If the requirement is clear and the implementation disagrees, report the discrepancy and its impact. Reproduce the defect, correct the implementation and add or correct regression coverage. Keep the approved requirement intact. Run the full suite after every change.
-3. If a technical description is stale, verify the code and update the description in the same PR. Record any remaining implementation gap. Never rewrite a functional requirement or weaken a test to make the current code appear correct.
-4. If approved sources conflict and intent remains unclear, pause the affected operation, preserve user data and continue independent work. Give the owner both references, the potential consequences and a recommendation. Ask for the missing decision before proceeding.
-
-**Example.** A confirmed local deletion of a synchronized file moves the mapped Drive item to Trash (`TR01`). Excluding a Mirror folder removes only safe local copies and must cause zero Drive changes, even after restart (`EX01`, `EX02`). A test that accepts a Trash request during exclusion must be corrected alongside the defect. See [Trash, exclusions and recovery](docs/tests.md#trash-exclusions-and-recovery).
+Apply the latest explicit owner decision within its scope. Preserve all unrelated requirements. Reproduce implementation defects, fix them with regression coverage and correct stale technical descriptions in the same PR. Never weaken requirements to match the code. On unresolved conflict, pause the affected action, protect data, cite both rules and seek a decision. Continue independent work.
 
 ## Mandatory Rules
 
-Apply all rules below together. The decision to build a Flatpak never changes the scope or frequency of regression testing.
-
 ### Repository identity and scope
 
-- **Codex MUST work exclusively in the `kasiol67/revolution-drive` repository.**
-- Canonical repository: https://github.com/kasiol67/revolution-drive
-- Before modifying files or performing Git operations, verify that the `origin` fetch and push URLs identify this repository. Accept both HTTPS and SSH.
-- If the repository identity cannot be verified or differs from the expected repository, stop and notify the owner.
-- Apply this restriction to all subagents and GitHub operations.
+Work exclusively in `kasiol67/revolution-drive`. Verify every configured and effective origin fetch and push URL offline before changing anything. Stop on mismatch or uncertainty. Do not print credentials. Next GDrive 1.0.3 was imported once. Preserve provenance, attribution, license and history. Never resync upstream. Analysis alone authorizes no changes.
+
+### Commit and GitHub publication authority
+
+Among AI agents, only the owner-authorized primary Codex coordinator may create project commits, publish changes to GitHub, create or update pull requests, or align local branch history with GitHub. Antigravity may implement, test, review and stage changes. Its GitHub access is strictly read-only. All subagents, including Codex subagents, lack commit and publication authority. A handoff or an APPROVE verdict never grants publication authority.
+
+- This procedural rule leaves human Git clients, GitHub Actions, OAuth settings, plugins and owner-only `dev` to `main` / release controls unchanged.
+- Disposable commits and worktrees created strictly inside isolated synthetic temporary repositories with no project link and no remotes are allowed for automated tests only.
+
+### GitHub plugin required for remote work
+
+- Follow [the Git procedure](docs/github.md#codex-remote-operations). Use the active client's installed GitHub plugin first to verify the repository, branch and exact PR state. Antigravity may use its official plugin’s own documented helper strictly for scoped read-only access. A system CLI is forbidden. Among AI agents, only the owner-authorized primary Codex coordinator may perform authorized remote writes through Codex's installed GitHub plugin. Confirm capabilities separately for each client.
+- Sole network Git exception for the owner-authorized primary Codex coordinator: a read-only `git fetch` over public HTTPS for the verified branch of this repository, without credentials, redirects, tags or submodules. Never push via Git, pull, probe SSH, try alternate credentials or use a direct API, browser or separate CLI fallback. No force updates.
+- For a plugin publication by the owner-authorized primary Codex coordinator, create the commit once on GitHub from the reviewed tree and verified parent. No duplicate local commit. Require an expected-parent check, non-forced update, independent readback, fetch and full tree comparison before local alignment. Preserve dirty work and stop on drift, missing capability or uncertainty. A separate local commit is never proof of publication.
+- Only one coordinator and one active writer per task and branch. Keep parallel work on independent branches and worktrees. Never share writable build caches or fixtures between concurrent runs. Handoff ends the previous writer's authority and never transfers commit, PR, branch-alignment or GitHub publication authority to Antigravity or any subagent. Do not let a second agent publish or retry an uncertain operation.
 
 ### Run the full regression suite after every change
 
-**After every change, Codex MUST run the complete automated regression suite on the exact changed working tree.** This includes code, tests, refactors, configuration, CI, packaging, translations, documentation and fixes made after a failed run. Never wait until the PR, commit or release. A new edit invalidates the previous result. A focused test is useful for diagnosis but cannot replace the full run.
+**After every edit, immediately freeze all writes and run the complete automated suite on those exact inputs from the repository root with `bash scripts/test-regression.sh`.** Include documentation, agent instructions, TOML, tests, CI, packaging, translations, fixes and conflict resolution. Wait for verification before the next change. No batching independent edits, sampling, path filters, cached outcomes or replacement by CI. Keep all required index and revision checks.
 
-- Run `bash scripts/test-regression.sh` from the repository root. At first setup, implement this entry point as specified in [the test procedure](docs/tests.md#first-setup). Never claim a missing or incomplete suite has passed.
-- A failure, a missing mandatory case, an unexpected skip, an unsafe environment or a stale result blocks completion and merge. Diagnose, correct and rerun the entire suite. Report the exact revision or working tree, command, counts, failures and limitations. CI must independently repeat the suite on every PR revision and every push to `dev`, without path filters or exclusions for documentation.
-- Automate all file operations using isolated temporary files and a simulated Drive. **Real Google login is a manual developer test only.** Codex and CI must never sign in to a real Google account, use an existing session, or access real Drive data. Keep manual and hardware results separate from the automated verdict.
-- Run all packaging input checks, including `PK01`, even when no bundle is due. Apply the additional [bundle checks](docs/tests.md#additional-checks-for-built-packages) to every package actually produced. A missing required package blocks delivery.
-
-### Repository language and localization
-
-- **Write all code and documentation in English, regardless of the chat language.** Reply to the user in their language. Use English for identifiers, comments, tests, scripts, configuration, agent instructions, commits and PRs. Keep translated text in localization resources. Preserve proper names, original data and multilingual test fixtures.
-- **Use Fluent for all user-facing text** in the GUI, CLI, notifications, errors and accessibility labels. Follow [localization](docs/localization.md). Ship complete `en-US` and `pl` catalogs, retain `es` and `pt-BR`, discover languages automatically and default to the system language with a persistent user override and English fallback.
-- Update affected catalogs in the same PR. Keep action IDs, stored state and sync decisions independent of wording. Include [LC01 through LC08](docs/tests.md#localization-tests) in the full suite after every change, including a one-line translation.
+- The coordinator runs the complete suite for LOW. Assign the frozen tree to `integration_tests` for MEDIUM and HIGH. Apply [first setup](docs/tests.md#first-setup), [reporting](docs/tests.md#local-regression-reporting) and the [coordinator fallback](docs/agent-workflow.md#subagent-workflow-for-revolution-drive). Record revision, actual input digest, command, status, counts, skips, coverage, both verdicts and evidence path. Missing or stale evidence, unsafe isolation, lost coverage, unexpected skips or failures block completion. Fix defects and rerun everything after each correction.
+- Keep all case IDs, assignments, Rust baselines, packaging inputs and protection checks. Exit 2 alone proves nothing. Only verified documented gaps may allow Regression Tests PASS with Release Readiness BLOCKED. Require both successes in Full regression for the same checkout, verified report, run and attempt before merging. CI must evaluate every PR revision including drafts and every push to dev. Never cancel previous runs.
+- Use disposable profiles, a simulated Drive, fake OAuth, synthetic files, capacity, clocks and mounts. Never use real accounts, existing sessions, live sync data, a real NAS or a filled host disk. Only the developer tests Google sign-in manually. Report installed Flatpak, FUSE, desktop keyring and CIFS evidence separately.
 
 ### Lazy Loading and Context Management
 
-Always apply this `AGENTS.md` and any applicable instructions for the paths you work on. **Load other documentation only when the task requires it.** A link is a reference, never a request to open every linked file.
+Read applicable instructions, then only the headings and code ranges matching the question. Use the source map. Links are conditional references. Reuse unchanged context. Expand on uncertainty, failure or cross-cutting risk. Keep complete logs private outside Git. Pass concise evidence and precise pointers. Lazy reading never reduces test frequency, coverage or independent review.
 
-- Start with the task, changed paths and targeted searches. Read only the relevant headings, sections or code ranges. Expand to related files only when needed to understand dependencies, risks or failures. Avoid repository-wide reviews unless the task calls for one.
-- Reuse unchanged material already available in the current context. Reopen only the necessary portions if the file changed, the context is missing or the earlier excerpt is insufficient.
-- For routine regression runs, execute the full command above directly. Read its exit status and concise summary, including case counts and skips. Inspect detailed, redacted logs only for failures or incomplete results, starting with the affected case. **Lazy loading never reduces test coverage or frequency.** The runner may read all inputs needed for full validation.
+### Plan and verify one change at a time
+
+Plan a single behavior or policy change, including its related tests, documentation, catalogs and inventories. Validate the patch before applying it. Each application triggers full regression. Keep evidence for separate revisions distinct. Do not repeat valid runs merely for summaries. Avoid unrelated improvements. Follow the [planning rules](docs/agent-workflow.md#plan-and-verify-one-change-at-a-time).
 
 ### Subagent workflow for Revolution Drive
 
-This section applies to the primary Codex thread. Subagents follow their assigned role and the shared project rules. Only the primary thread delegates. Use the role names and explicit model and reasoning settings in `.codex/agents/*.toml`. The project defaults for the coordinator are in [.codex/config.toml](.codex/config.toml). Do not start another coordinator or recursively spawn agents.
+Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) before writing and whenever scope changes. Report the highest applicable risk, why, required roles and test executor briefly. Use HIGH for uncertainty. One writer, coordinator-only delegation, at most three active subagent threads. Reviewers never edit. Required roles and evidence must be available. Follow the [execution and fallback rules](docs/agent-workflow.md#execution-and-review).
 
-1. For every task that will modify the repository, including changes to docs, CI, packaging or tests, explicitly spawn `impact_analysis` before the first edit. Wait for its scope, acceptance criteria, risk flags and relevant sources. Reassess if the scope changes. For questions and read-only analysis, delegate only when useful.
-2. Select the affected specialists below. Give each a question, relevant source paths, ownership boundaries, expected evidence and a stop condition. Read only the needed sections. Keep up to three subagent threads open at once. Close completed threads to free capacity. Parallelize analysis. Assign a single active writer for the shared working tree. The primary thread may implement simple changes itself.
-3. For each edit, including a fix, test update or documentation change, pause all writes and explicitly spawn or resume `integration_tests` on the current working tree. Wait for a complete run before the next edit. A running test never covers subsequent edits. Route defects to the writer. New coverage must be implemented by the writer or coordinator, separate from independent validation. Follow the first-setup procedure when checks are missing. Never declare a missing or incomplete suite successful.
-4. On the final candidate, explicitly spawn a fresh `contract_review` independent of the author. Give it the task, governing requirements, base and full candidate diff or paths. It may run alongside the last full test and a required final security review on the same frozen inputs. Wait for all results. Repeat validation on the new candidate after any correction.
-5. The coordinator verifies results, resolves disagreements against approved requirements, checks affected documentation and reports the tested revision, agents used, decisions, remaining risks and evidence. A failed or missing required review, incomplete test run or stale result blocks completion and merge. If the test agent cannot run, the coordinator must still run the full suite safely, disclose the missing role and retry that role when available. Report any unavailable role, model or reasoning level. Do not silently substitute models or claim an unperformed review.
-6. CI independently runs the full suite on every PR revision and every push to `dev`. The owner or the coordinator may request a preview. Subagents report the need to the coordinator. Follow the [Flatpak policy](#flatpak-is-the-primary-delivery-format). Only the owner promotes to `main` and authorizes public releases. Real Google login is a separate manual developer test. Codex and CI must never access a real account.
-
-#### Specialist selection
-
-Use the following roles when their scope is affected. For overlapping scopes, sequence work so each path has a single owner. Reviewers never edit project inputs.
-
-| Agent | Trigger |
+| Risk | Mandatory minimum |
 | --- | --- |
-| `sync_engine` | Reconciliation, conflicts, duplicates, exclusions, deletions or queue recovery |
-| `google_drive_api` | Drive adapter, OAuth, account tokens, native document import or export |
-| `database` | Persistent state, identity mapping, schema or migrations |
-| `filesystem` | File events, FUSE, offline pins, cache or mount failures |
-| `gui` | GTK4, libadwaita, actions, layout, notifications, Fluent, locale selection or translation changes |
-| `flatpak` | Manifest, permissions, dependencies, embedded catalogs, shared packaging procedure, bundle verification and packaging diagnostics |
-| `github_ci` | Regression triggers, catalog validation, conditional previews, release gates, signing permissions and artifacts |
-| `security` | Mandatory before risky edits and again on the final candidate for data loss, overwrites, deletion, exclusion, migrations affecting user data, account isolation, credentials, permissions, trust boundaries or release controls |
+| LOW | Purely cosmetic, proven behavior-neutral changes only. Coordinator may work alone and must run the full suite. |
+| MEDIUM | Bounded noncritical changes. Assign affected specialists, `integration_tests` and independent `contract_review`. Start with a fresh full review. Allow at most three consecutive eligible incremental rounds. Add `impact_analysis` as needed. |
+| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Assign `integration_tests`. Require fresh independent full `security` and `contract_review` on the first and final candidate. Up to two incremental rounds may check corrections. Only a fresh full pair may approve the same frozen inputs. |
 
-Apply the [conflict resolution rules](#resolving-conflicts-between-sources) whenever a subagent reports inconsistent requirements, code or test results.
+Functional database changes always require HIGH and `database`. File conflict behavior always requires HIGH, `sync_engine` and independent verification of the [file conflict contract](docs/conflict-resolution.md). Include `database` for persisted choices and recovery. Critical GUI consequences and test or delivery controls are HIGH. Invalidate prior approvals after every correction and renew reviews under the [code review rules](docs/agent-reviews.md). Preserve the approved model settings. Keep [role definitions](docs/agent-workflow.md#maintaining-roles) independent of milestones and product versions.
 
-## Project origin and scope
+### Code review across clients
 
-- **Import Next GDrive 1.0.3 once.** Follow the one-time setup in [docs/github.md](docs/github.md). If this repository already contains that import, continue from its own history. Preserve the source attribution, copyright notices and license.
-- **Develop Revolution Drive independently from then on.** Use this repository's code, approved requirements, tests and build definitions. Never synchronize the two repositories. Do not fetch later Next GDrive releases, merge or rebase onto its branches, cherry-pick its changes or apply a patch series over a fresh download. Do not configure automation for any of these operations.
-- Maintain dependencies and build tools as part of Revolution Drive. Fix problems here and cover them with tests. The imported version identifies the source of the initial code only. Revolution Drive has its own version numbers, roadmap and release process.
+- Apply the [decision table](docs/agent-reviews.md#decision-table) and [full review triggers](docs/agent-reviews.md#when-a-full-review-is-required). HIGH incremental VERIFIED never means APPROVE. A successful first full round suffices. Require complete evidence and zero unresolved blockers.
+- Follow the [private handoff procedure](docs/agent-reviews.md#private-state-and-handoff). Only the coordinator writes review state and may maintain the specified local task refs. All budget and test obligations survive handoff. Keep sessions independent and summaries brief.
+- Preserve existing code review approvals only for a [verified unchanged candidate](docs/agent-reviews.md#publication-of-the-same-tree). Never reuse automated test outcomes across revisions. Preserve all new HEAD and CI checks.
 
-## Development and release ownership
+### Autonomous work limits
 
-- The first public version is **0.1.0**. Deliver the entire agreed feature set in that release, including files on demand. Work incrementally on development branches. Report any gaps and keep the release pending until the agreed scope is met.
-- Within this repository, Codex may manage development work, configure CI, create branches, open and review pull requests, resolve Git conflicts, merge passing PRs into `dev` and prepare test builds. Start ordinary work from `dev` and target `dev` in pull requests.
-- **Only the repository owner promotes `dev` to `main`.** Never write to `main`, complete or auto-merge a PR into it, bypass the owner's protection, or trigger a public release on the owner's behalf. A test build from `dev` must stay separate from the public release.
-- Keep proposals separate from approved requirements.
+Apply [work limits](docs/agent-workflow.md#work-limits) across clients. Stop at 3 consecutive unsuccessful attempts on one issue, 5 local full suite starts per task or 60 minutes of autonomous work, whichever comes first. Reserve capacity before edits. Complete every owed full run, preserve progress, report and require explicit owner direction before further work. Never reset counters on handoff, skip checks or cancel CI to meet a limit.
 
-## Documentation is part of every change
+### Prefer native and established mechanisms
 
-### First development PR
+Inspect existing services, native facilities, locked SQLite features, supported Flatpak builds and maintained libraries first. Document a specific unmet requirement and alternatives before adding custom code. Preserve independent evidence, durability, integrity and privacy. Only the owner may change detection timing or recovery guarantees.
 
-**In the first development PR targeting `dev`, Codex MUST create and implement all three GitHub Actions workflows and complete all three documents listed below.** Include all six files in the resulting tree. If a file already exists, inspect it, adapt it to Revolution Drive and preserve useful history. Do not merge this PR with missing files, placeholders, disabled jobs or work deferred to a later PR.
+### Development and release ownership
 
-| Path from repository root | Required content |
-| --- | --- |
-| `.github/workflows/tests.yml` | Run the complete regression suite on every PR revision and every push to `dev` without path filters. Only a passing, trusted `dev` push may trigger an automatic preview when packaging inputs warrant it. |
-| `.github/workflows/flatpak-preview.yml` | Accept the conditional call from `tests.yml` and validated manual requests for `dev`, `beta` or `rc` on the exact tested `dev` revision. Deliver verified Actions artifacts only. |
-| `.github/workflows/flatpak-release.yml` | Require the owner's manual authorization for an exact `main` SHA and stable version. Repeat regression, build and verify before protected signing and publication. Codex must never trigger a public release. |
-| `docs/architecture.md` | Map actual Rust crates and entry points to their responsibilities. Trace one sync operation through the GUI or CLI, worker, storage and Drive API. Describe account isolation and the Mirror and Stream paths. |
-| `docs/database.md` | Document the storage engine, schema and migration locations, tables, keys, relationships and indexes. Explain account and Drive ID mappings, duplicate names, pending work, upgrades and recovery. Flag any gaps between the schema and intended behavior. |
-| `CHANGELOG.md` | Keep this file at the repository root. Start a Revolution Drive `Unreleased` section for changes made since the initial import. Record the source version as provenance. Do not list features as delivered before implementation or mark `0.1.0` as released in advance. |
+Use task branches targeting dev. Continue an assigned draft on its verified head. Protect dev and main with current PRs, resolved conversations and successful required checks. No direct writes, deletion or force push to protected branches. Settings, exceptions, production, promotion to main, signing and public release belong to the owner. Never bypass these controls. Obey [ownership](docs/agent-workflow.md#development-and-release-ownership).
 
-In the same PR, implement `bash scripts/test-regression.sh` and complete the case-to-test map in the existing [docs/tests.md](docs/tests.md). Verify the documents against the imported code, schema, build definitions and tests. Link all six files here once they exist.
+### Documentation is part of every change
 
-Follow [workflow selection](docs/github.md#workflow-selection) and the [shared build procedure](docs/flatpak.md#shared-build-procedure). Before merge, verify the PR checks and exercise `CI01` through `CI08` with simulated events, including release denials. Record the results in the PR. Verify real `dev` and preview runs when their events become available. List pending checks separately. Never promote `dev` to `main`, sign or publish to test the setup.
+Update every affected document in the same PR. Verify relative links, commands and examples. Record applicable changes under Unreleased. List updated documents and checks in the PR or explain why no documentation changed. Preserve implementation gaps and evidence boundaries.
 
-### Every PR, including the first
+#### First development PR
 
-1. Determine which documentation the change affects. **Update all affected documents in the same PR as the code, tests or configuration.** Do this without a separate request. Include user instructions, requirements, examples, diagrams and screenshots when they would otherwise become misleading.
-2. Keep the affected sections current using the [source map](#source-map). Update `CHANGELOG.md` under `Unreleased` for user-visible changes, fixes and operational changes that affect installation or upgrades. Preserve published entries. Group released changes under the actual project version and date when the owner approves a release.
-3. Check relative links, file paths and examples. Run the mandatory full suite and distinguish verified results from pending ones. A behavior change requires regression coverage. Keep the docs consistent with the decision and record any implementation gap explicitly.
-4. In the PR description, name the documents updated and checks run. If no documentation is affected, give a specific reason. Do not merge a PR with missing required documentation or defer the update to a later PR.
+Implement all three workflows in `.github/workflows/` (`tests.yml`, `flatpak-preview.yml`, `flatpak-release.yml`), architecture and database documentation, root changelog, full regression runner and test map. Follow the [complete first PR checklist](docs/agent-workflow.md#first-development-pr). No placeholders.
 
-## Login data and local storage
+### Flatpak is the primary delivery format
 
-**No Google credentials in code or packages.** This rule covers development, tests, CI, previews and public releases. It applies to both an application OAuth client and a user-supplied one.
+Apply the [packaging rules](docs/agent-workflow.md#flatpak-is-the-primary-delivery-format). Check packaging inputs on every edit. Build bundles only under the approved conditions. Verify every produced package. Never reuse PR evidence as delivery approval.
 
-- Never include an actual client ID, client secret, API key, credential JSON, password, authorization code, access token, refresh token or session cookie in source, fixtures, Git history, build settings, generated code, binaries, caches or artifacts. Never inject them during a build, including through CI secrets. Omit sensitive values from logs, errors, crash reports, screenshots and PRs. Never ask a developer to send these values to Codex.
-- Load a desktop OAuth configuration only at runtime after installation. Support local JSON import and manual entry. A default profile must already exist in the user's protected storage. If none exists, show setup. Use the system browser with PKCE and validate the authorization response. Never collect the user's Google password.
-- Store persistent login data encrypted in the current user's private home directory. For Flatpak, use `$XDG_DATA_HOME/credentials/` inside the sandbox, normally `~/.var/app/<APP_ID>/data/credentials/`. Use an established secure storage library backed by the desktop keyring through the Secret portal. Keep encryption keys out of the application files. Use owner-only permissions (`0700` directories, `0600` files). Separate accounts by internal ID and keep this storage outside every sync root.
-- Keep short-lived access tokens and one-time authorization data in memory only. Store the minimum needed for reauthorization. Never persist plaintext credentials in settings, database rows, temporary files or copies of imported JSON. Leave the user's original import file untouched. If secure storage is unavailable or locked, pause affected access, offer retry and never fall back to plaintext. On disconnect, clear that account's local credentials and session without affecting other accounts.
-- Apply the [Flatpak checks](docs/flatpak.md#credential-checks-before-distribution) before any package is shared. Block a change that bypasses these rules.
+### Login data and local storage
 
-## Flatpak is the primary delivery format
+Apply [credential rules](docs/agent-safeguards.md#login-data-and-local-storage). Never embed credentials in code, fixtures, logs, artifacts or packages. No passwords in the app. Keep user configuration and secrets in protected local facilities with no plaintext fallback. Isolate accounts, paths and identity. Keep SQLite and its companions local.
 
-**GitHub Actions builds all distributable packages.** Keep [testing, previews and releases](docs/github.md#workflow-selection) in three separate workflows. Use one shared [packaging procedure](docs/flatpak.md) for previews and releases. Keep existing secondary packaging where practical.
+### Google Drive deletions must always use Trash
 
-- `tests.yml` runs the complete regression suite on every PR revision and every push to `dev`. A routine merge needs no new bundle. Never skip a test because a package is unnecessary.
-- `flatpak-preview.yml` runs automatically for packaging or relevant dependency changes integrated into `dev`. The coordinator or owner also requests it on demand, when a feature is ready for user testing, or for a beta or release candidate. Build from the tested `dev` SHA. Keep all previews, including RCs, in Actions artifacts only.
-- `flatpak-release.yml` runs only on the owner's authorization for the exact approved `main` SHA and version. Repeat the full suite, build, verify, sign and publish through the protected release process. Codex cannot authorize, trigger or publish a release.
-- Deliver one installable `.flatpak` per architecture (`x86_64` and `aarch64`), with `SHA256SUMS` and `BUILD-INFO.txt`. Verify each package before upload. Report the SHA, version, run URL, artifact links and results for installation, startup and hardware separately. The primary desktop test target is Fedora Atomic x86_64.
-- Use [local reproduction](docs/flatpak.md#3-local-diagnostics) only for an explicitly requested diagnostic or to investigate a packaging failure. Routine development and full regression must work without Flatpak Builder on the development host. Local outputs never qualify for distribution.
+**Never permanently delete any Google Drive file or folder. Never empty Google Drive Trash.** For confirmed local removal use only the mapped account and stable ID with Drive `files.update` and `trashed=true`. No `files.delete`, `files.emptyTrash`, shortcut target deletion, child recursion or permanent fallback. Missing roots, exclusions and cleanup never imply cloud removal. Preserve conflicts and reconcile uncertain outcomes first. Apply [all removal rules](docs/agent-safeguards.md#google-drive-deletions-must-always-use-trash).
 
-## Google Drive deletions must always use Trash
+### Durable state and protection of user data
 
-**Never permanently delete any Google Drive file or folder. Never empty Google Drive Trash.** Apply this rule to every account, My Drive and shared drives, in Mirror and Stream modes, through the GUI, CLI, background worker, retries, recovery, cleanup and bulk operations. No preference, force flag, confirmation dialog or error handler may bypass it.
+Use [all applicable safeguards](docs/agent-safeguards.md) and the matching sources before work. Preserve every independent hold across restarts. Protect unsynced or uncertain data, identity mappings, retry budgets and archived history.
 
-1. Propagate a confirmed local deletion of a synchronized item by moving the matching remote item to Google Drive Trash. Resolve the original account and stable Drive file ID from the sync mapping. Never choose a target by name, numbered suffix or path alone. Never follow a Drive shortcut to delete its target. A generated local representation of a Google document is a different case. Verify its mapping and explain any effect on the original before propagating a deletion.
-2. Use Drive API v3 `files.update` with `{"trashed": true}` for that ID. Include `supportsAllDrives=true` for shared drives. For a folder, trash the mapped folder without enumerating its contents for deletion. Confirm the result before reporting success.
-3. Forbid `files.delete`, `files.emptyTrash`, equivalent HTTP DELETE requests, library wrappers that permanently erase items, and any fallback that bypasses Trash. A permission to delete permanently never substitutes for permission to trash.
-4. If the mapping is ambiguous, the wrong account is active for the request, or trashing is denied, leave the remote item alone. Keep the mapping and show an actionable, account-specific problem. On timeout, check the original ID before retrying. Do not retry blindly after a restore or a new conflicting edit. If the item is already in Trash, finish without another mutation.
-5. A missing path alone is insufficient evidence of deletion. Account removal, exclusion, unmounting, cache eviction, loss of access, an incomplete scan and a missing database must never generate remote trash operations. Preserve safeguards against accidental mass removal. If the state is uncertain, pause the affected operation for review.
+- Preserve [versioning](docs/versioning.md), [mass-change protection](docs/mass-change-protection.md) and [storage reservations](docs/storage-management.md). No cleanup of uncertain ownership. Never turn a filter change into deletion. Temporary file sync defaults off.
+- Apply [SQLite recovery](docs/sqlite-recovery.md) with the independent [operation journal](docs/operation-journal.md). A snapshot alone never authorizes replay or resumption. Require current analysis, all decisions and separate explicit approval even when there are no differences. Revalidate before dispatch. Preserve other holds.
+- Provide all user actions in the GUI, including [diagnostics](docs/diagnostics.md). Preserve privacy, English fallback, all shipped locales and LC01–LC08. Keep behavior independent of translated strings. Retain all [recovery tests](docs/recovery-tests.md) and subsequent matrices.
 
-## Architecture and account isolation
+### Code Review Rules
 
-- Keep the existing Rust synchronization engine and GTK4/libadwaita interface stack. Reuse existing Drive adapters, storage and sync logic. Keep transfer and deletion decisions out of widgets.
-- Support two-way sync, selective folders, streaming, offline access, multiple accounts, shared drives and stable local names for duplicates. Check existing behavior and regression tests in this repository before changing it.
-- Show a vertical account switcher on the left with an avatar or initials per account and a separate **+** button below the accounts. Switching accounts changes the view. A queued operation stays bound to its original account and file ID.
-- Use the [local login policy](#login-data-and-local-storage) for every account. Switching accounts must never reuse another account’s tokens.
-- Show sync progress and distinguish errors from version conflicts. Notify the user and retain unresolved items in the application. Preserve both versions while resolution is pending. A duplicate name alone is not a version conflict.
-- Keep browser shortcuts and optional exports of native Google documents. Show the same per-account preference at **initial account setup** and in **account settings**. For edited exports, offer exactly two policies with visible consequences. **Upload a separate file** creates a new DOCX for a Word export and leaves the Google document intact. **Replace Google document contents** converts the edit back into the original Drive ID, replacing the full contents for collaborators too. Warn about loss of formatting and unsupported features. Never treat a regular Office file as a linked export.
-- Store the choice per account. Apply it only to genuine user edits. Check source identity, revision, conversion support and write access before replacement. If uncertain, preserve the edit and report a conflict or error. Never silently change policy or upload another copy as a retry.
-
-## Folder selection and conflicts
-
-- In Mirror mode, applying a folder exclusion automatically removes the synchronized local copies, including those in its subfolders. Explain the effect before applying the selection. Do not offer a keep-or-remove choice. Never change Drive contents or send cloud deletions for this cleanup. Persist the exclusion before cleanup and honor it across restarts. Protect unuploaded edits, conflicts and local-only or unrecognized items. Report any copies that could not safely be removed. Re-enabling a folder downloads missing Drive files.
-- Keep deselection, temporary pause, an exclusion pattern, unpinning offline content and deleting a file distinct. A temporary pause keeps the sync history intact.
-- When a folder with existing files is selected again, test for identical copies, divergent content, one-sided files and duplicate names. Do not equate name equality with identity. Preserve both sides when uncertain. See `docs/synchronization.md` for ambiguous cases.
-- Present a file conflict to the user with the exact local and remote consequences of each available action before it is executed. Let the user inspect each version, keep both or decide later. Do not silently choose the newest file. Only the affected item waits. Git merge conflicts in development remain Codex's responsibility.
-- Keep the existing Stream design in 0.1.0, including FUSE, offline pins, cache and pending uploads. The owner will evaluate its behavior after the first build. Keep the existing smoke checks and document results without redesigning this mode.
-
-## Code Review Rules
-
-### Remote removal
-
-Block any change that can bypass Trash, target an item by name alone, detach an operation from its original account, or treat an unavailable sync root as an empty one. Review retries, background paths and data migrations as carefully as interactive actions.
-
-### Mandatory automated safety cases
-
-Use an isolated fake Drive service and temporary directories. Inspect outbound operations as well as final state. A forbidden request must fail the test even if the server would reject it. Do not run destructive tests against personal or production data.
-
-| Scenario | Required outcome |
-| --- | --- |
-| Local file or folder removed, including a local permanent delete | Only the intended ID moves to Trash. A folder generates no child deletion requests. |
-| Two files share a name and a second account has the same path | Only the mapped ID in the originating account changes. Other IDs, local names and contents remain stable. |
-| Shared drive denies trashing, or the sync mapping is uncertain | No permanent removal, no false success. The issue remains visible. |
-| A request times out after the server moved the item | Reconcile by ID. An already trashed item needs no second write. |
-| The account is switched while a removal is queued | The original account remains the only possible target. |
-| Apply a folder exclusion, then restart | Verified synced copies disappear locally. Unsynced work stays safe. Zero cloud changes, including trash requests. |
-| Unmounted disk, cache eviction or incomplete scan | No remote removal requests. |
-| Two accounts with opposite export preferences | Edited exports follow only the correct account policy. Retrying creates no extra copy. |
-| Original document changed or conversion unsupported | Preserve the edit and the remote version. No automatic overwrite. |
-| Local deletion competes with a remote edit | Preserve the remote change and surface the conflict for review. |
-
-Codex must implement these cases and run them after every change as part of [the mandatory suite](docs/tests.md). Assert request history, file contents and saved mappings. Test recovery wherever interruption is possible.
-
-## References
-
-- [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) and [credential handling](https://developers.google.com/identity/protocols/oauth2/resources/best-practices)
-- [Secret portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Secret.html) and [Flatpak data paths](https://docs.flatpak.org/en/latest/sandbox-permissions.html)
-- [Google Drive API — move to Trash and restore](https://developers.google.com/workspace/drive/api/guides/delete)
-- [Google Drive API — permanent deletion, prohibited here](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/delete)
-- [Google Drive API — file capabilities](https://developers.google.com/workspace/drive/api/reference/rest/v3/files)
-- See [interface mockups](docs/interface.md) for the proposed screens. Mockups are visual references. They do not decide unresolved product policies.
+Block permanent removal, wrong-account effects, data loss, unreviewed recovery, privacy violations and any loss of testing or release controls. Apply the [mandatory safety cases](docs/agent-safeguards.md#mandatory-automated-safety-cases). Inspect rejected requests as well as final state. Report unverified behavior explicitly.

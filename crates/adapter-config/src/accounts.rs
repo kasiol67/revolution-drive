@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use revolution_drive_application::ports::{AccountRepository, PortError};
+use revolution_drive_application::ports::{AccountRepository, AccountRevision, PortError};
 use revolution_drive_domain::{Account, AccountId, Email};
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +46,8 @@ impl TomlAccountRepository {
             Err(e) => return Err(self.error(e)),
         };
         let file: AccountsFile = toml::from_str(&text).map_err(|e| self.error(e))?;
-        file.accounts
+        let accounts: Vec<Account> = file
+            .accounts
             .into_iter()
             .map(|entry| {
                 Ok(Account {
@@ -55,10 +56,13 @@ impl TomlAccountRepository {
                     display_name: entry.display_name,
                 })
             })
-            .collect()
+            .collect::<Result<_, PortError>>()?;
+        validate(&accounts)?;
+        Ok(accounts)
     }
 
     fn store(&self, accounts: &[Account]) -> Result<(), PortError> {
+        validate(accounts)?;
         let file = AccountsFile {
             accounts: accounts
                 .iter()
@@ -79,6 +83,31 @@ impl TomlAccountRepository {
 }
 
 impl AccountRepository for TomlAccountRepository {
+    fn begin_change(&self) -> Result<Option<fs::File>, PortError> {
+        crate::config_lock(&self.path).map(Some)
+    }
+    fn revision(&self) -> Result<AccountRevision, PortError> {
+        use std::os::unix::fs::MetadataExt;
+        // Accounts are atomically replaced, even on a same-identity relink.
+        // Holding the old descriptor rules out inode reuse during a dialog.
+        let path = self.path.clone();
+        let held = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Even removing the last account atomically writes an empty list.
+                return Ok(std::sync::Arc::new(
+                    move || matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                ));
+            }
+            Err(e) => return Err(PortError::new(e)),
+        };
+        Ok(std::sync::Arc::new(move || {
+            matches!(
+                (held.metadata(), fs::metadata(&path)),
+                (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+            )
+        }))
+    }
     fn list(&self) -> Result<Vec<Account>, PortError> {
         self.load()
     }
@@ -119,6 +148,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = TomlAccountRepository::new(dir.path().join("nested/accounts.toml"));
         (dir, repo)
+    }
+
+    #[test]
+    fn same_identity_relink_invalidates_a_pending_confirmation() {
+        let (_dir, repo) = repo();
+        let a = account("1", "a@example.invalid", None);
+        let empty = repo.revision().unwrap();
+        assert!(empty());
+        repo.save(&a).unwrap();
+        assert!(!empty());
+        let current = repo.revision().unwrap();
+        assert!(current());
+        repo.save(&a).unwrap();
+        assert!(!current());
+        let current = repo.revision().unwrap();
+        assert!(current());
+        repo.remove(&a.id).unwrap();
+        assert!(!empty());
+        repo.save(&a).unwrap();
+        assert!(!current());
+        assert!(repo.revision().unwrap()());
     }
 
     #[test]
@@ -168,4 +218,35 @@ mod tests {
 
         assert!(error.contains("accounts.toml"), "{error}");
     }
+}
+
+fn validate(accounts: &[Account]) -> Result<(), PortError> {
+    let mut ids = std::collections::HashSet::new();
+    let mut addresses = std::collections::HashSet::new();
+    if accounts
+        .iter()
+        .any(|a| !a.id.valid() || !ids.insert(&a.id) || !addresses.insert(&a.email))
+    {
+        return Err(PortError::new("account.ambiguous"));
+    }
+    Ok(())
+}
+#[test]
+fn duplicate_emails_cannot_redirect_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = TomlAccountRepository::new(dir.path().join("accounts.toml"));
+    let first = Account {
+        id: AccountId::new("1"),
+        email: Email::parse("same@example.invalid").unwrap(),
+        display_name: None,
+    };
+    let second = Account {
+        id: AccountId::new("2"),
+        ..first.clone()
+    };
+    assert_ne!(first.storage_name(), second.storage_name());
+    repo.save(&first).unwrap();
+    assert!(repo.save(&second).is_err());
+    assert_eq!(repo.list().unwrap(), [first]);
+    assert!(!AccountId::new("../other").valid());
 }

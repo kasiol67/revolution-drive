@@ -152,6 +152,7 @@ where
             .content(source.attr.id)
             .ok_or(StreamError::NotFound)?;
         let parent = self.folder_of(dir)?;
+        let mut clean_stage = None;
         let (id, is_dir) = match content {
             Content::File { id, .. } | Content::Shortcut { id, .. } => (id, false),
             Content::Folder(id) => (id, true),
@@ -162,11 +163,13 @@ where
                     .staged
                     .get(&key)
                     .map(|s| s.file.target.clone());
-                self.drop_staged(&key)?;
+                self.protect_stage(&key)?;
+                clean_stage = Some(key.clone());
                 match target {
                     Some(StagedTarget::Existing { id, .. }) => (id, false),
                     // Never uploaded: nothing in Drive to trash.
                     _ => {
+                        self.drop_staged(&key)?;
                         self.state.table().invalidate(dir);
                         return Ok(());
                     }
@@ -174,7 +177,32 @@ where
             }
             _ => return Err(StreamError::NotPermitted),
         };
-        self.trash_item(&id, &parent).await?;
+        let original = self
+            .state
+            .table()
+            .observed
+            .get(&source.attr.id)
+            .cloned()
+            .ok_or(StreamError::NotPermitted)?;
+        let _retiring = self
+            .trash_item(source.attr.id, &id, &parent, crate::ports::TrashScope::Tree)
+            .await?;
+        self.state.table().invalidate(dir);
+        let token = self.tokens.access_token(self.account).await?;
+        let selected = self
+            .drive
+            .trash_entry(&token, &id)
+            .await
+            .map_err(AppError::Drive)?;
+        if selected.item.parents != original.parents
+            || selected.item.name != original.name
+            || !crate::ports::same_move_content(&original, &selected.item)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        if let Some(key) = clean_stage {
+            self.drop_staged(&key)?
+        }
         let mut table = self.state.table();
         table.invalidate(dir);
         // Same node: the kernel keeps the moved file's inode under its new name.
@@ -183,7 +211,10 @@ where
             trash_files,
             new_name,
             source.attr.id,
-            Content::Trashed { id, dir: is_dir },
+            Content::Trashed {
+                selected: Box::new(selected),
+                dir: is_dir,
+            },
         );
         Ok(())
     }
@@ -205,14 +236,40 @@ where
                 .and_then(|c| c.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
                 .and_then(|node| Some((node, table.content(node)?)))
         };
-        let Some((node, Content::Trashed { id, dir: is_dir })) = entry else {
+        let Some((
+            node,
+            Content::Trashed {
+                selected,
+                dir: is_dir,
+            },
+        )) = entry
+        else {
             return Err(StreamError::NotPermitted);
         };
         let new_parent = self.folder_of(new_dir)?;
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, &new_parent).await?;
+        let [prior] = selected.item.parents.as_slice() else {
+            return Err(StreamError::NotPermitted);
+        };
+        if prior != &new_parent {
+            self.check_folders(&token, prior).await?;
+        }
+        if !self
+            .policy()?
+            .permits_provider(&selected.item.name, &selected.item.kind)
+            || !self.policy()?.permits_provider(
+                &drive_name(new_name, &selected.item.kind),
+                &selected.item.kind,
+            )
+            || !self.policy()?.permits(new_name, is_dir)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        let id = selected.item.id.clone();
         let item = self
             .drive
-            .restore(&token, &id)
+            .restore_observed(&token, &self.account.id, &selected)
             .await
             .map_err(AppError::Drive)?;
         let kind = if is_dir {
@@ -225,7 +282,7 @@ where
         let item = if old_parent.as_ref() != Some(&new_parent) || item.name != wanted_name {
             let from = old_parent.unwrap_or_else(|| new_parent.clone());
             self.drive
-                .move_item(&token, &id, &from, &new_parent, &wanted_name)
+                .move_observed(&token, &item, &from, &new_parent, &wanted_name)
                 .await
                 .map_err(AppError::Drive)?
         } else {
@@ -245,6 +302,7 @@ where
                 },
             );
         }
+        table.observed.insert(node, item);
         table.by_key.insert((new_dir, id.to_string()), node);
         table.invalidate(new_dir);
         Ok(())

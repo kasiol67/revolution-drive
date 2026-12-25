@@ -140,11 +140,16 @@ impl TrashPage {
             let Some(page) = weak.upgrade() else { return };
             button.set_sensitive(false);
             let services = page.ctx.services.clone();
-            let (account, id) = (page.account.clone(), entry.item.id.clone());
+            let (account, selected) = (page.account.clone(), entry.clone());
             let (weak, row_ref, button) = (Rc::downgrade(&page), row_ref.clone(), button.clone());
             let location = entry.location.clone();
             spawn(
-                async move { services.drive_trash().restore(&account, &id).await },
+                async move {
+                    services
+                        .drive_trash()
+                        .restore_entry(&account, &selected)
+                        .await
+                },
                 move |result| {
                     let Some(page) = weak.upgrade() else { return };
                     let i18n = &page.ctx.i18n;

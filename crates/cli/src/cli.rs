@@ -9,6 +9,14 @@ use revolution_drive_i18n::Localizer;
 
 pub enum Command {
     Daemon,
+    Initialize,
+    Review,
+    Diagnostics,
+    Journal,
+    Reconfigure(PathBuf),
+    Redetect,
+    Problems,
+    RetryUpload(String),
     Status,
     Account(AccountCommand),
     Config(ConfigCommand),
@@ -38,7 +46,10 @@ pub enum TrashCommand {
 
 pub enum AccountCommand {
     List,
-    Add,
+    Profiles,
+    Import(Option<PathBuf>),
+    ForgetProfile(String),
+    Add(Option<String>),
     Status { email: Option<String> },
     Remove { email: String },
 }
@@ -117,12 +128,52 @@ fn command(i18n: &Localizer) -> clap::Command {
                 .action(ArgAction::Version)
                 .help(i18n.tr("cli-version")),
         )
+        .subcommand(clap::Command::new("initialize").about(i18n.tr("profile-create")))
+        .subcommand(
+            clap::Command::new("reconfigure")
+                .about(i18n.tr("reconstruct-start"))
+                .arg(
+                    Arg::new("folder")
+                        .required(true)
+                        .value_parser(value_parser!(PathBuf))
+                        .help(i18n.tr("setup-folder")),
+                ),
+        )
+        .subcommand(clap::Command::new("problems").about(i18n.tr("problems-title")))
+        .subcommand(
+            clap::Command::new("retry-upload")
+                .about(i18n.tr("problem-retry"))
+                .arg(Arg::new("operation").required(true)),
+        )
+        .subcommand(clap::Command::new("redetect").about(i18n.tr("setup-retry")))
+        .subcommand(clap::Command::new("diagnostics").about(i18n.tr("diag-report")))
+        .subcommand(clap::Command::new("journal").about(i18n.tr("diag-journal")))
+        .subcommand(clap::Command::new("review").about(i18n.tr("analysis-run")))
         .subcommand(clap::Command::new("status").about(i18n.tr("cli-status-about")))
         .subcommand(clap::Command::new("daemon").about(i18n.tr("cli-daemon-about")))
         .subcommand(
             group("account", "cli-account-about")
                 .subcommand(clap::Command::new("list").about(i18n.tr("cli-account-list-about")))
-                .subcommand(clap::Command::new("add").about(i18n.tr("cli-account-add-about")))
+                .subcommand(clap::Command::new("profiles").about(i18n.tr("gui-oauth-saved")))
+                .subcommand(
+                    clap::Command::new("import")
+                        .about(i18n.tr("cli-oauth-import"))
+                        .arg(clap::Arg::new("json").value_parser(clap::value_parser!(PathBuf))),
+                )
+                .subcommand(
+                    clap::Command::new("forget-profile")
+                        .about(i18n.tr("cli-oauth-forget"))
+                        .arg(clap::Arg::new("profile").required(true)),
+                )
+                .subcommand(
+                    clap::Command::new("add")
+                        .about(i18n.tr("cli-account-add-about"))
+                        .arg(
+                            clap::Arg::new("profile")
+                                .long("profile")
+                                .help(i18n.tr("gui-oauth-saved")),
+                        ),
+                )
                 .subcommand(
                     clap::Command::new("status")
                         .about(i18n.tr("cli-account-status-about"))
@@ -202,6 +253,7 @@ fn command(i18n: &Localizer) -> clap::Command {
                 )
                 .subcommand(
                     clap::Command::new("deselect")
+                        .hide(true)
                         .about(i18n.tr("cli-sync-deselect-about"))
                         .arg(email("cli-account-email"))
                         .arg(folder())
@@ -217,7 +269,7 @@ fn command(i18n: &Localizer) -> clap::Command {
                                 .action(ArgAction::SetTrue)
                                 .help(i18n.tr("cli-sync-remove-local")),
                         )
-                        // The user must choose explicitly what happens to downloaded files.
+                        // Validate legacy syntax before rejecting the unavailable operation.
                         .group(
                             ArgGroup::new("local-copies")
                                 .args(["keep-local", "remove-local"])
@@ -355,10 +407,25 @@ fn no_subcommand() -> ! {
 fn from_matches(matches: &ArgMatches) -> Command {
     match matches.subcommand() {
         Some(("daemon", _)) => Command::Daemon,
+        Some(("initialize", _)) => Command::Initialize,
+        Some(("reconfigure", m)) => {
+            Command::Reconfigure(m.get_one::<PathBuf>("folder").unwrap().clone())
+        }
+        Some(("redetect", _)) => Command::Redetect,
+        Some(("review", _)) => Command::Review,
+        Some(("diagnostics", _)) => Command::Diagnostics,
+        Some(("journal", _)) => Command::Journal,
+        Some(("problems", _)) => Command::Problems,
+        Some(("retry-upload", m)) => {
+            Command::RetryUpload(m.get_one::<String>("operation").unwrap().clone())
+        }
         Some(("status", _)) => Command::Status,
         Some(("account", m)) => Command::Account(match m.subcommand() {
             Some(("list", _)) => AccountCommand::List,
-            Some(("add", _)) => AccountCommand::Add,
+            Some(("profiles", _)) => AccountCommand::Profiles,
+            Some(("import", m)) => AccountCommand::Import(m.get_one::<PathBuf>("json").cloned()),
+            Some(("forget-profile", m)) => AccountCommand::ForgetProfile(string(m, "profile")),
+            Some(("add", m)) => AccountCommand::Add(m.get_one::<String>("profile").cloned()),
             Some(("status", m)) => AccountCommand::Status {
                 email: m.get_one::<String>("email").cloned(),
             },
@@ -530,5 +597,25 @@ mod tests {
             parse_args(&["config", "sync-root", "/data"]),
             Command::Config(ConfigCommand::SyncRoot { path }) if path.as_os_str() == "/data"
         ));
+    }
+
+    #[test]
+    fn rp04_retired_commands_are_absent_in_every_locale() {
+        for lang in ["en-US", "pl", "es", "pt-BR"] {
+            let l = Localizer::new(lang);
+            for name in ["backup", "delete-backup", "schedule-backup"] {
+                let denied = command(&l)
+                    .try_get_matches_from(["revolution-drive", name])
+                    .unwrap_err();
+                assert_eq!(denied.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            }
+            for name in ["initialize", "diagnostics", "journal", "redetect"] {
+                assert!(
+                    command(&l)
+                        .try_get_matches_from(["revolution-drive", name])
+                        .is_ok()
+                );
+            }
+        }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "fixture": "Expected production safeguards for offline regression",
+  "environment": "production",
+  "reviewers": [
+    "kasiol67"
+  ],
+  "can_admins_bypass": false,
+  "prevent_self_review": false,
+  "deployment_policies": [
+    {
+      "type": "branch",
+      "name": "main"
+    }
+  ]
+}

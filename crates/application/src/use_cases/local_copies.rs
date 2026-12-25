@@ -21,16 +21,36 @@ pub(crate) fn remove_local_copy<F: LocalFileSystem>(
 ) -> Result<Removal, PortError> {
     Ok(match (synced.kind, fs.metadata(path)?) {
         (_, None) => Removal::Absent,
-        (SyncedKind::Folder, Some(_)) => {
-            if fs.remove_dir_if_empty(path)? {
+        (_, Some(meta))
+            if synced.local_inode == 0
+                || meta.inode != synced.local_inode
+                || meta.is_dir != (synced.kind == SyncedKind::Folder) =>
+        {
+            Removal::KeptChanged
+        }
+        (SyncedKind::Folder, Some(meta)) => {
+            if fs.remove_verified(path, &meta, None)? {
                 Removal::Removed
             } else {
                 Removal::KeptNotEmpty
             }
         }
         (_, Some(meta)) if unchanged(synced, &meta) => {
-            fs.remove_file(path)?;
-            Removal::Removed
+            let Some(expected) = synced.remote_md5.as_ref() else {
+                return Ok(Removal::KeptChanged);
+            };
+            if fs.cleanup_digest(path)? != *expected
+                || !fs
+                    .metadata(path)?
+                    .is_some_and(|latest| unchanged(synced, &latest) && latest.inode == meta.inode)
+            {
+                return Ok(Removal::KeptChanged);
+            }
+            if fs.remove_verified(path, &meta, Some(expected))? {
+                Removal::Removed
+            } else {
+                Removal::KeptChanged
+            }
         }
         (_, Some(_)) => Removal::KeptChanged,
     })

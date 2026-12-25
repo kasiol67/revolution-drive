@@ -23,6 +23,7 @@ use crate::Services;
 #[derive(Debug)]
 enum Command {
     SyncNow,
+    Reconcile,
     Pause,
     Resume,
     /// Trash the many local deletions of this account (by email).
@@ -66,10 +67,72 @@ struct Reporter {
     last_problem: Mutex<std::collections::HashMap<String, String>>,
 }
 
+/// Watch the profile even when no account has pending work. Returning
+/// signals a failed check. The owner must stop before notifying the user.
+pub async fn monitor_archive(state: crate::SqliteSyncState) {
+    monitor_at(
+        state,
+        Duration::from_secs(30),
+        Some(Duration::from_secs(60)),
+    )
+    .await
+}
+// The daemon schedules maintenance in its status loop. A standalone
+// Stream mount must also run it while idle, independently of audit age.
+fn monitor_step(
+    state: &crate::SqliteSyncState,
+    work: &mut revolution_drive_adapter_sqlite::segments::ArchiveAudit,
+    maintain: bool,
+) -> Option<bool> {
+    let more = state.archive_step(work).ok()?;
+    // A classified space deferral leaves dispatch subject to the normal
+    // guards. Keep the read side mounted and probe again at the next tick.
+    if maintain
+        && let Err(error) = maintenance_tick(state, false)
+        && !error.space_deferred()
+    {
+        return None;
+    }
+    Some(more)
+}
+async fn monitor_at(state: crate::SqliteSyncState, idle: Duration, interval: Option<Duration>) {
+    let mut last = std::time::Instant::now();
+    let mut work = revolution_drive_adapter_sqlite::segments::ArchiveAudit::default();
+    let mut more = false;
+    loop {
+        tokio::time::sleep(if more {
+            Duration::from_millis(100)
+        } else {
+            idle
+        })
+        .await;
+        let db = state.clone();
+        let maintain = interval.is_some_and(|period| last.elapsed() >= period);
+        match tokio::task::spawn_blocking(move || {
+            let result = monitor_step(&db, &mut work, maintain);
+            (work, result)
+        })
+        .await
+        {
+            Ok((next, Some(pending))) => {
+                if maintain {
+                    last = std::time::Instant::now();
+                }
+                work = next;
+                more = pending
+            }
+            _ => {
+                return;
+            }
+        }
+    }
+}
+
 /// Handle to the running background sync. Dropping it stops the sync.
 pub struct SyncHost {
     control: Arc<Control>,
     task: tokio::task::JoinHandle<()>,
+    audit: tokio::task::JoinHandle<()>,
     _bus: zbus::Connection,
 }
 
@@ -86,6 +149,10 @@ impl HostControl for Control {
 
     fn sync_now(&self) {
         let _ = self.commands.send(Command::SyncNow);
+    }
+
+    fn reconcile(&self) {
+        let _ = self.commands.send(Command::Reconcile);
     }
 
     fn pause(&self) {
@@ -136,10 +203,28 @@ impl SyncHost {
             notify,
             last_problem: Mutex::default(),
         };
-        let task = tokio::spawn(run(services, i18n, Arc::new(reporter), receiver, status_tx));
+        let state = services.local.state.clone();
+        let (failure, signal) = watch::channel(false);
+        let hold = ArchiveHold {
+            signal,
+            message: i18n.tr("diag-protection-held"),
+        };
+        let audit = tokio::spawn(async move {
+            monitor_at(state, Duration::from_secs(30), None).await;
+            failure.send_replace(true);
+        });
+        let task = tokio::spawn(run(
+            services,
+            i18n,
+            Arc::new(reporter),
+            receiver,
+            status_tx,
+            hold,
+        ));
         Ok(Self {
             control,
             task,
+            audit,
             _bus: bus,
         })
     }
@@ -167,6 +252,7 @@ impl SyncHost {
     /// Unmounts streamed folders and stops background sync. Call it before
     /// the process exits.
     pub async fn shutdown(&self) {
+        self.audit.abort();
         let (done, wait) = tokio::sync::oneshot::channel();
         if self.control.commands.send(Command::Shutdown(done)).is_ok() {
             let _ = wait.await;
@@ -178,6 +264,7 @@ impl Drop for SyncHost {
     /// Cancelling mid-sync is safe: partial downloads are discarded and the
     /// account lock is released.
     fn drop(&mut self) {
+        self.audit.abort();
         self.task.abort();
     }
 }
@@ -190,15 +277,128 @@ fn unix_now() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
+// A deadline already covered by a tick is not an independent poll timer.
+// Keep the regular poll for filtered work and wake once for deadlines crossed
+// during the tick. A clock rollback must not suppress a future retry.
+fn poll_delay(
+    interval: u64,
+    now: u64,
+    checked_through: Option<u64>,
+    deadlines: impl IntoIterator<Item = u64>,
+) -> u64 {
+    deadlines
+        .into_iter()
+        .filter(|&t| checked_through.is_none_or(|start| t > start.min(now)))
+        .map(|t| t.saturating_sub(now).max(1))
+        .fold(interval.min(60), u64::min)
+}
+
+fn maintenance_tick(
+    state: &revolution_drive_adapter_sqlite::SqliteSyncState,
+    retry_guard: bool,
+) -> Result<bool, revolution_drive_application::ports::PortError> {
+    match state.maintain() {
+        Err(error) if error.contended() => Ok(false),
+        Err(error) => Err(error),
+        Ok(()) => Ok(retry_guard && state.check_dispatch().is_ok()),
+    }
+}
+// A verified pre-allocation refusal can be retried in this process.
+// Keep an independent integrity hold visible across status changes.
+fn maintenance_notice(status: &mut HostStatus, i18n: &Localizer, deferred: Option<bool>) {
+    let waiting = (String::new(), i18n.tr("diag-protection-deferred"));
+    status.errors.retain(|entry| entry != &waiting);
+    if let Some(retryable) = deferred {
+        let message = if retryable {
+            waiting
+        } else {
+            (String::new(), i18n.tr("diag-protection-held"))
+        };
+        if !status.errors.contains(&message) {
+            status.errors.push(message);
+        }
+    }
+}
+// Single writer for the host status. Neither a finishing tick nor a
+// manual resume can clear an audit failure for the lifetime of this host.
+struct ArchiveHold {
+    signal: watch::Receiver<bool>,
+    message: String,
+}
+impl ArchiveHold {
+    async fn settle(&mut self, events: &mut mpsc::UnboundedReceiver<()>) {
+        if self.failed() {
+            return;
+        }
+        tokio::select! {
+            _ = self.signal.changed() => {},
+            () = settle(events) => {},
+        }
+    }
+    fn failed(&self) -> bool {
+        self.signal.has_changed().is_err() || *self.signal.borrow()
+    }
+    fn enforce(&self, status: &mut HostStatus) -> bool {
+        if !self.failed() {
+            return false;
+        }
+        status.state = STATE_PAUSED.into();
+        status.account.clear();
+        let notice = (String::new(), self.message.clone());
+        if !status.errors.contains(&notice) {
+            status.errors.push(notice);
+        }
+        true
+    }
+    fn finish_tick(
+        &self,
+        status: &mut HostStatus,
+        paused: bool,
+        completed: Option<Vec<(String, String)>>,
+    ) {
+        if self.enforce(status) {
+            return;
+        }
+        status.state = if paused { STATE_PAUSED } else { STATE_IDLE }.into();
+        status.account.clear();
+        if let Some(errors) = completed {
+            status.last_check = unix_now();
+            status.errors = errors;
+        }
+    }
+}
+
 async fn run(
     services: Arc<Services>,
     i18n: Localizer,
     reporter: Arc<Reporter>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     status: watch::Sender<HostStatus>,
+    mut audit: ArchiveHold,
 ) {
     let background = services.background_sync();
-    let mut paused = false;
+    let mut maintenance = std::time::Instant::now();
+    let startup = services.local.state.check_dispatch();
+    let mut paused = startup.is_err();
+    let mut retry_guard = paused
+        && (startup.is_err_and(|e| e.contended() || e.space_deferred())
+            || services.local.state.critical_space());
+    if paused {
+        status.send_modify(|s| s.state = STATE_PAUSED.into());
+    }
+    let pause = || async {
+        let state = services.local.state.clone();
+        let saved = tokio::task::spawn_blocking(move || state.manual_pause(true)).await;
+        status.send_modify(|s| {
+            s.state = STATE_PAUSED.into();
+            if !matches!(saved, Ok(Ok(()))) {
+                s.errors.push((String::new(), i18n.tr("recovery-blocked")));
+            }
+        });
+    };
+    let mut audit_notified = false;
+    let mut checked_through = None;
+    let mut reconcile_only = false;
     let mut force = false;
     let mut confirmed: HashSet<AccountId> = HashSet::new();
     // Local changes, reported by the file watcher.
@@ -215,6 +415,40 @@ async fn run(
         Some(services.local.accounts.find_by_email(&email).ok()??.id)
     };
     loop {
+        if !audit.failed() && maintenance.elapsed() >= Duration::from_secs(60) {
+            let state = services.local.state.clone();
+            let retry = retry_guard;
+            let tick = tokio::task::spawn_blocking(move || maintenance_tick(&state, retry)).await;
+            if matches!(tick, Ok(Ok(true))) && !audit.failed() {
+                paused = false;
+                retry_guard = false;
+                status.send_modify(|s| {
+                    s.state = STATE_IDLE.into();
+                    maintenance_notice(s, &i18n, None);
+                });
+            } else if !matches!(tick, Ok(Ok(_))) {
+                retry_guard = (!paused || retry_guard)
+                    && matches!(&tick,Ok(Err(e)) if e.space_deferred() || services.local.state.critical_space());
+                paused = true;
+                status.send_modify(|s| {
+                    s.state = STATE_PAUSED.into();
+                    maintenance_notice(
+                        s,
+                        &i18n,
+                        Some(matches!(&tick,Ok(Err(e)) if e.space_deferred())),
+                    );
+                });
+            }
+            maintenance = std::time::Instant::now();
+        }
+        if audit.failed() {
+            paused = true;
+            retry_guard = false;
+            audit_notified = true;
+            status.send_modify(|s| {
+                audit.enforce(s);
+            });
+        }
         if let (Ok(settings), Ok(accounts)) = (
             services.local.get_settings().execute(),
             services.local.list_accounts().execute(),
@@ -222,12 +456,17 @@ async fn run(
             // Mounts first: a folder switched back to mirroring must be
             // unmounted before it is watched, or the recursive watch walks the
             // whole streamed Drive (and, answered on this runtime, can hang it).
-            mounts.reconcile(&services, &settings, &accounts, &i18n, &reporter);
+            mounts.reconcile(&services, &settings, &accounts, &i18n, &reporter, paused);
             let mirrored: Vec<PathBuf> = accounts
                 .iter()
                 .filter(|a| settings.mode(&a.id) == SyncMode::Mirror)
                 .map(|a| settings.account_dir(a))
-                .filter(|dir| !mounts.is_mounted(dir) && dir.is_dir())
+                .filter(|dir| {
+                    use revolution_drive_application::ports::LocalFileSystem;
+                    !mounts.is_mounted(dir)
+                        && services.local.fs.ensure_unmounted(dir).is_ok()
+                        && dir.is_dir()
+                })
                 .collect();
             watched.retain(|dir, _| mirrored.contains(dir));
             for dir in mirrored {
@@ -242,11 +481,46 @@ async fn run(
                 }
             }
         }
-        if !paused {
+        if std::mem::take(&mut reconcile_only) {
+            // Publish completion without changing state or starting a tick.
+            status.send_modify(|_| {});
+        } else if !paused && !audit.failed() {
+            let started_at = unix_now().max(0) as u64;
             let errors = Mutex::new(Vec::new());
             let finished = {
-                let on_event =
-                    |event: SyncEvent<'_>| on_event(&i18n, &reporter, &status, &errors, event);
+                let on_event = |event: SyncEvent<'_>| {
+                    use crate::problems::Category;
+                    let cause = |e: &AppError| match e {
+                        AppError::Auth(_)
+                        | AppError::Credentials(_)
+                        | AppError::MissingCredentials(_) => Category::SignIn,
+                        AppError::Drive(e) if e.is_revoked() => Category::SignIn,
+                        AppError::Drive(_) => Category::Offline,
+                        AppError::MassDeletion { .. } => Category::Mass,
+                        _ => Category::Storage,
+                    };
+                    let signal = match &event {
+                        SyncEvent::UpToDate(a) => Some((a, None)),
+                        SyncEvent::Finished(a, Ok(report)) => {
+                            let saved = services
+                                .local
+                                .state
+                                .file_failures(a.id.as_str(), &report.file_failures);
+                            Some((a, saved.is_err().then_some(Category::Storage)))
+                        }
+                        SyncEvent::Finished(_, Err(AppError::SyncInProgress(_))) => None,
+                        SyncEvent::Finished(a, Err(e)) => Some((a, Some(cause(e)))),
+                        SyncEvent::CheckFailed(a, e) => Some((a, Some(cause(e)))),
+                        _ => None,
+                    };
+                    if let Some((account, kind)) = signal {
+                        // This callback runs for Mirror accounts only. A
+                        // former mount no longer owns their refresh warnings.
+                        let _ = services.local.state.signal_refresh(&account.id, None);
+                        let _ = services.local.state.signal(account.id.as_str(), kind);
+                    }
+                    on_event(&i18n, &reporter, &status, &errors, event)
+                };
                 let options = TickOptions {
                     force: std::mem::take(&mut force),
                     conflict_label: crate::conflict_label(&i18n),
@@ -257,7 +531,11 @@ async fn run(
                 tokio::pin!(tick);
                 // Commands arriving mid-sync: pausing cancels it, the rest wait.
                 loop {
+                    if audit.failed() {
+                        break None;
+                    }
                     tokio::select! {
+                        _ = audit.signal.changed() => break None,
                         result = &mut tick => break Some(result),
                         // Includes our own downloads: one extra, quiet check
                         // afterwards, so edits made during a sync are not missed.
@@ -265,10 +543,11 @@ async fn run(
                         command = commands.recv() => match command {
                             None => return,
                             Some(Command::Pause) => {
-                                paused = true;
+                                pause().await;paused = true;retry_guard=false;
                                 break None;
                             }
                             Some(Command::SyncNow) => force = true,
+                            Some(Command::Reconcile) => reconcile_only = true,
                             Some(Command::ConfirmDeletions(email)) => confirmed.extend(account_id(&email)),
                             Some(Command::Resume) => {}
                             Some(Command::Shutdown(done)) => {
@@ -280,18 +559,21 @@ async fn run(
                     }
                 }
             };
+            if finished.is_some() {
+                checked_through = Some(started_at);
+            }
             let mut errors = errors.into_inner().unwrap_or_default();
             if let Some(Err(e)) = &finished {
                 errors.push((String::new(), i18n.app_error(e)));
             }
             status.send_modify(|s| {
-                s.state = if paused { STATE_PAUSED } else { STATE_IDLE }.into();
-                s.account.clear();
-                if finished.is_some() {
-                    s.last_check = unix_now();
-                    s.errors = errors;
-                }
+                audit.finish_tick(s, paused, finished.is_some().then_some(errors))
             });
+            if audit.failed() {
+                paused = true;
+                retry_guard = false;
+                continue;
+            }
         }
 
         let interval = services
@@ -300,32 +582,50 @@ async fn run(
             .execute()
             .map(|s| s.poll_interval_secs)
             .unwrap_or(revolution_drive_domain::Settings::DEFAULT_POLL_INTERVAL_SECS);
+        let now = unix_now().max(0) as u64;
+        let interval = poll_delay(
+            interval,
+            now,
+            checked_through,
+            services
+                .local
+                .state
+                .mirror_retry_deadlines()
+                .unwrap_or_default(),
+        );
         // A forced sync requested during the last one runs right away.
+        if reconcile_only {
+            continue;
+        }
         if (force || local_changes) && !paused {
-            settle(&mut local_rx).await;
+            audit.settle(&mut local_rx).await;
             continue;
         }
         tokio::select! {
+            _ = audit.signal.changed(), if !audit_notified => {},
             () = tokio::time::sleep(Duration::from_secs(interval)), if !paused => {}
+            () = tokio::time::sleep(Duration::from_secs(60).saturating_sub(maintenance.elapsed())), if paused && !audit.failed() => {}
             Some(()) = local_rx.recv() => {
-                settle(&mut local_rx).await;
+                audit.settle(&mut local_rx).await;
                 local_changes = true;
             }
             command = commands.recv() => match command {
                 None => return,
+                Some(Command::Reconcile) => reconcile_only = true,
                 Some(Command::SyncNow) => {
                     force = true;
-                    if paused {
-                        // Syncing now implies resuming.
-                        paused = false;
-                    }
+                    // A request for work never clears a durable pause.
                 }
                 Some(Command::Pause) => {
+                    retry_guard=false;
                     paused = true;
-                    status.send_modify(|s| s.state = STATE_PAUSED.into());
+                    pause().await;
                 }
+                Some(Command::Resume) if audit.failed() => {},
                 Some(Command::Resume) => {
-                    paused = false;
+                    let state=services.local.state.clone();
+                    paused = !matches!(tokio::task::spawn_blocking(move||state.manual_pause(false)).await,Ok(Ok(())));
+                    retry_guard=paused && services.local.state.critical_space();
                     force = true;
                 }
                 Some(Command::Shutdown(done)) => {
@@ -334,8 +634,7 @@ async fn run(
                     return;
                 }
                 Some(Command::ConfirmDeletions(email)) => {
-                    confirmed.extend(account_id(&email));
-                    paused = false;
+                    if !paused{confirmed.extend(account_id(&email));}
                 }
             },
         }
@@ -381,19 +680,49 @@ impl Mounts {
         let (services, reporter, i18n) = (services.clone(), reporter.clone(), i18n.clone());
         self.offline = Some(tokio::spawn(async move {
             let offline = services.offline(&cache);
+            let Ok(initial) = services.local.get_settings().execute() else {
+                cache.protect_until_refresh();
+                return;
+            };
+            let mut complete = initial
+                .offline
+                .keys()
+                .all(|id| accounts.iter().any(|a| &a.id == id));
             let mut pinned = Vec::new();
             let mut wanted = Vec::new();
             for account in accounts {
-                match offline.files(&account).await {
+                match offline.files_for_snapshot(&account, &initial).await {
                     Ok(files) => {
-                        pinned.extend(files.iter().map(|f| (f.id.clone(), f.version.clone())));
+                        pinned.extend(
+                            files
+                                .iter()
+                                .map(|f| (f.account.clone(), f.id.clone(), f.version.clone())),
+                        );
                         wanted.push((account, files));
                     }
-                    Err(e) => (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e))),
+                    Err(e) => {
+                        complete = false;
+                        (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e)));
+                    }
                 }
             }
-            // Pinned first: what is about to be downloaded is never evicted.
-            revolution_drive_application::ports::BlockCache::pin(&*cache, &pinned);
+            // The cache is shared by independent CLI and background handles.
+            // Trim only under the settings lock with current, complete pins.
+            {
+                use revolution_drive_application::ports::SettingsRepository;
+                if complete
+                    && let Ok(_guard) = services.local.settings.begin_change()
+                    && services
+                        .local
+                        .get_settings()
+                        .execute()
+                        .is_ok_and(|s| s.offline == initial.offline)
+                {
+                    cache.trim_with_pins(&pinned);
+                } else {
+                    cache.protect_until_refresh();
+                }
+            }
             for (account, files) in wanted {
                 if let Err(e) = offline.download(&account, &files).await {
                     (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e)));
@@ -436,11 +765,10 @@ impl Mounts {
         accounts: &[Account],
         i18n: &Localizer,
         reporter: &Arc<Reporter>,
+        paused: bool,
     ) {
-        // A mount left by a crash makes the folder unusable in any mode.
-        for account in accounts {
-            crate::stream::clear_stale_mount(&settings.account_dir(account));
-        }
+        // ENOTCONN alone does not establish ownership. Leave an unknown
+        // dead mount in place for review instead of unmounting by path.
         let wanted: HashMap<AccountId, (&Account, PathBuf)> = accounts
             .iter()
             .filter(|a| settings.mode(&a.id) == SyncMode::Stream)
@@ -463,6 +791,9 @@ impl Mounts {
                 tokio::task::spawn_blocking(move || drop(mount));
             }
         }
+        if paused {
+            return;
+        }
         // Changed in Preferences or from the CLI.
         if let Some(cache) = &self.cache
             && cache.limit() != settings.cache_limit
@@ -479,6 +810,10 @@ impl Mounts {
             // Logged too (`daemon` shows no notifications), once per problem:
             // mounting is retried every round.
             let problem = |message: String| {
+                let _ = services
+                    .local
+                    .state
+                    .signal(account.id.as_str(), Some(crate::problems::Category::Mount));
                 let line = format!("{}: {message}", account.email);
                 let new = reporter.problem(Notice {
                     kind: NoticeKind::Problem,
@@ -493,18 +828,14 @@ impl Mounts {
                     (reporter.log)(line);
                 }
             };
-            if std::fs::create_dir_all(&dir).is_err() || !crate::stream::is_empty_dir(&dir) {
-                problem(i18n.tr_args(
-                    "error-mount-not-empty",
-                    [("path", dir.display().to_string().into())],
-                ));
-                continue;
-            }
             let cache = match &self.cache {
                 Some(cache) => cache.clone(),
                 None => match crate::stream::open_cache(i18n, settings.cache_limit) {
                     Ok(cache) => self.cache.insert(cache).clone(),
-                    Err(message) => return problem(message),
+                    Err(message) => {
+                        problem(message);
+                        continue;
+                    }
                 },
             };
             match crate::stream::mount(
@@ -516,6 +847,7 @@ impl Mounts {
                 stream_events(reporter.clone(), i18n.clone()),
             ) {
                 Ok(mount) => {
+                    let _ = services.local.state.signal(account.id.as_str(), None);
                     reporter.recovered(account.email.as_str());
                     self.mounted.insert(id, (dir, mount));
                 }
@@ -547,7 +879,7 @@ fn stream_events(reporter: Arc<Reporter>, i18n: Localizer) -> crate::stream::Eve
             name,
             message,
         } => {
-            (reporter.log)(format!("{account}: {name}: {message}"));
+            (reporter.log)(i18n.tr("problem-wait"));
             reporter.problem(Notice {
                 kind: NoticeKind::Problem,
                 title: i18n.tr_args("notify-upload-failed-title", [("name", name.into())]),
@@ -754,6 +1086,27 @@ pub fn describe(i18n: &Localizer, status: &HostStatus) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn q02_overdue_mirror_does_not_poll_other_accounts_every_second() {
+        // At t=100 a 429 delays both A retries until 220. One has been
+        // overdue since 90. Regular polls for B still run at t=160 and 220.
+        let mut now = 100;
+        let account_a = [220, 220];
+        let mut ticks = Vec::new();
+        while now < 220 {
+            now += poll_delay(60, now, Some(now), account_a);
+            ticks.push(now);
+        }
+        assert_eq!(ticks, [160, 220]);
+        assert_eq!(poll_delay(60, 100, Some(100), [220, 220, 105]), 5);
+        // Unchanged expired work (e.g. filtered) cannot arm another timer.
+        assert_eq!(poll_delay(60, 100, Some(100), [90, 100]), 60);
+        assert_eq!(poll_delay(60, 100, None, [90]), 1);
+        assert_eq!(poll_delay(60, 107, Some(100), [105]), 1);
+        assert_eq!(poll_delay(60, 100, Some(300), [115]), 15);
+        assert_eq!(poll_delay(15, 100, Some(100), [220]), 15);
+    }
+
     fn reporter(sent: Arc<Mutex<Vec<String>>>) -> Reporter {
         Reporter {
             log: Box::new(|_| {}),
@@ -762,6 +1115,191 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rp01_idle_foreground_captures_changes_with_a_current_audit() {
+        private_volume!();
+        use revolution_drive_application::ports::SyncStateStore;
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = crate::Profile::initialize(root).unwrap().0;
+        state.set_cursor(&AccountId::new("one"), "once").unwrap();
+        let marker = root.join("installation.json");
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&marker).unwrap()).unwrap();
+        let mut p = read();
+        let policy = &mut p["journal"]["policy"];
+        let audit = policy["audit"].as_u64().unwrap();
+        policy["captured"] = (audit - 900).into();
+        fs::write(&marker, serde_json::to_vec(&p).unwrap()).unwrap();
+        let count = || {
+            fs::read_dir(root.join("backups/technical"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+                .count()
+        };
+        assert_eq!(count(), 0);
+        let mut work = Default::default();
+        for _ in 0..2 {
+            assert_eq!(monitor_step(&state, &mut work, true), Some(false));
+            assert_eq!(count(), 1);
+            let record = read();
+            let book = &record["journal"];
+            assert_eq!(book["policy"]["last"], book["cut"]["position"]);
+            assert!(book["policy"]["captured"].as_u64().unwrap() >= audit);
+            state.check_dispatch().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn j7_idle_foreground_stream_reports_a_failed_cycle_after_the_shared_hold() {
+        private_volume!();
+        use revolution_drive_application::ports::SyncStateStore;
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = crate::Profile::initialize(root).unwrap().0;
+        state.set_cursor(&AccountId::new("one"), "idle").unwrap();
+        let other = crate::Profile::open(root).unwrap().0;
+        let marker = root.join("installation.json");
+        let mut p: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        p["journal"]["policy"]["audit"] = serde_json::json!(0);
+        fs::write(&marker, serde_json::to_vec(&p).unwrap()).unwrap();
+        let file = fs::read_dir(root.join("journal"))
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_dir())
+            .flat_map(|f| fs::read_dir(f.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|s| s == "bin"))
+            .unwrap();
+        let mut bytes = fs::read(&file).unwrap();
+        let i = bytes.len() / 2;
+        bytes[i] ^= 1;
+        fs::write(file, bytes).unwrap();
+        assert!(!root.join("maintenance.json").exists());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            monitor_at(
+                state,
+                Duration::from_millis(1),
+                Some(Duration::from_secs(60)),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(root.join("maintenance.json").exists());
+        assert!(other.check_dispatch().is_err());
+    }
+
+    #[test]
+    fn rp06_monitor_distinguishes_storage_retry_from_a_latched_hold() {
+        for tag in ["en-US", "pl", "es", "pt-BR"] {
+            let i18n = Localizer::new(tag);
+            let mut s = HostStatus::default();
+            let held = (String::new(), i18n.tr("diag-protection-held"));
+            let retry = (String::new(), i18n.tr("diag-protection-deferred"));
+            assert_ne!(held, retry);
+            assert_ne!(held.1, i18n.tr("backup-failed"));
+            for _ in 0..2 {
+                maintenance_notice(&mut s, &i18n, Some(true));
+                assert_eq!(s.errors.as_slice(), std::slice::from_ref(&retry));
+            }
+            maintenance_notice(&mut s, &i18n, None);
+            assert!(s.errors.is_empty());
+            for _ in 0..2 {
+                maintenance_notice(&mut s, &i18n, Some(false));
+            }
+            maintenance_notice(&mut s, &i18n, None);
+            assert_eq!(s.errors, [held]);
+        }
+    }
+
+    #[test]
+    fn j7_audit_failure_cannot_be_cleared_by_the_inflight_tick() {
+        let (failure, signal) = watch::channel(false);
+        let hold = ArchiveHold {
+            signal,
+            message: "audit".into(),
+        };
+        let mut status = HostStatus {
+            state: STATE_SYNCING.into(),
+            account: "one".into(),
+            last_check: 42,
+            errors: vec![("two".into(), "prior".into())],
+            ..HostStatus::default()
+        };
+        assert!(!hold.failed());
+        failure.send_replace(true);
+        hold.finish_tick(&mut status, false, Some(Vec::new()));
+        assert!(hold.failed());
+        assert_eq!(status.state, STATE_PAUSED);
+        assert!(status.account.is_empty());
+        assert_eq!(status.last_check, 42);
+        assert_eq!(status.errors.len(), 2);
+        drop(failure);
+        hold.finish_tick(&mut status, false, None);
+        assert_eq!(status.errors.len(), 2);
+        assert_eq!(status.errors[1].1, "audit");
+        assert_eq!(status.state, STATE_PAUSED);
+    }
+    #[test]
+    fn rp05_maintenance_automatically_rechecks_only_a_space_pause() {
+        private_volume!();
+        use std::{fs, os::unix::fs::MetadataExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (state, _index) = revolution_drive_adapter_sqlite::Profile::initialize(root).unwrap();
+        let pressure = |peak: u64| {
+            let device = fs::metadata(root).unwrap().dev();
+            fs::write(
+                root.join("space-pressure.json"),
+                format!(
+                    r#"{{"device":{device},"critical":true,"low":true,"pending":0,"peak":{peak}}}"#
+                ),
+            )
+            .unwrap()
+        };
+        let owner = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("locks/authority"))
+            .unwrap();
+        owner.lock().unwrap();
+        assert!(state.check_dispatch().unwrap_err().contended());
+        assert!(!maintenance_tick(&state, false).unwrap());
+        assert!(!maintenance_tick(&state, true).unwrap());
+        assert!(!root.join("maintenance.json").exists());
+        drop(owner);
+        assert!(maintenance_tick(&state, true).unwrap());
+        pressure(1 << 60);
+        assert!(maintenance_tick(&state, true).unwrap_err().space_deferred());
+        assert!(!root.join("maintenance.json").exists());
+        assert!(state.critical_space());
+        let mut work = Default::default();
+        assert_eq!(monitor_step(&state, &mut work, true), Some(false));
+        assert!(state.check_dispatch().unwrap_err().space_deferred());
+        assert!(!root.join("maintenance.json").exists());
+        pressure(1 << 20);
+        assert_eq!(monitor_step(&state, &mut work, true), Some(false));
+        state.check_dispatch().unwrap();
+        assert!(maintenance_tick(&state, true).unwrap());
+        assert!(!state.critical_space());
+        assert!(!maintenance_tick(&state, false).unwrap());
+        state.manual_pause(true).unwrap();
+        pressure(1 << 20);
+        assert!(!maintenance_tick(&state, true).unwrap());
+        assert!(state.check_dispatch().is_err());
+        assert_eq!(monitor_step(&state, &mut work, true), Some(false));
+        assert!(state.check_dispatch().is_err());
+        state.manual_pause(false).unwrap();
+        let marker = root.join("maintenance.json");
+        fs::write(&marker, b"existing hold").unwrap();
+        assert_eq!(monitor_step(&state, &mut work, true), None);
+        assert!(state.check_dispatch().is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"existing hold");
+    }
     fn problem(body: &str) -> Notice {
         Notice {
             kind: NoticeKind::Problem,
@@ -769,6 +1307,107 @@ mod tests {
             title: String::new(),
             body: body.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_reconciliation_keeps_other_accounts_paused() {
+        use revolution_drive_adapter_dbus::Client;
+        use revolution_drive_application::ports::SettingsRepository;
+        use revolution_drive_domain::DriveItemId;
+        if std::env::var_os("RD_ISOLATED_PAUSE_PROBE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let marker = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+            let result = std::process::Command::new("dbus-run-session")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home.path())
+                .env("RD_ISOLATED_PAUSE_PROBE", marker.path())
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+                ])
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && out.contains("1 passed"),
+                "isolated pause probe failed"
+            );
+            return;
+        }
+        let marker = PathBuf::from(std::env::var_os("RD_ISOLATED_PAUSE_PROBE").unwrap());
+        assert!(marker.is_file() && marker.parent() == std::env::home_dir().as_deref());
+        assert!(std::env::var_os("XDG_CONFIG_HOME").is_none());
+        assert!(std::env::var_os("XDG_DATA_HOME").is_none());
+        let i18n = Localizer::from_system();
+        crate::LocalServices::initialize(&i18n).unwrap();
+        let services = Arc::new(Services::new(&i18n).await.unwrap());
+        let make = |id: &str| Account {
+            id: AccountId::new(id),
+            email: Email::parse(&format!("{id}@example.invalid")).unwrap(),
+            display_name: None,
+        };
+        let (a, b) = (make("a"), make("b"));
+        let local = &services.local;
+        local.accounts.save(&a).unwrap();
+        local.accounts.save(&b).unwrap();
+        let host = SyncHost::start(services.clone(), i18n, Box::new(|_| {}), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let mut status = host.status();
+        let client = Client::connect().await.unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(
+                revolution_drive_adapter_config::data_dir()
+                    .unwrap()
+                    .join("locks/authority"),
+            )
+            .unwrap();
+        held.lock().unwrap();
+        client.pause().await.unwrap();
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, status.wait_for(|s| s.state == STATE_PAUSED))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(local.state.check_dispatch().is_err());
+        drop(held);
+        assert!(local.state.check_dispatch().is_err());
+        let mut settings = local.settings.load().unwrap();
+        settings.select(&b.id, DriveItemId::new("folder"));
+        local.settings.save(&settings).unwrap();
+        let dir = settings.account_dir(&b);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edit");
+        std::fs::write(&path, "pending").unwrap();
+        local.accounts.remove(&a.id).unwrap();
+        let before = status.borrow_and_update().clone();
+        client.reconcile().await.unwrap();
+        tokio::time::timeout(timeout, status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*status.borrow(), before);
+        assert_eq!(client.status().await.unwrap().state, STATE_PAUSED);
+        assert!(local.state.check_dispatch().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"pending");
+        client.resume().await.unwrap();
+        tokio::time::timeout(
+            timeout,
+            status.wait_for(|s| s.state == STATE_IDLE && !s.errors.is_empty()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(local.state.check_dispatch().is_ok());
+        host.shutdown().await;
     }
 
     #[test]
@@ -799,4 +1438,18 @@ mod tests {
         assert_eq!(file_list(&i18n, &paths), "a.txt, b.txt, c.txt and 2 more");
         assert_eq!(file_list(&i18n, &paths[..1]), "a.txt");
     }
+}
+
+#[tokio::test]
+async fn t06_event_burst_waits_for_a_single_quiet_period() {
+    let (send, mut events) = mpsc::unbounded_channel();
+    for _ in 0..4 {
+        send.send(()).unwrap()
+    }
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(8), settle(&mut events))
+        .await
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(events.is_empty());
 }

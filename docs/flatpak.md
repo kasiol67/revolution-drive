@@ -26,13 +26,13 @@ Read the base version from `workspace.package.version` in `Cargo.toml`. The firs
 | Release candidate | `0.1.0-rc.1`, then `0.1.0-rc.2` | `dev` | `dev` |
 | Owner-approved public release | `0.1.0` | `main` | `stable` |
 
-Allocate the next positive number per base version and channel only when a new preview build starts after passing regression. Reserve it once in a persistent, concurrency-safe record before splitting into architectures. Key retries by the original build request so both architectures and retries share the same label. Record the full SHA and run identity. Never reassign a label to different inputs. Test-only runs, edits, merges without packaging and local diagnostics consume no number. Using a generic test run count would produce incorrect numbers.
+Allocate the next positive number per base version and channel only when a new preview build starts after both automated verdicts pass. Reserve it once in a persistent, concurrency-safe record before splitting into architectures. Key retries by the original build request so both architectures and retries share the same label. Record the full SHA and run identity. Serialize the entire preview for a SHA and channel, with a separate lock for numbering. When another run already holds a reservation, verify its origin and completion before a retry. The same run ID can retry under its existing label. Never reassign a label to different inputs. Test-only runs, edits, merges without packaging and local diagnostics consume no number. Using a generic test run count would produce incorrect numbers.
 
 ### Dispatch and download
 
 For manual runs use **Actions → Flatpak Preview → Run workflow**, select `dev`, choose `dev`, `beta` or `rc` and provide the full expected commit SHA. Wait for the tests and both verified artifacts. If the branch moves, do not silently build a different commit. Verify that the checked-out SHA matches the request. The workflow must exist on the default branch before manual dispatch.
 
-Once the workflows have been implemented, the coordinator can use an authenticated GitHub CLI. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
+A human owner or operator can use an authenticated GitHub CLI. AI agents follow [GitHub authority rules](github.md#who-can-talk-to-github) instead: among AI agents, only the owner-authorized primary Codex coordinator may dispatch authorized previews through its installed GitHub plugin, and Antigravity is strictly read-only on GitHub. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
 
 ```bash
 gh run list --workflow tests.yml --branch dev --limit 10 \
@@ -56,11 +56,11 @@ gh run download "${RUN_ID:?set the Actions run ID}" \
   --name "${ARTIFACT:?set the exact artifact name}" --dir "target/artifacts/$RUN_ID/$ARTIFACT"
 ```
 
-For example, `flatpak-0.1.0-rc.1-x86_64-8a12bc34de56` contains these three files.
+For example, `RevolutionDrive-0.1.0-rc.1-x86_64` contains these three files.
 
 | File | Contents |
 | --- | --- |
-| `RevolutionDrive-0.1.0-rc.1-8a12bc34de56-x86_64.flatpak` | Installable single-file bundle |
+| `RevolutionDrive-0.1.0-rc.1-x86_64.flatpak` | Installable single-file bundle |
 | `SHA256SUMS` | SHA-256 digest of the named bundle |
 | `BUILD-INFO.txt` | Full commit SHA, base version, build label, app ID, Flatpak branch, runtime, architecture and run identity |
 
@@ -87,9 +87,11 @@ Use the [GitHub guide](github.md) for branch ownership and the first development
 - In the manifest, take the application from the local checkout with `type: dir` and `path: ..` relative to `flatpak/`. Exclude `target`, `.git` and generated build directories. Generate `flatpak/cargo-sources.json` from this same commit's lockfile before running the builder. Reference the generated file from the manifest.
 - Compile with `cargo build --release --locked --offline`. Install the GUI, CLI, FUSE helper, desktop file, icons and AppStream metadata into `/app`. The module name must match the directory in `CARGO_HOME=/run/build/<module>/cargo`. Update binary paths together when renaming a module.
 - **Every build starts without Google credentials.** No client ID, secret, API key, credential JSON, password, authorization code, cookie or token may be embedded in source, resources or output, including test bundles. Remove any injection through scripts, environment variables, build arguments or CI secrets. The public Flatpak application ID identifies the package and is distinct from a Google OAuth client ID.
-- Configure OAuth only after installation. Import a local desktop client JSON, enter the details manually or reuse a local profile. Store persistent login data encrypted in `$XDG_DATA_HOME/credentials/` under the user's private Flatpak home, normally `~/.var/app/<APP_ID>/data/credentials/`. Protect keys with the Secret portal and desktop keyring. Follow [AGENTS.md](../AGENTS.md#login-data-and-local-storage) on permissions, lock failures and account removal.
+- Configure OAuth only after installation. Import a local desktop client JSON, enter the details manually or reuse a local profile. Store persistent login data encrypted in `$XDG_DATA_HOME/credentials/` under the user's private Flatpak home, normally `~/.var/app/<APP_ID>/data/credentials/`. Protect keys with the Secret portal and desktop keyring. The current vault uses `vault.v1`. Verify that a denied portal response prevents access even if a descriptor was opened. Do not grant direct session bus access to a host keyring. Follow [AGENTS.md](../AGENTS.md#login-data-and-local-storage) on permissions, lock failures and account removal.
 
 ### Credential checks before distribution
+
+The input scanner restricts manifest environment maps at every level to the committed offline Cargo paths and settings. The only approved runtime variable in this manifest is the packaged FUSE helper path. Review any new key before adding it to the policy and its fixtures.
 
 1. **Check build inputs.** Inspect source, fixtures, manifest, generated files and build scripts for embedded client values or credential injection. Run the build in a clean environment with no account files, Google credentials, host keyring or browser profile. Fail before compilation if credential inputs are required.
 2. **Inspect the actual result.** Scan the staged installation, then import the final bundle into an isolated test installation and inspect the deployed files, executable, resources, metadata and attached reports. Include generated files and cached build outputs. Checking the compressed bundle as raw bytes is insufficient. Report the file and rule only. Never print a matched value.
@@ -103,7 +105,7 @@ For every preview, beta, RC and stable build, test the actual installed Flatpak 
 1. Compare the embedded language list with the production catalog set for this SHA. Require complete English and Polish resources even on a builder configured for one language. Confirm that the retained Spanish and Brazilian Portuguese catalogs are selectable. Reject sample catalogs and stale cached messages.
 2. Launch with a fresh profile under Polish and English system locales, then an unsupported locale. Check the first sign-in screen, accessible labels, CLI help and fallback against [the selection rules](localization.md#selection-and-fallback). Confirm the profile contains no account or credential data.
 3. Choose the other language without signing in. Restart, verify persistence and return to **System default**. Check launcher and AppStream localization separately against the desktop locale. An application override does not change the desktop language.
-4. Record architecture, SHA, effective languages and results with the package report. A missing language or failed check blocks distribution. Correct the inputs, run the full suite and verify a newly built bundle.
+4. Check the entire accessible selector for extra or missing options. Record architecture, SHA, effective languages and results with the package report. The `catalogs` field lists the verified tags in sorted order. A missing language or failed check blocks distribution. Correct the inputs, run the full suite and verify a newly built bundle.
 
 These checks supplement the [mandatory localization cases](tests.md#localization-tests). The routine suite validates inputs and behavior without requiring a local package.
 
@@ -111,7 +113,7 @@ These checks supplement the [mandatory localization cases](tests.md#localization
 
 Implement one reviewed packaging script or local composite action in this repository. Invoke it from both package workflows. Keep version selection, dependency generation, the architecture matrix, manifest, build flags, verification and checksums consistent. Test-only jobs never need a privileged builder. The [GitHub guide](github.md#workflow-selection) specifies the three entry points.
 
-1. **Validate the request.** For an automatic preview require a successful `tests.yml` job for the same trusted `dev` push. For a manually requested preview or an owner-authorized release execute `bash scripts/test-regression.sh` on the exact requested SHA. Stop on failure, stale results or missing checks. Check out that SHA from a clean working tree. Keep build job permissions read-only. Derive and record the [build label](#versioning).
+1. **Validate the request.** For an automatic preview require successful **Full regression** on the same trusted `dev` push. Verify the caller and the [same run attempt and report](github.md#mandatory-regression-checks) before reserving a number or reusing an artifact. For a manually requested preview or an owner-authorized release execute `bash scripts/test-regression.sh` on the exact requested SHA. Require fresh **Regression Tests** and **Release Readiness** PASS before preparing sources, including for RCs. Stop on failure, BLOCKED, stale results or missing checks. Check out that SHA from a clean working tree. Keep build job permissions read-only. Derive and record the [build label](#versioning).
 2. **Prepare dependencies once.** Use the verified generator described in [local diagnostics](#3-local-diagnostics) or a reviewed replacement. Produce `flatpak/cargo-sources.json` from this commit's lockfile. Share that verified input across architectures of this revision only. Regenerate after a lockfile or generator change.
 3. **Build both architectures.** Use native workers for `x86_64` and `aarch64`. Initial runner choices are `ubuntu-24.04` and `ubuntu-24.04-arm` where available. For the GNOME 51 manifest use `ghcr.io/flathub-infra/flatpak-github-actions:gnome-51`. Allow privileged containers only on disposable runners for trusted code. Keep untrusted PRs outside this job. Lack of a required runner blocks the package delivery.
 4. **Package.** Pin `flatpak/flatpak-github-actions/flatpak-builder` to a reviewed commit from `v6`. Set `manifest-path`, `arch`, `branch`, `bundle`, `build-bundle: true` and `upload-artifact: false`. Use Flatpak branch `dev` for previews including betas and RCs, or `stable` for releases. Reject manifest branch overrides. Key caches by architecture, runtime, manifest, generator and lockfile. Invalidate application and metadata outputs when catalog paths, contents or embedding rules change. Keep the builder state and output repository on the same filesystem.
@@ -244,9 +246,32 @@ flatpak run --user --branch="$EXPECTED_BRANCH" "$EXPECTED_APP_ID"
 - Exercise the FUSE helper on a suitable disposable desktop with a simulated backend. Keep the actual mount result separate from the mandatory Stream simulations. Report any unavailable hardware.
 - Record run URL, SHA, bundle name, architecture, digest, installation result and remaining checks. Only a human developer may perform [real Google sign-in](tests.md#developer-only-manual-google-sign-in) on a separate machine or user profile after installing the verified bundle. Mark it pending until a developer supplies the result.
 
+### Installed data protection checks
+
+Use an isolated installation on each delivery architecture. The current manifest grants access to ~/RevolutionDrive and host FUSE support. Verify explicit access to any other selected archive or cache without widening sandbox grants. Lost access must preserve pending versions and the last usable cache. Verify [local storage](sqlite-recovery.md#recovery-rules) inside the sandbox under the runtime XDG data prefix, normally ~/.var/app/io.github.kasiol67.RevolutionDrive/data/revolution-drive/. Check the backing filesystem even through portal paths, aliases and bind mounts. Reject network SQLite and sidecars. Keep private pending files outside cache relocation. Verify bundled SQLite Online Backup support when enabled.
+
+Check revoked permissions, reconnect to the wrong [archive](versioning.md), [cache relocation](storage-management.md#cache-relocation), restart and headless [incident handling](mass-change-protection.md#incident-handling). Preserve staged content and offline pins. Never broaden permissions, mount shares or supply NAS credentials. Exercise translated warnings in all shipped catalogs. Report installed FUSE, real CIFS and desktop portal observations separately from simulations. These checks are pending until an eligible bundle is tested.
+
+### Desktop notification checks
+
+At the separately authorized installed-build stage, test the packaged GTK application on both GNOME Wayland and KDE Plasma Wayland using synthetic profiles. Record desktop, session type, architecture, build, notification settings and tray availability for each result. A simulated backend cannot certify installed behavior.
+
+- Verify the exported desktop entry, icon, application ID and targeted action both when running and after a cold launch where the desktop retains the notification. Confirm the right account and file or grouped Problems view. Test a stale target.
+- Check normal priority, replacement, dismissal, withdrawal, system quiet mode and disabled notifications. No automatic focus change for ordinary issues. Verify persistent problems without any tray or delivery service.
+- Exercise StatusNotifierItem when available, including badge precedence while syncing or paused. Keep the same actions in the main window. Verify legibility on light and dark panels at small sizes.
+- Check portal access to the chosen new empty directory after restart, denial or revocation. Never fall back to the former sync root. Do not widen sandbox permissions to make a test pass. Keep packaging and distribution under the existing gates.
+
+### Diagnostics in the installed application
+
+When an installed check is authorized, verify all [diagnostic sections](diagnostics.md#six-sections), limited startup, recovery review and system file chooser on GNOME and KDE Plasma Wayland using disposable profiles. Verify journal placement in private persistent local app storage across updates. Exclude cache and synchronized folders. Test permission denial, cancellation, stale destinations and partial output. Do not add broad filesystem permissions for diagnostic export.
+
+Keep journal codec and ZIP dependencies compatible with the locked offline build. Verify the existing source generation procedure, architecture support, license and input checks without embedding sample profiles or diagnostic archives in bundles. Separate simulation evidence from installed observations. This section does not request a package.
+
 ## 5. Release and troubleshooting
 
 Only the repository owner promotes `dev` to `main`, selects the full release SHA and stable version, and authorizes `flatpak-release.yml` for that revision. Pushing a tag or merging to `main` alone never publishes anything. Confirm owner authorization, version, tag availability and the exact source SHA. Reject prerelease labels. Review all differences from the tested RC. Run the full regression suite again and use the [shared build procedure](#shared-build-procedure) with the `stable` branch.
+
+Before any release, verify [repository protection](github.md#repository-protection). Require the branch `main` alone in `production`, with only `kasiol67` as required reviewer and no administrator bypass. Dispatch and environment approval are separate owner actions. Neither Codex nor a workflow may approve.
 
 For the first release, produce `RevolutionDrive-0.1.0-x86_64.flatpak` and its `aarch64` counterpart. Verify both and their checksums before the protected release job signs the release checksums for both architectures, verifies the signatures and publishes the bundles, metadata, checksums and signatures. Keep signing keys and publishing credentials restricted to this job. Block publication on any mismatch, missing check, missing approval or failed signature verification. A separate signed update repository or submission to Flathub requires a separate owner decision.
 

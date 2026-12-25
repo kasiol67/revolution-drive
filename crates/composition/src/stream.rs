@@ -88,6 +88,13 @@ impl AccountStream {
         )
     }
 
+    async fn check_session(&self) -> Result<(), StreamError> {
+        self.services
+            .tokens
+            .check_local_session(&self.account)
+            .await
+            .map_err(StreamError::Failed)
+    }
     fn log_outcome(&self, outcome: &UploadOutcome) {
         if let Some(copy) = &outcome.conflict_copy {
             (self.events)(StreamEvent::ConflictCopy {
@@ -118,9 +125,19 @@ impl AccountStream {
     /// Failures (e.g. offline) are told once, until it works again.
     async fn update_index(&self, failing: &mut bool) {
         let index = &*self.services.local.index;
-        let result = UpdateIndex::new(&self.services.tokens, &self.services.drive, index)
-            .execute(&self.account)
-            .await;
+        let result = UpdateIndex::new(
+            &self.services.tokens,
+            &self.services.drive,
+            index,
+            &self.services.local.accounts,
+        )
+        .execute(&self.account)
+        .await;
+        let _ = record_refresh(
+            &self.services.local.state,
+            &self.account.id,
+            result.as_ref().err(),
+        );
         match result {
             Ok(update) => {
                 self.state.index_changed(&update);
@@ -135,7 +152,7 @@ impl AccountStream {
     }
 
     async fn retry_uploads(&self) {
-        for (name, result) in self.fs().upload_pending().await {
+        for (name, result) in self.fs().poll_pending().await {
             match result {
                 Ok(outcome) => self.log_outcome(&outcome),
                 Err(e) => (self.events)(StreamEvent::UploadFailed {
@@ -148,32 +165,57 @@ impl AccountStream {
     }
 }
 
+fn record_refresh(
+    state: &revolution_drive_adapter_sqlite::SqliteSyncState,
+    owner: &revolution_drive_domain::AccountId,
+    error: Option<&revolution_drive_application::AppError>,
+) -> Result<(), revolution_drive_application::ports::PortError> {
+    use crate::problems::Category;
+    use revolution_drive_application::AppError;
+    state.signal_refresh(
+        owner,
+        error.map(|e| match e {
+            AppError::Auth(_)
+            | AppError::Credentials(_)
+            | AppError::MissingCredentials(_)
+            | AppError::AccountNotFound(_) => Category::SignIn,
+            AppError::Drive(e) if e.is_revoked() || e.is_locked() => Category::SignIn,
+            AppError::Drive(_) => Category::Offline,
+            _ => Category::Storage,
+        }),
+    )
+}
 impl StreamBackend for AccountStream {
     fn attr(&self, id: NodeId) -> Option<NodeAttr> {
         self.fs().attr(id)
     }
 
     async fn list(&self, dir: NodeId) -> Result<Vec<Entry>, StreamError> {
+        self.check_session().await?;
         let entries = self.fs().list(dir).await;
         self.wake_refresh();
         entries
     }
 
     async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
+        self.check_session().await?;
         let entry = self.fs().lookup(dir, name).await;
         self.wake_refresh();
         entry
     }
 
     async fn read(&self, id: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
+        self.check_session().await?;
         self.fs().read(id, offset, size).await
     }
 
     async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        self.check_session().await?;
         self.fs().create(dir, name).await
     }
 
     async fn open_write(&self, id: NodeId, truncate: bool) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().open_write(id, truncate).await
     }
 
@@ -182,6 +224,7 @@ impl StreamBackend for AccountStream {
     }
 
     async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().set_len(id, len).await
     }
 
@@ -193,14 +236,17 @@ impl StreamBackend for AccountStream {
     }
 
     async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        self.check_session().await?;
         self.fs().mkdir(dir, name).await
     }
 
     async fn unlink(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().unlink(dir, name).await
     }
 
     async fn rmdir(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().rmdir(dir, name).await
     }
 
@@ -211,10 +257,12 @@ impl StreamBackend for AccountStream {
         new_dir: NodeId,
         new_name: &str,
     ) -> Result<(), StreamError> {
+        self.check_session().await?;
         self.fs().rename(dir, name, new_dir, new_name).await
     }
 
     async fn quota(&self) -> Option<StorageQuota> {
+        self.check_session().await.ok()?;
         if let Some((at, quota)) = *self.quota.lock().ok()?
             && at.elapsed() < QUOTA_TTL
         {
@@ -246,7 +294,17 @@ impl StreamBackend for AccountStream {
 pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, String> {
     let dir = revolution_drive_adapter_config::cache_dir()
         .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
-    DiskBlockCache::open(dir.join("blocks"), limit)
+    let active = super::active_data().ok_or_else(|| i18n.tr("recovery-blocked"))?;
+    let dir = if Some(&active) == revolution_drive_adapter_config::data_dir().as_ref() {
+        dir
+    } else {
+        dir.join("profiles").join(
+            active
+                .file_name()
+                .ok_or_else(|| i18n.tr("recovery-blocked"))?,
+        )
+    };
+    DiskBlockCache::open(dir.join("blocks-v2"), limit)
         .map(Arc::new)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
@@ -308,12 +366,81 @@ pub fn mount(
     i18n: Localizer,
     events: EventSink,
 ) -> Result<StreamMount, String> {
+    use revolution_drive_application::ports::{
+        AccountRepository, LocalFileSystem, SettingsRepository, SyncStateStore,
+    };
+    // Also serialize custom mount setup across different accounts and
+    // against sync-root moves. Check ancestors before any mkdir or traversal.
+    let storage = |e| i18n.app_error(&revolution_drive_application::AppError::Storage(e));
+    let _config = services.local.settings.begin_change().map_err(storage)?;
+    services
+        .local
+        .fs
+        .ensure_unmounted(mountpoint)
+        .map_err(storage)?;
+    if !services
+        .local
+        .accounts
+        .list()
+        .map_err(storage)?
+        .iter()
+        .any(|a| a.id == account.id && a.email == account.email)
+    {
+        return Err(
+            i18n.app_error(&revolution_drive_application::AppError::AccountNotFound(
+                account.email.clone(),
+            )),
+        );
+    }
+    let _guard = services
+        .local
+        .state
+        .try_lock(&account.id)
+        .map_err(|e| i18n.app_error(&revolution_drive_application::AppError::Storage(e)))?
+        .ok_or_else(|| i18n.tr("error-sync-in-progress"))?;
+    let settings = services
+        .local
+        .get_settings()
+        .execute()
+        .map_err(|e| i18n.app_error(&e))?;
+    let invalid = || {
+        i18n.tr_args(
+            "error-mount-not-empty",
+            [("path", mountpoint.display().to_string().into())],
+        )
+    };
+    if !allowed_mount(&settings, &account, mountpoint)
+        || !services.local.settings.valid_root(mountpoint)
+    {
+        return Err(invalid());
+    }
     let staging = open_staging(&i18n, &account)?;
-    clear_stale_mount(mountpoint);
+    staging.acquire_mount().map_err(|_| {
+        i18n.tr_args(
+            "cli-stream-already-mounted",
+            [("email", account.email.to_string().into())],
+        )
+    })?;
+    services
+        .local
+        .fs
+        .create_dir_all(mountpoint)
+        .map_err(|_| invalid())?;
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(mountpoint).map_err(|_| invalid())?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || !is_empty_dir(mountpoint)
+        || !services.local.settings.valid_root(mountpoint)
+    {
+        return Err(invalid());
+    }
+
     let drive = IndexedDrive::new(
         services.drive.clone(),
         services.local.index.clone(),
         account.id.clone(),
+        revolution_drive_adapter_config::TomlAccountRepository::new(services.local.accounts.path()),
     );
     let stream = Arc::new(AccountStream {
         drive,
@@ -386,32 +513,92 @@ pub fn mount(
 /// The account's streamed files not uploaded yet. One folder per account:
 /// its pending files belong to its Drive.
 pub fn open_staging(i18n: &Localizer, account: &Account) -> Result<DiskStaging, String> {
-    let data = revolution_drive_adapter_config::data_dir()
-        .ok_or_else(|| i18n.tr("error-no-config-dir"))?;
-    DiskStaging::open(data.join("staging").join(account.id.as_str()))
+    let data = super::active_data().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
+    DiskStaging::open(&data.join("staging"), &account.id)
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
 
-/// After a crash the mount point is left dead ("Transport endpoint is not
-/// connected") and cannot be mounted again until it is unmounted.
-pub(crate) fn clear_stale_mount(mountpoint: &Path) {
-    let dead = matches!(std::fs::metadata(mountpoint), Err(e) if e.raw_os_error() == Some(107)); // ENOTCONN
-    if dead {
-        let _ = std::process::Command::new(fusermount())
-            .args(["-u", "-z"])
-            .arg(mountpoint)
-            .status();
+fn allowed_mount(
+    settings: &revolution_drive_domain::Settings,
+    account: &Account,
+    path: &Path,
+) -> bool {
+    let root = &settings.sync_root;
+    (path == settings.account_dir(account)
+        && settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream)
+        || (!path.starts_with(root) && !root.starts_with(path))
+}
+
+#[test]
+fn custom_mount_cannot_cover_another_account() {
+    use revolution_drive_domain::{AccountId, Email};
+    let a = Account {
+        id: AccountId::new("1"),
+        email: Email::parse("a@example.invalid").unwrap(),
+        display_name: None,
+    };
+    let b = Account {
+        id: AccountId::new("2"),
+        ..a.clone()
+    };
+    let mut s = crate::default_settings(&Localizer::from_system()).unwrap();
+    assert!(!allowed_mount(&s, &a, &s.account_dir(&a)));
+    s.set_mode(&a.id, revolution_drive_domain::SyncMode::Stream);
+    assert!(allowed_mount(&s, &a, &s.account_dir(&a)));
+    for p in [
+        s.sync_root.clone(),
+        s.account_dir(&b),
+        s.account_dir(&b).join("nested"),
+        s.sync_root.parent().unwrap().to_path_buf(),
+    ] {
+        assert!(!allowed_mount(&s, &a, &p));
+    }
+}
+/// Whether a folder is empty (or missing), so a Drive can be mounted on it.
+pub fn is_empty_dir(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
-/// The `fusermount3` to run: `FUSERMOUNT_PATH` if set, as fuser does for the
-/// mounts themselves. The Flatpak sets it to a wrapper that runs the host's,
-/// since mounting needs a setuid helper the sandbox cannot have.
-fn fusermount() -> std::ffi::OsString {
-    std::env::var_os("FUSERMOUNT_PATH").unwrap_or_else(|| "fusermount3".into())
-}
-
-/// Whether a folder is empty (or missing), so a Drive can be mounted on it.
-pub fn is_empty_dir(path: &Path) -> bool {
-    std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+#[test]
+fn refresh_warnings_track_revocation_and_clear_independently_of_mounts() {
+    private_volume!();
+    use crate::problems::{Category, Request};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::{AppError, ports::PortError};
+    use revolution_drive_domain::{AccountId, Email};
+    let temp = tempfile::tempdir().unwrap();
+    let state = Profile::initialize(temp.path()).unwrap().0;
+    let owners = [AccountId::new("one"), AccountId::new("two")];
+    let a = &owners[0];
+    state.signal(a.as_str(), Some(Category::Mount)).unwrap();
+    for (error, kind) in [
+        (
+            AppError::MissingCredentials(Email::parse("one@example.invalid").unwrap()),
+            Category::SignIn,
+        ),
+        (AppError::Drive(PortError::revoked()), Category::SignIn),
+        (
+            AppError::Drive(PortError::new("offline")),
+            Category::Offline,
+        ),
+        (AppError::Storage(PortError::isolation()), Category::Storage),
+    ] {
+        record_refresh(&state, a, Some(&error)).unwrap();
+        let view = state.problems(&owners, "1", Request::Inspect).unwrap();
+        assert_eq!(view.issues.len(), 2);
+        assert!(view.issues.iter().all(|i| i.account == "one"));
+        assert!(view.issues.iter().any(|i| i.category == kind));
+    }
+    drop(state);
+    let state = Profile::open(temp.path()).unwrap().0;
+    let notice = state.problems(&owners, "1", Request::Poll(true)).unwrap();
+    assert_eq!(notice.notices.len(), 2);
+    record_refresh(&state, a, None).unwrap();
+    let remaining = state.problems(&owners, "1", Request::Poll(true)).unwrap();
+    assert_eq!(remaining.issues.len(), 1);
+    assert_eq!(remaining.issues[0].category, Category::Mount);
+    assert_eq!(remaining.withdraw.len(), 1);
 }

@@ -11,7 +11,7 @@ mod sync;
 mod sync_mode;
 mod trash;
 
-pub use add_account::{AddAccount, AddedAccount};
+pub use add_account::{AddAccount, AddedAccount, PendingLink, VerifiedSignIn};
 pub use browse_drive::{BrowseDrive, BrowseEntry};
 pub use change_selection::{ChangeSelection, DeselectReport, LocalCopies};
 pub use get_account_status::GetAccountStatus;
@@ -19,8 +19,8 @@ pub use list_accounts::ListAccounts;
 pub use remove_account::RemoveAccount;
 pub use settings::{GetSettings, SetCacheLimit, SetNotifications, SetSyncRoot};
 pub use sync::{
-    Conflict, ConflictReason, Deletions, MASS_DELETION_MIN, SkipReason, SyncAccount, SyncOptions,
-    SyncProgress, SyncReport,
+    Conflict, ConflictReason, Deletions, Discrepancy, MASS_DELETION_MIN, SkipReason, Survey,
+    SyncAccount, SyncOptions, SyncProgress, SyncReport, survey,
 };
 
 #[cfg(test)]

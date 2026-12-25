@@ -63,16 +63,47 @@ where
     /// Selects a folder or a drive root (whose id is also a folder in Drive).
     pub async fn select(&self, account: &Account, folder: &DriveItemId) -> Result<(), AppError> {
         let token = self.tokens.access_token(account).await?;
+        let resolved = if folder.as_str() == "root" {
+            let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
+            let mut personal = drives
+                .iter()
+                .filter(|d| d.kind == revolution_drive_domain::DriveKind::MyDrive);
+            let root = &personal
+                .next()
+                .ok_or_else(|| AppError::Drive(crate::ports::PortError::isolation()))?
+                .root;
+            if root.as_str().is_empty()
+                || personal.next().is_some()
+                || drives.iter().filter(|d| &d.root == root).count() != 1
+            {
+                return Err(AppError::Drive(crate::ports::PortError::isolation()));
+            }
+            root.clone()
+        } else {
+            folder.clone()
+        };
         let item = self
             .drive
-            .item(&token, folder)
+            .item(&token, &resolved)
             .await
             .map_err(AppError::Drive)?;
+        if item.id != resolved
+            || item.id.as_str().is_empty()
+            || (folder.as_str() == "root" && !item.parents.is_empty())
+        {
+            return Err(AppError::Drive(crate::ports::PortError::isolation()));
+        }
         if item.kind != ItemKind::Folder {
             return Err(AppError::NotAFolder(folder.clone()));
         }
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        // The metadata request may have outlived a disconnect or a relink.
+        token.check().await.map_err(AppError::Auth)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
-        // Drive resolves aliases such as "root" to the real id; store that.
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
+        // Store only the canonical identity from the current account.
         settings.select(&account.id, item.id);
         self.settings.save(&settings).map_err(AppError::Storage)
     }
@@ -90,11 +121,21 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
+        self.state
+            .check_cleanup(&account.id)
+            .map_err(AppError::Storage)?;
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
+        // A stale event is not permission to clean up a retained mapping.
+        if !settings.is_selected(&account.id, folder) {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         settings.deselect(&account.id, folder);
-        self.settings.save(&settings).map_err(AppError::Storage)?;
-
         let dir = settings.account_dir(account);
+        if settings.mode(&account.id) != revolution_drive_domain::SyncMode::Mirror {
+            return Err(AppError::SyncInProgress(account.email.clone()));
+        }
+        self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
         let mut synced: Vec<_> = self
             .state
             .items(&account.id)
@@ -102,18 +143,65 @@ where
             .into_iter()
             .filter(|item| item.selection == *folder)
             .collect();
+        let protected = self
+            .state
+            .journal()
+            .map(|j| j.unresolved(&account.id))
+            .transpose()
+            .map_err(AppError::Storage)?
+            .unwrap_or_default();
+        // Invalidate upload and deletion authority first. A failed cleanup,
+        // interrupted selection save or restart must require re-verification.
+        // Keep the original snapshots in memory only for verified removal.
+        if copies == LocalCopies::Remove {
+            for original in &synced {
+                let mut pending = original.clone();
+                pending.local_inode = 0;
+                self.state
+                    .upsert(&account.id, &pending)
+                    .map_err(AppError::Storage)?;
+            }
+        }
+        self.settings.save(&settings).map_err(AppError::Storage)?;
         // Deepest first, so folders are empty by the time they are reached.
         synced.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
 
         let mut report = DeselectReport::default();
         for item in synced {
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
+            if protected.iter().any(|hold| {
+                hold.protects(Some(&item.id), &item.path)
+                    || (hold.inode != 0 && item.local_inode == hold.inode)
+            }) {
+                let path = dir.join(&item.path);
+                if self
+                    .fs
+                    .metadata(&path)
+                    .map_err(AppError::Storage)?
+                    .is_some()
+                {
+                    report.kept.push(path)
+                }
+                continue;
+            }
             if copies == LocalCopies::Remove {
                 let path = dir.join(&item.path);
                 match remove_local_copy(self.fs, &path, &item) {
                     Ok(Removal::Removed) => report.removed += 1,
-                    Ok(Removal::KeptChanged) => report.kept.push(path),
-                    Ok(Removal::KeptNotEmpty | Removal::Absent) => {}
-                    Err(e) => report.failures.push((path, AppError::Storage(e))),
+                    Ok(Removal::KeptChanged) => {
+                        report.kept.push(path);
+                        continue;
+                    }
+                    // Absence may be a pending rename. Keep the original identity
+                    // so reselection cannot turn an unresolved edit into UploadNew.
+                    Ok(Removal::Absent) => continue,
+                    Ok(Removal::KeptNotEmpty) => {}
+                    Err(e) => {
+                        report.failures.push((path, AppError::Storage(e)));
+                        continue;
+                    }
                 }
             }
             self.state
@@ -133,7 +221,7 @@ mod tests {
         InMemorySyncState, account,
     };
 
-    const DIR: &str = "/home/ana/GoogleDrive/ana@x.com/My Drive";
+    const DIR: &str = "/home/ana/GoogleDrive/account-31/My Drive";
 
     struct World {
         ana: Account,
@@ -208,6 +296,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_alias_selects_only_the_canonical_my_drive_folder() {
+        let w = world();
+        w.drive.set_personal_root("personal");
+        w.change()
+            .select(&w.ana, &DriveItemId::new("root"))
+            .await
+            .unwrap();
+        w.change()
+            .deselect(&w.ana, &DriveItemId::new("personal"), LocalCopies::Remove)
+            .unwrap();
+        w.change()
+            .select(&w.ana, &DriveItemId::new("root"))
+            .await
+            .unwrap();
+        let settings = w.settings.load().unwrap();
+        assert!(settings.is_selected(&w.ana.id, &DriveItemId::new("personal")));
+        assert!(!settings.is_selected(&w.ana.id, &DriveItemId::new("root")));
+        assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn selects_folders_but_not_files() {
         let w = world();
         w.change()
@@ -223,6 +332,25 @@ mod tests {
 
         let result = w.change().select(&w.ana, &DriveItemId::new("f")).await;
         assert!(matches!(result, Err(AppError::NotAFolder(_))));
+    }
+
+    #[tokio::test]
+    async fn stale_deselection_cannot_clean_up_a_retained_mapping() {
+        let w = world();
+        w.select_and_sync().await;
+        let folder = DriveItemId::new("docs");
+        w.settings.update(|s| s.deselect(&w.ana.id, &folder));
+        let files = w.fs.files_under(DIR);
+        let mappings = w.state.items(&w.ana.id).unwrap();
+        assert!(!files.is_empty());
+        assert!(
+            w.change()
+                .deselect(&w.ana, &folder, LocalCopies::Remove)
+                .is_err()
+        );
+        assert_eq!(files, w.fs.files_under(DIR));
+        assert_eq!(mappings, w.state.items(&w.ana.id).unwrap());
+        assert!(w.drive.requests().is_empty());
     }
 
     #[tokio::test]
@@ -259,7 +387,9 @@ mod tests {
         );
         // a.txt removed; Docs and Sub still hold the edited file.
         assert_eq!(report.removed, 1);
-        assert!(w.state.items(&w.ana.id).unwrap().is_empty());
+        let saved = w.state.items(&w.ana.id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].path.ends_with("Sub/b.txt"));
     }
 
     #[tokio::test]

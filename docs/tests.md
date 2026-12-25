@@ -1,6 +1,8 @@
 # Revolution Drive · Regression tests
 
-**MANDATORY after every change.** Codex runs the full automated suite against the current working tree, fixes regressions and reports evidence. [AGENTS.md](../AGENTS.md) makes this a condition of completion. The developer alone checks real Google sign-in.
+**MANDATORY after every change.** The assigned coordinator in Codex or Antigravity runs the full automated suite against the current working tree, fixes regressions and reports evidence. [AGENTS.md](../AGENTS.md) makes this a condition of completion. The developer alone checks real Google sign-in.
+
+Apply [all phase 3.2.3 cases](phase-3.2.3-tests.md) through this same run. Register implemented coverage with real executed identifiers. Report missing behavior honestly.
 
 ## Run after every change
 
@@ -17,9 +19,68 @@ bash scripts/test-regression.sh
 5. **Report and clean up.** Recheck the input digest. A changed input invalidates the run. Preserve only redacted results. Stop workers, close databases, unmount test mounts and remove only disposable resources owned by this run. Clean up after failures too.
 6. **Repeat after any further edit.** Before declaring completion or merging, confirm that the latest result covers the exact current change. Never rely solely on a previous commit, a focused test, successful compilation or a future CI run.
 
+## Local regression reporting
+
+Apply the [risk and staffing rules](agent-workflow.md#risk-and-staffing) and [work limits](agent-workflow.md#work-limits). The coordinator runs the full suite for LOW. For MEDIUM and HIGH assign `integration_tests`. Use one designated executor per frozen input. No class reduces coverage or frequency. If the assigned tester becomes unavailable, use the [fallback](agent-workflow.md#execution-and-review).
+
+1. For repeated local runs, check for an existing private `RD_TARGET` under `/tmp`. Reuse it exclusively for sequential builds of the same trusted project and compatible toolchain. If absent, start with an empty private directory as described in [First setup](#first-setup). If unsure, use a fresh directory. Reuse build artifacts only. Never reuse test outcomes or persistent fixture state. Keep the default isolated test environment fresh and leave hosted CI unchanged.
+2. Run the exact command above. Capture its exit status directly and keep the complete sanitized console log and a fresh `RD_REPORT` in a private directory outside the checkout. Use the runner's verified verdicts. A missing or invalid report blocks a pass. Never infer success from a console excerpt or exit 2.
+3. For local repeated builds with a private `RD_TARGET`, set `RD_LOCAL_INCREMENTAL=1`. The runner enables Cargo incremental compilation only outside CI with a private cache and this explicit opt-in. Keep the same path for this trusted series. Unset the flag for a fresh control or when cache correctness, storage or compatibility is uncertain. Start a new private cache for a cold build. Incremental compilation uses extra disk space. Do not weaken storage checks, skip compilation commands or share caches with hosted CI.
+4. With a fresh `RD_REPORT` path, local runs print timing diagnostics and a short summary for verified passing regressions. The complete JSON still carries every case and gap. Failures and incomplete runs keep their detailed diagnostics. Timings use a monotonic clock. The workspace test command includes build and execution time. When Cargo reports a recognizable test profile build duration, record it separately within that interval. Treat timing text only as diagnostics. CI uses the unchanged detailed summary.
+5. Check all evidence programmatically, including revision, input digest, command status, both verdicts, counts, failures, skips, cases, assignments and gap reasons. Keep the versioned coverage checks authoritative. When available, compare with the previous verified run for changes, including new or altered gaps. The first verified run establishes the local comparison point. Never substitute previous results for current execution.
+6. Return a compact summary and private evidence paths. Include changes, blockers and relevant failure details. Keep unchanged gap lists and full JSON out of routine chat. Preserve all required reports and disclose unresolved issues. Use available timings from up to three normal runs to investigate a slowdown. Identify mixed build and test intervals. Never alter source timestamps or schedule extra benchmarks solely for this summary.
+
+Independently disposable test cases must not inherit reservation records, locks or low-space pauses from unrelated cases. Within a shared-volume case keep real coordination across profiles, aliases, workers, child processes and reopenings. Preserve capacity thresholds and checks at each write. Use equivalent simulated capacity and fixed data to distinguish isolated from deliberately shared state. Never change process-wide environment variables from concurrent test threads.
+
+The SQLite and composition tests use [a private data home](../crates/adapter-sqlite/src/test_volume.rs) per independent capacity scenario. The normal workspace run still schedules every test. Following the existing cross-device Mirror probe, a child runs the named body and must report exactly one successful result. Its private directory (mode 0700) outlives all profiles, restarts and nested workers in that scenario. A separate profile directory alone would leave the device ledger shared across unrelated tests. DS06 checks both a retained claim across processes and the same request in a fresh group on the same filesystem. Synthetic profile roots that bypass initialization request mode 0700 at creation, including those on a second volume. DS06 also verifies that inspection rejects an empty 0755 root without adjusting its permissions. Only disposable test data is removed at teardown. No production claim is reclaimed or discounted.
+
+## Two verdicts from one run
+
+| Evidence on this checkout | Regression Tests | Release Readiness | Local exit |
+| --- | --- | --- | --- |
+| All implemented checks and all required automatic cases pass | PASS | PASS | 0 |
+| A test, command or coverage comparison fails, even with other gaps | FAIL | FAIL | 1 |
+| The only remaining issues are documented PARTIAL or MISSING cases | PASS | BLOCKED | 2 |
+| Setup, execution or evidence is incomplete or invalid | BLOCKED | BLOCKED | 2 |
+
+The [classifier](../scripts/evidence.py) checks exact case IDs, assignments, test results, ignored IDs and commands. PARTIAL means every listed test passed but a documented requirement remains uncovered. MISSING means an explicitly documented gap with no assigned test. An absent execution of an assigned test blocks regression. A failed assertion takes priority over gaps. Both checks must pass for **Full regression** and any package. The detailed summary and the full JSON list affected IDs and reasons. A short local summary points to the full JSON. Real Google login, hardware FUSE, desktop Secret Service and installed Flatpak checks each need separate evidence.
+
+Use a full Git checkout. The versioned [case map](../scripts/cases.json) and [Rust inventory](../scripts/rust-baseline.txt) retain the floor from 5b14ea8. The runner compares them with that revision and every subsequent recorded inventory change in the history of the checkout, including both sides of PR merges. Record each new test and its assignments in the same reviewed change. An extra Rust test needs an inventory entry. Preserve old IDs and assignments. Promoting a case requires a newly implemented passing test assigned to it. Adding an existing test from another case cannot justify the promotion. Losing a PASS, dropping PARTIAL to MISSING or exchanging tests between cases fails even when totals match. No run rewrites the baseline.
+
+Set `RD_REPORT` to a new file in a private directory outside the checkout to keep the JSON locally. The suite returns individual check results through a private, unlinked file passed on standard input. It duplicates that descriptor without inheritance and gives test children an empty standard input. Console streams carry diagnostics only, even when a launcher combines them. After successful cleanup the outer runner verifies stable inputs and rebuilds the verdicts before publishing the report. CI checks the actual checkout, contributor head, event, workflow, run, attempt, input digest and process code. Missing or inconsistent evidence cannot pass. See [the workflow gates](github.md#mandatory-regression-checks). The [classifier tests](../scripts/evidence_tests.py) use a separate in-memory matrix for full PASS, an assertion failure during partial coverage, missing tools, lost assignments, corrupt or missing reports and mismatched identities.
+
 ## First setup
 
-This document specifies the runner to implement in the Revolution Drive source repository. The documentation package contains no application, test binaries or runner. Codex owns the implementation.
+The bootstrap procedure applies whenever the runner is incomplete. The [runner](../scripts/test-regression.sh) and [case map](../scripts/cases.json) now exist. No complete passing baseline has been established.
+
+### Reproduce the foundation checks
+
+On Ubuntu with Rust 1.93.1 and Python 3.11 or newer, install the following prerequisites. The workspace declares Rust 1.92 as its minimum. The initial local build used Ubuntu 26.04, GTK 4.22 and libadwaita 1.9. GTK 4.14 and libadwaita 1.5 are the feature floors.
+
+```bash
+sudo apt-get install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libfuse3-dev libsecret-1-dev libssl-dev libsqlite3-dev libdbus-1-dev librsvg2-common libglib2.0-bin dbus-daemon xvfb xauth appstream desktop-file-utils bubblewrap python3-yaml
+rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
+export RUSTUP_TOOLCHAIN=1.93.1
+export CARGO_HOME="$(mktemp -d)"
+cargo fetch --locked
+bash scripts/test-regression.sh
+```
+
+Distribution Rust, Cargo, Clippy and rustfmt packages of the same version also work. Run in an environment permitting Bubblewrap network and process namespaces. Never disable isolation to work around a kernel restriction. Use an empty, private external `RD_TARGET` under `/tmp` for repeated local builds of the same trusted project. Do not share that directory across trust boundaries. Dependency preparation needs only registry access. No Google account, desktop session, Flatpak Builder or signing material is required.
+
+[regression.py](../scripts/regression.py) fingerprints the index and actual files, rejects symlinks, copies the nonignored tree without Git metadata and checks the original again. It starts an isolated home, private X server and bus with loopback only. [suite.py](../scripts/suite.py) runs the commands below, a workspace build, an isolated D-Bus rerun, CLI locale probes, GUI process and private D-Bus startup checks, metadata, input, documentation and policy checks. On disposable GitHub-hosted runners the action sets `RD_HOSTED_BOOTSTRAP=1`. Only Bubblewrap initializes namespaces via sudo. It uses a private target filesystem, drops capabilities and maps a nonzero UID before the shell starts. Use a synthetic passwd, group, machine ID and hosts file. The temporary source and toolchain copies on the single-use Actions host are traversable by the mapped UID and mounted read-only. Check effective capabilities, no-new-privileges and the loopback-only network before running tests. Preserve the sanitized stdout outside the repository. Exit 0 requires all cases. Exit 1 indicates failure and exit 2 indicates incomplete coverage or setup. Any nonzero exit blocks merging.
+
+The [machine-readable map](../scripts/cases.json) uses Cargo test executable names followed by a slash and the full libtest name, or Python module and function under `scripts/`. Rust executable names map to the crate of that name with hyphens normalized to underscores. Binary `revolution_drive` is the CLI. The integration targets are [file_operations](../crates/composition/tests/file_operations.rs) and [catalogs](../crates/i18n/tests/catalogs.rs). The runner compares actual results and [the retained test inventory](../scripts/rust-baseline.txt). The old test named `a_few_deletions_need_no_confirmation` now checks that confirmed individual deletions below the bulk threshold do not require a second confirmation. Additional tests reject missing or foreign evidence. The renamed baseline tests ending in `waits_for_review` and `during_rescan` now require preserved identities and no automatic resurrection after a remote deletion or a selection change. The former automatic conflict-copy and shortcut overwrite tests now require both versions to remain untouched. Mirror reports the conflict and awaits a separate resolution flow. EX03 compares equal-size replacements with equal timestamps and checks a subsequent edit after two scans. A retained directory awaiting a new folder record cannot prevent byte-verified file adoption. EX04 reopens SQLite and repeats selection and reconciliation through the original folder and its parent, including a rename before or after exclusion, following either an in-place or atomic save. Recreating the old path with unrelated bytes must hold both files for review even if the edit has replaced a different tracked file. Check both IDs across two more scans. LC01 checks function references and named call arguments and validates the redacted locale, file and message ID or line in the failure summary. PK01 uses inert files to reject private recovery manifests, working SQLite images and sidecars, pending schedules, device reservations, displaced content, Stream stages and cache blocks even without a main database. PK01 rejects unapproved environment mappings at the manifest, module, runtime, architecture, workflow and composite action levels. Denial fixtures cover both workflow extensions and nested local actions, including tracked paths named target. CI01 checks offline branch requirements against the named job and its GitHub Actions source. CI06 checks the main-only production policy, owner identity and signing gates. CI02 includes PR and issue templates. Verify live settings separately following [repository protection](github.md#repository-protection). Codex may only read these GitHub settings. Repeat the full suite after every change. CI05 exercises the actual aggregation script with skipped, cancelled, failed and successful job outcomes. It also checks stale reports and failure propagation through the preview and release gates. CI07 checks overlapping preview requests, unverified owners, same-run reruns and completed retries. EX03 also checks recovery from a symlink cleanup error. EX01 checks that a same-size shortcut edit with the old timestamp cannot become the cleanup baseline. TR02 covers a previously tracked child moving into a folder after local removal, a child moved out before confirmation to a new or occupied path with and without an atomic rewrite, and a shortcut without a local mapping. EX04 also tests edits moved into or out of a narrower selection. An empty scan must preserve an unresolved mapping across restart. FS03 moves a file to a free name or onto a second mapped file with the parent still present. Also move across separately selected roots and recreate the original path, including deterministic reuse of the previous inode. Introduce a new remote ID at the destination and preserve both identities with and without a replacement at the source. Repeat with an atomic save, a recreated source with the original inode and a stale deletion confirmation. FS04 preserves size and timestamp across a replacement, checks identical and changed bytes and verifies the next remote download and idle scan. A missing Drive digest must hold the local edit without publication on both scans. FS08 exercises a symlink both before a scan and during a download. A gap describes missing assertions even when all referenced tests pass. An empty list means no equivalent executable coverage. Add tests and close a gap in the same reviewed change. An inherited characterization of different behavior cannot satisfy an acceptance case.
+
+[Review scope](agent-reviews.md#decision-table) changes only the assignment of code reviews. Run the entire regression suite after every edit and verify each new revision. Validate the candidate digest against the current files and index. No previous test result transfers between revisions.
+
+DC01 exercises the review policy and the local helper with disposable Git repositories inside the existing isolated inputs.docs check. Cover full and incremental verdicts, limits, findings, drift, interrupted records, publication equivalence, handoff and private ref cleanup. Use only a temporary private state home and synthetic Git data. No access to real task records, refs or providers. A skipped fixture or failed assertion must fail the check. Keep existing inventories and gates intact.
+
+DC01 checks the role roster, matching names, model fields and references to the common policy, workflow and safeguards. Each role inherits the protected guides through both root policy sections. DC01 also validates the GitHub commit and publication authority contract across the root instructions, guides and all roles (primary Codex coordinator only among AI agents, Antigravity strictly read-only on GitHub, no subagent commit or publication authority). The check rejects missing references, weakened prohibitions and common task-specific identifiers using in-memory negative cases. Reviewers still verify the actual responsibilities, risk classification and limits.
+
+DC01 checks the test guide against the setup action, executable commands in the runner, test map and repository links. It rejects invalid command fixtures without running arbitrary documentation text. The default command reports three ignored integrations. Run `cargo test --locked --offline -p revolution-drive-adapter-dbus -- --ignored client_controls_the_served_host` inside the private session. The hardware FUSE test and desktop Secret Service probe remain separate. The isolated portal test exercises the D-Bus request and descriptor, including a denied response. It cannot establish behavior of a particular installed desktop or Flatpak runtime. [Locale probes](../scripts/locale_tests.py) compile the catalog example in isolated copies and test changes to discovery. They never use documentation samples. [Workflow simulations](../scripts/workflow_tests.py) use disposable Git and artifact fixtures. The publication script runs only in an isolated fixture with synthetic command doubles for Git, GitHub and signing. No real approval, signature, tag or release is created.
+
+### Bootstrap steps
 
 1. Inspect `Cargo.toml`, `Cargo.lock`, workspace members, active features, tests, CI definitions, database migrations, FUSE adapter and packaging scripts. Identify all paths that can reach a real account, desktop session or home directory. Isolate those paths before executing application tests.
 2. Create `scripts/test-regression.sh` or make it delegate to the existing test system. Use one command locally and in CI. Fail on command errors, failed assertions, unsafe network or filesystem access, missing required cases and unexpected skips. Never turn a failing command into success through a log pipeline.
@@ -88,6 +149,8 @@ Run every row after every change. Test each listed direction or failure separate
 
 ### Conflicts, documents and resilience
 
+Compare the [file conflict contract](conflict-resolution.md) with the cases below and the observed effects.
+
 | ID | Arrange and act | Required assertions |
 | --- | --- | --- |
 | CF01 | Edit the same file on both sides. Defer the decision and restart. | Preserve both versions, show the consequences and retain the notification. Other files continue synchronizing. |
@@ -153,10 +216,133 @@ Run every case below in the full suite after every edit, including changes to do
 | CI02 | Several ordinary pushes to `dev` containing application code or prose. | The full suite runs on each exact commit. No automatic bundle and no preview number consumed. |
 | CI03 | A multi-commit push to `dev` changes, removes or renames a manifest, lockfile, FUSE helper or packaging script. Also simulate an unknown diff. | Detect the complete range. Require a passing run for this SHA before one automatic `dev` preview. An uncertain diff triggers a preview after tests. |
 | CI04 | A completed feature or manual request. Try channels `dev`, `beta` and `rc` on the correct SHA, then a different ref, mismatched SHA or invalid channel. | Use the matching verified preview where applicable. A fresh dispatch requires full tests and two verified artifacts. Bad inputs are rejected. No public release. |
-| CI05 | Missing, stale, failed or skipped required check for an otherwise eligible build. | No delivery, signing or publication. Report the exact failed gate. A missing test run cannot count as success. |
+| CI05 | Missing, stale, failed, cancelled or skipped required check for an otherwise eligible build. Exercise the independent regression and release verdicts. | No delivery, signing or publication. Report the exact failed gate. A missing test run cannot count as success. |
 | CI06 | An ordinary merge to `main`, an RC relabeled as stable, an unauthorized request, and the owner's approved `main` SHA and stable version. | Only the last case can proceed in simulation. Require fresh tests, a stable build, both verified outputs, protected signing, signature verification and approval before simulated publication. |
 | CI07 | One preview with two architectures, a retry, a second preview and a separate RC. | Both architectures and retries share the build label. The next new preview advances its counter once. RC numbering is independent. Local diagnostics never advance either counter. |
 | CI08 | A missing architecture, stale commit, wrong branch, invalid checksum, credential marker or failed clean startup. | Reject the affected output and block delivery of the set. Redact findings. A passing regression run cannot override failed bundle verification. |
+
+## Data protection and recovery
+
+Each numbered group follows the complete source table in order. Apply its fixtures and fault points to every row. Use disposable files and SQLite profiles, injected clocks, capacities, mounts and failures, fake authorization and Drive. Inspect attempted requests, final bytes, identities and journal state after interruption and restart. Never fill the host disk or access a real NAS. For maintenance require zero Drive mutations and queued sync events. During recovery require zero new Drive, synchronized-file or archive mutations. Separate installed Flatpak, real FUSE and CIFS checks.
+
+Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. Exercise the new requirements alongside these original cases. Preserve the exact historical 58-case inventory for 5b14ea8 and 7560721. Require both the original and new groups on subsequent inventory revisions. See the [map](../scripts/cases.json) for remaining assertions and the verified report for results. Catalog tests alone cannot certify interaction, keyboard defaults or safety behavior.
+
+### VE · [Versioning](versioning.md#minimum-automated-acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| VE01 | Same content, renamed file, repeated event, timestamp-only change | Stable history and no duplicate object. |
+| VE02 | A → B → A, identical files under different IDs, identical bytes across accounts | Match the worked example. Restoring one item leaves its sibling untouched. |
+| VE03 | Empty file, large file, same size but changed bytes, source modified while reading | Bounded memory. Preserve empty files, detect real changes and never publish a mixed snapshot. |
+| VE04 | Matching digest key with deliberately incorrect stored bytes | Stop, preserve staged bytes and report the mismatch. Use a fixture with an incorrect object at the expected path. |
+| VE05 | Second writer, different installation, foreign marker or wrong mount at the same path | No archive writes or pruning. Preserve the local queue. |
+| VE06 | Remote XDG home, network bind mount, symlink to CIFS or unknown backing store | Refuse unsafe SQLite opens before file creation. No database or sidecar reaches the share. |
+| VE07 | CIFS unavailable, process killed, correct share remounted | Queue survives restart. Publish each version once, then release only unneeded local bytes. |
+| VE08 | Disconnect after object or manifest publication, failed flush or readback, mismatched manifest | No premature local deletion or duplicate event. Reconcile the original operation ID. |
+| VE09 | Local disk full, archive full, permission revoked or Flatpak access lost | Preserve pending versions and last complete user files. Report the affected scope. |
+| VE10 | Index lost or damaged, partial scan, interrupted retention, two versions sharing an object | Rebuild locally from verified records. Suspend unsafe cleanup. Keep bytes until the last reference is gone. |
+| VE11 | Interval expires without further writes, restart during interval, capture disabled | Honor the per-file policy. Preserve protected content and existing history. |
+| VE12 | Three restore commands, changed target, cancellation, concurrent edit and account switch | Correct identity and bytes, no unintended overwrite, cross-account write or duplicate upload. |
+| VE13 | Exclusion, cache eviction, account disconnection and pruning | Zero Drive mutations caused by archive maintenance. Preserve pending work and the Trash-only rule. |
+
+### MC · [Mass change protection](mass-change-protection.md#required-verification)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| MC01 | All five rule boundaries | Check one below, exactly at and above each limit, at the exact time boundary and just outside it. Crossing any one rule pauses all accounts. |
+| MC02 | Settings | Verify defaults, custom counts, windows and delay, invalid input, cancel, reset, persistence and updates during an active pause. |
+| MC03 | Delay | A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch. |
+| MC04 | Burst and timer race | Simulate the 50-file example. Also deliver the triggering event exactly as a timer expires. The blocked batch causes no new writes. |
+| MC05 | Combined rule | Spread 200 distinct additions and moves across folders and accounts within 60 seconds. Confirm a single incident and an accurate unique total. |
+| MC06 | Event identity | Repeated saves, duplicate notifications, echoes, changed extensions, atomic replacements and duplicate names across accounts produce correct counts. |
+| MC07 | Existing protections | Exercise folder deletion, missing roots, incomplete scans, lost mappings and exclusion. Approval never substitutes for item-level deletion evidence. |
+| MC08 | Both directions and all clients | Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause. |
+| MC09 | Unattended operation | No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work. |
+| MC10 | Close application | No worker continues to synchronize. Restart displays the incident before writes. Preserve queued data and reconcile uncertain requests. |
+| MC11 | Review and resume | Reject stale or repeated approval. Accept the unchanged batch once. Detect a new burst immediately and preserve independent manual pauses. |
+| MC12 | Expected activity | Initial population and an explicit restore do not create false alarms for their verified scope. Concurrent unrelated changes remain protected. |
+| MC13 | Versioning and recovery | Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause. |
+| MC14 | User interface | Check all shipped locales, pluralization, the exact Polish labels, keyboard behavior, notification privacy and access without a tray. |
+
+### DB · [Sqlite recovery](sqlite-recovery.md#acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| DB01 | New profile, legacy profile, missing database, empty database and missing marker | Verify fresh setup, addition of an account and confirmed loss separately. Only explicit setup creates fresh isolated state. No accidental initial sync. |
+| DB02 | Live WAL and interrupted backup | A completed copy includes committed changes. Partial copies never enter rotation. A previous valid backup survives a failed run. |
+| DB03 | Clock, retention and storage | Exercise hourly changes, unchanged hours, daily rotation, pre-migration retention, missed periods, absence of schedule editors, local-only storage and unresolved cases older than 30 days. |
+| DB04 | Resource failures | Busy, locked, disk full, denied access, read-only media and I/O errors do not silently restore an older snapshot. |
+| DB05 | Physical and logical corruption | Detect malformed databases, incorrect account mappings, broken references and invalid staging. A clean SQLite check alone is insufficient. |
+| DB06 | Migration failure | Verify legacy version-zero recognition, transactional rollback, unchanged original records and rejection of newer layouts. |
+| DB07 | Latest backup invalid | Skip corrupt, incomplete, foreign and incompatible candidates. Restore the newest usable copy automatically. Report the selection. |
+| DB08 | Snapshot predates later changes | Exercise the 100-upload and 30-rename example, duplicate names on two accounts, deleted files, exclusions and pending work. No blind replay. |
+| DB09 | Lost response and restart | Reconcile an already accepted upload, rename, Trash or restore by identity. No duplicate or repeated destructive action. |
+| DB10 | No valid backup | Preserve every old file and pending byte. Require reconfiguration in new empty roots. Reject reconstruction, old roots and aliases. Verify cancellation, restart and zero remote writes. |
+| DB11 | Drive and version indexes | Test incomplete pagination, lost mount, corrupt manifest, duplicate-name assignments and pending uploads. Keep the original index until validation. |
+| DB12 | Zero differences | Restore and finish analysis with no differences. Assert that no worker resumes until the user views and approves the report. |
+| DB13 | Dismissal, stale approval and headless startup | Close the window, restart the service, try ordinary Resume and change a target during review. Reject stale or implicit approval. |
+| DB14 | Independent pauses | Restore a backup predating a mass-change alert. Approve recovery first and then repeat in reverse order. Each remaining pause still blocks sync. |
+| DB15 | Crash during recovery | Terminate at each durable phase, including candidate activation and the gap before clearing the pause. Restart into a consistent, recoverable state. |
+| DB16 | UI and privacy | Verify progress, report details, keyboard defaults, all shipped locales and redaction. No real credentials or user files. |
+
+### DS · [Storage management](storage-management.md#acceptance-tests)
+
+| ID | Arrange and act | Required assertions |
+| --- | --- | --- |
+| DS01 | Defaults and upgrades | Preserve explicit old settings, apply missing defaults, reject invalid thresholds and persist changes across restart. |
+| DS02 | Shared cache and offline use | Two accounts share 5 GiB. Repeat reads reuse valid ranges. Overflow trims eligible least recently used blocks toward 90%. Offline pins remain readable without a connection. |
+| DS03 | Eviction races | Simulate incomplete pin discovery, a pin added during cleanup, active reads, conflicting account IDs and a restart without the full snapshot. Preserve every uncertain entry. |
+| DS04 | Warning and recovery boundaries | Exercise one byte below, exactly at and one byte above 2, 3 and 5 GiB. Verify notification suppression, critical pause and automatic resume only when eligible. |
+| DS05 | Large replacement | With 9 GiB free, an 8 GiB replacement and a 2 GiB reserve, show at least 1 GiB missing. Recheck with extra capture costs. Preserve the original and concurrent edits. |
+| DS06 | Concurrency and isolation | Compete for space across accounts, processes and paths sharing a filesystem. Prevent double allocation. Continue independent work on another volume. Reconcile reservations after a crash. |
+| DS07 | Interrupted I/O | Inject another writer consuming space, short writes, failed flushes, quota errors and lost permissions during download, staging, upload acknowledgement and conversion. Preserve unsent bytes and reconcile uncertain remote outcomes before retry. |
+| DS08 | Queue pressure | Exercise 5 GiB warning, 20 GiB limit, a single oversized capture, lowering and disabling the limit, duplicate references and a full local disk. Preserve pending content and the reserve. |
+| DS09 | Archive reconnect | Simulate unavailable, full, wrong and returning CIFS mounts. Interrupt each publication step. Verify one committed version and no premature local removal. |
+| DS10 | Cleanup eligibility | Exercise startup, daily and manual passes, expiration, log rotation, fake suffixes, abandoned downloads, resumable work, hidden cleanup entries and links to sentinel files. Only proven disposable data disappears. |
+| DS11 | Crash during cleanup | Terminate between selection and removal, restart and repeat. Recheck changed identities and new pins. No protected bytes disappear and no deletion propagates. |
+| DS12 | SQLite pressure | Fail backup, migration and recovery writes. Preserve the last verified backup, original database, sidecars and recovery evidence. Disk exhaustion alone never starts a restore. |
+| DS13 | Independent pauses | Restore capacity during a global mass change pause, a manual pause and SQLite recovery. Restart. No blocked operation resumes until its own conditions and required approvals are satisfied. |
+| DS14 | Cache move | Test insufficient capacity, overlapping paths, revoked Flatpak access, interrupted migration, an unplugged disk and rollback. Verify offline content, pending writes, authoritative location and unrelated files. |
+| DS15 | UI and localization | Verify per-volume and per-account totals, shared data accounting, preview cancellation, changing eligibility, reported savings, recovery actions and English and Polish messages. |
+
+## Phase 3.2.2 acceptance checks
+
+See the [named executable checks](phase-3.2.2-tests.md#executable-evidence). FS08 includes user-defined exact filenames, extensions, Unicode wildcards and an external symlink sentinel with both local and simulated cloud data. The [case map](../scripts/cases.json) keeps separate gaps for installed desktop behavior, mounted Stream, broader recovery faults, history and mass-change protection. A successful regression check on implemented behavior can coexist with blocked release readiness and a red Full regression.
+
+Run [the replacement and filter matrix](phase-3.2.2-tests.md) with the full suite after every edit, including agent and documentation edits. Record each atomic and in-place outcome separately. Cover unchanged content, unsafe replacements, interrupted migration, both filter states, restart, Stream and localized review. Retain R4 and FS04 and all previous negative controls. Update the versioned inventories with actual executed identifiers and unchanged historical assignments. Record open gaps explicitly until executable proof exists.
+
+## Phase 3.2 acceptance checks
+
+Run the [mandatory recovery scenarios](recovery-tests.md) in addition to the earlier requirements. They refine the existing matrix and do not replace any case. Integrate the checks into the regular automated suite. Preserve all assignments and Rust identifiers, including both parents of a merge. Add distinct executed tests to the [case map](../scripts/cases.json) and [Rust inventory](../scripts/rust-baseline.txt). Keep unverified behavior explicit. The historical diagnostic executable is external evidence only.
+
+| Scope | Required observations |
+| --- | --- |
+| [Recovery outcomes](recovery-tests.md#recovery-outcomes) | R1 through R8. Distinguish technical changes from queued work, verify a returned backup, preserve accounts and prevent duplicate effects. |
+| [Journal durability](recovery-tests.md#journal-durability) | J1 through J8. Verify binary compatibility, positions, queued dependencies, process death, low space, migration and independent restrictions. |
+| [Desktop and export](recovery-tests.md#desktop-and-export) | U1 through U7. Exercise the service and real GTK actions under isolation. Verify all-item review, explicit approval, privacy, localization and limited startup. |
+
+Check new document links and matching role instructions in DC01. Keep every automation offline. Report actual installed tests separately when authorized. Never infer a live desktop result from a synthetic test. A documented gap alone cannot justify suppressing a failed assertion.
+
+## Phase 3.1 acceptance checks
+
+Extend the existing cases below with executable tests. The checks are additive. Preserve every earlier case and test association, including coverage of the old reconstruction entry point. Convert the obsolete success expectation into proof that the old entry cannot bypass safe reconfiguration. Preserve its original protections and add independent tests for the replacement path. Never mark a case complete because the specification changed.
+
+Use a disposable home, actual small files, synthetic Drive and account records, test databases, a controllable clock, fake notification and tray backends, and an isolated display and session bus. Count attempted mutations and read-only checks separately. Record expected and observed owner, item, revision, request count, held bytes, foreground requests and pause reasons.
+
+| Existing cases | Exercise | Required result |
+| --- | --- | --- |
+| DB01, DB07, DB10 | Start fresh, add an account, upgrade a legacy installation, deny access, lose a mount, remove the database, reject the newest copy and then exhaust all copies. | Only confirmed total loss after complete inspection offers reconfiguration. Prefer an older verified copy. No accidental initial sync. |
+| DB10, FS08, TR05 | Two accounts, nonempty destination, old but empty root, parent, child, symlink, bind alias, unavailable storage, directory replaced after validation, interrupted setup and restart. | Reject dangerous roots. Preserve old trees, conflicts, archive and staging. No remote writes. Successful setup uses distinct verified empty roots and explicit consent. |
+| DB02 to DB06, DB15, RC03 | Kill a real disposable worker during publication, migration, activation and rollback. Inject storage faults and remove individual rows while other rows remain. | Keep the last verified copy and consistent generation. No inferred deletion. Explain any condition for which detection cannot be proven. |
+| DB03, DS12 | Change state, wait without changes, simulate sleep and clock jumps, overlap copies, fail verification, restore and migrate. | Keep two technical, six hourly, seven daily and up to three pre-migration copies for up to 30 days after successful migration, subject to protected dependencies. Preserve legacy manual and unresolved copies. No missed-hour burst, schedule editor or premature retirement. |
+| DB08, DB09, DB12 to DB16, CF01, CF02 | Review 100 uploads and 30 renames, two accounts with duplicate names, one-sided losses, competing edits, incompatible bulk choices, restart and changed inputs. | One review window. Preserve bytes, choices and blockers. Reject stale or implicit approval. Explicit approval even at zero differences. No effect during analysis. Recheck after activation. |
+| DB11, ST01, ST02, RC02 | Damage only the Stream projection, interrupt rebuild and deliver a delayed create receipt after a newer remove. | Keep authoritative identity, pins and staged edits. Reject stale effects and incomplete generations. No account reset. |
+| RC01, RC02, FS05, DB09 | Fail the first attempt. Exercise 5, 15 and 30 second delays, a longer provider deadline, response loss after acceptance, restarted workers, permanent errors and concurrent manual retries. | At most three automatic rounds. No early claims or duplicate writes. Verification only while uncertain. Exactly one recorded success for a confirmed transfer. A blocked claim does not consume an attempt. |
+| UI01, UI02, RC01 | Fail 200 files in one burst. Repeat with a single issue, a second account, a similarly named file, no active window, a resolved item and a removed account. | One current summary per group, no focus steal. Correct click destination or safe stale state. No action on a different file. Retry only on explicit request after verification. |
+| UI01, UI02, LC06 | Simulate reminders, quiet mode, dismissal, sleep, restart, viewing a group, new problems and final resolution. | Automatic reminders at elapsed minutes 5, 30, 60 and 300. Test every fixed option and first only. No backlog burst. Viewing stops reminders. A dismissed notification cannot clear the problem. |
+| UI02, MC09, MC14, LC06, LC07 | Exercise every warning with sync active or paused, restart, no tray, missing notification service and language changes. | Preserve severity until resolved. No lost access to Problems or incident controls. No approval on click. Verify accessible labels, keyboard navigation, privacy, plurals and all four catalogs. |
+
+Test real installed desktop delivery separately under [the Flatpak plan](flatpak.md#desktop-notification-checks). Report untested environments and dependent features explicitly. Simulations do not establish installed behavior.
 
 ## Additional checks for built packages
 
@@ -166,7 +352,7 @@ Run a real mount test with a fake Drive on an isolated FUSE-capable system using
 
 ## Developer-only manual Google sign-in
 
-Only a human developer performs this check, outside CI and Codex. Use the actual build, a fresh OS test profile and a dedicated account. Do not select any personal sync folders.
+Only a human developer performs this check, outside CI, Codex and Antigravity. Use the actual build, a fresh OS test profile and a dedicated account. Do not select any personal sync folders.
 
 1. Check that the application starts without an account or embedded OAuth configuration. Enter the desktop client details locally or choose the local JSON file. Do not send this file to Codex or CI.
 2. Start sign-in in the system browser. Cancel once and verify that no session is created. Repeat and grant consent manually. Check the account shown in the application.
@@ -180,7 +366,7 @@ Until the developer reports a result for the specified build, record **MANUAL �
 - **PASS** requires the full automated suite on the exact current tree, every required case executed, zero failures and no forbidden calls. The runner must exit successfully only in this state.
 - **FAIL** means a regression, failed assertion, forbidden operation, credential leak or other failed required check. Stop any unsafe action, preserve sanitized evidence, reproduce the smallest case, add a regression test for the defect and fix it. Run the entire suite again after each change. A successful retry alone does not explain an intermittent failure.
 - **BLOCKED** means the suite is incomplete, a required fixture or tool is missing, a required case was skipped or the tested tree has changed. Report what is missing and resolve the blocker. Never replace a missing simulation with a real account.
-- Only a current automated **PASS** permits Codex to mark the change tested and merge a passing PR into `dev`. Never weaken a test to make the build pass. The owner alone decides promotion to `main`. Keep package, hardware and human checks visible as separate results.
+- Only a current automated **PASS** permits the owner-authorized primary Codex coordinator to mark the change tested and merge a passing PR into `dev`. Never weaken a test to make the build pass. The owner alone decides promotion to `main`. Keep package, hardware and human checks visible as separate results.
 
 Use the following fields in the PR and completion report. Keep generated output outside tracked application files so that writing a report does not change the tested source tree.
 
@@ -188,7 +374,7 @@ Use the following fields in the PR and completion report. Keep generated output 
 | --- | --- |
 | Input | Branch, SHA, working-tree digest, operating system, architecture and toolchain |
 | Execution | Exact command, start time, duration, seed and CI run URL when available |
-| Automation | PASS, FAIL or BLOCKED. Include actual counts for passed, failed, ignored, skipped and missing cases. Identify the first failing case and expected versus observed behavior. |
+| Automation | Report both verdicts, the local code, reason and required aggregate result. Include actual counts for passed, failed, ignored, skipped and missing cases. Identify the first failing case and expected versus observed behavior. |
 | Localization | Tested locales, coverage of `LC01` through `LC08`, failing IDs or variants, fallback behavior and installed language checks for each actual bundle. |
 | Safety | Count of unexpected external requests, permanent deletion attempts, cross-account mutations and plaintext credential findings |
 | Package and FUSE | If no package was due, record `NOT REQUESTED` for the package only. Otherwise record channel, label, SHA, both artifacts, checksums, verification and the FUSE result or pending reason. A required package that failed or is missing blocks delivery. |
@@ -196,3 +382,222 @@ Use the following fields in the PR and completion report. Keep generated output 
 | Correction | Cause, fix, added regression case and the final full-suite result |
 
 [Cargo test reference](https://doc.rust-lang.org/cargo/commands/cargo-test.html) · [Project rules](../AGENTS.md) · [CI workflow](github.md) · [Release requirements](requirements.md)
+
+## Authentication evidence
+
+The [case map](../scripts/cases.json) binds the following layers to AU01–AU06. All run offline. Require the exact test names in the executed list.
+
+- Exercise empty profiles, JSON and manual validation, unchanged input and invalid data. [CLI probes](../scripts/locale_tests.py) use English and Polish, a pseudoterminal and an unavailable bus. Check echo flags, both output streams and every generated profile file for runtime markers.
+- Drive the actual loopback listener from a synthetic browser. Recompute the PKCE challenge from the exchange form on an ephemeral fake token server. Check cancellation, malformed responses, state mismatch, ambiguous fields and replay.
+- Force expiry, rejection, simulated network loss, recovery, a warm-cache lock and disconnection during refresh. Lock and reopen the same grant after revocation or a network failure. Check the original pause, unchanged refresh count, another account and a new authorization. Repeat HTTP rejection with one-second and 60-second grants, including observation after the refresh deadline and a transient outage between rejections. Exercise a late rejection after another token was issued, duplicate replies from one token, late success after revocation, rotation within a session including a post-rename durability warning, isolation of a new grant and quota requests from mounts retaining an older email. Exercise an occupied account lock, a locked keyring and a failed listener with separate localized guidance in every catalog. Check identity mismatch, local metadata compensation, stale generation and rotation. Exercise the encrypted file with a mock key source and a private D-Bus Secret portal. Reject denied responses even with bytes on the socket.
+- Reopen temporary state and compare both accounts' bytes, mappings, pins, queued ownership and outbound requests. Reject private roots and symlink aliases. Also test an interrupted and an unchanged prefill, a mounted Mirror tree, post-rename sync failure, competing settings changes, late Stream index rebuilds, change feeds, selection, pin, unpin and quota responses after disconnect or relink, concurrent cache handles under pressure, an unpin and repin while two accounts are being enumerated, incomplete and repeated listing pages, preserved nested pins, rejected parent traversal and non-UTF-8 pin or unpin paths for two accounts before token access, stale browser and verified sign-ins after disconnect or relink, interrupted disconnect after credential removal with an index error and a successful retry, an active-session durability warning, nested mount rejection before directory creation and a paused host on a private bus. Exercise disconnect during Mirror apply, stale mode and disconnect confirmations after same-identity relink, delayed responses after a mode switch and rejection of legacy exclusion actions in the draft. Simulated account selection covers worker identity. GTK switching, full UI accessibility and real desktop services have separate acceptance criteria.
+
+## FUSE diagnostics
+
+The owner separately reported a successful read-only bindfs mount, read and unmount in Ubuntu 26.04 LXD as root. The following diagnostic used the same baseline `tests::mounts_reads_and_unmounts` executable from `dcb9766` in each cell. The adapter source was unchanged. Each run used a clean environment and temporary home, isolated networking and disposable mount locations. No test mounts remained.
+
+| Environment | FUSERMOUNT_PATH unset | Explicit /usr/bin/fusermount3 |
+| --- | --- | --- |
+| Codex command sandbox | Missing /dev/fuse | Descriptor rejected |
+| Bubblewrap diagnostic with /dev/fuse | Native mount denied, helper fallback failed | Descriptor rejected |
+| LXD with private mount and network namespaces | Mount, list, read hello.txt and unmount passed | Descriptor rejected |
+
+The same six checks on `365d6fe` used the test executable with SHA-256 `2b469e77f5ae34d50532bf7e6ba1fe7f760412b57d0bcc4fcee76538fa66e3d7`. Results matched the baseline. The explicit helper rejected descriptor 10 and Bubblewrap fallback rejected descriptor 9. There were no residual test mounts. The direct helper test had no matching audit event available for attribution.
+
+The normal regression sandbox has a private /dev. The additional diagnostic left that runner unchanged. The native branch uses fuser. The explicit branch calls [the helper adapter](../crates/adapter-fuse/src/fusermount.rs). A Bubblewrap trace showed a socket pair and a failed descriptor lookup after helper exec, followed by EOF instead of a returned descriptor. A separate socket-forwarding control without application code also reproduced rejection by the helper. Native mounting works in LXD. The helper failure extends beyond Bubblewrap. Its exact system policy or helper cause remains unconfirmed. Verify the actual Flatpak wrapper, both architectures, Fedora Atomic, offline pins and retry separately. Do not relax confinement to obtain a pass.
+
+## Phase 3 adapter evidence
+
+Use disposable private profiles to exercise the two schema versions, refused layouts, WAL snapshots, duplicate names after index loss and isolated candidate recovery. Compare the original bytes, selected snapshot and persistent pauses. The zero-difference fixture supplies synthetic inventory directly. It does not certify collection by a running GUI or daemon. Keep the remaining assertions in the [case map](../scripts/cases.json).
+
+The file_operations lost-response fixture mutates simulated Drive, drops the response and recreates the worker. Check one request, retained mappings until positive Trash evidence, and a held ambiguous create. The SQLite journal fixture exercises backoff, stale and cross-account acknowledgements, partial transaction rollback, cursor gating and persistent conflict evidence. These tests cover parts of RC01, RC02 and DB09. A child process is killed at backup publication, migration, commit, Stream repair, activation and rollback boundaries. A separate two-account journal fixture holds 100 pending uploads and 30 moves. The Mirror fixture uses real temporary files, a simulated remote inventory, 100 new remote items and 30 renames. Full crash coverage of every persistence boundary and installed client reconfiguration remain pending.
+
+Exercise interrupted legacy migration and live state-file replacement on private synthetic directories. Inject an unreviewed WAL between candidate comparison and approval. The candidate must remain isolated with the original evidence intact.
+
+Bubblewrap supplies isolated tmpfs homes. First build the ordinary clients and verify that the CLI refuses volatile application data without creating SQLite. An additional mandatory debug build enables isolated-fixtures for the startup and authentication probes. The exception only admits disposable paths in a network namespace with no external interfaces. It is absent from ordinary and release binaries. Test explicit first setup once, reject repeated initialization, verify automatic capture, reject public manual backup creation and keep both existing locale and authentication checks. The D-Bus pause probe creates its own isolated profile. Child test output cannot be accepted as workspace results.
+
+Test all five default limits and inclusive boundaries, duplicate identities and a cross-account trigger after restart. Observe the persistent denial of cursor writes. The activation interruption case must preserve damaged bytes and reject the previous review. Incident review and full timing behavior remain unverified.
+
+Run the Mirror recovery survey with real isolated settings and filesystem, a verified SQLite snapshot and a simulated account. Alter local bytes after the report is viewed. Assert stale approval fails, reanalysis shows differences, no Drive writes occur and the profile stays blocked.
+
+Stop on both sides of the SQLite commit marker update and both sides of the recovery installation update. Check that rollback restores the original generation floor, requires a new review and leaves other pauses independent.
+
+For lost regular-file update and move responses require the same final ID, bytes and destination after reopening. Count exactly one mutation. Unknown creates remain unresolved. Restore ambiguity and changed remote permissions still require additional coverage.
+
+Inject a provider edit after planning and before the final metadata check. Both update and Trash must preserve the newer provider revision. A Stream reader reporting a different fingerprint must leave one uncertain operation and its stage key. Run activation rollback before and after the installation marker changes.
+
+Inject a changed, absent or unreadable grandchild during the final folder check. Retain every mapping and send no Trash. Change a cached Stream item's parent or content before unlink. Exercise a 100-file timestamp-only pass, reject mode changes and deselection during an uncertain operation and verify manual pause through restart and recovery. A lost database with a provisional commit cannot yield a clean report.
+
+Simulate nine days of verified rotation, unchanged hours and a protected legacy manual copy. Detach all backup classes, lose a newer generation and request diagnosis. Distinguish unreachable backup storage from confirmed loss. Require no automatic replacement, no reconstruction and an explicit choice of fresh locations after total loss.
+
+Survey and explicitly approve an unchanged multi-file Mirror inventory with eight identical names. Preserve each ID and assigned local name, then verify an idle pass. With two live clients, inject an unexpected index during maintenance. Require denial across clients until exclusive revalidation.
+
+The phase 3 synthetic checks include same-device mount mismatches, maintenance lock contention, missing descendants, atomic subtree acknowledgement after restart, hidden or late Stream children, stale rename sources and detached staging. A local storage refusal does not establish settings upgrade coverage. DS01 covers legacy cache defaults, an explicit value, a negative value and restart. Additional storage thresholds remain open.
+
+For DS07, simulate a two-byte prefix followed by an error and a failed resize flush over a pending edit. Check that close, background upload, cleanup and recovery never publish the uncertain bytes. Reopen an actual private staging directory with an interrupted edit and verify that the bytes remain available for diagnosis.
+
+Refresh a listing during rename, replacing a destination with a same-name ID. Move a temporary save target before retargeting and before replay after an unsuccessful upload. Preserve both originals and any unsent bytes. Render recovery messages and both zero and nonzero reports with synthetic values and verify the literal CLI approval token in every catalog.
+
+Reopen unresolved tracked and untracked conflicts after a remote edit reverts or disappears. Check the original ID, renamed local file, parent Trash, deselection and independent sibling and account. A fresh worker must report the conflict again without publishing an unresolved version.
+
+After an unconfirmed local deletion, choose restoration and verify the downloaded digest. Back up that generation and lose the database. A new review must show no stale deletion prompt and still require explicit approval.
+
+During a successful simulated Mirror move, change local bytes or change the remote content. Assert that the response does not authorize either new baseline. Lose a Stream create reply and reopen with a same-name child. Reject unlink. Before a legacy upgrade, withhold the index in turn with Stream enabled, staging present and a detached sidecar. Verify that no replacement index or installation marker appears.
+
+Repeat deletion prompt recovery with a nested folder, including denied Trash permission. Recreating the matching directory and restoring its child must leave zero obsolete prompts without authorizing automatic resume.
+
+Repeat with an outstanding deletion prompt for a child followed by a confirmed parent Trash. A single provider request must retire the matching child prompt in the same transaction without clearing other conflicts.
+
+With a retry deadline in the future, repeat the capacity deferral and dispatch requests after restart. Neither can consume an attempt or change the deadline. Advance eligibility before allowing a single new dispatch.
+
+Recreate a missing Mirror folder after a provider rename, with and without a previous deletion prompt. Reopen, update an independent sibling and recover from a current backup. Require the original IDs at the new location and no stale prompt or uncertain operation.
+
+Verify exclusive directory creation at a renamed destination with an unrelated occupant. A changed child can cause a warning after a directory was already recreated. Keep the warning in the pass report without reopening the obsolete prompt. After an uncertain Stream update or Trash, a sibling ID remains usable and a named destination stays reserved.
+
+Remove all records while retaining a valid database, generation and profile. Refuse further commits and backup publication. Require isolated recovery on reopen, including across a provisional commit. Trigger a real counter threshold in the simulator before loss and verify recovery approval preserves the incident and observations. Reverse approval order still requires the incident review workflow.
+
+For Stream replacement, interrupt a previous operation on either ID or the named destination and reopen. Assert zero provider mutations on refusal. Lose the response after Trash and verify that both IDs and the destination stay reserved across restart while a sibling remains available. When only a Mirror child is missing, rename its existing parent and restore the child. Repeat in both directions, returning to a path with an earlier decision. Run Ask before the rename, after the rename and at both points before explicitly restoring the child. Compare a current backup and require zero obsolete prompts.
+
+Verify that unrecorded additions, invalid cursor records, missing occupancy evidence and mixed gains and losses stop processing without selecting an earlier snapshot. Check the original database digest and absence of automatic recovery for each of these ambiguous cases.
+
+Interrupt a move after the dispatch claim. On exclusive reopen require the old mapping and unresolved prompt to agree. Only a verified acknowledgement may carry both to the new path and revision.
+
+Verify that whitespace normalization cannot turn a typeless column with a different name into a known column. Reject unexpected triggers even if they share a table name. Require unchanged bytes and version without installation or recovery writes. Retain the prior ALTER TABLE upgrade path with cursor, digest and default inode across reopen.
+
+For an ordinary Stream move, simulate a changed digest at the same size, an extra parent, another ID, a changed kind and an unexpected name. Reject an ambiguous source before any request. After a divergent response verify the same index, one provider mutation, an uncertain operation across restart and no replay.
+
+Lose a Mirror move or update response. Supply another raw provider name with the same local projection or an additional parent. Require the previous mapping and one request through repeated restarts. Confirm only after the actual remote coordinate matches again. Return an unexpected ID, name or additional parent on a create or update. Keep local bytes and unrelated mappings. A create without positive identity must remain held.
+
+For a file without a digest, a native document and a folder, change only the returned modification time. Ordinary Stream moves and replacements must retain the uncertain outcome across restart.
+
+Change user_version or add an unexpected index to either live database with two clients open. Before maintenance, require both to stop dispatch, state and index writes and unsafe backup publication. Confirm the retired public backup command is unavailable. Verify unchanged generations, cursor and mappings without automatic recovery. Separately inject an invalid record with unchanged occupancy and check the maintenance interlock through exclusive revalidation.
+
+Make both simulated listings and fresh lookups omit the checksum and modification time. Change five bytes to five different bytes. Require zero mutations for confirmed Mirror Trash, nested child deletion, Stream unlink, desktop folder Trash and staged edits across restart. Repeat with an empty checksum. Confirm retention of pending bytes and the original mappings. Include a timestamped positive control and an unchanged time with a different size.
+
+Move a child into an apparently empty folder immediately after the first unfiltered empty response without changing the folder metadata. Exercise rmdir and a folder replacement. Require zero provider mutations, retained source, destination and child, and no automatic retry after restart.
+
+Use a stale Trash selection, the wrong account, duplicate IDs, changed revision or changed Trash date. Require no provider mutation. Exercise a unique undated entry with a known revision. Lose or alter the restore response, reopen SQLite and require the exact original evidence and one request. For indexed folder Trash count exactly two provider preflight listings and zero additional folder reads while restoring and browsing.
+
+Restart before an earlier ID with the same name arrives, including a pin before the first mount. Verify plain and numbered assignments, stale writer refusal, v0 ambiguity rollback and projection loss. Read and protect a pre-upgrade timestamp-only pin while clearing the cache, then require fresh bytes for an edit. Return duplicate and contradictory entries after a lost Trash response. Preserve the mapping and request count until exactly one current entry qualifies.
+
+Hold an older projection across pinning, fail the live listing and then add a duplicate. Verify the pinned name after restart and retire the old path only after a fresh move check. Test a listing refresh during edit open, same-length wrong cached bytes and two competing opens. Rebuild with conflicting duplicate IDs and invalid parent links. Verify rollback of roots, cursor and metadata. Reject contradictory explicit Trash flags before filtering children.
+
+Keep a mount alive across an offline pin that assigns a reused path to a different ID. Return the previous owner with an earlier ID and verify both online and offline that the remembered display name cannot displace the newer pin.
+
+Pause through the private bus while another handle holds the authority lock. Assert that other clients and a reopened profile remain stopped until explicit Resume. Reopen with nested conflicts, uncertain uploads and pending edits before moving a Stream folder to desktop Trash. Require zero provider mutations for protected descendants and permit an independent sibling. Lose the folder response and check that descendants remain reserved.
+
+Hide a pinned ID without changing its parent. Browse and pin a same-name sibling across restarts. The hidden ID cannot be selected, its name remains reserved and access restoration returns that path to its original owner.
+
+Let a shared manual reader outlast the old timeout and verify the requesting client stops immediately. Check a second client after publication. Inject a short download with missing and empty provider checksums. Retain the last complete file and mapping. Race unlink and desktop Trash with writing a clean stage, then race a pending truncation with successful Trash.
+
+At the final Mirror publication boundary after temporary-file verification, request Pause from a second client or change the destination bytes in place and restore its mtime. Require both replacements to fail and keep the last local bytes.
+
+Hide a mapped Mirror ID while a lower-ID duplicate appears. Repeat after reopening with the local copy present and absent. Keep the mapping and previous bytes, send no request to modify Drive and restore the original path after access returns.
+
+Repeat an ancestor listing through a nested Mirror selection and omit a sibling on the second read. Require failure before planning, with bytes and mapping intact. For ordinary Google item metadata and upload receipt decoding, exercise true, false and absent Trash flags on synthetic records with identical metadata. Only an explicit false flag and matching ID may count as active evidence. Verify uncertain receipt handling and retained stages separately.
+
+Between the Mirror planning check and upload session startup, change only the remote digest and content while retaining ID, size, parent, name and timestamp. Assert no update request, no mapping change, a pending journal entry and both copies intact.
+
+Recreate identical local bytes on a fresh inode after a deletion prompt. Compare again after backup and loss of state. Repeat with explicit restore of an item lacking a provider checksum. Require prompt retirement without inventing a checksum or approving unverifiable inventory. Test invalid feed positions, inconsistent item IDs, missing payloads and blank cursor writes. Reopen with the previous cursor intact.
+
+Move a file and a populated folder out of a selected tree and back after Ask, preserving inode and timestamps. Require zero transfers, unchanged mappings, no obsolete prompt and an exact comparison after backup and loss of state.
+
+Give the synthetic account a My Drive ID different from the root alias. Select root, verify that only the canonical ID was saved and require zero provider mutations.
+
+Return the same inode with changed bytes, matching length and restored mtime after Ask. Repeat for a child inside a returned folder. Require a durable conflict on that ID across two workers, both copies intact, rejection of direct cursor advancement and one successful independent sibling edit.
+
+After Ask, omit a file, folder or descendant from the provider listing. Repeat across restart with and without a same-inode local return. Require visible conflicts, stable mappings and local bytes, no mutations or cursor advancement and fresh verification when the original IDs reappear.
+
+Return the same Stream item twice with conflicting parents on two recovery surveys. Both must fail before comparison. Omit a required ancestor and verify that the saved alias still blocks approval. A complete unambiguous survey must permit review without activating the profile.
+
+Return an existing file or folder ID for a new Stream operation. Also test a known identical item, a durable alias, a contradictory concurrent feed event and a matching new event before the receipt. Reopen the profile and check the pending stage, original projected identity and mutation count. Reject folder cycles and nonfolder parents on both rebuild and incremental apply without replacing the prior cursor or listing.
+
+Publish the matching Stream alias between the first feed event and the creation receipt. Confirm only a new assignment with the exact parent and name. Repeat with a different concurrent alias and a matching pre-existing alias. Retain both uncertain outcomes and stages across restart.
+
+Publish a child referencing the proposed new ID as its parent before a file receipt. After projection loss reuse an exact ID from a prior folder operation, then test a distinct ID sharing the same prefix. Require exact identity comparisons and retention of uncertain work.
+
+Repeat Mirror recovery with a selected folder also parented by its child, a multiparent leaf and a root reporting a parent. Reject each contradictory survey. Change only the declared length with unchanged digest during comparison and again between review and activation. Retain the recovery pause. EX03 also checks canonical root selection, deselection and reselection.
+
+FS06 also reports a length one byte below or above the actual ordinary file size, with a matching provider checksum. Require a failed download without publication, successful independent work and exactly one download after correcting the length.
+
+### Phase 3.1 follow-up evidence
+
+The Stream migration fixture verifies version 1 before opening, then version 2, the original cursor, durable names and subsequent feed progress. An unrelated poll and another item’s removal allow a delayed creation receipt. Removal of the same item prevents resurrection. Mirror tests rename a file after a lost response and inspect the single send and three verification rounds. An interrupted worker can also relinquish a sending claim without a process restart. The journal clock covers throttling before dispatch and during verification. The first update lookup returns a simulated 120-second delay in both workers and while preparing an approved local replacement. The latter preserves both versions until the delay expires. The loopback Trash test revokes the grant at the initial GET and rejects a second connection. A separate account fixture checks that a mount warning survives a restart and clears independently.
+
+The restored-file fixture changes only the modification time twice. The first approval expires and a new verified review updates the baseline without an upload. The notification ledger fixture resolves a private target without reading it, rejects an unverified acknowledgment and invalidates the target after a file or revision change. The fake credential store checks local access after account removal. These tests do not exercise installed portal prompts, actual provider throttling or client delivery on Wayland.
+
+## Phase 3.2 automated evidence
+
+The R4 extension covers a missing or damaged closed database with each of Use local, Use Drive and Keep both. Interrupt the actual Mirror worker after a durable enqueue. Verify zero claims before approval and no synchronized data changes during analysis. After approval, count Drive mutations by pass. Expect one update then zero for local, zero then zero for Drive, and zero, one separate create, then zero for both. Check original IDs, private copies, final mappings and bytes on both sides. Retain the unchanged-content and uncertain-dispatch cases. The external probe stops at activation.
+
+The [scenario inventory](recovery-tests.md#automated-coverage) maps the 23 detailed checks into the existing matrix. Each executable Rust identifier is retained with the earlier inventory. The partial checks for history retirement exercise only the journal portion of cleanup. Other cleanup, installed desktop and packaging checks retain their own gaps. A passed scenario test covers its assertions only.
+
+
+### Grouped journal and automatic point checks
+
+The [group tests](../crates/adapter-sqlite/src/segments/group.rs) cover two processes, a changed interior, abrupt append interruptions, mixed history, marker rollback and a snapshot at transaction 255 followed by rotation and replay. [Point tests](../crates/adapter-sqlite/src/segments/points.rs) exercise independent thresholds, the archive deadline and clock discontinuities. The [backup tests](../crates/adapter-sqlite/src/backup.rs) cover original manual recovery, two valid points before a failed third and migration age. The existing startup and recovery probes reject the retired command and use verified automatic snapshots. The local test-only legacy fixture feature is absent from ordinary package builds. The [acceptance matrix](phase-3.2.3-tests.md) additionally requires variants beyond these checks.
+
+### Phase 3.2.3 executable evidence
+
+Run the [mandatory regression](#run-after-every-change) after every change.
+The [phase matrix](phase-3.2.3-tests.md) defines acceptance independently
+of these executable checks. The case map records actual assignments.
+
+| Fixture | What it exercises |
+| --- | --- |
+| SQLite segment group tests | Mixed format, interrupted append, prefix cut, two processes, rotation and a generated 65,537 transaction image replay |
+| SQLite points, backup and protection tests | Capture thresholds, missed ticks, damaged archive, migration age, historical manual images and pressure accounting |
+| Google transport tests | Local HTTP generation responses, quota reasons, provider delays and acknowledged offsets |
+| File operations Q01, UP04 and UP09 | Ready Mirror queue, lost create receipt, reopened queue and older image activation after approval |
+
+The large reader fixture generates valid frame pairs. It does not time
+65,537 durable publishes. Process termination checks do not simulate
+physical power failure. Offline checks cannot establish live quota limits.
+
+### Additional 3.2.3 evidence
+
+The executable inventory includes the two-client coverage hold, cold
+archive damage, the v2 header fixture, a delayed manual manifest,
+post-dispatch folder throttling, a failed Stream feed publication, a
+surviving confirmed stage, repeated unusable IDs and all three outcomes
+after a same-ID conflict. The upload transport tests interrupt the first
+local PUT and check the status request, acknowledged prefix, remaining
+bytes, checksum and source guard on the same session. Only the private
+transport loop is exercised on loopback. The public upload path still
+requires an approved HTTPS session and an active journal claim.
+
+The release case map is independent of the phase acceptance subcases.
+Report the executed subset and limitations for each subcase separately.
+
+The 65,537-pair fixture also loses its current technical point and live
+database, activates from a later verified copy, checks the pinned manual
+copy and commits a new cursor. Additional tests cover interrupted copy
+retirement, recovery space shared between profiles, automatic resumption
+with an independent manual hold, a quiet Mirror folder deadline and
+repeated parent denial. The Drive tests move a parent outside the selected
+folder while obtaining IDs and while reading the PATCH base. Stream cases
+reopen both unbound and bound folder queues and change a ready index
+during a receipt check. All provider mutations in these tests are simulated.
+
+### Cross-client recovery and upload verification
+
+- The mixed rollback test holds a live format 1 lease before exclusive
+  upgrade, then loses SQLite after a format 2 dispatch. A separate v1
+  fixture replays an unassigned operation without granting another ID.
+  The audit tests change coverage under continuous writer contention.
+- The first-sync probe advances the policy counters and observes the
+  technical point before opening the upload. The retention checks compare
+  the logical total with the files identified by device and inode.
+- A session hook reads the published SQLite claim and independent chain
+  before the first simulated POST. The HTTP probe inspects the actual
+  resumable opening body, then returns an object lookup failure. The
+  interrupted transfer tests separately exercise the session protocol.
+- Receipt tests cover an edited local source, changed remote object,
+  Trash, lost access, a missing binding and a returned snapshot. Verify
+  the pending claim again after reconnect and explicitly race another
+  process with a scan and manual retry. Check upload demand while a
+  generator is blocked, then cancel it before it returns any IDs.
+- The GTK diagnostics test opens the protection page twice in each
+  supported language, checks focus traversal and collapsed details,
+  previews both report entries and invalidates the preview after a
+  range change. The ZIP tests verify the saved entries separately.

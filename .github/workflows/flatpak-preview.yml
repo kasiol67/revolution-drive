@@ -1,0 +1,142 @@
+name: Flatpak Preview
+on:
+  workflow_call:
+    inputs:
+      receipt: {type: string, required: true}
+      expected_sha: {type: string, required: true}
+      channel: {type: string, required: true}
+  workflow_dispatch:
+    inputs:
+      expected_sha: {type: string, required: true}
+      channel:
+        type: choice
+        required: true
+        options: [dev, beta, rc]
+# Cover both automatic and manual previews through final pair verification.
+concurrency:
+  group: flatpak-preview-${{ github.sha }}-${{ inputs.channel }}
+  queue: max
+permissions:
+  contents: read
+env:
+  CHANNEL: ${{ inputs.channel }}
+  EXPECTED: ${{ inputs.expected_sha }}
+  BRANCH: dev
+jobs:
+  gate:
+    if: github.repository == 'kasiol67/revolution-drive' && github.ref == 'refs/heads/dev' && github.sha == inputs.expected_sha && inputs.channel != 'stable' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.after == github.sha && inputs.channel == 'dev' && github.workflow == 'Regression'))
+    runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.confirm.outputs.tested }}
+      receipt: ${{ steps.confirm.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: python3 scripts/policy.py validate
+      - id: manual
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/regression
+      - if: github.event_name == 'push'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - id: automatic
+        if: github.event_name == 'push'
+        env:
+          RECEIPT: ${{ inputs.receipt }}
+        run: |
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/tests.yml@refs/heads/dev"
+          python3 -IB scripts/regression.py readiness
+      - id: confirm
+        env:
+          TESTED: ${{ steps.manual.outputs.tested || steps.automatic.outputs.tested }}
+          RECEIPT: ${{ steps.manual.outputs.receipt || steps.automatic.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          [[ "$TESTED" == "$GITHUB_SHA" && "$RECEIPT" =~ ^${GITHUB_RUN_ID}\.${GITHUB_RUN_ATTEMPT}\.[0-9a-f]{64}\.0$ ]]
+          echo "tested=$TESTED" >> "$GITHUB_OUTPUT"
+          echo "receipt=$RECEIPT" >> "$GITHUB_OUTPUT"
+  reserve:
+    needs: gate
+    if: needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
+    permissions:
+      contents: read
+      actions: read
+      deployments: write
+    concurrency:
+      group: preview-build-ledger
+      queue: max
+    runs-on: ubuntu-24.04
+    outputs:
+      label: ${{ steps.request.outputs.label }}
+      reuse: ${{ steps.request.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.gate.result }}
+          TESTED: ${{ needs.gate.outputs.tested }}
+        run: python3 scripts/policy.py reserve
+  sources:
+    needs: [gate, reserve]
+    if: needs.reserve.outputs.reuse == 'false' && needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/cargo-sources.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sources-${{ github.sha }}
+          path: |
+            flatpak/cargo-sources.json
+            flatpak/cargo-sources.sha256
+          if-no-files-found: error
+          overwrite: true
+  build:
+    needs: [gate, reserve, sources]
+    if: needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/package
+        with:
+          arch: ${{ matrix.arch }}
+          label: ${{ needs.reserve.outputs.label }}
+          branch: dev
+  verify:
+    needs: [reserve, build]
+    env:
+      LABEL: ${{ needs.reserve.outputs.label }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: RevolutionDrive-${{ env.LABEL }}-x86_64
+          path: pair/x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: RevolutionDrive-${{ env.LABEL }}-aarch64
+          path: pair/aarch64
+      - run: python3 scripts/policy.py pair

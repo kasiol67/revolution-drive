@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use revolution_drive_domain::{Account, SyncMode};
 
 use crate::AppError;
-use crate::ports::{LocalFileSystem, SettingsRepository, StagingArea, SyncStateStore};
+use crate::ports::{
+    AccountRepository, LocalFileSystem, SettingsRepository, StagingArea, SyncStateStore,
+};
 use crate::use_cases::local_copies::{Removal, remove_local_copy};
 
 /// What switching an account's mode did to its folder.
@@ -26,6 +28,7 @@ pub struct SetSyncMode<'a, S, T, F, G> {
     fs: &'a F,
     /// The account's streamed files not uploaded yet.
     staging: &'a G,
+    accounts: &'a dyn AccountRepository,
 }
 
 impl<'a, S, T, F, G> SetSyncMode<'a, S, T, F, G>
@@ -35,12 +38,19 @@ where
     F: LocalFileSystem,
     G: StagingArea,
 {
-    pub fn new(settings: &'a S, state: &'a T, fs: &'a F, staging: &'a G) -> Self {
+    pub fn new(
+        settings: &'a S,
+        state: &'a T,
+        fs: &'a F,
+        staging: &'a G,
+        accounts: &'a dyn AccountRepository,
+    ) -> Self {
         Self {
             settings,
             state,
             fs,
             staging,
+            accounts,
         }
     }
 
@@ -51,7 +61,21 @@ where
         account: &Account,
         mode: SyncMode,
         kept_label: &str,
+        revision: &crate::ports::AccountRevision,
     ) -> Result<ModeChange, AppError> {
+        let _config = self.settings.begin_change().map_err(AppError::Storage)?;
+        if !self
+            .accounts
+            .list()
+            .map_err(AppError::Storage)?
+            .iter()
+            .any(|a| a.id == account.id && a.email == account.email)
+        {
+            return Err(AppError::AccountNotFound(account.email.clone()));
+        }
+        if !revision() {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         if settings.mode(&account.id) == mode {
             return Ok(ModeChange::default());
@@ -61,10 +85,22 @@ where
             .try_lock(&account.id)
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::SyncInProgress(account.email.clone()))?;
+        self.state
+            .check_cleanup(&account.id)
+            .map_err(AppError::Storage)?;
+        if let Some(journal) = self.state.journal()
+            && !journal
+                .unresolved(&account.id)
+                .map_err(AppError::Storage)?
+                .is_empty()
+        {
+            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+        }
         let dir = settings.account_dir(account);
         let mut change = ModeChange::default();
         match mode {
             SyncMode::Stream => {
+                self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
                 change.removed = self.remove_mirrored_copies(account, &dir)?;
                 prune_empty_dirs(self.fs, &dir)?;
                 let leftovers = self.fs.metadata(&dir).map_err(AppError::Storage)?.is_some()
@@ -101,6 +137,9 @@ where
         items.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
         let mut removed = 0;
         for item in items {
+            self.state
+                .check_cleanup(&account.id)
+                .map_err(AppError::Storage)?;
             if let Removal::Removed = remove_local_copy(self.fs, &dir.join(&item.path), &item)
                 .map_err(AppError::Storage)?
             {
@@ -166,15 +205,16 @@ mod tests {
     use crate::TokenProvider;
     use crate::ports::{StagedFile, StagedTarget};
     use crate::use_cases::fakes::{
-        FakeAuth, FakeDrive, FakeFileSystem, InMemoryCredentials, InMemorySettings,
-        InMemoryStaging, InMemorySyncState, account,
+        FakeAuth, FakeDrive, FakeFileSystem, InMemoryAccounts, InMemoryCredentials,
+        InMemorySettings, InMemoryStaging, InMemorySyncState, account,
     };
     use crate::use_cases::{SyncAccount, SyncOptions};
 
-    const ACCOUNT_DIR: &str = "/home/ana/GoogleDrive/ana@x.com";
+    const ACCOUNT_DIR: &str = "/home/ana/GoogleDrive/account-31";
 
     struct World {
         ana: Account,
+        accounts: InMemoryAccounts,
         tokens: TokenProvider<FakeAuth, InMemoryCredentials>,
         drive: FakeDrive,
         fs: FakeFileSystem,
@@ -187,6 +227,7 @@ mod tests {
     async fn mirrored() -> World {
         let ana = account("1", "ana@x.com");
         let w = World {
+            accounts: InMemoryAccounts::with([ana.clone()]),
             tokens: TokenProvider::new(
                 FakeAuth::default(),
                 InMemoryCredentials::with_token("1", FakeAuth::REFRESH_TOKEN),
@@ -212,9 +253,110 @@ mod tests {
 
     impl World {
         fn switch(&self, mode: SyncMode) -> Result<ModeChange, AppError> {
-            SetSyncMode::new(&self.settings, &self.state, &self.fs, &self.staging)
-                .execute(&self.ana, mode, "kept")
+            SetSyncMode::new(
+                &self.settings,
+                &self.state,
+                &self.fs,
+                &self.staging,
+                &self.accounts,
+            )
+            .execute(&self.ana, mode, "kept", &self.accounts.revision().unwrap())
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_mode_dialog_cannot_remove_mirrored_files() {
+        let w = mirrored().await;
+        let b = account("2", "b@example.invalid");
+        w.accounts.save(&b).unwrap();
+        w.settings
+            .update(|s| s.select(&b.id, DriveItemId::new("other")));
+        let index = crate::use_cases::fakes::InMemoryIndex::default();
+        crate::use_cases::RemoveAccount::new(&w.tokens, &w.accounts, &w.settings, &index, &w.state)
+            .disconnect(&w.ana)
+            .await
+            .unwrap();
+        let before = w.settings.load().unwrap();
+        let files = w.fs.files_under(ACCOUNT_DIR);
+        assert!(!files.is_empty());
+        let mappings = w.state.items(&w.ana.id).unwrap();
+        for reused in [false, true] {
+            if reused {
+                w.accounts
+                    .save(&account("3", w.ana.email.as_str()))
+                    .unwrap();
+            }
+            assert!(matches!(
+                w.switch(SyncMode::Stream),
+                Err(AppError::AccountNotFound(_))
+            ));
+            assert_eq!(w.settings.load().unwrap(), before);
+            assert_eq!(w.fs.files_under(ACCOUNT_DIR), files);
+            assert_eq!(w.state.items(&w.ana.id).unwrap(), mappings);
+            assert!(w.drive.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn same_identity_relink_invalidates_old_mode_and_disconnect_dialogs() {
+        use crate::ports::{CredentialStore, RefreshToken};
+        let w = mirrored().await;
+        let old = w.accounts.revision().unwrap();
+        let index = crate::use_cases::fakes::InMemoryIndex::default();
+        let remove = crate::use_cases::RemoveAccount::new(
+            &w.tokens,
+            &w.accounts,
+            &w.settings,
+            &index,
+            &w.state,
+        );
+        remove.disconnect(&w.ana).await.unwrap();
+        w.accounts.save(&w.ana).unwrap();
+        w.tokens
+            .credentials()
+            .store(&w.ana.id, &RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        let files = w.fs.files_under(ACCOUNT_DIR);
+        let before = w.settings.load().unwrap();
+        let mappings = w.state.items(&w.ana.id).unwrap();
+        let switch = SetSyncMode::new(&w.settings, &w.state, &w.fs, &w.staging, &w.accounts);
+        assert!(
+            switch
+                .execute(&w.ana, SyncMode::Stream, "kept", &old)
+                .is_err()
+        );
+        assert!(remove.disconnect_confirmed(&w.ana, &old).await.is_err());
+        assert!(w.tokens.access_token(&w.ana).await.is_ok());
+        assert_eq!(files, w.fs.files_under(ACCOUNT_DIR));
+        assert_eq!(mappings, w.state.items(&w.ana.id).unwrap());
+        assert_eq!(before, w.settings.load().unwrap());
+        assert!(w.drive.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_mount_blocks_cleanup_and_mirroring_without_drive_mutations() {
+        let w = mirrored().await;
+        let child = Path::new(ACCOUNT_DIR).join("My Drive/empty");
+        w.fs.create_dir_all(&child).unwrap();
+        let before = w.drive.requests();
+        let items = w.state.items(&w.ana.id).unwrap();
+        w.fs.mounted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            w.switch(SyncMode::Stream),
+            Err(AppError::Storage(_))
+        ));
+        assert!(
+            SyncAccount::new(&w.tokens, &w.drive, &w.fs, &w.settings, &w.state)
+                .execute(&w.ana, &SyncOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+        assert!(w.fs.metadata(&child).unwrap().is_some());
+        assert_eq!(w.state.items(&w.ana.id).unwrap(), items);
+        assert_eq!(w.drive.requests(), before);
+        assert_eq!(w.settings.load().unwrap().mode(&w.ana.id), SyncMode::Mirror);
     }
 
     #[tokio::test]
@@ -244,7 +386,7 @@ mod tests {
 
         let change = w.switch(SyncMode::Stream).unwrap();
 
-        let kept = "/home/ana/GoogleDrive/ana@x.com (kept)";
+        let kept = "/home/ana/GoogleDrive/account-31 (kept)";
         assert_eq!(change.kept_folder.as_deref(), Some(Path::new(kept)));
         assert_eq!(w.fs.files_under(kept), ["My Drive/Docs/a.txt", "notes.txt"]);
         assert_eq!(
@@ -259,6 +401,9 @@ mod tests {
         w.switch(SyncMode::Stream).unwrap();
         w.staging
             .create(&StagedFile {
+                pending: true,
+                editing: false,
+                expected_parent: None,
                 key: "k".into(),
                 name: "draft.txt".into(),
                 target: StagedTarget::New {

@@ -32,9 +32,11 @@ modules:
   - name: revolution-drive
     buildsystem: simple
     build-commands:
+      - python3 scripts/metadata.py data
       - cargo build --release --locked --offline
       - install -Dm755 -t /app/bin target/release/revolution-drive-gui target/release/revolution-drive
       - install -Dm755 flatpak/fusermount3-host /app/bin/fusermount3-host
+      - install -Dm644 data/io.github.kasiol67.RevolutionDrive.service -t /app/share/dbus-1/services
       - install -Dm644 data/io.github.kasiol67.RevolutionDrive.desktop -t /app/share/applications
       - install -Dm644 data/io.github.kasiol67.RevolutionDrive.metainfo.xml -t /app/share/metainfo
       - |
@@ -48,6 +50,9 @@ modules:
           - target
           - .git
           - .flatpak-builder
+          - flatpak_app
+          - repo
+          - verified
           - dist
           - docs
           - .codex
