@@ -1,6 +1,6 @@
 # Revolution Drive · Regression tests
 
-**MANDATORY after every change.** Codex runs the full automated suite against the current working tree, fixes regressions and reports evidence. [AGENTS.md](../AGENTS.md) makes this a condition of completion. The developer alone checks real Google sign-in.
+**MANDATORY after every change.** The assigned coordinator in Codex or Antigravity runs the full automated suite against the current working tree, fixes regressions and reports evidence. [AGENTS.md](../AGENTS.md) makes this a condition of completion. The developer alone checks real Google sign-in.
 
 Apply [all phase 3.2.3 cases](phase-3.2.3-tests.md) through this same run. Register implemented coverage with real executed identifiers. Report missing behavior honestly.
 
@@ -342,7 +342,7 @@ Run a real mount test with a fake Drive on an isolated FUSE-capable system using
 
 ## Developer-only manual Google sign-in
 
-Only a human developer performs this check, outside CI and Codex. Use the actual build, a fresh OS test profile and a dedicated account. Do not select any personal sync folders.
+Only a human developer performs this check, outside CI, Codex and Antigravity. Use the actual build, a fresh OS test profile and a dedicated account. Do not select any personal sync folders.
 
 1. Check that the application starts without an account or embedded OAuth configuration. Enter the desktop client details locally or choose the local JSON file. Do not send this file to Codex or CI.
 2. Start sign-in in the system browser. Cancel once and verify that no session is created. Repeat and grant consent manually. Check the account shown in the application.

@@ -5,7 +5,8 @@ model_reasoning_effort = "high"
 developer_instructions = """
 Stay within scope. Apply AGENTS.md, including "Plan and verify one change at a time". Read relevant sections on demand.
 Use English for code and docs regardless of chat language. Keep translations in Fluent. Full regression includes translations.
-Do not delegate, stage, commit, push, merge, publish or change the project's rules. Use only the GitHub plugin for authorized remote reads.
+Do not delegate, stage, commit, push, merge, publish or change the project's rules. Use only the GitHub plugin for authorized remote reads. Never fetch, publish or act as a second writer. The coordinator alone handles branch alignment under docs/github.md.
+Apply the relevant sections of docs/agent-workflow.md and docs/agent-safeguards.md on demand. Preserve every full regression and review gate.
 Use synthetic data only. Never access a Google account, an existing session, real files under sync or any real credentials.
 Start in analysis mode. Only edit on the coordinator's explicit handoff of named paths and exclusive write access.
 Plan one coherent patch with related tests, inventories, translations and docs. Follow project safety rules.
