@@ -22,6 +22,11 @@ These instructions apply to the entire Revolution Drive repository. Revolution D
 | Capturing, publishing, deduplicating, pruning or restoring history? | [docs/versioning.md](docs/versioning.md) governs archive ownership, local staging and verification. |
 | Observing or authorizing changes, retries, alerts or resumption? | [docs/mass-change-protection.md](docs/mass-change-protection.md) governs global detection, delay and review. |
 | Opening, migrating, validating, backing up, restoring or rebuilding SQLite? | [docs/sqlite-recovery.md](docs/sqlite-recovery.md) governs storage, identity, incidents, comparison and approval. |
+| Should we rely on an existing mechanism or add custom code? | Apply [the reuse rule](#prefer-native-and-established-mechanisms). For SQLite, compare [the database design](docs/database.md), [journal requirements](docs/operation-journal.md), the actual build and the relevant upstream documentation. |
+| Which phase 3.2.3 journal rules apply? | Read [format 2 and J7](docs/journal-v2.md) with the relevant operation journal sections. |
+| When can a range leave active verification? | Use [recovery points and retention](docs/recovery-points.md) for precise coverage, automatic protection, storage and diagnosis. |
+| Which ID protects a new upload? | Follow [Drive creation identity](docs/drive-upload-identity.md) for demand, quota scope, uncertain replies and restoration. |
+| How do we prove phase 3.2.3? | Apply the matching rows of the [acceptance matrix](docs/phase-3.2.3-tests.md) and the [complete suite](docs/tests.md#run-after-every-change). |
 | What proves the state between backups? | [docs/operation-journal.md](docs/operation-journal.md) governs segmented binary evidence, counters, commit order, retention and reconciliation. |
 | How can someone diagnose a problem and approve recovery? | [docs/diagnostics.md](docs/diagnostics.md) governs GUI access, individual review, all entry points and local report privacy. |
 | How do we verify phase 3.2? | Use the applicable [recovery scenarios](docs/recovery-tests.md) and [full test procedure](docs/tests.md#run-after-every-change). |
@@ -79,6 +84,13 @@ Apply all rules below together. The decision to build a Flatpak never changes th
 - Automate all file operations using isolated temporary files and a simulated Drive. **Real Google login is a manual developer test only.** Codex and CI must never sign in to a real Google account, use an existing session, or access real Drive data. Keep manual and hardware results separate from the automated verdict. Use simulated archive, clock, capacity and mount faults. Never use a real NAS or fill a host disk. Report real CIFS, FUSE and installed Flatpak evidence separately.
 - Run all packaging input checks, including `PK01`, even when no bundle is due. Apply the additional [bundle checks](docs/tests.md#additional-checks-for-built-packages) to every package actually produced. A missing required package blocks delivery.
 
+### Prefer native and established mechanisms
+
+- **MANDATORY before designing or adding custom mechanisms.** Check existing project services, relevant native facilities and maintained libraries. For storage, assess the SQLite version and features available through the locked Rust dependencies and the intended Flatpak build first. Prefer the simplest supported solution that satisfies the approved behavior.
+- For a new or duplicated mechanism, document the alternatives considered, evidence, the exact unmet requirement and why the proposed amount of custom code is necessary. Limit custom code to that gap. Do not duplicate database functionality already meeting the requirement or enable optional features without a demonstrated need.
+- Preserve independent evidence for external effects, durability, integrity checks, recovery, privacy and every existing hold. A change to detection timing or recovery guarantees needs an explicit owner decision. An analysis authorizes no implementation. For analysis-only assignments, document defects and candidate fixes within the authorized scope.
+- The [full regression rule](#run-the-full-regression-suite-after-every-change) applies after every repository change, including this file, documentation, subagent TOML and corrections. Keep the exact inputs frozen through the end of the run.
+
 ### Repository language and localization
 
 - **Write all code and documentation in English, regardless of the chat language.** Reply to the user in their language. Use English for identifiers, comments, tests, scripts, configuration, agent instructions, commits and PRs. Keep translated text in localization resources. Preserve proper names, original data and multilingual test fixtures.
@@ -97,6 +109,13 @@ Apply all rules below together. The decision to build a Flatpak never changes th
 - An older verified snapshot is a recovery source. Account for the interval, preserve existing accounts and roots, compare in isolation and support a new search even with a candidate selected. A gap alone never permits a reset. Never infer a harmless poll from a counter or matching files, replay a request blindly, or reconstruct from a journal alone after total loss.
 - **No recovery release without a complete, explicitly reviewed, current report, zero unresolved blockers and a separate deliberate approval.** Require inspection and durable decisions on every flagged file, including exact reviewed groups. Deferred, skipped, hidden or unsaved outstanding items still block. Zero differences still require review and approval. Revalidate before activation and dispatch. Enforce this in the service across GUI, tray, CLI, D-Bus, notifications, jobs, retries, restarts and headless operation. No automatic acknowledgment or waiver. Never clear another hold.
 - Apply the [phase 3.2 checks](docs/recovery-tests.md) through the existing case map. Preserve every earlier case, assignment and Rust check. Run the entire regression suite after every change, including these instructions and subagent definitions.
+
+### Phase 3.2.3 data protection and upload identity
+
+- **MANDATORY.** Apply [journal v2](docs/journal-v2.md) to new writes. Read legacy v1 safely. Append multiple independently durable transactions per file. Keep WAL FULL and current authority checks, including independent proof before each effect. Only verified, covered archive bytes may have delayed detection. Check all active dependencies before protected actions. Complete archive checks at exclusive startup and every 15 minutes. Hold on damage, uncertainty or overdue verification.
+- **Automate database protection.** Use [verified recovery points](docs/recovery-points.md). Separate rotation, active coverage and retirement. Never expose manual database backup creation, deletion, scheduling or retention controls. Protect existing manual copies. Keep accessible diagnosis, per-file decisions and explicit recovery approval even at zero differences. No quota or cleanup threshold releases protected evidence.
+- **Bind every supported create before sending.** Use [Drive creation identity](docs/drive-upload-identity.md) in Mirror and Stream. Generate IDs dynamically in account-scoped groups of at most 100. Persist the original binding in SQLite and the independent journal before a create. Never substitute a second ID, fall back to an ID-less supported create or replay an uncertain effect. Preserve the shared three-round budget and quota deadlines across workers, restart and restore.
+- **Run every test after every change.** Add the [phase 3.2.3 checks](docs/phase-3.2.3-tests.md) without losing earlier coverage. After each edit, including instructions, TOML, tests, documentation and fixes, freeze all writes and run `bash scripts/test-regression.sh` on those exact inputs. Wait for the complete result before the next edit. No smaller check or performance experiment substitutes.
 
 ### Atomic saves and temporary files
 

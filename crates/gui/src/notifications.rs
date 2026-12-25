@@ -7,11 +7,11 @@ use revolution_drive_composition::{
     problems::{self, Category, Request, Snapshot},
 };
 use revolution_drive_i18n::{FluentValue, Localizer};
-use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub type Badge = (Option<Category>, [usize; 10]);
+pub const CATEGORY_COUNT: usize = Category::Mass as usize + 1;
+pub type Badge = (Option<Category>, [usize; CATEGORY_COUNT]);
 pub fn register(app: &adw::Application) {
     let open = gio::SimpleAction::new("open-problem", Some(glib::VariantTy::STRING));
     let weak = app.downgrade();
@@ -45,71 +45,87 @@ pub fn monitor(
     i18n: Localizer,
 ) -> watch::Receiver<Badge> {
     let weak = app.downgrade();
-    let (tx, rx) = watch::channel((None, [0; 10]));
+    let (tx, rx) = watch::channel((None, [0; CATEGORY_COUNT]));
     // One snapshot after a burst. Ignore Activity while the host is still
     // publishing a batch. Neither a reminder nor a click sends a command.
     let mut previous = None;
     let mut alerted = false;
-    glib::timeout_add_seconds_local(2, move || {
-        let Some(app) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let enabled = services
-            .local
-            .get_settings()
-            .execute()
-            .is_ok_and(|s| s.notifications);
-        let Ok(current) = services.local.problem_snapshot(Request::Inspect) else {
-            return glib::ControlFlow::Continue;
-        };
-        let mut count = [0; 10];
-        for issue in &current.view.issues {
-            count[issue.category as usize] += 1;
-        }
-        let badge = (
-            current
-                .view
-                .issues
-                .first()
-                .map(|i| i.category)
-                .filter(|k| *k != Category::Pending),
-            count,
-        );
-        if badge.0 == Some(Category::Mass)
-            && !alerted
-            && let Some(message) = LocalServices::incident_warning(&i18n, None)
-        {
-            alerted = true;
-            crate::show_incident(&app, &i18n, &message);
-        }
-        tx.send_if_modified(|old| {
-            if *old == badge {
-                false
-            } else {
-                *old = badge;
-                true
+    glib::spawn_future_local(async move {
+        loop {
+            glib::timeout_future_seconds(2).await;
+            if weak.upgrade().is_none() {
+                break;
             }
-        });
-        if previous.replace(badge) != Some(badge) && enabled {
-            return glib::ControlFlow::Continue;
-        }
-        if let Ok(current) = services.local.problem_snapshot(Request::Poll(enabled)) {
-            for id in &current.view.withdraw {
-                app.withdraw_notification(id)
+            let worker = services.clone();
+            let Ok(Some((badge, enabled))) = crate::ctx::runtime()
+                .spawn_blocking(move || {
+                    let enabled = worker
+                        .local
+                        .get_settings()
+                        .execute()
+                        .is_ok_and(|s| s.notifications);
+                    let Ok(current) = worker.local.problem_snapshot(Request::Inspect) else {
+                        return None;
+                    };
+                    let mut count = [0; CATEGORY_COUNT];
+                    for issue in &current.view.issues {
+                        count[issue.category as usize] += 1;
+                    }
+                    let badge = (
+                        current
+                            .view
+                            .issues
+                            .first()
+                            .map(|i| i.category)
+                            .filter(|k| *k != Category::Pending),
+                        count,
+                    );
+                    Some((badge, enabled))
+                })
+                .await
+            else {
+                continue;
+            };
+            let Some(app) = weak.upgrade() else { break };
+            if badge.0 == Some(Category::Mass)
+                && !alerted
+                && let Some(message) = LocalServices::incident_warning(&i18n, None)
+            {
+                alerted = true;
+                crate::show_incident(&app, &i18n, &message);
             }
-            for (id, token, category, count) in current.view.notices {
-                let notification = gio::Notification::new(&i18n.tr("app-name"));
-                notification.set_body(Some(&body(&i18n, category, count)));
-                notification.set_priority(gio::NotificationPriority::Normal);
-                notification.set_icon(&gio::ThemedIcon::new(crate::APP_ID));
-                notification.set_default_action_and_target_value(
-                    "app.open-problem",
-                    Some(&token.to_variant()),
-                );
-                app.send_notification(Some(&id), &notification);
+            tx.send_if_modified(|old| {
+                if *old == badge {
+                    false
+                } else {
+                    *old = badge;
+                    true
+                }
+            });
+            if previous.replace(badge) != Some(badge) && enabled {
+                continue;
+            }
+            let worker = services.clone();
+            if let Ok(Ok(current)) = crate::ctx::runtime()
+                .spawn_blocking(move || worker.local.problem_snapshot(Request::Poll(enabled)))
+                .await
+            {
+                for id in &current.view.withdraw {
+                    app.withdraw_notification(id)
+                }
+                for (id, token, category, count) in current.view.notices {
+                    let notification = gio::Notification::new(&i18n.tr("app-name"));
+                    notification.set_body(Some(&body(&i18n, category, count)));
+                    notification.set_priority(gio::NotificationPriority::Normal);
+                    notification.set_icon(&gio::ThemedIcon::new(crate::APP_ID));
+                    notification.set_default_action_and_target_value(
+                        "app.open-problem",
+                        Some(&token.to_variant()),
+                    );
+                    app.send_notification(Some(&id), &notification);
+                }
             }
         }
-        glib::ControlFlow::Continue
     });
     rx
 }
@@ -152,6 +168,12 @@ fn show(app: &adw::Application, target: Option<&str>) {
     }
     window.set_content(Some(&toolbar));
     window.present();
+    if let Some(id) = target.and_then(LocalServices::open_maintenance) {
+        app.withdraw_notification(&id);
+        page.append(&label(&i18n.tr("diag-protection-held")));
+        gtk::gio::prelude::ActionGroupExt::activate_action(app, "protection", None);
+        return;
+    }
     if let Some(warning) = LocalServices::incident_warning(&i18n, target) {
         page.append(&label(&warning));
         return;
@@ -190,10 +212,19 @@ fn show(app: &adw::Application, target: Option<&str>) {
                 for id in &snapshot.view.withdraw {
                     app.withdraw_notification(id)
                 }
-                Ok((Rc::new(local), Rc::new(snapshot)))
+                Ok((Arc::new(local), Arc::new(snapshot)))
             });
             match result {
                 Ok((local, snapshot)) => {
+                    if token.is_some()
+                        && snapshot.view.issues.iter().any(|issue| issue.protection())
+                    {
+                        gtk::gio::prelude::ActionGroupExt::activate_action(
+                            &app,
+                            "protection",
+                            None,
+                        );
+                    }
                     if snapshot.view.issues.is_empty() {
                         page.append(&label(&i18n.tr("problem-empty")))
                     }
@@ -243,6 +274,14 @@ fn show(app: &adw::Application, target: Option<&str>) {
                             } else {
                                 row.append(&label(&i18n.tr("problem-wait")))
                             }
+                        }
+                        if issue.allocation() {
+                            row.append(&retry(
+                                local.clone(),
+                                snapshot.clone(),
+                                vec![issue.clone()],
+                                &i18n,
+                            ));
                         }
                         if local.problem_path(&snapshot, issue).is_some() {
                             let locate = gtk::Button::with_label(&i18n.tr("gui-open-folder"));
@@ -300,9 +339,15 @@ fn label(text: &str) -> gtk::Label {
         .build()
 }
 
+// Even a single checked retry can read the entire source and perform
+// a due SQLite backup. Keep the validation and publication on one worker.
+async fn retry_worker(work: impl FnOnce() -> bool + Send + 'static) -> bool {
+    tokio::task::spawn_blocking(work).await.unwrap_or(false)
+}
+
 fn retry(
-    local: Rc<LocalServices>,
-    snapshot: Rc<Snapshot>,
+    local: Arc<LocalServices>,
+    snapshot: Arc<Snapshot>,
     issues: Vec<problems::Issue>,
     i18n: &Localizer,
 ) -> gtk::Button {
@@ -314,17 +359,34 @@ fn retry(
     let i18n = i18n.clone();
     button.connect_clicked(move |b| {
         b.set_sensitive(false);
-        let mut queued = 0;
-        for issue in &issues {
-            if local.request_retry(&snapshot, issue, &i18n).is_ok() {
-                queued += 1
-            }
-        }
-        b.set_label(&i18n.tr(if queued == issues.len() {
-            "problem-queued"
-        } else {
-            "problem-stale"
-        }));
+        let weak = b.downgrade();
+        let (worker, checked, batch, lang) = (
+            local.clone(),
+            snapshot.clone(),
+            issues.clone(),
+            i18n.clone(),
+        );
+        let labels = i18n.clone();
+        crate::ctx::spawn(
+            retry_worker(move || {
+                let mut queued = 0;
+                for issue in &batch {
+                    if worker.request_retry(&checked, issue, &lang).is_ok() {
+                        queued += 1
+                    }
+                }
+                queued == batch.len()
+            }),
+            move |ok| {
+                if let Some(b) = weak.upgrade() {
+                    b.set_label(&labels.tr(if ok {
+                        "problem-queued"
+                    } else {
+                        "problem-stale"
+                    }));
+                }
+            },
+        );
     });
     button
 }
@@ -343,6 +405,9 @@ fn desktop_text_contains_only_localized_counts_and_categories() {
     for tag in ["pl", "en-US", "es", "pt-BR"] {
         let i18n = Localizer::new(tag);
         for n in [1, 2, 3, 5, 200] {
+            let alert = body(&i18n, Category::Schedule, n);
+            assert!(alert.contains(&i18n.tr("problem-schedule")));
+            assert!(!alert.contains(['@', '/', '\\']));
             let text = body(&i18n, Category::Transfer, n);
             assert!(text.contains(&i18n.tr("problem-failed")));
             assert!(!text.contains(['@', '/', '\\']));
@@ -352,4 +417,23 @@ fn desktop_text_contains_only_localized_counts_and_categories() {
             }
         }
     }
+}
+
+#[test]
+fn rp07_retry_keeps_the_main_context_responsive_until_publication_finishes() {
+    use std::{sync::mpsc, time::Duration};
+    let context = glib::MainContext::new();
+    let (release, wait) = mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let work = crate::ctx::runtime().spawn(retry_worker(move || {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).is_ok()
+    }));
+    context.block_on(async move {
+        ready.await.unwrap();
+        glib::timeout_future(Duration::from_millis(1)).await;
+        assert!(!work.is_finished());
+        release.send(()).unwrap();
+        assert!(work.await.unwrap());
+    });
 }

@@ -17,6 +17,15 @@ const PAGES: [&str; 6] = [
     "diag-report",
 ];
 
+fn copy_notices(trial: bool, incomplete_backup: bool) -> impl Iterator<Item = &'static str> {
+    [
+        trial.then_some("diag-interrupted-trial"),
+        incomplete_backup.then_some("diag-incomplete-copy"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn text(value: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(value)
@@ -37,21 +46,27 @@ pub fn button(l: &Localizer) -> gtk::Button {
     b
 }
 pub fn register(app: &adw::Application) {
-    let action = gtk::gio::SimpleAction::new("diagnostics", None);
-    let weak = app.downgrade();
-    action.connect_activate(move |_, _| {
-        if let Some(app) = weak.upgrade() {
-            show(&app)
-        }
-    });
-    app.add_action(&action);
+    for (name, page) in [("diagnostics", 0), ("protection", 3)] {
+        let action = gtk::gio::SimpleAction::new(name, None);
+        let weak = app.downgrade();
+        action.connect_activate(move |_, _| {
+            if let Some(app) = weak.upgrade() {
+                show(&app, page)
+            }
+        });
+        app.add_action(&action);
+    }
 }
-fn show(app: &adw::Application) {
+fn show(app: &adw::Application, page: u32) {
     if let Some(window) = app
         .windows()
         .into_iter()
         .find(|w| w.widget_name() == "diagnostics")
     {
+        if page == 3 {
+            let _ =
+                gtk::prelude::WidgetExt::activate_action(&window, "win.select-protection", None);
+        }
         window.present();
         return;
     }
@@ -76,6 +91,16 @@ fn show(app: &adw::Application) {
     let names = PAGES.map(|k| l.tr(k));
     let pages = gtk::DropDown::from_strings(&names.each_ref().map(String::as_str));
     pages.set_widget_name("sections");
+    let select = gtk::gio::SimpleAction::new("select-protection", None);
+    let picker = pages.downgrade();
+    select.connect_activate(move |_, _| {
+        if let Some(picker) = picker.upgrade() {
+            picker.set_selected(3);
+            picker.grab_focus();
+        }
+    });
+    window.add_action(&select);
+    pages.set_selected(page);
     pages.update_property(&[gtk::accessible::Property::Label(&l.tr("diag-title"))]);
     container.append(&pages);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -197,6 +222,20 @@ fn render(w: &adw::ApplicationWindow, body: &gtk::Box, l: &Localizer, n: u32, v:
                         ("size", j.bytes.to_string().into()),
                     ],
                 )));
+                body.append(&text(&format!(
+                    "{} · {}",
+                    l.tr("diag-active"),
+                    l.bytes(j.active_bytes)
+                )));
+                body.append(&text(&format!(
+                    "{} · {}",
+                    l.tr("diag-audit"),
+                    if j.last_audit == 0 {
+                        l.tr("diag-unavailable")
+                    } else {
+                        service::date(l, j.last_audit)
+                    }
+                )));
                 let expander = gtk::Expander::new(Some(&l.tr("diag-technical")));
                 expander.set_child(Some(&text(&format!(
                     "technical_generation = {}\nsync_generation = {}",
@@ -272,20 +311,65 @@ fn render(w: &adw::ApplicationWindow, body: &gtk::Box, l: &Localizer, n: u32, v:
         3 => {
             let Some(db) = v.db.as_ref() else { return };
             let feedback = text("");
-            let manual = button_for(l, "diag-manual");
-            manual.set_sensitive(db.state.is_some() && !db.recovery);
-            let lang = l.clone();
-            let note = feedback.downgrade();
-            manual.connect_clicked(move |b| {
-                b.set_sensitive(false);
-                let (worker, lang, note) = (lang.clone(), lang.clone(), note.clone());
-                crate::ctx::spawn(async move { service::manual(&worker) }, move |ok| {
-                    if let Some(label) = note.upgrade() {
-                        label.set_text(&lang.tr(if ok { "diag-done" } else { "backup-failed" }))
-                    }
-                });
-            });
-            body.append(&manual);
+            body.append(&text(&l.tr("diag-automatic")));
+            let verified = |value| {
+                l.tr(match value {
+                    Some(true) => "diag-verified",
+                    Some(false) => "diag-broken-chain",
+                    None => "diag-unavailable",
+                })
+            };
+            for (key, value) in [
+                ("diag-active", db.active_valid),
+                ("diag-archive-chain", db.archive_valid),
+            ] {
+                body.append(&text(&format!("{} · {}", l.tr(key), verified(value))));
+            }
+            if db.maintenance {
+                body.append(&text(&l.tr("diag-protection-held")));
+            }
+            if let Some(usage) = &db.protection {
+                for (key, n) in [
+                    ("diag-snapshot-size", usage.backups),
+                    ("diag-journal", usage.journal),
+                    ("diag-allocated", usage.allocated),
+                    ("diag-incident-files", usage.incidents),
+                    ("diag-incident-allocated", usage.incident_allocated),
+                    ("diag-wal", usage.wal),
+                ] {
+                    body.append(&text(&format!("{} · {}", l.tr(key), l.bytes(n))));
+                }
+                for (key, value) in [
+                    ("diag-reserved-here", usage.reserved.map(|r| r.0)),
+                    ("diag-reserved-volume", usage.reserved.map(|r| r.1)),
+                ] {
+                    let amount = value
+                        .map(|n| l.bytes(n))
+                        .unwrap_or_else(|| l.tr("diag-unavailable"));
+                    body.append(&text(&format!("{} · {}", l.tr(key), amount)));
+                }
+                if usage.shortfall > 0 {
+                    body.append(&text(&format!(
+                        "{} · {}",
+                        l.tr("diag-space-shortfall"),
+                        l.bytes(usage.shortfall)
+                    )));
+                }
+                for key in copy_notices(usage.interrupted_trial, usage.incomplete_backup) {
+                    body.append(&text(&l.tr(key)));
+                }
+                if usage.retention_waiting {
+                    body.append(&text(&l.tr("diag-retention-waiting")));
+                }
+                if usage.abnormal {
+                    body.append(&text(&l.tr("diag-growth")));
+                }
+                if usage.pinned {
+                    body.append(&text(&l.tr("diag-pinned")));
+                }
+            } else {
+                body.append(&text(&l.tr("diag-unavailable")));
+            }
             if db.recovery {
                 let rescan = button_for(l, "diag-rescan");
                 let (lang, note) = (l.clone(), feedback.downgrade());
@@ -327,14 +411,23 @@ fn render(w: &adw::ApplicationWindow, body: &gtk::Box, l: &Localizer, n: u32, v:
                         "diag-class-manual"
                     } else {
                         match copy.class {
+                            "technical" => "diag-point",
                             "hourly" => "diag-hourly",
                             "daily" => "diag-daily",
                             "pre-migration" => "diag-pre-migration",
+                            "pre-repair" => "diag-before-repair",
+                            "epoch" => "diag-epoch",
                             _ => "diag-pre-recovery",
                         }
                     }),
                     copy.size,
                     copy.generation
+                );
+                let info = format!(
+                    "{} · {} · {}",
+                    info,
+                    l.tr("diag-copy-chain"),
+                    verified(copy.continuous)
                 );
                 body.append(&text(&info));
                 let (id, lang, note, owner) = (
@@ -584,6 +677,25 @@ mod tests {
         None
     }
     #[test]
+    fn rp06_trial_files_do_not_imply_a_missing_backup() {
+        assert_eq!(copy_notices(false, false).count(), 0);
+        for tag in ["en-US", "pl", "es", "pt-BR"] {
+            let l = Localizer::new(tag);
+            let alerts = |trial, backup| {
+                copy_notices(trial, backup)
+                    .map(|key| l.tr(key))
+                    .collect::<Vec<_>>()
+            };
+            let trial = l.tr("diag-interrupted-trial");
+            let missing = l.tr("diag-incomplete-copy");
+            assert_ne!(trial, missing);
+            assert_eq!(alerts(true, false), std::slice::from_ref(&trial));
+            assert_eq!(alerts(false, true), std::slice::from_ref(&missing));
+            assert_eq!(alerts(true, true), [trial, missing]);
+        }
+    }
+
+    #[test]
     fn r4_queued_choice_preview() {
         use crate::{Choice, PreviewItem, preview_button};
         if std::env::var_os("RD_GUI_QUEUE_TEST").is_none() {
@@ -661,23 +773,29 @@ mod tests {
     #[test]
     fn u4_actions_sections_and_preview_in_limited_startup() {
         if std::env::var_os("RD_GUI_DIAGNOSTICS_TEST").is_none() {
-            let status = Command::new("dbus-run-session")
-                .arg("--")
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
-                    "--nocapture",
-                ])
-                .env("RD_GUI_DIAGNOSTICS_TEST", "1")
-                .output()
-                .unwrap();
-            assert!(
-                status.status.success()
-                    && String::from_utf8_lossy(&status.stdout).contains("1 passed"),
-                "isolated GTK action failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
+            for locale in ["en_US", "pl_PL", "es_ES", "pt_BR"] {
+                let status = Command::new("dbus-run-session")
+                    .arg("--")
+                    .arg(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "diagnostics::tests::u4_actions_sections_and_preview_in_limited_startup",
+                        "--nocapture",
+                    ])
+                    .env("RD_GUI_DIAGNOSTICS_TEST", locale)
+                    .env("LANGUAGE", locale)
+                    .env("LANG", locale)
+                    .env("LC_MESSAGES", locale)
+                    .env("LC_ALL", locale)
+                    .output()
+                    .unwrap();
+                assert!(
+                    status.status.success()
+                        && String::from_utf8_lossy(&status.stdout).contains("1 passed"),
+                    "isolated GTK action failed: {}",
+                    String::from_utf8_lossy(&status.stderr)
+                );
+            }
             return;
         }
         adw::init().unwrap();
@@ -705,12 +823,40 @@ mod tests {
             .downcast::<gtk::DropDown>()
             .unwrap();
         assert!(pages.is_focusable() || pages.first_child().is_some());
+        assert!(pages.grab_focus());
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        assert!(root.child_focus(gtk::DirectionType::TabBackward));
+        for _ in 0..2 {
+            gtk::gio::prelude::ActionGroupExt::activate_action(&app, "protection", None);
+            wait("diag-backups");
+            assert_eq!(pages.selected(), 3);
+            assert_eq!(app.windows().len(), 1);
+            assert!(!window.is_modal());
+        }
         for (index, key) in PAGES.iter().enumerate() {
             pages.set_selected(index as u32);
             wait(key);
             assert!(lookup(key).unwrap().is_visible());
         }
         let lang = Localizer::from_system();
+        let expected = Localizer::new(&std::env::var("RD_GUI_DIAGNOSTICS_TEST").unwrap());
+        assert_eq!(lang.language(), expected.language());
+        let synthetic = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let mut sample = View::default();
+        sample.journal = Some(Default::default());
+        let owner = window.downcast_ref::<adw::ApplicationWindow>().unwrap();
+        render(owner, &synthetic, &lang, 1, Arc::new(sample));
+        let details = find(synthetic.upcast_ref(), &|w| w.is::<gtk::Expander>())
+            .unwrap()
+            .downcast::<gtk::Expander>()
+            .unwrap();
+        assert!(!details.is_expanded());
+        assert_eq!(
+            details.label().as_deref(),
+            Some(lang.tr("diag-technical").as_str())
+        );
+        details.set_expanded(true);
+        assert!(details.is_expanded());
         let button = |key: &str| {
             find(root, &|w| {
                 w.downcast_ref::<gtk::Button>()
@@ -740,8 +886,21 @@ mod tests {
         assert!(!summary.ack.is_sensitive());
         let save = button("diag-save");
         assert!(!save.is_sensitive());
-        button("diag-preview").emit_clicked();
+        let preview = button("diag-preview");
+        assert!(preview.grab_focus());
+        preview.emit_clicked();
         assert!(save.is_sensitive());
+        let label = find(root, &|w| {
+            w.downcast_ref::<gtk::Label>()
+                .is_some_and(|s| s.text().starts_with("summary.txt"))
+        })
+        .unwrap()
+        .downcast::<gtk::Label>()
+        .unwrap();
+        assert!(label.text().contains("diagnostics.json"));
+        assert!(!label.text().contains("access_token"));
+        assert!(!label.text().contains(&std::env::var("HOME").unwrap()));
+        assert!(save.grab_focus());
         let range = find(&lookup("diag-report").unwrap(), &|w| {
             w.is::<gtk::DropDown>()
         })
@@ -749,6 +908,7 @@ mod tests {
         .downcast::<gtk::DropDown>()
         .unwrap();
         range.set_selected(3);
+        assert!(label.text().is_empty());
         assert!(!save.is_sensitive());
         button("diag-preview").emit_clicked();
         assert!(!save.is_sensitive());

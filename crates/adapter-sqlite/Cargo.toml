@@ -9,6 +9,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+legacy-fixtures = []
+
 [dependencies]
 revolution-drive-application = { path = "../application" }
 revolution-drive-domain = { path = "../domain" }

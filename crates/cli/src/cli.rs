@@ -17,7 +17,6 @@ pub enum Command {
     Redetect,
     Problems,
     RetryUpload(String),
-    Backup,
     Status,
     Account(AccountCommand),
     Config(ConfigCommand),
@@ -130,7 +129,6 @@ fn command(i18n: &Localizer) -> clap::Command {
                 .help(i18n.tr("cli-version")),
         )
         .subcommand(clap::Command::new("initialize").about(i18n.tr("profile-create")))
-        .subcommand(clap::Command::new("backup").about(i18n.tr("backup-create")))
         .subcommand(
             clap::Command::new("reconfigure")
                 .about(i18n.tr("reconstruct-start"))
@@ -410,7 +408,6 @@ fn from_matches(matches: &ArgMatches) -> Command {
     match matches.subcommand() {
         Some(("daemon", _)) => Command::Daemon,
         Some(("initialize", _)) => Command::Initialize,
-        Some(("backup", _)) => Command::Backup,
         Some(("reconfigure", m)) => {
             Command::Reconfigure(m.get_one::<PathBuf>("folder").unwrap().clone())
         }
@@ -600,5 +597,25 @@ mod tests {
             parse_args(&["config", "sync-root", "/data"]),
             Command::Config(ConfigCommand::SyncRoot { path }) if path.as_os_str() == "/data"
         ));
+    }
+
+    #[test]
+    fn rp04_retired_commands_are_absent_in_every_locale() {
+        for lang in ["en-US", "pl", "es", "pt-BR"] {
+            let l = Localizer::new(lang);
+            for name in ["backup", "delete-backup", "schedule-backup"] {
+                let denied = command(&l)
+                    .try_get_matches_from(["revolution-drive", name])
+                    .unwrap_err();
+                assert_eq!(denied.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            }
+            for name in ["initialize", "diagnostics", "journal", "redetect"] {
+                assert!(
+                    command(&l)
+                        .try_get_matches_from(["revolution-drive", name])
+                        .is_ok()
+                );
+            }
+        }
     }
 }

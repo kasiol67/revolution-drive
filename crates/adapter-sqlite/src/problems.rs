@@ -16,6 +16,7 @@ pub enum Category {
     SignIn,
     Storage,
     Mount,
+    Schedule,
     Mass,
 }
 
@@ -27,9 +28,25 @@ pub struct Issue {
     pub upload: Option<UploadStatus>,
     proof: String,
 }
+impl Issue {
+    pub fn protection(&self) -> bool {
+        self.category == Category::Storage
+            && self.account.is_empty()
+            && (self.proof == hash("protection") || self.proof == hash("maintenance"))
+    }
+    pub fn parent_permission(&self) -> bool {
+        self.allocation() && self.proof.starts_with("allocation-parent-")
+    }
+    pub fn allocation(&self) -> bool {
+        self.category == Category::Transfer
+            && self.upload.is_none()
+            && self.proof.starts_with("allocation-")
+    }
+}
 #[derive(Debug, Default)]
 pub struct View {
     pub issues: Vec<Issue>,
+    pub protection_targets: BTreeSet<String>,
     pub notices: Vec<(String, String, Category, usize)>,
     pub withdraw: Vec<String>,
     pub stale: bool,
@@ -201,6 +218,13 @@ impl Ledger {
                 group.first.get_or_insert(now);
                 group.last = now;
                 group.visible = true;
+                if category == Category::Storage
+                    && group.owner.is_empty()
+                    && (group.proofs.contains(&hash("protection"))
+                        || group.proofs.contains(&hash("maintenance")))
+                {
+                    view.protection_targets.insert(group.target.clone());
+                }
                 view.notices.push((
                     group.id.clone(),
                     group.target.clone(),
@@ -232,6 +256,36 @@ impl Ledger {
 }
 
 impl super::Profile {
+    /// Validate and acknowledge only the current maintenance notice. No service,
+    /// SQLite connection or provider access is needed under a protection hold.
+    pub fn open_maintenance(root: &std::path::Path, token: &str) -> Option<String> {
+        let maintenance = storage::lock(&root.join("locks/maintenance")).ok()?;
+        maintenance.try_lock_shared().ok()?;
+        let guard = storage::lock(&root.join("locks/notices")).ok()?;
+        guard.try_lock().ok()?;
+        let record: profile::Installation = storage::read(&root.join("installation.json")).ok()?;
+        if !record.initialized
+            || storage::read::<String>(&root.join("maintenance.json")).ok()? != record.id
+        {
+            return None;
+        }
+        let path = root.join("notices.json");
+        let mut ledger: Ledger = storage::read(&path).ok()?;
+        if ledger.profile != record.id {
+            return None;
+        }
+        let group = ledger.groups.iter_mut().find(|g| {
+            g.category == Category::Storage
+                && g.owner.is_empty()
+                && g.target == token
+                && g.proofs == BTreeSet::from([hash("maintenance")])
+        })?;
+        let id = group.id.clone();
+        group.seen = group.proofs.clone();
+        group.visible = false;
+        storage::json(&path, &ledger, true).ok()?;
+        Some(id)
+    }
     /// A mass incident deliberately prevents opening the ordinary services.
     /// Use only the protected marker, without attaching either database.
     pub fn mass_status(
@@ -358,16 +412,50 @@ impl SqliteSyncState {
         })
     }
 
+    pub fn retry_allocation(&self, owner: &AccountId, issue: &Issue) -> Result<(), PortError> {
+        if !issue.allocation() || issue.account != owner.as_str() {
+            return Err(PortError::isolation());
+        }
+        self.check_dispatch()?;
+        super::generation::retry(
+            self,
+            owner,
+            &issue.proof,
+            profile::now().map_err(PortError::new)?,
+        )
+    }
+
     pub fn problems(
         &self,
         accounts: &[AccountId],
         revision: &str,
         request: Request<'_>,
     ) -> Result<View, PortError> {
+        // The marker is provisional throughout a running pass. Leave
+        // notifications untouched until maintenance has released the lock.
+        let maintenance =
+            storage::lock(&self.lock_dir.join("maintenance")).map_err(PortError::new)?;
+        maintenance.try_lock_shared().map_err(PortError::new)?;
         self.ledger(|ledger|{
             let active=|id:&str| id.is_empty() || accounts.iter().any(|a|a.as_str()==id);
             let record:profile::Installation=storage::read(&self.lease.root.join("installation.json"))?;
             let mut issues=Vec::new();
+            if storage::inspect(&self.lease.root.join("maintenance.json"))? {
+                // Do not infer the resolution of unrelated issues from an inaccessible database.
+                let (visible,hidden): (Vec<_>,Vec<_>)=std::mem::take(&mut ledger.groups).into_iter().partition(|g| g.owner.is_empty() && g.category==Category::Storage);
+                ledger.groups=visible;
+                issues.push(Issue{account:String::new(),category:Category::Storage,path:String::new(),proof:hash("maintenance"),upload:None});
+                let prior=ledger.revision.clone();
+                let result=ledger.reconcile(issues,&prior,request,profile::now()?);
+                ledger.groups.extend(hidden);
+                return result;
+            }
+            match super::generation::issues(self,accounts) {
+                Ok(items)=>for (account,proof) in items{
+                    issues.push(Issue{account,category:Category::Transfer,path:String::new(),proof,upload:None});
+                },
+                Err(_)=>issues.push(Issue{account:String::new(),category:Category::Schedule,path:String::new(),proof:hash("schedule-uncertain"),upload:None})
+            }
             for upload in self.uploads()?{
                 let op=&upload.operation;
                 let owner=op.intent.account.to_string();
@@ -399,7 +487,11 @@ impl SqliteSyncState {
             if record.mass_paused || record.incident.is_some(){
                 issues.push(Issue{account:String::new(),category:Category::Mass,path:String::new(),proof:hash(&format!("{:?}",record.incident)),upload:None});
             }
-            if record.storage_paused || storage::inspect(&self.lease.root.join("maintenance.json"))?{
+            let (critical,low)=storage::pressure(&self.lease.root)?;
+            if super::protection::warning(&self.lease.root)? || storage::inspect(&self.lease.root.join("maintenance.json"))?{
+                issues.push(Issue{account:String::new(),category:Category::Storage,path:String::new(),proof:hash("protection"),upload:None});
+            }
+            if record.storage_paused || critical || low || storage::destination_warning(&self.lease.root)?.0{
                 issues.push(Issue{account:String::new(),category:Category::Storage,path:String::new(),proof:hash("storage"),upload:None});
             }
             issues.sort_by_key(|i|std::cmp::Reverse(i.category));
@@ -494,6 +586,85 @@ mod tests {
             .unwrap();
         assert_eq!(after.issues.len(), 1);
         assert_eq!(after.issues[0].account, "two");
+    }
+    #[test]
+    fn rp06_protection_incident_is_grouped_without_redirecting_account_storage_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        let owners = [AccountId::new("one")];
+        let query = |req| state.problems(&owners, "generation", req).unwrap();
+        let usage = dir.path().join("protection-usage.json");
+        let mut sample = crate::protection::Usage {
+            investigate: true,
+            backups: (1 << 30) + 1,
+            ..Default::default()
+        };
+        storage::json(&usage, &sample, true).unwrap();
+        assert!(query(Request::Poll(true)).notices.is_empty());
+        sample.abnormal = true;
+        storage::json(&usage, &sample, true).unwrap();
+        state.signal("one", Some(Category::Storage)).unwrap();
+        let current = query(Request::Poll(true));
+        assert_eq!(current.notices.len(), 2);
+        assert_eq!(current.protection_targets.len(), 1);
+        for (_, target, category, count) in &current.notices {
+            assert_eq!((*category, *count), (Category::Storage, 1));
+            let view = query(Request::Resolve(Some(target)));
+            assert_eq!(view.issues.len(), 1);
+            assert_eq!(
+                view.issues[0].account.is_empty(),
+                current.protection_targets.contains(target)
+            );
+        }
+        assert!(query(Request::Poll(true)).notices.is_empty());
+        sample.abnormal = false;
+        storage::json(&usage, &sample, true).unwrap();
+        let after = query(Request::Poll(false));
+        assert_eq!(after.issues.len(), 1);
+        assert_eq!(after.issues[0].account, "one");
+    }
+    #[test]
+    fn rp06_maintenance_notification_is_acknowledged_only_for_the_active_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = crate::Profile::initialize(root).unwrap().0;
+        let owners = [AccountId::new("one")];
+        let query = |req| state.problems(&owners, "generation", req).unwrap();
+        state.signal("one", Some(Category::Storage)).unwrap();
+        let ordinary = query(Request::Poll(true)).notices.remove(0);
+        let marker = root.join("maintenance.json");
+        {
+            let running = storage::lock(&root.join("locks/maintenance")).unwrap();
+            running.try_lock().unwrap();
+            let ledger = std::fs::read(root.join("notices.json")).unwrap();
+            storage::json(&marker, &state.lease.owner, false).unwrap();
+            for _ in 0..2 {
+                assert!(
+                    state
+                        .problems(&owners, "generation", Request::Poll(true))
+                        .is_err()
+                );
+                assert_eq!(std::fs::read(root.join("notices.json")).unwrap(), ledger);
+            }
+            std::fs::remove_file(&marker).unwrap();
+        }
+        assert!(query(Request::Poll(true)).notices.is_empty());
+        storage::json(&marker, &state.lease.owner, false).unwrap();
+        let alert = query(Request::Poll(true));
+        assert_eq!(alert.notices.len(), 1);
+        assert!(alert.issues[0].protection());
+        let target = &alert.notices[0].1;
+        assert!(crate::Profile::open_maintenance(root, &ordinary.1).is_none());
+        assert!(crate::Profile::open_maintenance(root, "unknown").is_none());
+        assert_eq!(
+            crate::Profile::open_maintenance(root, target),
+            Some(alert.notices[0].0.clone())
+        );
+        assert!(query(Request::Poll(true)).notices.is_empty());
+        std::fs::remove_file(marker).unwrap();
+        assert!(crate::Profile::open_maintenance(root, target).is_none());
+        assert!(query(Request::Resolve(Some(target))).stale);
+        assert!(!query(Request::Resolve(Some(&ordinary.1))).stale);
     }
     #[test]
     fn grouped_targets_cannot_follow_a_switched_account_or_changed_revision() {

@@ -216,6 +216,7 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
             source = new;
         }
 
+        grant.token.owner = Some(account.id.clone());
         grant.token.track(history.clone());
         self.credentials
             .bind(&account.id, &source, &mut grant.token);

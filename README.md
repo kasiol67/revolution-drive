@@ -4,7 +4,13 @@ An independent Linux Google Drive client in Rust with GTK4 and libadwaita. Versi
 
 ## How your sync database is protected
 
-Revolution Drive keeps verified backups of its sync records in private local storage. It keeps six hourly copies when records change, seven daily copies and three copies from before database upgrades. Special recovery copies stay until the outcome is confirmed. Manual backups are separate. The application manages the schedule itself. These copies cannot replace backups of your files.
+Revolution Drive keeps verified backups of its sync records in private local storage. The [approved automatic policy](docs/recovery-points.md) keeps two recent technical points, six hourly copies when records change, seven daily copies and up to three copies from before upgrades for up to 30 days after successful migration. Required recovery evidence stays protected. Earlier manual copies remain readable. The application manages protection automatically. These copies cannot replace backups of your files.
+
+In **Diagnostics**, check the space used by backups, the journal and
+files kept after recovery. The reservation for this installation is
+already included in the volume total. It covers future writes. If the
+amount is unavailable while a write is in progress, check again later.
+Do not delete recovery files to clear a warning.
 
 The [backup and recovery guide](docs/sqlite-recovery.md#automatic-backup-policy) explains where to find the copies and what happens if the computer is off. The approved 0.1.0 workflow requires a single review before sync resumes. If all usable state is lost, keep your old folders intact and set up each affected account in a separate new, empty location. Check the [implementation status](docs/interface.md#implemented-phase-3-entry-points) before using a development build.
 
@@ -16,7 +22,7 @@ If the sync database needs recovery after a save, check the [comparison](docs/at
 
 ## Local sign-in
 
-On a new installation, choose **Create a new local profile** or run `revolution-drive initialize`. If you previously used the installation, check the data location before taking any action. Use `revolution-drive status` to check for a recovery pause and `revolution-drive backup` to request a verified manual snapshot.
+On a new installation, choose **Create a new local profile** or run `revolution-drive initialize`. If you previously used the installation, check the data location before taking any action. Use `revolution-drive status` to check for a recovery pause. Use Diagnostics to check automatic protection and review any incident.
 
 Choose **+** and either import an installed desktop client JSON file or enter the client ID and secret in the two masked fields. Keep the original file outside all sync roots. Use a saved profile to authorize another account independently. Each profile has a random local identifier. Check the browser account before granting access. Enter a Google password only on Google's website. Cancel before the browser step completes to leave the account list unchanged. A client profile saved before sign-in remains available. If the linked accounts change while the browser is open, start sign-in again.
 

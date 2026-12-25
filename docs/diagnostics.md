@@ -2,6 +2,8 @@
 
 **Approved for phase 3.2.** Use this guide for the GUI, interactive CLI and shared actions. The [review and resume rules](sqlite-recovery.md#review-and-resume) and [operation journal](operation-journal.md) govern data integrity. All visible copy below is an English source example for Fluent. Keep translations in the catalogs.
 
+Use [incident and space rules](recovery-points.md#user-experience-and-approval) and [uncertain upload actions](drive-upload-identity.md#retry-and-recovery-boundaries) in the same six sections.
+
 ## Find a problem
 
 Open **Settings → Advanced → Diagnostics**. The first page explains whether synchronization is running, what needs attention and what to do next. Reach the same view from **Problems** and the recovery screen. Keep a working route from the main window without notifications or a tray. Existing database shortcuts open the corresponding section. Do not require a terminal, editing files, copying a database or interpreting an error code.
@@ -15,7 +17,7 @@ When the main database cannot open, start a limited diagnostics and recovery vie
 | App status | Current sync state, last successful check, affected accounts, independent pause reasons and next safe steps | Open the exact problem or review. Retry a read-only check. Never clear a hold from a status tile. |
 | Activity history | Time, account, action, file and result in everyday language | Search locally. Combine account, date, action and result filters. Show details and the applicable next steps. |
 | Databases | Purpose, health, size, last successful check, latest verified backup and any recovery in progress | Check integrity, open the report and use supported index rebuilds with their existing safety checks. Distinguish restored from active. |
-| Backups | Capture time, age, class, size, verification status, retained count, rejected copies and reasons | Create a verified manual copy, check for newer backups, or restore a selected verified copy in isolation. Keep schedules and retention automatic. |
+| Backups | Capture time, age, class, size, verification status, retained count, rejected copies and reasons | Inspect automatic protection, check for newer backups or restore a verified copy in isolation. Preserve access to older manual copies. Keep schedules and retention automatic. |
 | Operation journal | Continuity, last verified position and time, retained interval, space used, pinned evidence and gaps | Inspect verified events in readable language. Explain what prevents verification. No raw segment editor, deletion, reset or forced replay. |
 | Diagnostic report | Available period, omissions, privacy summary and exact sanitized preview | Choose a period, preview, save a local ZIP through the system chooser or cancel. No automatic upload or transmission. |
 
@@ -99,3 +101,20 @@ Follow [localization](localization.md). Translate every visible message, plural,
 ## Development build limits
 
 The Activity and Operation journal pages share a filtered read-only projection of retained events. There is no clear-journal action. Displayed counts cover recorded changes, which can include multiple transitions for one file. Coverage is always marked partial. Device versions, unsupported component checks and unavailable history remain unknown. Custom ranges use UTC with an exclusive upper boundary. ZIP creation requires a verified local destination, readable root settings and private anonymous file support. The chooser can return an unsupported portal mount. In that case select a verifiable location. No report is sent. Startup handles index repair under its existing checks. Installed portal behavior, native keyboard and screen-reader operation, tray integration and Wayland layout on GNOME and KDE Plasma need separate verification.
+
+
+### Inspecting automatic recovery points
+
+Open **Settings → Advanced → Diagnostics → Backups**. The list includes verified technical points and earlier manual copies. Review the capture time, size and generation before selecting a source. The active journal size and last full check appear in the journal section. Unavailable evidence can limit the view. Keep the profile paused while a check or recovery is outstanding. Use the existing search for returned copies, review every affected file, then separately approve the current report. Selecting an image does not resume work. Technical schedules, deletion and manual capture are unavailable.
+
+Files left by a migration or recovery trial appear separately from
+incomplete backup pairs. Keep both types of evidence for investigation.
+A trial file alone does not mean that backup files are missing.
+
+### Drive schedule on hold
+
+When the client cannot determine the next safe request time, Problems
+shows one profile-wide warning. Other issues remain available. Opening
+or acknowledging the warning never grants a retry. Keep the profile
+intact for investigation, including after a restart. A pending schedule
+can be completed by the request policy, never by opening Problems.

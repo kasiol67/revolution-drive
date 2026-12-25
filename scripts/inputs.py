@@ -24,7 +24,14 @@ RULES = {
     "build-variable": rb"(?i)(?:secrets\.|--build-arg\s+|--env=|\bexport\s+)[\w]*(?:oauth|google|client_secret|client_id|refresh_token|access_token)",
     "credential-json": rb'(?i)"(?:client_id|client_secret|api_key|refresh_token|access_token|password|private_key)"\s*:\s*"[^"]{8,}"',
 }
-PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqlite3",
+# Some recovery files have no extension or credential-like contents.
+# Check the path relative to the scanned tree as well as standalone names.
+PROFILE_TREES = {"destination-space", "recovery", "displaced", "displaced-metadata",
+                 "staging", "blocks-v2", "locks", "migration", "retention"}
+PROFILE = {"manual-pause.json", "projection-repair.json", "approved.json",
+           "unverified.json", "pre-recovery.json", "successor.json", "settings.toml",
+           "drive-schedule.pending.json", "generation-policy", "notices.json",
+           "backups", "journal-head.json", "drive-schedule.json", "space-pressure.json", "maintenance.json", "retirement.json", "daily-rollback.json", "revolution-drive-capacity", "protection-usage.json", "accounts.toml", "oauth-client.json", "credentials.json", "state.sqlite3",
            "drive-index.sqlite3", "cookies.sqlite", ".env", "credentials", "vault.v1",
            "installation.json", "recovery.json", "choices.json", "pending-choices.json", "versions.sqlite3",
            "diagnostics.json", "diagnostics.zip", "archive.json"}
@@ -32,9 +39,18 @@ PROFILE = {"accounts.toml", "oauth-client.json", "credentials.json", "state.sqli
 
 def scan(root):
     for path in root.rglob("*"):
+        private_tree = PROFILE_TREES.intersection((root.name, *path.relative_to(root).parts[:-1]))
         if (path.name in PROFILE or (path.is_dir() and path.name == "journal")
+                or (private_tree and (path.is_symlink() or not path.is_dir()))
+                or path.name.endswith(".revolution-drive-part")
+                or path.name.startswith(".revolution-drive-move-")
+                or re.fullmatch(r"(generate-)?[0-9a-f]{64}", path.name)
+                or re.fullmatch(r"stream-folder-[a-zA-Z0-9_-]+\.lock", path.name)
+                or re.fullmatch(r"([0-9a-f]+-[0-9]+|~[0-9a-f]*)\.(json|data|undo)", path.name)
+                or re.fullmatch(r"(incomplete-[0-9]+\.json|settings-[0-9]+\.toml)", path.name)
+                or re.fullmatch(r"[0-9]+\.(failure|critical|copy(-[0-9]+)?|replay|success|json)", path.name)
                 or re.fullmatch(r"[0-9]{20}\.(bin|prepare|aborted|branch)", path.name)
-                or re.fullmatch(r"(state|drive-index|versions)\.sqlite3-(wal|shm|journal)", path.name)):
+                or path.name.endswith((".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal"))):
             raise ValueError(f"{path}: profile")
         if path.is_symlink():
             if not path.resolve().is_relative_to(root.resolve()):
@@ -179,8 +195,14 @@ def workflows():
                 else:
                     raise AssertionError("undetected workflow injection")
                 path.unlink()
-        for name in ("credentials.json", "vault.v1"):
+        trials = [f"{folder}/trial-Az90xx.sqlite3{suffix}"
+                  for folder in ("migration", "retention")
+                  for suffix in ("", "-wal", "-shm", "-journal")]
+        for name in ("drive-schedule.pending.json", "notices.json", "locks/generation-policy",
+                     "replacement.sqlite3", "pre-recovery.sqlite3", "interrupted-0001.sqlite3",
+                     "activation-0001.sqlite3-wal", *trials, "credentials.json", "vault.v1", "backups", "journal-head.json", "drive-schedule.json", "space-pressure.json", "maintenance.json", "retirement.json", "daily-rollback.json", "revolution-drive-capacity", "protection-usage.json"):
             profile = root / ".github/actions/target" / name
+            profile.parent.mkdir(parents=True, exist_ok=True)
             profile.write_text("{}")
             try:
                 scan(root)
@@ -189,6 +211,34 @@ def workflows():
             else:
                 raise AssertionError("unscanned nested profile")
             profile.unlink()
+        # Exercise content with no recognizable structure or credentials.
+        # These paths must also be rejected when exported without a database.
+        detached = [f"{key}.{suffix}" for key in ("19fa11b03cd4ae52-123", "~706c")
+                    for suffix in ("data", "json", "undo")]
+        for name in (*detached, "." + "b" * 64 + ".revolution-drive-part",
+                     ".rd-short.revolution-drive-part", ".revolution-drive-move-synthetic",
+                     "a" * 64, "generate-" + "0" * 64,
+                     "stream-folder-synthetic.lock", "destination-space/7.json", "recovery/displaced/" + "a" * 64,
+                     "recovery/displaced-metadata/" + "b" * 64,
+                     "displaced-metadata/" + "c" * 64, "displaced/" + "d" * 64,
+                     "recovery/damaged/old/evidence", "staging/synthetic/upload.data",
+                     "blocks-v2/synthetic/part/version/1", "manual-pause.json",
+                     "projection-repair.json", "approved.json", "pre-recovery.json",
+                     "unverified.json", "successor.json", "incomplete-42.json",
+                     "3.failure", "4.copy-1", "5.critical", "7.replay", "6.copy",
+                     "123456789012345678901234567890.json", "123456789012345678901234567890.success",
+                     "settings.toml", "settings-" + "0" * 32 + ".toml",
+                     "incomplete-" + "0" * 32 + ".json", "locks/generate-" + "1" * 64):
+            with tempfile.TemporaryDirectory(dir=root / ".github/actions/target") as fixture:
+                profile = Path(fixture) / "nested" / name
+                profile.parent.mkdir(parents=True, exist_ok=True)
+                profile.write_bytes(b"inert")
+                try:
+                    scan(root)
+                except ValueError as error:
+                    assert str(error) == f"{profile}: profile"
+                else:
+                    raise AssertionError("unscanned profile evidence")
     for document in (injected,{"jobs":{"build":injected}},{"runs":{"steps":[injected]}},
                      {"env":{"LABEL":"${{ secrets.BUILD_VALUE }}"}}):
         try:

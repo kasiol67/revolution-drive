@@ -173,19 +173,140 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
         matches!(self.index.status(&self.account), Ok(Some(_)))
     }
 
+    // Keep raw observations even if a name check, filtering or a skipped
+    // operation discards the listing. Never use them as proof of absence.
+    fn observe_items(token: &AccessToken, children: &[DriveItem]) -> Result<(), PortError> {
+        if let Some(inventory) = &token.stream_roots {
+            let mut observed = inventory
+                .observed
+                .lock()
+                .map_err(|_| PortError::isolation())?;
+            for item in children {
+                observed.insert(item.id.clone());
+                observed.extend(item.parents.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
+    fn observed_id(token: &AccessToken, id: &DriveItemId) -> Result<bool, PortError> {
+        let Some(inventory) = &token.stream_roots else {
+            return Ok(false);
+        };
+        Ok(inventory
+            .observed
+            .lock()
+            .map_err(|_| PortError::isolation())?
+            .contains(id))
+    }
+
+    async fn bind_create(
+        &self,
+        token: &AccessToken,
+        intent: &Intent,
+        demand: usize,
+    ) -> Result<Option<crate::ports::Operation>, PortError> {
+        let Some(journal) = self.index.journal() else {
+            return Ok(None);
+        };
+        let parent = intent.parent.as_ref().ok_or_else(PortError::isolation)?;
+        crate::ports::check_destination(&self.drive, journal, &self.account, token, parent).await?;
+        let queued = intent.queue(journal)?;
+        token
+            .bind_create(&self.drive, journal, queued, demand, |id| async move {
+                Ok(self.known_creation_ids(token, parent).await?.contains(&id)
+                    || Self::observed_id(token, &id)?)
+            })
+            .await
+            .map(Some)
+    }
+
+    async fn check_bound_route(
+        &self,
+        token: &AccessToken,
+        intent: &Intent,
+        planned: Option<&DriveItemId>,
+        known: &std::collections::HashSet<DriveItemId>,
+    ) -> Result<(), PortError> {
+        if self.journal().is_some() {
+            let parent = intent.parent.as_ref().ok_or_else(PortError::isolation)?;
+            let root = crate::ports::receipt_route(self, token, parent, &intent.route).await?;
+            let id = planned.ok_or_else(PortError::isolation)?;
+            // A feed transaction can finish while we await the route. Keep
+            // both the earlier vetoes and the projection at dispatch.
+            if root.root.as_str() != intent.drive
+                || known.contains(id)
+                || Self::observed_id(token, id)?
+                || self.index.known_ids(&self.account)?.contains(id)
+            {
+                return Err(PortError::isolation());
+            }
+        }
+        Ok(())
+    }
+
+    fn create_scope(token: &AccessToken) -> AccessToken {
+        // Direct calls outside the queue share one inventory only for
+        // the duration of this operation, including receipt validation.
+        let mut scoped = token.clone();
+        scoped.stream_roots.get_or_insert_with(Default::default);
+        scoped
+    }
+
+    async fn known_creation_ids(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<std::collections::HashSet<DriveItemId>, PortError> {
+        let mut known = std::collections::HashSet::from([parent.clone()]);
+        if self.index.journal().is_some() {
+            // Reject collisions with roots visible before this batch,
+            // even when the local index is stale or uninitialized. This
+            // snapshot can only veto an ID. Verify live routes separately.
+            if token.owner().is_some_and(|owner| owner != &self.account) {
+                return Err(PortError::isolation());
+            }
+            let (owner, roots) = token
+                .stream_roots
+                .as_deref()
+                .ok_or_else(PortError::isolation)?
+                .roots
+                .get_or_try_init(|| async {
+                    let roots = self
+                        .drive
+                        .drives(token)
+                        .await?
+                        .into_iter()
+                        .map(|d| d.root)
+                        .collect();
+                    Ok::<_, PortError>((self.account.clone(), roots))
+                })
+                .await?;
+            if owner != &self.account {
+                return Err(PortError::isolation());
+            }
+            known.extend(roots.iter().cloned());
+        }
+        // Read the current index after any wait for the provider.
+        known.extend(self.index.known_ids(&self.account)?);
+        Ok(known)
+    }
+
     async fn before_create(
         &self,
         token: &AccessToken,
         parent: &DriveItemId,
     ) -> Result<std::collections::HashSet<DriveItemId>, PortError> {
-        let mut known = self.index.known_ids(&self.account)?;
-        known.insert(parent.clone());
+        let known = self.known_creation_ids(token, parent).await?;
         if self.index.journal().is_some() {
-            for root in self.drive.drives(token).await? {
-                known.insert(root.root);
-            }
-            for item in self.drive.fresh_children(token, parent).await? {
-                known.insert(item.id);
+            let folder = self.item(token, parent).await?;
+            if folder.id != *parent
+                || folder.kind != revolution_drive_domain::ItemKind::Folder
+                || !revolution_drive_domain::local_name::TemporaryFiles::default()
+                    .permits_provider(&folder.name, &folder.kind)
+                || !folder.capabilities.edit
+            {
+                return Err(PortError::isolation());
             }
         }
         Ok(known)
@@ -219,6 +340,19 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
         {
             return Err(PortError::isolation());
         }
+        if let Some(journal) = self.journal() {
+            let op = journal.sending(&item.id)?;
+            let parent = op.intent.parent.as_ref().ok_or_else(PortError::isolation)?;
+            if op.planned.as_ref() != Some(&item.id)
+                || crate::ports::receipt_route(self, token, parent, &op.intent.route)
+                    .await?
+                    .root
+                    .as_str()
+                    != op.intent.drive
+            {
+                return Err(PortError::isolation());
+            }
+        }
         Ok(())
     }
 
@@ -230,7 +364,7 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
     ) -> Result<(), PortError> {
         let _guard = linked_guard(&*self.accounts, &self.account)?;
         token.check().await?;
-        if self.ready() {
+        if self.index.status(&self.account)?.is_some() {
             self.index.publish_creation(&self.account, item, observed)?;
         }
         Ok(())
@@ -290,6 +424,9 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         }
     }
 
+    async fn drive_root(&self, token: &AccessToken, id: &DriveItemId) -> Result<Drive, PortError> {
+        self.drive.drive_root(token, id).await
+    }
     async fn fresh_drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
         self.drive.fresh_drives(token).await
     }
@@ -299,7 +436,9 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
-        self.drive.fresh_children(token, folder).await
+        let items = self.drive.fresh_children(token, folder).await?;
+        Self::observe_items(token, &items)?;
+        Ok(items)
     }
 
     async fn children(
@@ -307,15 +446,122 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
-        match self.known_children(folder) {
-            Some(children) => Ok(children),
-            None => self.drive.children(token, folder).await,
-        }
+        let items = match self.known_children(folder) {
+            Some(children) => children,
+            None => self.drive.children(token, folder).await?,
+        };
+        Self::observe_items(token, &items)?;
+        Ok(items)
     }
 
     /// Always from Drive: callers ask to check what is there now.
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        self.drive.item(token, id).await
+        let item = self.drive.item(token, id).await?;
+        Self::observe_items(token, std::slice::from_ref(&item))?;
+        Ok(item)
+    }
+
+    async fn verified_patch(
+        &self,
+        token: &AccessToken,
+        proof: &crate::ports::PatchProof,
+        item: &DriveItem,
+        sha256: &str,
+    ) -> Result<bool, PortError> {
+        self.drive.verified_patch(token, proof, item, sha256).await
+    }
+    async fn check_add_children(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<(), PortError> {
+        self.drive.check_add_children(token, parent).await
+    }
+    async fn creation_parent(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<DriveItem, PortError> {
+        let item = self.drive.creation_parent(token, parent).await?;
+        Self::observe_items(token, std::slice::from_ref(&item))?;
+        Ok(item)
+    }
+    fn creation_revision(&self) -> Result<i64, PortError> {
+        self.index.feed_revision()
+    }
+    async fn publish_recovered(
+        &self,
+        observed: i64,
+        token: &AccessToken,
+        item: &DriveItem,
+    ) -> Result<(), PortError> {
+        self.publish_creation(observed, token, item).await
+    }
+    async fn recovery_binary(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+        sha256: &str,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        self.drive.recovery_binary(token, id, root, sha256).await
+    }
+    async fn recovery_item(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        self.drive.recovery_item(token, id, root).await
+    }
+
+    async fn verify_folder(
+        &self,
+        token: &AccessToken,
+        op: &crate::ports::Operation,
+    ) -> Result<(), PortError> {
+        let journal = self.journal().ok_or_else(PortError::isolation)?;
+        let intent = &op.intent;
+        let (Some(id), Some(parent), Some(name)) =
+            (&op.planned, &intent.parent, &intent.provider_name)
+        else {
+            return Err(PortError::isolation());
+        };
+        if intent.account != self.account
+            || intent.action != "stream-mkdir"
+            || op.phase != "uncertain"
+        {
+            return Err(PortError::isolation());
+        }
+        let _claim = journal.folder_lease(&self.account)?;
+        journal.verify_upload(op)?;
+        let result = async {
+            let observed = self.index.feed_revision()?;
+            let root = crate::ports::creation_root(self, token, parent).await?;
+            if root.root.as_str() != intent.drive {
+                return Err(PortError::isolation());
+            }
+            let (item, _) = self.drive.recovery_item(token, id, &root).await?;
+            if item.id != *id
+                || item.kind != revolution_drive_domain::ItemKind::Folder
+                || !item.capabilities.edit
+            {
+                return Err(PortError::isolation());
+            }
+            destination(&item, parent, name)?;
+            if crate::ports::receipt_route(self, token, parent, &intent.route).await? != root {
+                return Err(PortError::isolation());
+            }
+            self.publish_creation(observed, token, &item)
+                .await
+                .map_err(PortError::after_dispatch)?;
+            journal.confirm(op, id, &[])
+        }
+        .await;
+        if let Err(e) = &result {
+            journal.upload_failed(op, e.upload_failure())?
+        }
+        result
     }
 
     async fn changes_since(
@@ -351,31 +597,99 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         self.drive.download(token, id, out).await
     }
 
-    async fn create_folder(
+    async fn create_reserved_folder(
         &self,
         token: &AccessToken,
         parent: &DriveItemId,
         name: &str,
+        external: Option<&DriveItemId>,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
     ) -> Result<DriveItem, PortError> {
+        if external.is_some() {
+            return Err(PortError::isolation());
+        }
+        self.create_queued_folder(token, parent, name, 1, guard)
+            .await
+    }
+
+    async fn create_queued_folder(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+        name: &str,
+        demand: usize,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> Result<DriveItem, PortError> {
+        if let Some(j) = self.journal()
+            && !j.pending(&self.account)?.iter().any(|op| {
+                op.intent.action == "stream-mkdir"
+                    && op.intent.parent.as_ref() == Some(parent)
+                    && op.intent.provider_name.as_deref() == Some(name)
+                    && op.planned.is_some()
+            })
+        {
+            j.allocation_ready(&self.account)?;
+            j.parent_ready(&self.account, parent)?;
+        }
         let observed = self.index.feed_revision()?;
+        let token = &Self::create_scope(token);
         let known = self.before_create(token, parent).await?;
-        let item = Intent::provider(&self.account, "stream-mkdir", None, Some(parent), name)
-            .send(
+        let mut intent = Intent::provider(&self.account, "stream-mkdir", None, Some(parent), name);
+        if self.journal().is_some() {
+            intent.drive = crate::ports::creation_root(self, token, parent)
+                .await?
+                .root
+                .to_string();
+        }
+        let _claim = self
+            .journal()
+            .map(|j| j.folder_lease(&self.account))
+            .transpose()?;
+        // The operation may already have completed on a previous mount.
+        // A missing projection is not permission to create a namesake.
+        if self.journal().is_some()
+            && self
+                .fresh_children(token, parent)
+                .await?
+                .iter()
+                .any(|entry| entry.name == name)
+        {
+            return Err(PortError::isolation());
+        }
+        let queued = self.bind_create(token, &intent, demand).await?;
+        let planned = queued.as_ref().and_then(|op| op.planned.clone());
+        let item = intent
+            .send_queued(
                 self.journal(),
+                queued,
                 async {
-                    let item = self.drive.create_folder(token, parent, name).await?;
-                    self.verify_create(token, &known, &item).await?;
-                    Ok(item)
-                },
-                |item| {
-                    if item.kind != revolution_drive_domain::ItemKind::Folder {
+                    self.check_bound_route(token, &intent, planned.as_ref(), &known)
+                        .await
+                        .map_err(PortError::before_upload)?;
+                    let item = self
+                        .drive
+                        .create_reserved_folder(token, parent, name, planned.as_ref(), guard)
+                        .await?;
+                    if planned.as_ref().is_some_and(|id| *id != item.id) {
                         return Err(PortError::isolation());
                     }
-                    destination(item, parent, name)
+                    self.verify_create(token, &known, &item)
+                        .await
+                        .map_err(PortError::after_dispatch)?;
+                    if item.kind != revolution_drive_domain::ItemKind::Folder
+                        || !item.capabilities.edit
+                    {
+                        return Err(PortError::isolation());
+                    }
+                    destination(&item, parent, name)?;
+                    self.publish_creation(observed, token, &item)
+                        .await
+                        .map_err(PortError::after_dispatch)?;
+                    Ok(item)
                 },
+                |item| destination(item, parent, name),
             )
             .await?;
-        self.publish_creation(observed, token, &item).await?;
         Ok(item)
     }
 
@@ -398,7 +712,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                     "",
                 )
             }
-            UploadTarget::New { parent, name } => {
+            UploadTarget::New { parent, name, .. } => {
                 Intent::provider(&self.account, "stream-create", None, Some(parent), name)
             }
         };
@@ -426,13 +740,55 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             );
         }
         let observed = self.index.feed_revision()?;
+        let token = &Self::create_scope(token);
+        let queued = if let UploadTarget::New {
+            demand,
+            planned,
+            parent,
+            ..
+        } = target
+        {
+            if planned.is_some() {
+                return Err(PortError::isolation());
+            }
+            if self.journal().is_some() {
+                intent.drive = crate::ports::creation_root(self, token, parent)
+                    .await?
+                    .root
+                    .to_string();
+            }
+            content.check_source()?;
+            self.bind_create(token, &intent, demand).await?
+        } else {
+            None
+        };
+        let planned = queued.as_ref().and_then(|op| op.planned.clone());
+        let target = match target {
+            UploadTarget::New {
+                parent,
+                name,
+                demand,
+                ..
+            } => UploadTarget::New {
+                parent,
+                name,
+                demand,
+                planned: planned.as_ref(),
+            },
+            existing => existing,
+        };
         let upload = async {
             let known = match target {
-                UploadTarget::New { parent, .. } => Some(
-                    self.before_create(token, parent)
+                UploadTarget::New { parent, .. } => {
+                    let known = self
+                        .before_create(token, parent)
                         .await
-                        .map_err(PortError::before_upload)?,
-                ),
+                        .map_err(PortError::before_upload)?;
+                    self.check_bound_route(token, &intent, planned.as_ref(), &known)
+                        .await
+                        .map_err(PortError::before_upload)?;
+                    Some(known)
+                }
                 UploadTarget::Existing(source, _) => {
                     let current = self
                         .drive
@@ -445,33 +801,48 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                     None
                 }
             };
+            let proof = target
+                .prepare(&self.drive, token, self.journal(), &self.account, &[])
+                .await
+                .map_err(PortError::before_upload)?;
+            let mut body = crate::ports::CheckedBody {
+                bytes: content,
+                proof,
+            };
             let item = self
                 .drive
-                .upload(token, target, size, modified, content)
+                .upload(token, target, size, modified, &mut body)
                 .await?;
             if let Some(ids) = &known {
-                self.verify_create(token, ids, &item).await?;
+                if planned.as_ref().is_some_and(|id| *id != item.id) {
+                    return Err(PortError::isolation());
+                }
+                self.verify_create(token, ids, &item)
+                    .await
+                    .map_err(PortError::after_dispatch)?;
                 if !matches!(&item.kind,revolution_drive_domain::ItemKind::File{size:n,md5:Some(hash)} if *n==size && expected.as_ref()==Some(hash))
                 {
                     return Err(PortError::isolation());
                 }
-                if let UploadTarget::New { parent, name } = target {
+                if let UploadTarget::New { parent, name, .. } = target {
                     destination(&item, parent, name)?;
                 }
                 // Confirm the journal only after the projection has accepted
                 // this revision. A stale receipt stays visible for verification.
-                self.publish_creation(observed, token, &item).await?;
+                self.publish_creation(observed, token, &item)
+                    .await
+                    .map_err(PortError::after_dispatch)?;
             }
             Ok(item)
         };
-        let item=intent.send(self.journal(),upload,|item|{
+        let item=intent.send_queued(self.journal(),queued,upload,|item|{
             if !matches!(&item.kind,revolution_drive_domain::ItemKind::File{size:n,md5:Some(hash)} if *n==size && expected.as_ref()==Some(hash)){return Err(PortError::isolation())}
             match target{
                 UploadTarget::Existing(prior, _)=>{
                     if item.id!=prior.id || item.parents!=prior.parents || item.name!=prior.name{return Err(PortError::isolation())}
                     Ok(item.id.clone())
                 },
-                UploadTarget::New{parent,name}=>destination(item,parent,name)
+                UploadTarget::New{parent,name,..}=>destination(item,parent,name)
             }
         }).await?;
         if matches!(target, UploadTarget::Existing(_, _)) {

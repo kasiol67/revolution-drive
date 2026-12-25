@@ -12,7 +12,10 @@ use revolution_drive_i18n::Localizer;
 use tokio::sync::mpsc;
 
 use crate::ctx::runtime;
-use crate::{APP_ID, notifications::Badge};
+use crate::{
+    APP_ID,
+    notifications::{Badge, CATEGORY_COUNT},
+};
 use revolution_drive_composition::problems::{Category, title as issue_title};
 
 /// The project's tray icon, drawn in its own color while idle or syncing.
@@ -38,7 +41,9 @@ enum Symbol {
 fn symbol(badge: Badge, state: &str) -> Symbol {
     match badge.0 {
         Some(Category::Mass) => Symbol::Mass,
-        Some(Category::SignIn | Category::Storage | Category::Mount) => Symbol::Critical,
+        Some(Category::SignIn | Category::Storage | Category::Schedule | Category::Mount) => {
+            Symbol::Critical
+        }
         Some(Category::Conflict) => Symbol::Decision,
         Some(Category::Transfer | Category::Unconfirmed | Category::Download) => Symbol::Warning,
         Some(Category::Offline) => Symbol::Offline,
@@ -185,6 +190,7 @@ impl Tray {
                 let mut text = count(category);
                 for kind in [
                     Category::Mass,
+                    Category::Schedule,
                     Category::Mount,
                     Category::Storage,
                     Category::SignIn,
@@ -423,7 +429,7 @@ pub fn incident(app: &adw::Application, i18n: Localizer) {
         actions,
         icons: Icons::render(),
         badge: (Some(Category::Mass), {
-            let mut counts = [0; 10];
+            let mut counts = [0; CATEGORY_COUNT];
             counts[Category::Mass as usize] = 1;
             counts
         }),
@@ -461,12 +467,13 @@ mod tests {
             (Category::Transfer, Symbol::Warning),
             (Category::Unconfirmed, Symbol::Warning),
             (Category::Conflict, Symbol::Decision),
+            (Category::Schedule, Symbol::Critical),
             (Category::Storage, Symbol::Critical),
             (Category::Mount, Symbol::Critical),
             (Category::Offline, Symbol::Offline),
         ] {
             for state in [STATE_PAUSED, STATE_SYNCING, ""] {
-                let actual = symbol((Some(kind), [200; 10]), state);
+                let actual = symbol((Some(kind), [200; CATEGORY_COUNT]), state);
                 assert_eq!(actual, expected);
                 assert_ne!(actual.fallback(), Symbol::Normal.fallback());
                 for language in &languages {

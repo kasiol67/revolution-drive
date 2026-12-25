@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
+    /// Ordered Mirror ancestry, from the destination parent through
+    /// the selected folder. Empty for other operations and legacy rows.
+    pub route: Vec<DriveItemId>,
     /// Actual Mirror source. Historical operations can lack this evidence.
     pub source: Option<MirrorSource>,
     pub account: AccountId,
@@ -22,10 +25,27 @@ pub struct Intent {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operation {
+    /// Reserved identity. It is never a confirmed mapping by itself.
+    pub planned: Option<DriveItemId>,
+    pub patch: Option<PatchProof>,
     pub id: String,
     pub intent: Intent,
     pub attempts: u32,
     pub phase: String,
+}
+/// Private evidence for one update. Never include the marker in UI or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PatchProof {
+    pub route: Vec<DriveItemId>,
+    pub marker: String,
+    pub base: u64,
+    pub attempt: u32,
+    pub root: DriveItemId,
+}
+impl std::fmt::Debug for PatchProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PatchProof(redacted)")
+    }
 }
 #[derive(Debug)]
 pub enum Mapping {
@@ -133,6 +153,9 @@ impl Intent {
             .ok()
             .filter(|n| *n != 0)
     }
+    pub fn mirror_transfer(&self) -> bool {
+        self.stage.is_none() && matches!(self.action.as_str(), "create" | "update" | "mkdir")
+    }
     pub fn is_upload(&self) -> bool {
         matches!(
             self.action.as_str(),
@@ -140,13 +163,100 @@ impl Intent {
         )
     }
 }
+impl Operation {
+    pub fn budgeted(&self) -> bool {
+        self.intent.is_upload() || self.planned.is_some()
+    }
+}
+pub trait GenerationLease: Send {
+    fn report(
+        self: Box<Self>,
+        failure: Option<super::UploadFailure>,
+        project: bool,
+    ) -> Result<(), PortError>;
+}
+/// Short device lease held only during native allocation. Do not retain
+/// this lock across any await, network request or journal operation.
+pub trait CopyCapacity: Send {
+    fn device(&self) -> u64;
+    fn track(self: Box<Self>, bytes: u64) -> Result<Box<dyn CopyBalance>, PortError>;
+}
+/// A live copy that needs a reservation until its bytes reach the filesystem.
+pub trait CopyBalance: Send + Sync {
+    fn recheck(&mut self, unwritten: u64) -> Result<(), PortError>;
+}
 pub trait Journal: Send + Sync {
+    /// A live session may consume only an existing write's shared budget.
+    fn prepare_patch(
+        &self,
+        _op: &Operation,
+        _root: &DriveItemId,
+        _base: u64,
+        _route: &[DriveItemId],
+    ) -> Result<PatchProof, PortError> {
+        Err(PortError::isolation())
+    }
+    fn sending(&self, _id: &DriveItemId) -> Result<Operation, PortError> {
+        Err(PortError::isolation())
+    }
+    fn interrupted(&self, _op: &Operation, _minimum: u64) -> Result<u64, PortError> {
+        Err(PortError::isolation())
+    }
+    fn probe_session(&self, _op: &Operation) -> Result<(), PortError> {
+        Err(PortError::isolation())
+    }
+    fn folder_lease(&self, _owner: &AccountId) -> Result<Box<dyn Send + Sync>, PortError> {
+        Err(PortError::isolation())
+    }
+    /// Consult the same shared generation schedule before provider preflight.
+    /// A bound identity, a receipt or an existing update needs no new ID.
+    fn allocation_ready(&self, _owner: &AccountId) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn parent_ready(&self, _owner: &AccountId, _parent: &DriveItemId) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn parent_result(
+        &self,
+        _owner: &AccountId,
+        _parent: &DriveItemId,
+        _failure: Option<super::UploadFailure>,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn check_request(&self, _owner: &AccountId) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn throttle(&self, _owner: &AccountId, _delay: u64, _project: bool) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn begin_generation(
+        &self,
+        _owner: &AccountId,
+    ) -> Result<Option<Box<dyn GenerationLease>>, PortError> {
+        Ok(None)
+    }
+    fn bind(&self, _op: &Operation, _id: &DriveItemId) -> Result<Operation, PortError> {
+        Err(PortError::isolation())
+    }
+    fn finish_sync(&self) -> Result<(), PortError> {
+        Ok(())
+    }
     /// Only a new worker holding the same exclusive account or stage claim may
     /// retire the abandoned sending state. It cannot grant dispatch permission.
     fn abandoned(&self, op: &Operation) -> Result<(), PortError>;
     fn due(&self, op: &Operation) -> Result<bool, PortError>;
     /// Claims a read-only round. Never return an uncertain request to dispatch.
     fn verify_upload(&self, op: &Operation) -> Result<(), PortError>;
+    /// Record the result of a GET already attempted before opening any
+    /// update session. A denied admission never consumes a round.
+    fn preflight_failed(
+        &self,
+        _op: &Operation,
+        _failure: super::UploadFailure,
+    ) -> Result<(), PortError> {
+        Err(PortError::isolation())
+    }
     fn upload_failed(&self, op: &Operation, failure: super::UploadFailure)
     -> Result<(), PortError>;
 
@@ -156,18 +266,50 @@ pub trait Journal: Send + Sync {
     fn review_copy_confirmed(&self, _intent: &Intent) -> Result<bool, PortError> {
         Err(PortError::isolation())
     }
+    fn copy_error(&self, _path: &std::path::Path, _bytes: u64, error: PortError) -> PortError {
+        error
+    }
+    fn destination_capacity(
+        &self,
+        _path: &std::path::Path,
+        _bytes: u64,
+    ) -> Result<Box<dyn CopyCapacity>, PortError> {
+        Err(PortError::isolation())
+    }
+    fn displaced_capacity(&self, _bytes: u64) -> Result<Box<dyn CopyCapacity>, PortError> {
+        Err(PortError::isolation())
+    }
     fn displaced(
+        &self,
+        owner: &AccountId,
+        row: &Reviewed,
+        bytes: u64,
+        digest: &str,
+    ) -> Result<PathBuf, PortError> {
+        self.prepare_displaced(owner, row, bytes, digest, None)
+            .map(|p| p.0)
+    }
+    fn prepare_displaced(
         &self,
         _owner: &AccountId,
         _row: &Reviewed,
         _bytes: u64,
         _digest: &str,
-    ) -> Result<PathBuf, PortError> {
+        _follow: Option<(&std::path::Path, u64)>,
+    ) -> Result<(PathBuf, bool), PortError> {
         Err(PortError::isolation())
     }
 
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError>;
     fn observe(&self, account: &AccountId, changes: &[(String, Change)]) -> Result<(), PortError>;
+    /// Confirmation and removal of a Stream stage use different stores.
+    fn completed_stage(
+        &self,
+        _owner: &AccountId,
+        _key: &str,
+    ) -> Result<Option<Operation>, PortError> {
+        Ok(None)
+    }
     fn pending(&self, account: &AccountId) -> Result<Vec<Operation>, PortError>;
     /// Queue the exact intent before any transfer. Replanning cannot replace an uncertain attempt.
     fn enqueue(&self, intent: Intent) -> Result<Operation, PortError>;
@@ -222,6 +364,7 @@ impl Intent {
     ) -> Self {
         let coordinate = parent.or(id).map_or("", DriveItemId::as_str);
         Self {
+            route: Vec::new(),
             source: None,
             account: account.clone(),
             action: action.into(),
@@ -279,6 +422,11 @@ impl Intent {
             }
             return Ok(result);
         };
+        let operation = self.queue(journal)?;
+        Self::execute(journal, operation, request, identify).await
+    }
+
+    pub(crate) fn queue(&self, journal: &dyn Journal) -> Result<Operation, PortError> {
         let kind = match self.action.as_str() {
             "stream-update" => Change::Replacement,
             "stream-trash" => Change::Deletion,
@@ -296,7 +444,36 @@ impl Intent {
             changes.push((format!("id:{id}"), Change::Deletion));
         }
         journal.observe(&self.account, &changes)?;
-        let operation = journal.enqueue(self)?;
+        journal.enqueue(self.clone())
+    }
+
+    pub(crate) async fn send_queued<T>(
+        &self,
+        journal: Option<&dyn Journal>,
+        queued: Option<Operation>,
+        request: impl Future<Output = Result<T, PortError>> + Send,
+        identify: impl FnOnce(&T) -> Result<DriveItemId, PortError> + Send,
+    ) -> Result<T, PortError> {
+        match queued {
+            Some(op) => {
+                Self::execute(
+                    journal.ok_or_else(PortError::isolation)?,
+                    op,
+                    request,
+                    identify,
+                )
+                .await
+            }
+            None => self.clone().send(journal, request, identify).await,
+        }
+    }
+
+    pub(crate) async fn execute<T>(
+        journal: &dyn Journal,
+        operation: Operation,
+        request: impl Future<Output = Result<T, PortError>> + Send,
+        identify: impl FnOnce(&T) -> Result<DriveItemId, PortError> + Send,
+    ) -> Result<T, PortError> {
         journal.dispatch(&operation)?;
         match request
             .await
@@ -310,7 +487,7 @@ impl Intent {
                 Ok(value)
             }
             Err(error) => {
-                if operation.intent.is_upload() {
+                if operation.budgeted() {
                     journal.upload_failed(&operation, error.upload_failure())?
                 } else {
                     journal.uncertain(&operation)?

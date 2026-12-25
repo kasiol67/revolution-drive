@@ -95,8 +95,12 @@ def startup():
     assert probe.returncode == 1 and not list(Path.home().rglob("*.sqlite3"))
     sp.run([cli,"initialize"],check=True,timeout=15,capture_output=True)
     assert sp.run([cli,"initialize"],timeout=15,capture_output=True).returncode == 1
-    sp.run([cli,"backup"],check=True,timeout=15,capture_output=True)
-    assert len(list(Path.home().rglob("backups/manual/*.json"))) == 1
+    import json
+    assert sp.run([cli,"backup"],timeout=15,capture_output=True).returncode == 2
+    assert not list(Path.home().rglob("backups/manual/*"))
+    report = json.loads(sp.check_output([cli,"diagnostics"],timeout=15))
+    assert report["state_verified"] and report["backups_verified"] >= 1
+    assert list(Path.home().rglob("backups/hourly/*.json"))
     for locale, default in (("en_US.UTF-8","en-US"),("pl_PL.UTF-8","pl")):
         catalog=LOCALES/effective(locale,default)/"main.ftl"
         expected=re.search(r"^cli-account-list-empty = (.+)$",catalog.read_text(),re.M)[1]
@@ -116,7 +120,8 @@ def startup():
             assert result.strip()==b"()" and gui.poll() is None
             client=["gdbus","call","--session","--dest","io.github.kasiol67.RevolutionDrive",
                     "--object-path","/io/github/kasiol67/RevolutionDrive","--method"]
-            assert b"open-problem" in sp.check_output(client+["org.gtk.Actions.List"],timeout=10)
+            actions=sp.check_output(client+["org.gtk.Actions.List"],timeout=10)
+            assert b"open-problem" in actions and b"protection" in actions and b"backup" not in actions
             for _ in range(2):
                 result=sp.check_output(client+["org.gtk.Actions.Activate","open-problem","[<'invalid'>]","{}"],timeout=10)
                 assert result.strip()==b"()" and gui.poll() is None
@@ -229,7 +234,8 @@ def recovery():
             return result.stdout
 
         run("initialize")
-        run("backup")
+        run("backup", expected=2)
+        assert not list(home.rglob("backups/manual/*"))
         profile = home / "data/revolution-drive"
         db = profile / "state.sqlite3"
         marker = profile / "recovery.json"
@@ -298,7 +304,8 @@ def paused_actions():
         client = ["gdbus","call","--session","--dest",app,"--object-path",
                   "/io/github/kasiol67/RevolutionDrive","--method"]
         names = sp.check_output(client+["org.gtk.Actions.List"],timeout=5)
-        for action,args in [("diagnostics","[]"),("open-problem","[<'invalid'>]"),("problems","[]")]:
+        assert all(retired not in names for retired in (b"'backup'", b"'create-backup'", b"'delete-backup'", b"'schedule-backup'"))
+        for action,args in [("diagnostics","[]"),("protection","[]"),("open-problem","[<'invalid'>]"),("problems","[]")]:
             assert action.encode() in names
             result = sp.check_output(client+["org.gtk.Actions.Activate",action,args,"{}"],timeout=5)
             assert result.strip()==b"()" and gui.poll() is None

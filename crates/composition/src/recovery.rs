@@ -76,13 +76,15 @@ impl Session {
         }
         let accounts = TomlAccountRepository::in_config_dir().ok_or_else(blocked)?;
         let valid = accounts.revision().map_err(|_| blocked())?;
+        let root = active_data().ok_or_else(blocked)?;
+        let limits = revolution_drive_adapter_sqlite::RecoveryLimits(root.clone());
         let mut session = Self {
-            root: active_data().ok_or_else(blocked)?,
+            root,
             accounts,
             valid,
             settings: active_settings(i18n)?,
             tokens: recovery_tokens(i18n)?,
-            drive: GoogleDrive::new(http_client()),
+            drive: GoogleDrive::new(http_client()).with_limits(limits),
             report: None,
             independent_pause: true,
         };
@@ -117,10 +119,27 @@ impl Session {
             ],
         );
         let interval = r.restored_commits.map_or_else(
-            || i18n.tr("review-generation"),
+            || {
+                r.unverified.map_or_else(
+                    || i18n.tr("review-generation"),
+                    |(start, end)| {
+                        i18n.tr_args(
+                            "diag-gap",
+                            [
+                                ("start", start.to_string().into()),
+                                ("end", end.to_string().into()),
+                            ],
+                        )
+                    },
+                )
+            },
             |n| i18n.tr_args("diag-recovered", [("count", n.into())]),
         );
-        format!("{summary}\n{interval}")
+        let receipts = i18n.tr_args(
+            "diag-recovered-creates",
+            [("count", report.recovered_creates().into())],
+        );
+        format!("{summary}\n{interval}\n{receipts}")
     }
     pub fn description(d: &Difference, lang: &Localizer) -> String {
         if let Some(key) = d.reason

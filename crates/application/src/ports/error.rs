@@ -7,7 +7,39 @@ use thiserror::Error;
 #[error(transparent)]
 pub struct PortError(Box<dyn Error + Send + Sync>);
 
+/// A capacity check declined an allocation before creating its destination.
+/// Retry only after all dispatch guards have been checked again.
+#[derive(Debug, Error)]
+#[error("space.reserve")]
+pub struct SpaceDeferred;
+#[derive(Debug, Error)]
+#[error("upload.cooldown")]
+struct Cooldown(u64);
 impl PortError {
+    /// A shared schedule rejected the call before it reached the provider.
+    pub fn cooldown(seconds: u64) -> Self {
+        Self::new(Cooldown(seconds))
+    }
+    pub fn deferred_request(&self) -> bool {
+        self.0.is::<Cooldown>()
+    }
+    pub fn allocation_error(&self) -> Option<std::io::ErrorKind> {
+        match self.0.downcast_ref::<std::io::Error>()?.kind() {
+            cause @ (std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => {
+                Some(cause)
+            }
+            _ => None,
+        }
+    }
+    pub fn space_deferred(&self) -> bool {
+        self.0.is::<SpaceDeferred>()
+    }
+    pub fn contended(&self) -> bool {
+        matches!(
+            self.0.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        )
+    }
     pub fn new(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self(source.into())
     }
@@ -80,7 +112,36 @@ impl PortError {
             ..self.upload_failure()
         })
     }
+    /// A later verification failure cannot erase an earlier possible effect.
+    pub fn after_dispatch(self) -> Self {
+        let f = self.upload_failure();
+        if !f.before_send && !f.rejected {
+            return self;
+        }
+        Self::new(UploadFailure {
+            before_send: false,
+            rejected: false,
+            ..f
+        })
+    }
+    pub fn project_limited(self) -> Self {
+        Self::new(Project(self.upload_failure()))
+    }
+    pub fn is_project_limit(&self) -> bool {
+        self.0.is::<Project>()
+    }
     pub fn upload_failure(&self) -> UploadFailure {
+        if let Some(wait) = self.0.downcast_ref::<Cooldown>() {
+            return UploadFailure {
+                delay: wait.0,
+                permanent: false,
+                before_send: false,
+                rejected: false,
+            };
+        }
+        if let Some(project) = self.0.downcast_ref::<Project>() {
+            return project.0;
+        }
         self.0
             .downcast_ref::<UploadFailure>()
             .copied()
@@ -92,3 +153,7 @@ impl PortError {
             })
     }
 }
+
+#[derive(Debug, Error)]
+#[error("upload.quota")]
+struct Project(UploadFailure);

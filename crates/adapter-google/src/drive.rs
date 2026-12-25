@@ -19,7 +19,9 @@ const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 32 * 256 * 1024;
 const ABOUT_FIELDS: &str = "user(displayName,emailAddress,permissionId),storageQuota(limit,usage)";
 const FILE_FIELDS: &str = "id,name,trashed,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,\
-     capabilities(canDownload,canEdit,canTrash,canRemoveMyDriveParent)";
+     capabilities(canDownload,canEdit,canTrash,canRemoveMyDriveParent,canAddChildren)";
+const PROOF_FIELDS: &str = "id,name,trashed,mimeType,size,md5Checksum,sha256Checksum,modifiedTime,parents,webViewLink,driveId,version,lastModifyingUser(me),appProperties,capabilities(canEdit,canDownload,canTrash,canRemoveMyDriveParent)";
+const ATTEMPT: &str = "rdUpdateAttempt";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 /// Docs, Sheets, Slides, Forms, Drawings…: no downloadable content.
@@ -31,9 +33,26 @@ enum TrashReceipt {
     StatusOnly,
 }
 
+// The session transport is private. Production constructs the callbacks
+// only after checking the provider URL and resolving the durable claim.
+struct SessionChecks<V, I, P> {
+    validate: V,
+    interrupted: I,
+    probe: P,
+}
+
+type Pause = (std::time::Instant, u64);
+type AccountPauses = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<AccountId, Pause>>>;
+fn remaining((at, delay): Pause) -> u64 {
+    delay.saturating_sub(at.elapsed().as_secs())
+}
+
 /// Google Drive API v3 client.
 #[derive(Clone)]
 pub struct GoogleDrive {
+    limits: Option<std::sync::Arc<dyn revolution_drive_application::ports::RequestLimits>>,
+    project_pause: std::sync::Arc<std::sync::Mutex<Option<Pause>>>,
+    account_pauses: AccountPauses,
     journal: Option<std::sync::Arc<dyn revolution_drive_application::ports::Journal>>,
     http: oauth2::reqwest::Client,
 }
@@ -42,8 +61,18 @@ impl GoogleDrive {
     pub fn new(http: oauth2::reqwest::Client) -> Self {
         Self {
             http,
+            limits: None,
             journal: None,
+            project_pause: Default::default(),
+            account_pauses: Default::default(),
         }
+    }
+    pub fn with_limits(
+        mut self,
+        limits: impl revolution_drive_application::ports::RequestLimits + 'static,
+    ) -> Self {
+        self.limits = Some(std::sync::Arc::new(limits));
+        self
     }
     pub fn with_journal(
         mut self,
@@ -52,13 +81,363 @@ impl GoogleDrive {
         self.journal = Some(journal);
         self
     }
-    fn check_dispatch(&self) -> Result<(), PortError> {
+    fn local_policy(&self, owner: Option<&AccountId>) -> Result<(), PortError> {
+        let global = self
+            .project_pause
+            .lock()
+            .map_err(|_| PortError::isolation())?
+            .map_or(0, remaining);
+        let mut pauses = self
+            .account_pauses
+            .lock()
+            .map_err(|_| PortError::isolation())?;
+        pauses.retain(|_, wait| remaining(*wait) > 0);
+        let account = owner
+            .and_then(|id| pauses.get(id))
+            .copied()
+            .map_or(0, remaining);
+        let delay = global.max(account);
+        if delay > 0 {
+            return Err(PortError::cooldown(delay));
+        }
+        Ok(())
+    }
+    fn check_dispatch(&self, token: &AccessToken) -> Result<(), PortError> {
+        self.local_policy(token.owner())?;
+        if let (Some(limits), Some(owner)) = (&self.limits, token.owner()) {
+            limits.check(owner)?;
+        }
+        if let (Some(journal), Some(owner)) = (&self.journal, token.owner()) {
+            journal.check_request(owner)?;
+        }
         if let Some(journal) = &self.journal {
             journal.check()?
         }
         Ok(())
     }
 
+    async fn limited(
+        &self,
+        owner: Option<&AccountId>,
+        response: oauth2::reqwest::Response,
+        opening: bool,
+    ) -> Result<(PortError, bool), PortError> {
+        let status = response.status();
+        let retry = response.headers().contains_key(header::RETRY_AFTER);
+        let (error, project) = provider_failure(response, opening).await;
+        let failure = error.upload_failure();
+        if !failure.permanent
+            && (status == StatusCode::FORBIDDEN
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+                || retry)
+        {
+            // Gate all local transports before attempting durable publication.
+            // A second reply cannot shorten a provider deadline.
+            let delay = failure.delay.max(5);
+            let wait = (std::time::Instant::now(), delay);
+            if project {
+                let mut pause = self
+                    .project_pause
+                    .lock()
+                    .map_err(|_| PortError::isolation())?;
+                if pause.is_none_or(|old| remaining(old) <= delay) {
+                    *pause = Some(wait);
+                }
+            } else if let Some(id) = owner {
+                let mut pauses = self
+                    .account_pauses
+                    .lock()
+                    .map_err(|_| PortError::isolation())?;
+                if pauses.get(id).is_none_or(|old| remaining(*old) <= delay) {
+                    pauses.insert(id.clone(), wait);
+                }
+            }
+            if let Some(id) = owner {
+                let saved = self
+                    .journal
+                    .as_ref()
+                    .map(|j| j.throttle(id, failure.delay, project))
+                    .transpose();
+                let restored = self
+                    .limits
+                    .as_ref()
+                    .map(|l| l.delay(id, failure.delay, project))
+                    .transpose();
+                // Do not continue a session on a failed publication. Preserve
+                // the original scope and deadline for the caller's budget.
+                if saved.is_err() || restored.is_err() {
+                    return Err(if project {
+                        error.project_limited()
+                    } else {
+                        error
+                    });
+                }
+            }
+        }
+        Ok((error, project))
+    }
+    async fn response(
+        &self,
+        token: &AccessToken,
+        response: oauth2::reqwest::Response,
+        opening: bool,
+    ) -> Result<oauth2::reqwest::Response, PortError> {
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            token.reject();
+            return Err(PortError::revoked());
+        }
+        if status.is_success() {
+            token.accepted();
+            return Ok(response);
+        }
+        let (error, project) = self.limited(token.owner(), response, opening).await?;
+        Err(if project {
+            error.project_limited()
+        } else {
+            error
+        })
+    }
+    async fn patch_base(
+        &self,
+        token: &AccessToken,
+        prior: &DriveItem,
+        proof: Option<&revolution_drive_application::ports::PatchProof>,
+    ) -> Result<(), PortError> {
+        let proof = proof.ok_or_else(PortError::isolation)?;
+        let active = self
+            .journal
+            .as_ref()
+            .ok_or_else(PortError::isolation)?
+            .sending(&prior.id)?;
+        if active.patch.as_ref() != Some(proof)
+            || (active.intent.action == "update" && proof.route.is_empty())
+        {
+            return Err(PortError::isolation());
+        }
+        let root = revolution_drive_application::ports::creation_route(
+            self,
+            token,
+            prior.parents.first().ok_or_else(PortError::isolation)?,
+            &proof.route,
+        )
+        .await?;
+        if root.root != proof.root {
+            return Err(PortError::isolation());
+        }
+        let (current, base) = self.recovery_item(token, &prior.id, &root).await?;
+        if base != Some(proof.base) || current != *prior {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+    async fn validate_creation(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        parent: &DriveItemId,
+        name: &str,
+    ) -> Result<(), PortError> {
+        let journal = self.journal.as_ref().ok_or_else(PortError::isolation)?;
+        let active = journal.sending(id)?;
+        if active.planned.as_ref() != Some(id)
+            || active.intent.parent.as_ref() != Some(parent)
+            || active.intent.provider_name.as_deref() != Some(name)
+        {
+            return Err(PortError::isolation());
+        }
+        let root = revolution_drive_application::ports::receipt_route(
+            self,
+            token,
+            parent,
+            &active.intent.route,
+        )
+        .await?;
+        if (matches!(active.intent.action.as_str(), "mkdir" | "create")
+            && active.intent.route.is_empty())
+            || root.root.as_str() != active.intent.drive
+        {
+            return Err(PortError::isolation());
+        }
+        if journal.sending(id)? != active {
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+    async fn writable_parent(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<DriveItem, PortError> {
+        let file: LiveFile = self
+            .get(
+                token,
+                endpoint(&["files", parent.as_str()]),
+                &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        let allowed = file
+            .file
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.can_add_children);
+        let item = file.matching(parent)?;
+        if item.kind != ItemKind::Folder {
+            return Err(PortError::isolation());
+        }
+        if allowed != Some(true) {
+            return Err(PortError::new(
+                revolution_drive_application::ports::UploadFailure {
+                    permanent: allowed == Some(false),
+                    rejected: true,
+                    before_send: true,
+                    delay: 0,
+                },
+            ));
+        }
+        Ok(item)
+    }
+
+    fn create_metadata(
+        planned: Option<&DriveItemId>,
+        parent: &DriveItemId,
+        name: &str,
+        modified: &str,
+    ) -> Result<serde_json::Value, PortError> {
+        let id = planned
+            .filter(|id| revolution_drive_application::ports::valid_id(id))
+            .ok_or_else(PortError::isolation)?;
+        Ok(
+            serde_json::json!({"id":id.as_str(),"name":name,"parents":[parent.as_str()],"modifiedTime":modified}),
+        )
+    }
+    async fn start_session(
+        &self,
+        token: &AccessToken,
+        method: Method,
+        url: Url,
+        metadata: serde_json::Value,
+        size: u64,
+    ) -> Result<String, PortError> {
+        let query = [
+            ("uploadType", "resumable"),
+            ("fields", PROOF_FIELDS),
+            ("supportsAllDrives", "true"),
+        ];
+        let response = self
+            .http
+            .request(method, url)
+            .query(&query)
+            .bearer_auth(token.secret())
+            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+            .header("X-Upload-Content-Length", size)
+            .body(
+                serde_json::to_vec(&metadata)
+                    .map_err(|_| PortError::new("drive.request_failed"))?,
+            )
+            .send()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let response = self.response(token, response, true).await?;
+        let session = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| PortError::new("upload session without location"))?
+            .to_owned();
+        Ok(session)
+    }
+    async fn generate_at(
+        &self,
+        token: &AccessToken,
+        count: usize,
+        url: Url,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        if !(1..=100).contains(&count) {
+            return Err(PortError::isolation());
+        }
+        token.check().await?;
+        self.check_dispatch(token)?;
+        let mut response = self
+            .http
+            .get(url)
+            .query(&[
+                ("space", "drive"),
+                ("type", "files"),
+                ("count", &count.to_string()),
+            ])
+            .bearer_auth(token.secret())
+            .send()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            if status == StatusCode::UNAUTHORIZED {
+                token.reject();
+                return Err(PortError::revoked());
+            }
+            let (error, project) = self
+                .limited(token.owner(), response, true)
+                .await
+                .unwrap_or_else(|e| {
+                    let project = e.is_project_limit();
+                    (e, project)
+                });
+            let error = error.before_upload();
+            return Err(if project {
+                error.project_limited()
+            } else {
+                error
+            });
+        }
+        #[derive(Deserialize)]
+        struct Generated {
+            kind: String,
+            space: String,
+            ids: Vec<String>,
+        }
+        let body = bounded_body(&mut response, 128 * 1024).await?;
+        let result: Generated =
+            serde_json::from_slice(&body).map_err(|_| PortError::new("drive.invalid_ids"))?;
+        let ids = result
+            .ids
+            .into_iter()
+            .map(DriveItemId::new)
+            .collect::<Vec<_>>();
+        if result.kind != "drive#generatedIds"
+            || result.space != "drive"
+            || ids.len() != count
+            || ids
+                .iter()
+                .any(|id| !revolution_drive_application::ports::valid_id(id))
+            || ids.iter().collect::<std::collections::HashSet<_>>().len() != count
+        {
+            return Err(PortError::new("drive.invalid_ids"));
+        }
+        token.check().await?;
+        token.accepted();
+        Ok(ids)
+    }
+
+    async fn personal_root(&self, token: &AccessToken) -> Result<Drive, PortError> {
+        let root: LiveFile = self
+            .get(
+                token,
+                endpoint(&["files", "root"]),
+                &[("fields", FILE_FIELDS)],
+            )
+            .await?;
+        let root = root.active()?;
+        if root.kind != ItemKind::Folder || root.id.as_str().is_empty() || !root.parents.is_empty()
+        {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        Ok(Drive {
+            root: root.id,
+            kind: DriveKind::MyDrive,
+        })
+    }
     async fn item_at(
         &self,
         token: &AccessToken,
@@ -151,7 +530,7 @@ impl GoogleDrive {
         query: &[(&str, &str)],
     ) -> Result<T, PortError> {
         token.check().await?;
-        self.check_dispatch()?;
+        self.check_dispatch(token)?;
         let response = self
             .http
             .get(url)
@@ -160,7 +539,7 @@ impl GoogleDrive {
             .send()
             .await
             .map_err(|_| PortError::new("drive.request_failed"))?;
-        let response = check_status(token, response).await?;
+        let response = self.response(token, response, false).await?;
         let body = response
             .bytes()
             .await
@@ -177,8 +556,21 @@ impl GoogleDrive {
         query: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<T, PortError> {
+        self.send_checked(token, method, url, query, body, &|| Ok(()))
+            .await
+    }
+    async fn send_checked<T: DeserializeOwned>(
+        &self,
+        token: &AccessToken,
+        method: Method,
+        url: Url,
+        query: &[(&str, &str)],
+        body: &serde_json::Value,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> Result<T, PortError> {
         token.check().await?;
-        self.check_dispatch()?;
+        self.check_dispatch(token)?;
+        guard().map_err(PortError::before_upload)?;
         let response = self
             .http
             .request(method, url)
@@ -189,7 +581,7 @@ impl GoogleDrive {
             .send()
             .await
             .map_err(|_| PortError::new("drive.request_failed"))?;
-        let response = check_status(token, response).await?;
+        let response = self.response(token, response, false).await?;
         let bytes = response
             .bytes()
             .await
@@ -198,6 +590,20 @@ impl GoogleDrive {
     }
 
     /// Sends the content of a resumable upload session, piece by piece.
+    async fn status_at(
+        &self,
+        session: &str,
+        size: u64,
+    ) -> Result<oauth2::reqwest::Response, PortError> {
+        self.http
+            .put(session)
+            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+            .header(header::CONTENT_LENGTH, 0)
+            .send()
+            .await
+            .map_err(|_| PortError::new("drive.request_failed"))
+    }
+
     async fn send_content<R: FileReader>(
         &self,
         token: &AccessToken,
@@ -216,12 +622,85 @@ impl GoogleDrive {
         {
             return Err(PortError::new("drive.invalid_session"));
         }
+        let id = match target {
+            UploadTarget::Existing(prior, _) => &prior.id,
+            UploadTarget::New { planned, .. } => planned.ok_or_else(PortError::isolation)?,
+        };
+        let journal = self.journal.as_ref().ok_or_else(PortError::isolation)?;
+        let op = journal.sending(id)?;
+        let proof = content.patch_proof().cloned();
+        let checks = SessionChecks {
+            validate: || async {
+                if let UploadTarget::New { parent, name, .. } = target {
+                    self.validate_creation(token, id, parent, name).await?
+                }
+                if let UploadTarget::Existing(prior, None) = target {
+                    target.check_existing(&self.item(token, &prior.id).await?)?
+                }
+                if let UploadTarget::Existing(prior, _) = target {
+                    self.patch_base(token, prior, proof.as_ref()).await?;
+                }
+                target.check_reviewed(self, token).await?;
+                token.check().await?;
+                self.check_dispatch(token)?;
+                if journal.sending(id)? != op {
+                    return Err(PortError::isolation());
+                }
+
+                Ok(())
+            },
+            interrupted: |minimum| journal.interrupted(&op, minimum),
+            probe: || journal.probe_session(&op),
+        };
+        self.transfer_chunks(token, session, size, content, checks)
+            .await
+    }
+
+    async fn transfer_chunks<R, V, I, P, F>(
+        &self,
+        token: &AccessToken,
+        session: &str,
+        size: u64,
+        content: &mut R,
+        checks: SessionChecks<V, I, P>,
+    ) -> Result<LiveFile, PortError>
+    where
+        R: FileReader,
+        V: Fn() -> F + Send + Sync,
+        F: std::future::Future<Output = Result<(), PortError>> + Send,
+        I: Fn(u64) -> Result<u64, PortError> + Send + Sync,
+        P: Fn() -> Result<(), PortError> + Send + Sync,
+    {
+        let mut status = false;
+        use sha2::{Digest, Sha256};
+        let mut checksum = Sha256::new();
         let mut buf = vec![0; UPLOAD_CHUNK];
         let mut sent: u64 = 0;
+        let mut pending = 0;
         loop {
-            let read = content.read(&mut buf).await?;
-            if (read as u64) > size.saturating_sub(sent) {
-                return Err(PortError::isolation());
+            let mut read: usize = std::mem::take(&mut pending);
+            if !status {
+                // A 308 may split a nonfinal chunk at any byte. Retain the
+                // suffix and fill the rest from the source, also on short
+                // reads. Only newly read bytes contribute to the checksum.
+                // A status probe must refer to the prior request alone.
+                let remaining = size.checked_sub(sent).ok_or_else(PortError::isolation)?;
+                while read < buf.len() && ((read as u64) < remaining || size == 0) {
+                    let tail = &mut buf[read..];
+                    let n = content.read(tail).await?;
+                    if n == 0 {
+                        if remaining == 0 {
+                            break;
+                        }
+                        return Err(PortError::new("file shrank during upload"));
+                    }
+                    let bytes = tail.get(..n).ok_or_else(PortError::isolation)?;
+                    read += n;
+                    if read as u64 > remaining {
+                        return Err(PortError::isolation());
+                    }
+                    checksum.update(bytes);
+                }
             }
             let range = match read {
                 0 if sent == size => format!("bytes */{size}"),
@@ -230,44 +709,96 @@ impl GoogleDrive {
             };
             // The session may already have accepted some bytes. A
             // rejected continuation must retain its uncertain outcome.
-            target.check_reviewed(self, token).await?;
-            token.check().await?;
-            self.check_dispatch()?;
+            (checks.validate)().await?;
             content.check_source()?;
-            let response = self
-                .http
-                .put(session)
-                .header(header::CONTENT_RANGE, range)
-                // Not implied for an empty body, and Drive requires it.
-                .header(header::CONTENT_LENGTH, read)
-                .body(buf[..read].to_vec())
-                .send()
-                .await
-                .map_err(|_| PortError::new("drive.request_failed"))?;
-            sent += read as u64;
-            if response.status() == StatusCode::PERMANENT_REDIRECT {
-                if read == 0
-                    || sent >= size
-                    || response
-                        .headers()
-                        .get(header::RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        != Some(format!("bytes=0-{}", sent - 1).as_str())
-                {
-                    return Err(PortError::isolation());
+            let probing = status;
+            let response = if probing {
+                // A failed probe exits to ordinary read-only object verification.
+                (checks.probe)()?;
+                token.check().await?;
+                self.check_dispatch(token)?;
+                content.check_source()?;
+                status = false;
+                self.status_at(session, size).await?
+            } else {
+                let result = self
+                    .http
+                    .put(session)
+                    .header(header::CONTENT_RANGE, range)
+                    .header(header::CONTENT_LENGTH, read)
+                    .body(buf[..read].to_vec())
+                    .send()
+                    .await;
+                match result {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        let wait = (checks.interrupted)(0)?;
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        status = true;
+                        pending = read;
+                        continue;
+                    }
                 }
+            };
+            if !probing && response.status().is_server_error() {
+                // Content may have reached Drive even on a server error.
+                // Apply the shared policy before recording a status round.
+                // A failed probe itself falls back to object verification.
+                let (error, _) = self.limited(token.owner(), response, false).await?;
+                let failure = error.upload_failure();
+                if failure.permanent {
+                    return Err(error);
+                }
+                let wait = (checks.interrupted)(failure.delay).map_err(|_| error)?;
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                status = true;
+                pending = read;
                 continue;
             }
-            let response = upload_status(token, response, false).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                // An expired session says nothing about the object.
+                return Err(provider_failure(response, false).await.0);
+            }
+            let end = sent + read as u64;
+            if response.status() == StatusCode::PERMANENT_REDIRECT {
+                let offset = acknowledged(response.headers(), sent, end)?;
+                if offset >= size || read == 0 {
+                    return Err(PortError::isolation());
+                }
+                if offset == sent && !probing {
+                    let wait = (checks.interrupted)(0)?;
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    status = true;
+                }
+                pending = (end - offset) as usize;
+                buf.copy_within(read - pending..read, 0);
+                sent = offset;
+                continue;
+            }
+            sent = end;
+            if response.status().is_success()
+                && !matches!(response.status(), StatusCode::OK | StatusCode::CREATED)
+            {
+                return Err(PortError::isolation());
+            }
+            let response = self.response(token, response, false).await?;
             if sent != size {
                 return Err(PortError::isolation());
             }
-            let bytes = response
-                .bytes()
-                .await
+            let mut response = response;
+            let bytes = bounded_body(&mut response, 128 * 1024).await?;
+            let receipt: LiveFile = serde_json::from_slice(&bytes)
                 .map_err(|_| PortError::new("drive.request_failed"))?;
-            return serde_json::from_slice(&bytes)
-                .map_err(|_| PortError::new("drive.request_failed"));
+            if receipt
+                .file
+                .sha256_checksum
+                .as_ref()
+                .is_some_and(|v| *v != format!("{:x}", checksum.finalize()))
+            {
+                return Err(PortError::isolation());
+            }
+            content.check_source()?;
+            return Ok(receipt);
         }
     }
 
@@ -314,17 +845,70 @@ fn backoff(value: &str, now: i64) -> Option<u64> {
     Some(time.as_second().saturating_sub(now).max(0) as u64)
 }
 
-async fn upload_status(
-    token: &AccessToken,
-    response: oauth2::reqwest::Response,
-    opening: bool,
-) -> Result<oauth2::reqwest::Response, PortError> {
-    let status = response.status();
-    if status.is_success() || status == StatusCode::UNAUTHORIZED {
-        return check_status(token, response).await;
+fn acknowledged(headers: &header::HeaderMap, start: u64, end: u64) -> Result<u64, PortError> {
+    let mut ranges = headers.get_all(header::RANGE).iter();
+    let next = match ranges.next() {
+        None => 0,
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("bytes=0-"))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(PortError::isolation)?,
+    };
+    if ranges.next().is_some() || !(start..=end).contains(&next) {
+        return Err(PortError::isolation());
     }
-    Err(request_failure(status, response.headers(), opening))
+    Ok(next)
 }
+
+async fn bounded_body(
+    response: &mut oauth2::reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, PortError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| PortError::new("drive.request_failed"))?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(PortError::new("drive.request_failed"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn provider_failure(
+    mut response: oauth2::reqwest::Response,
+    opening: bool,
+) -> (PortError, bool) {
+    let status = response.status();
+    let mut project = false;
+    let mut code = status;
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) && let Ok(body) = bounded_body(&mut response, 16 * 1024).await
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(errors) = value.pointer("/error/errors").and_then(|v| v.as_array())
+        && !errors.is_empty()
+        && errors.iter().all(|e| {
+            matches!(
+                e["reason"].as_str(),
+                Some("rateLimitExceeded" | "userRateLimitExceeded")
+            )
+        })
+    {
+        project = errors.iter().any(|e| e["reason"] == "rateLimitExceeded");
+        code = StatusCode::TOO_MANY_REQUESTS;
+    }
+    (request_failure(code, response.headers(), opening), project)
+}
+
 fn request_failure(status: StatusCode, headers: &header::HeaderMap, opening: bool) -> PortError {
     let delay = headers.get(header::RETRY_AFTER).map_or(Some(0), |header| {
         header
@@ -333,7 +917,9 @@ fn request_failure(status: StatusCode, headers: &header::HeaderMap, opening: boo
             .and_then(|value| backoff(value, jiff::Timestamp::now().as_second()))
     });
     // Only a refused session opening proves that no content was dispatched.
-    let rejected = opening && status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT;
+    let rejected = opening
+        && status.is_client_error()
+        && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT);
     PortError::new(revolution_drive_application::ports::UploadFailure {
         before_send: false,
         rejected,
@@ -341,34 +927,13 @@ fn request_failure(status: StatusCode, headers: &header::HeaderMap, opening: boo
             || (status.is_client_error()
                 && !matches!(
                     status,
-                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::CONFLICT
+                        | StatusCode::NOT_FOUND
                 )),
         delay: delay.unwrap_or(0),
     })
-}
-
-async fn check_status(
-    token: &AccessToken,
-    response: oauth2::reqwest::Response,
-) -> Result<oauth2::reqwest::Response, PortError> {
-    let status = response.status();
-    if status == StatusCode::UNAUTHORIZED {
-        token.reject();
-        return Err(PortError::revoked());
-    }
-    if status.is_success() {
-        token.accepted();
-        return Ok(response);
-    }
-    if response.headers().contains_key(header::RETRY_AFTER)
-        || matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-        )
-    {
-        return Err(request_failure(status, response.headers(), false));
-    }
-    Err(PortError::new(format!("HTTP {status}")))
 }
 
 fn upload_endpoint(segments: &[&str]) -> Url {
@@ -377,8 +942,15 @@ fn upload_endpoint(segments: &[&str]) -> Url {
     url
 }
 
+#[cfg(test)]
+tokio::task_local! { static LOCAL_DRIVE: u16; }
+
 fn endpoint(segments: &[&str]) -> Url {
     let mut url = Url::parse(API).expect("valid URL");
+    #[cfg(test)]
+    if let Ok(port) = LOCAL_DRIVE.try_with(|port| *port) {
+        url = Url::parse(&format!("http://127.0.0.1:{port}/drive/v3")).unwrap();
+    }
     // Path segments are percent-encoded, so ids cannot alter the path.
     url.path_segments_mut().expect("base URL").extend(segments);
     url
@@ -417,6 +989,38 @@ struct LiveFile {
     file: File,
 }
 impl LiveFile {
+    fn matches_sha256(&self, expected: &str) -> bool {
+        expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            && self
+                .file
+                .sha256_checksum
+                .as_ref()
+                .is_none_or(|v| v.eq_ignore_ascii_case(expected))
+    }
+    fn proves_patch(&self, proof: &revolution_drive_application::ports::PatchProof) -> bool {
+        self.file
+            .app_properties
+            .as_ref()
+            .and_then(|props| props.get(ATTEMPT))
+            == Some(&proof.marker)
+            && self.file.last_modifying_user.as_ref().and_then(|v| v.me) == Some(true)
+            && proof.base.checked_add(1).is_some_and(|expected| {
+                self.file
+                    .version
+                    .as_deref()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    == Some(expected)
+            })
+    }
+    fn checked_receipt(self, id: &DriveItemId, root: &Drive) -> Result<DriveItem, PortError> {
+        let (item, _) = self.recovery(id, root)?;
+        if !item.capabilities.edit {
+            return Err(PortError::isolation());
+        }
+        Ok(item)
+    }
+
     fn recovery(
         self,
         id: &DriveItemId,
@@ -471,6 +1075,9 @@ struct File {
     mime_type: String,
     size: Option<String>,
     md5_checksum: Option<String>,
+    sha256_checksum: Option<String>,
+    app_properties: Option<std::collections::BTreeMap<String, String>>,
+    last_modifying_user: Option<Author>,
     modified_time: Option<String>,
     #[serde(default)]
     parents: Vec<String>,
@@ -480,9 +1087,15 @@ struct File {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Author {
+    me: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FileCapabilities {
     can_download: Option<bool>,
     can_edit: Option<bool>,
+    can_add_children: Option<bool>,
     can_trash: Option<bool>,
     can_remove_my_drive_parent: Option<bool>,
 }
@@ -618,22 +1231,32 @@ impl DriveService for GoogleDrive {
         about_to_info(about)
     }
 
-    async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
-        let root: LiveFile = self
+    async fn drive_root(&self, token: &AccessToken, id: &DriveItemId) -> Result<Drive, PortError> {
+        let my = self.personal_root(token).await?;
+        if my.root == *id {
+            return Ok(my);
+        }
+        if id.as_str().is_empty() {
+            return Err(PortError::isolation());
+        }
+        let shared: SharedDrive = self
             .get(
                 token,
-                endpoint(&["files", "root"]),
-                &[("fields", FILE_FIELDS)],
+                endpoint(&["drives", id.as_str()]),
+                &[("fields", "id,name")],
             )
             .await?;
-        let root = root.active()?;
-        if root.kind != ItemKind::Folder {
-            return Err(PortError::new("drive.identity_mismatch"));
+        if shared.id != id.as_str() || shared.name.is_empty() {
+            return Err(PortError::isolation());
         }
-        let mut drives = vec![Drive {
-            root: root.id,
-            kind: DriveKind::MyDrive,
-        }];
+        Ok(Drive {
+            root: id.clone(),
+            kind: DriveKind::Shared { name: shared.name },
+        })
+    }
+
+    async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
+        let mut drives = vec![self.personal_root(token).await?];
         let shared = self
             .get_all(
                 token,
@@ -660,11 +1283,71 @@ impl DriveService for GoogleDrive {
         self.children_at(token, folder, endpoint(&["files"])).await
     }
 
+    async fn check_add_children(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<(), PortError> {
+        self.writable_parent(token, parent).await.map(|_| ())
+    }
+    async fn creation_parent(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> Result<DriveItem, PortError> {
+        self.writable_parent(token, parent).await
+    }
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.item_at(token, id, endpoint(&["files", id.as_str()]))
             .await
     }
 
+    async fn verified_patch(
+        &self,
+        token: &AccessToken,
+        proof: &revolution_drive_application::ports::PatchProof,
+        item: &DriveItem,
+        sha256: &str,
+    ) -> Result<bool, PortError> {
+        let [parent] = item.parents.as_slice() else {
+            return Ok(false);
+        };
+        let root =
+            revolution_drive_application::ports::creation_route(self, token, parent, &proof.route)
+                .await?;
+        if root.root != proof.root {
+            return Ok(false);
+        }
+        let file: LiveFile = self
+            .get(
+                token,
+                endpoint(&["files", item.id.as_str()]),
+                &[("fields", PROOF_FIELDS), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        Ok(file.matches_sha256(sha256)
+            && file.proves_patch(proof)
+            && file.checked_receipt(&item.id, &root)? == *item)
+    }
+    async fn recovery_binary(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+        sha256: &str,
+    ) -> Result<(DriveItem, Option<u64>), PortError> {
+        let file: LiveFile = self
+            .get(
+                token,
+                endpoint(&["files", id.as_str()]),
+                &[("fields", PROOF_FIELDS), ("supportsAllDrives", "true")],
+            )
+            .await?;
+        if !file.matches_sha256(sha256) {
+            return Err(PortError::isolation());
+        }
+        file.recovery(id, root)
+    }
     async fn recovery_item(
         &self,
         token: &AccessToken,
@@ -804,18 +1487,58 @@ impl DriveService for GoogleDrive {
         files.into_iter().map(LiveFile::active).collect()
     }
 
-    async fn create_folder(
+    async fn generate_ids(
+        &self,
+        token: &AccessToken,
+        count: usize,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        self.generate_at(token, count, endpoint(&["files", "generateIds"]))
+            .await
+    }
+
+    async fn create_reserved_folder(
         &self,
         token: &AccessToken,
         parent: &DriveItemId,
         name: &str,
+        planned: Option<&DriveItemId>,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
     ) -> Result<DriveItem, PortError> {
-        let body = serde_json::json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent.as_str()] });
-        let query = [("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
+        let id = planned
+            .filter(|id| revolution_drive_application::ports::valid_id(id))
+            .ok_or_else(PortError::isolation)?;
+        self.validate_creation(token, id, parent, name)
+            .await
+            .map_err(PortError::before_upload)?;
+        let body = serde_json::json!({ "id":id.as_str(),"name": name, "mimeType": FOLDER_MIME, "parents": [parent.as_str()] });
+        let query = [("fields", PROOF_FIELDS), ("supportsAllDrives", "true")];
         let file: LiveFile = self
-            .send(token, Method::POST, endpoint(&["files"]), &query, &body)
+            .send_checked(
+                token,
+                Method::POST,
+                endpoint(&["files"]),
+                &query,
+                &body,
+                guard,
+            )
             .await?;
-        file.active()
+        let active = self
+            .journal
+            .as_ref()
+            .ok_or_else(PortError::isolation)?
+            .sending(id)?;
+        let root = revolution_drive_application::ports::creation_route(
+            self,
+            token,
+            parent,
+            &active.intent.route,
+        )
+        .await
+        .map_err(PortError::after_dispatch)?;
+        if active.intent.drive != root.root.as_str() {
+            return Err(PortError::isolation());
+        }
+        file.checked_receipt(id, &root)
     }
 
     async fn upload<R: FileReader>(
@@ -826,9 +1549,24 @@ impl DriveService for GoogleDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
+        let attempted = content.patch_proof().cloned();
         async {
             let parent = match target {
-                UploadTarget::New { parent, .. } => parent,
+                UploadTarget::New {
+                    parent,
+                    planned,
+                    name,
+                    ..
+                } => {
+                    self.validate_creation(
+                        token,
+                        planned.ok_or_else(PortError::isolation)?,
+                        parent,
+                        name,
+                    )
+                    .await?;
+                    parent
+                }
                 UploadTarget::Existing(prior, _) => {
                     let [parent] = prior.parents.as_slice() else {
                         return Err(PortError::new("drive.identity_mismatch"));
@@ -836,13 +1574,19 @@ impl DriveService for GoogleDrive {
                     parent
                 }
             };
+            // A new upload already validated the parent's live capability,
+            // type and ancestry together. Never discard newer route evidence.
             if parent.as_str().is_empty()
-                || self.item(token, parent).await?.kind != ItemKind::Folder
+                || (matches!(target, UploadTarget::Existing(..))
+                    && self.item(token, parent).await?.kind != ItemKind::Folder)
             {
                 return Err(PortError::new("drive.identity_mismatch"));
             }
             if let UploadTarget::Existing(prior, None) = target {
                 target.check_existing(&self.item(token, &prior.id).await?)?;
+            }
+            if let UploadTarget::Existing(prior, _) = target {
+                self.patch_base(token, prior, attempted.as_ref()).await?;
             }
             target.check_reviewed(self, token).await?;
             Ok::<_, PortError>(())
@@ -851,53 +1595,81 @@ impl DriveService for GoogleDrive {
         .map_err(PortError::before_upload)?;
         let modified = humantime::format_rfc3339_millis(modified).to_string();
         let (method, url, metadata) = match target {
-            UploadTarget::New { parent, name } => (
+            UploadTarget::New {
+                parent,
+                name,
+                planned,
+                ..
+            } => (
                 Method::POST,
                 upload_endpoint(&["files"]),
-                serde_json::json!({ "name": name, "parents": [parent.as_str()], "modifiedTime": modified }),
+                Self::create_metadata(planned, parent, name, &modified)?,
             ),
             UploadTarget::Existing(prior, _) => (
                 Method::PATCH,
                 upload_endpoint(&["files", prior.id.as_str()]),
-                serde_json::json!({ "modifiedTime": modified }),
+                {
+                    let proof = content.patch_proof().ok_or_else(PortError::isolation)?;
+                    let op = self
+                        .journal
+                        .as_ref()
+                        .ok_or_else(PortError::isolation)?
+                        .sending(&prior.id)?;
+                    if op.patch.as_ref() != Some(proof) || proof.attempt != op.attempts {
+                        return Err(PortError::isolation());
+                    }
+                    serde_json::json!({"modifiedTime":modified,"appProperties":{(ATTEMPT):proof.marker}})
+                },
             ),
         };
-        let query = [
-            ("uploadType", "resumable"),
-            ("fields", FILE_FIELDS),
-            ("supportsAllDrives", "true"),
-        ];
         token.check().await.map_err(PortError::before_upload)?;
-        self.check_dispatch().map_err(PortError::before_upload)?;
+        self.check_dispatch(token)
+            .map_err(PortError::before_upload)?;
         content.check_source().map_err(PortError::before_upload)?;
-        let response = self
-            .http
-            .request(method, url)
-            .query(&query)
-            .bearer_auth(token.secret())
-            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
-            .header("X-Upload-Content-Length", size)
-            .body(
-                serde_json::to_vec(&metadata)
-                    .map_err(|_| PortError::new("drive.request_failed"))?,
-            )
-            .send()
-            .await
-            .map_err(|_| PortError::new("drive.request_failed"))?;
-        let response = upload_status(token, response, true).await?;
-        let session = response
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| PortError::new("upload session without location"))?
-            .to_owned();
+        let session = self
+            .start_session(token, method, url, metadata, size)
+            .await?;
         let receipt = self
             .send_content(token, &session, target, size, content)
-            .await?;
-        match target {
-            UploadTarget::Existing(prior, _) => receipt.matching(&prior.id),
-            UploadTarget::New { .. } => receipt.active(),
+            .await
+            .map_err(PortError::after_dispatch)?;
+        let (id, parent) = match target {
+            UploadTarget::Existing(prior, _) => {
+                let proof = content.patch_proof().ok_or_else(PortError::isolation)?;
+                if !receipt.proves_patch(proof) {
+                    return Err(PortError::isolation());
+                }
+                (
+                    &prior.id,
+                    prior.parents.first().ok_or_else(PortError::isolation)?,
+                )
+            }
+            UploadTarget::New {
+                planned, parent, ..
+            } => (planned.ok_or_else(PortError::isolation)?, parent),
+        };
+        let op = self
+            .journal
+            .as_ref()
+            .ok_or_else(PortError::isolation)?
+            .sending(id)?;
+        let root = revolution_drive_application::ports::creation_route(
+            self,
+            token,
+            parent,
+            op.patch.as_ref().map_or(&op.intent.route, |p| &p.route),
+        )
+        .await
+        .map_err(PortError::after_dispatch)?;
+        if op
+            .patch
+            .as_ref()
+            .map_or(op.intent.drive.as_str(), |p| p.root.as_str())
+            != root.root.as_str()
+        {
+            return Err(PortError::isolation());
         }
+        receipt.checked_receipt(id, &root)
     }
 
     async fn move_item(
@@ -950,7 +1722,7 @@ impl DriveService for GoogleDrive {
             return Ok(Vec::new());
         }
         token.check().await?;
-        self.check_dispatch()?;
+        self.check_dispatch(token)?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -967,7 +1739,8 @@ impl DriveService for GoogleDrive {
             return Ok(Vec::new()); // Starts past the end.
         }
         let ranged = response.status() == StatusCode::PARTIAL_CONTENT;
-        let bytes = check_status(token, response)
+        let bytes = self
+            .response(token, response, false)
             .await?
             .bytes()
             .await
@@ -1042,7 +1815,7 @@ impl DriveService for GoogleDrive {
         out: &mut W,
     ) -> Result<(), PortError> {
         token.check().await?;
-        self.check_dispatch()?;
+        self.check_dispatch(token)?;
         let response = self
             .http
             .get(endpoint(&["files", id.as_str()]))
@@ -1051,7 +1824,7 @@ impl DriveService for GoogleDrive {
             .send()
             .await
             .map_err(|_| PortError::new("drive.request_failed"))?;
-        let mut response = check_status(token, response).await?;
+        let mut response = self.response(token, response, false).await?;
         while let Some(chunk) = response
             .chunk()
             .await
@@ -1479,6 +2252,916 @@ mod transport {
         net::TcpListener,
         time::timeout,
     };
+
+    #[tokio::test]
+    async fn q03_root_proof_uses_only_targeted_gets_and_rejects_a_mismatched_drive() {
+        for scenario in ["personal", "shared", "mismatch", "protected"] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let drive = GoogleDrive::new(crate::http_client());
+            let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+            let target = if scenario == "personal" {
+                "home"
+            } else {
+                "team"
+            };
+            let mut paths = Vec::new();
+            let server = async {
+                loop {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("GET "));
+                    let path = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .split('?')
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let data=match path.as_str(){
+                        "/drive/v3/files/root"|"/drive/v3/files/home"|"/drive/v3/files/team"=>serde_json::json!({
+                            "id":if path.ends_with("/root"){"home"}else{target},
+                            "name":"Root","parents":[],"trashed":false,"mimeType":FOLDER_MIME,
+                            "capabilities":{"canEdit":true,"canAddChildren":true}
+                        }),
+                        "/drive/v3/drives/team"=>serde_json::json!({
+                            "id":if scenario=="mismatch"{"other"}else{"team"},
+                            "name":if scenario=="protected"{"hidden.revolution-drive-part"}else{"Projects"}
+                        }),
+                        _=>panic!("unexpected listing or lookup"),
+                    }.to_string();
+                    paths.push(path);
+                    stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+                }
+            };
+            let id = DriveItemId::new(target);
+            let client = LOCAL_DRIVE.scope(
+                port,
+                revolution_drive_application::ports::receipt_route(&drive, &token, &id, &[]),
+            );
+            let result = timeout(Duration::from_secs(8), async {
+                tokio::select! { result=client=>result,_=server=>unreachable!() }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), matches!(scenario, "personal" | "shared"));
+            let mut expected = vec![
+                format!("/drive/v3/files/{target}"),
+                "/drive/v3/files/root".into(),
+            ];
+            if target == "team" {
+                expected.push("/drive/v3/drives/team".into());
+            }
+            assert_eq!(paths, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn up08_live_permission_read_cannot_move_a_create_outside_the_selection() {
+        for scenario in [
+            "moved",
+            "read-only",
+            "no-add",
+            "same",
+            "late",
+            "parent",
+            "ancestor",
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let mut parent_reads = 0;
+            let mut writes = 0;
+            let drive = GoogleDrive::new(crate::http_client());
+            let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+            let server = async {
+                loop {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let path = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .split('?')
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    let method = line.split_whitespace().next().unwrap().to_owned();
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                            len = size.trim().parse().unwrap();
+                        }
+                    }
+                    stream.read_exact(&mut vec![0; len]).await.unwrap();
+                    if path == "/session" {
+                        assert_eq!(method, "PUT");
+                        writes += 1;
+                        assert_eq!(writes, 1, "content continued into a protected subtree");
+                        assert_eq!(len, 6);
+                        stream.get_mut().write_all(b"HTTP/1.1 308 Resume Incomplete\r\nConnection: close\r\nRange: bytes=0-2\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    let reply = if method != "GET" {
+                        writes += 1;
+                        serde_json::json!({})
+                    } else if path == "/drive/v3/drives" {
+                        panic!("authorization must not enumerate shared drives")
+                    } else {
+                        let id = path.strip_prefix("/drive/v3/files/").unwrap();
+                        let mut parents = Vec::new();
+                        let mut can_edit = true;
+                        let mut can_add = true;
+                        match id {
+                            "root" => {}
+                            "S" | "X" => parents.push("root"),
+                            "P" => {
+                                parent_reads += 1;
+                                let changed = parent_reads == 2;
+                                parents.push(if changed && scenario == "moved" {
+                                    "X"
+                                } else {
+                                    "S"
+                                });
+                                can_edit = !(changed && scenario == "read-only");
+                                can_add = !(changed && scenario == "no-add");
+                            }
+                            _ => panic!("unexpected route lookup"),
+                        }
+                        let name = match (id, scenario) {
+                            ("P", "late") if parent_reads >= 3 => "hidden.revolution-drive-part",
+                            ("P", "parent") if parent_reads >= 2 => "hidden.revolution-drive-part",
+                            ("S", "ancestor") => "~$reserved",
+                            _ => id,
+                        };
+                        serde_json::json!({
+                            "id": id, "name": name, "parents": parents, "trashed": false,
+                            "mimeType": FOLDER_MIME,
+                            "capabilities": {"canEdit": can_edit, "canAddChildren": can_add}
+                        })
+                    };
+                    let reply = reply.to_string();
+                    stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+                }
+            };
+            let client = LOCAL_DRIVE.scope(port, async {
+                let p = DriveItemId::new("P");
+                let selection = DriveItemId::new("S");
+                let first = drive.item(&token, &p).await.unwrap();
+                assert_eq!(first.parents, std::slice::from_ref(&selection));
+                let route = [p.clone(), selection];
+                if scenario == "late" {
+                    struct Body;
+                    impl FileReader for Body {
+                        async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
+                            out[..6].copy_from_slice(b"abcdef");
+                            Ok(6)
+                        }
+                    }
+                    let checks = SessionChecks {
+                        validate: || async {
+                            revolution_drive_application::ports::receipt_route(
+                                &drive, &token, &p, &route,
+                            )
+                            .await
+                            .map(|_| ())
+                        },
+                        interrupted: |_| panic!("unexpected interruption"),
+                        probe: || panic!("unexpected probe"),
+                    };
+                    return drive
+                        .transfer_chunks(
+                            &token,
+                            &format!("http://127.0.0.1:{port}/session"),
+                            6,
+                            &mut Body,
+                            checks,
+                        )
+                        .await
+                        .map(|_| ());
+                }
+                let root =
+                    revolution_drive_application::ports::receipt_route(&drive, &token, &p, &route)
+                        .await?;
+                assert_eq!(root.root.as_str(), "root");
+                drive
+                    .send::<serde_json::Value>(
+                        &token,
+                        Method::POST,
+                        endpoint(&["files"]),
+                        &[],
+                        &serde_json::json!({}),
+                    )
+                    .await?;
+                Ok::<_, PortError>(())
+            });
+            let result = timeout(Duration::from_secs(8), async {
+                tokio::select! { result=client=>result, _=server=>unreachable!() }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), scenario == "same", "{scenario}");
+            assert_eq!(
+                writes,
+                usize::from(matches!(scenario, "same" | "late")),
+                "{scenario}"
+            );
+            assert_eq!(
+                parent_reads,
+                2 + usize::from(scenario == "late"),
+                "{scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn up04_and_up17_contradictory_sha256_overrides_matching_length_and_md5() {
+        let mut reply = serde_json::json!({"id":"item","name":"file","mimeType":"text/plain","trashed":false,"size":"4","md5Checksum":"abc","sha256Checksum":"a".repeat(64)});
+        let accepted = |v: &serde_json::Value| {
+            serde_json::from_value::<LiveFile>(v.clone())
+                .unwrap()
+                .matches_sha256(&"a".repeat(64))
+        };
+        assert!(accepted(&reply));
+        reply["sha256Checksum"] = "b".repeat(64).into();
+        assert!(!accepted(&reply));
+        reply["sha256Checksum"] = "invalid".into();
+        assert!(!accepted(&reply));
+        reply.as_object_mut().unwrap().remove("sha256Checksum");
+        assert!(accepted(&reply));
+    }
+
+    #[test]
+    fn up17_marker_alone_or_identical_bytes_do_not_prove_an_update() {
+        let proof = revolution_drive_application::ports::PatchProof {
+            route: Vec::new(),
+            marker: "test".into(),
+            attempt: 1,
+            base: 9,
+            root: DriveItemId::new("root"),
+        };
+        let mut value = serde_json::json!({"id":"item","name":"file","mimeType":"text/plain","trashed":false,"md5Checksum":"abc","appProperties":{"rdUpdateAttempt":"test"},"lastModifyingUser":{"me":true},"version":"10"});
+        let matches = |v: &serde_json::Value| {
+            serde_json::from_value::<LiveFile>(v.clone())
+                .unwrap()
+                .proves_patch(&proof)
+        };
+        assert!(matches(&value));
+        for key in ["appProperties", "lastModifyingUser", "version"] {
+            let mut other = value.clone();
+            other.as_object_mut().unwrap().remove(key);
+            assert!(!matches(&other));
+        }
+        value["version"] = "11".into();
+        assert!(!matches(&value));
+        value["version"] = "10".into();
+        value["lastModifyingUser"]["me"] = false.into();
+        assert!(!matches(&value));
+        value["lastModifyingUser"]["me"] = true.into();
+        value["appProperties"][ATTEMPT] = "other".into();
+        assert!(!matches(&value));
+    }
+
+    #[test]
+    fn up03_offsets_never_skip_or_roll_back_bytes() {
+        let mut h = header::HeaderMap::new();
+        assert_eq!(acknowledged(&h, 0, 9).unwrap(), 0);
+        assert!(acknowledged(&h, 1, 9).is_err());
+        for v in [
+            "bytes=1-7",
+            "bytes=0-9",
+            "bytes=0-18446744073709551615",
+            "bytes=0-2,4-5",
+            "bytes=0-0",
+        ] {
+            h.insert(header::RANGE, header::HeaderValue::from_static(v));
+            assert!(acknowledged(&h, 3, 9).is_err());
+        }
+        h.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-6"));
+        assert_eq!(acknowledged(&h, 3, 9).unwrap(), 7);
+        h.append(header::RANGE, header::HeaderValue::from_static("bytes=0-6"));
+        assert!(acknowledged(&h, 3, 9).is_err());
+    }
+
+    #[tokio::test]
+    async fn up05_opening_conflict_is_never_proof_of_rejection() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", socket.local_addr().unwrap());
+        let server = async move {
+            let (conn, _) = socket.accept().await.unwrap();
+            let mut stream = BufReader::new(conn);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /upload "));
+            while line != "\r\n" {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let request = crate::http_client().post(url).send();
+        let (_, reply) = timeout(Duration::from_secs(5), async {
+            tokio::join!(server, request)
+        })
+        .await
+        .unwrap();
+        let failure = provider_failure(reply.unwrap(), true)
+            .await
+            .0
+            .upload_failure();
+        assert!(!failure.before_send && !failure.rejected && !failure.permanent);
+    }
+
+    #[tokio::test]
+    async fn up03_partial_nonfinal_chunks_refill_without_hashing_or_reading_a_suffix_twice() {
+        use sha2::{Digest, Sha256};
+        struct Content<'a> {
+            source: &'a [u8],
+            cursor: usize,
+            first_limit: usize,
+        }
+        impl FileReader for Content<'_> {
+            async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
+                let left = &self.source[self.cursor..];
+                // Force short reads even before reaching a chunk boundary.
+                let n = out.len().min(left.len()).min(if self.cursor == 0 {
+                    self.first_limit
+                } else {
+                    393217
+                });
+                assert_ne!(n, 0);
+                out[..n].copy_from_slice(&left[..n]);
+                self.cursor += n;
+                Ok(n)
+            }
+        }
+        let drive = GoogleDrive::new(crate::http_client());
+        let token = AccessToken::new("synthetic");
+        for first_limit in [UPLOAD_CHUNK, 393217] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/session", socket.local_addr().unwrap());
+            let size = UPLOAD_CHUNK * 2;
+            let source = (0..size).map(|pos| (pos % 251) as u8).collect::<Vec<_>>();
+            let mut reader = Content {
+                source: &source,
+                cursor: 0,
+                first_limit,
+            };
+            let checks = SessionChecks {
+                validate: || async { Ok(()) },
+                interrupted: |_| panic!("unexpected interruption"),
+                probe: || panic!("unexpected probe"),
+            };
+            let server = async {
+                for (start, ack) in [
+                    (0, 7),
+                    (7, 9),
+                    (9, UPLOAD_CHUNK + 9),
+                    (UPLOAD_CHUNK + 9, size),
+                ] {
+                    let end = (start + UPLOAD_CHUNK).min(size);
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("PUT /session "));
+                    let mut headers = vec![];
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        headers.push(line.trim().to_ascii_lowercase());
+                    }
+                    assert!(headers.contains(&format!("content-length: {}", end - start)));
+                    assert!(
+                        headers
+                            .contains(&format!("content-range: bytes {start}-{}/{size}", end - 1))
+                    );
+                    let mut data = vec![0; end - start];
+                    stream.read_exact(&mut data).await.unwrap();
+                    assert!(data == source[start..end]);
+                    if end != size {
+                        assert_eq!(data.len() % (256 * 1024), 0);
+                        stream.write_all(format!("HTTP/1.1 308 Resume Incomplete\r\nConnection: close\r\nRange: bytes=0-{}\r\nContent-Length: 0\r\n\r\n",ack-1).as_bytes()).await.unwrap();
+                    } else {
+                        let checksum = format!("{:x}", Sha256::digest(&source));
+                        let receipt=serde_json::json!({"id":"reserved","name":"content","trashed":false,"size":size.to_string(),"sha256Checksum":checksum,"mimeType":"application/octet-stream","parents":["root"]}).to_string();
+                        stream.write_all(format!("HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{receipt}",receipt.len()).as_bytes()).await.unwrap();
+                    }
+                }
+            };
+            let (_, reply) = timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    server,
+                    drive.transfer_chunks(&token, &url, size as u64, &mut reader, checks)
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(reply.unwrap().file.id, "reserved");
+            assert_eq!(reader.cursor, size);
+        }
+    }
+
+    #[tokio::test]
+    async fn up03_interrupted_session_reuses_exact_bytes_and_never_switches_target() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Content<'a> {
+            changed: &'a AtomicBool,
+            reads: usize,
+        }
+        impl FileReader for Content<'_> {
+            async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
+                self.reads += 1;
+                assert_eq!(self.reads, 1);
+                out[..12].copy_from_slice(b"abcdefghijkl");
+                Ok(12)
+            }
+            fn check_source(&self) -> Result<(), PortError> {
+                if self.changed.load(Ordering::Relaxed) {
+                    Err(PortError::isolation())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let drive = GoogleDrive::new(crate::http_client());
+        let token = AccessToken::new("synthetic");
+        for mode in [
+            "resume",
+            "server-busy",
+            "probe-busy",
+            "absent",
+            "invalid",
+            "expired",
+            "changed",
+            "done",
+            "bad-digest",
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/session", socket.local_addr().unwrap());
+            let changed = AtomicBool::new(false);
+            let mut reader = Content {
+                changed: &changed,
+                reads: 0,
+            };
+            let interrupted = AtomicUsize::new(0);
+            let probes = AtomicUsize::new(0);
+            let checks = SessionChecks {
+                validate: || async { Ok(()) },
+                interrupted: |minimum| {
+                    assert_eq!(
+                        minimum,
+                        if matches!(mode, "server-busy" | "probe-busy") {
+                            65
+                        } else {
+                            0
+                        }
+                    );
+                    assert_eq!(interrupted.fetch_add(1, Ordering::Relaxed), 0);
+                    Ok(0)
+                },
+                probe: || {
+                    assert_eq!(probes.fetch_add(1, Ordering::Relaxed), 0);
+                    Ok(())
+                },
+            };
+            let server = async {
+                for round in 0..3 {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("PUT /session "));
+                    let mut headers = vec![];
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        headers.push(line.trim().to_ascii_lowercase());
+                    }
+                    assert!(!headers.iter().any(|h| h.starts_with("authorization:")));
+                    let (range, data) = match round {
+                        1 => ("*/12", ""),
+                        2 if mode != "absent" => ("7-11/12", "hijkl"),
+                        _ => ("0-11/12", "abcdefghijkl"),
+                    };
+                    assert!(headers.contains(&format!("content-range: bytes {range}")));
+                    assert!(headers.contains(&format!("content-length: {}", data.len())));
+                    let mut body = vec![0u8; data.len()];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(body, data.as_bytes());
+                    if round == 0 {
+                        if matches!(mode, "server-busy" | "probe-busy") {
+                            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 65\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        }
+                        continue;
+                    } // Otherwise the connection closes before a reply.
+                    if round == 1 && mode == "probe-busy" {
+                        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 93\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return;
+                    }
+                    if round == 1 && mode != "done" {
+                        if mode == "changed" {
+                            changed.store(true, Ordering::Relaxed)
+                        }
+                        let status = if mode == "expired" {
+                            "404 Expired"
+                        } else {
+                            "308 Resume Incomplete"
+                        };
+                        let extra = match mode {
+                            "absent" => "",
+                            "invalid" => "Range: bytes=0-18\r\n",
+                            _ => "Range: bytes=0-6\r\n",
+                        };
+                        stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{extra}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+                        if matches!(mode, "expired" | "invalid" | "changed") {
+                            return;
+                        }
+                        continue;
+                    }
+                    let checksum = if mode == "bad-digest" {
+                        "0".repeat(64)
+                    } else {
+                        format!("{:x}", Sha256::digest(b"abcdefghijkl"))
+                    };
+                    let receipt=serde_json::json!({"id":"reserved","name":"content","trashed":false,"size":"12","sha256Checksum":checksum,"mimeType":"application/octet-stream","parents":["root"]}).to_string();
+                    let status = if mode == "done" {
+                        "200 OK"
+                    } else {
+                        "201 Created"
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{receipt}",receipt.len()).as_bytes()).await.unwrap();
+                    return;
+                }
+            };
+            let (_, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    server,
+                    drive.transfer_chunks(&token, &url, 12, &mut reader, checks)
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(reader.reads, 1);
+            assert_eq!(interrupted.into_inner(), 1);
+            assert_eq!(probes.into_inner(), 1);
+            if mode == "probe-busy" {
+                assert_eq!(result.as_ref().err().unwrap().upload_failure().delay, 93);
+            }
+            if matches!(mode, "resume" | "absent" | "done" | "server-busy") {
+                assert_eq!(result.unwrap().file.id, "reserved");
+            } else {
+                assert!(result.is_err(), "{mode}");
+            }
+            assert!(
+                timeout(Duration::from_millis(10), socket.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn up03_session_status_is_a_zero_byte_put_and_never_an_object_lookup() {
+        for code in [200, 201, 308, 404] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/session", socket.local_addr().unwrap());
+            let server = async move {
+                let (conn, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(conn);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("PUT /session "));
+                let mut headers = vec![];
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push(line.trim().to_ascii_lowercase());
+                }
+                assert!(headers.contains(&"content-length: 0".into()));
+                assert!(headers.contains(&"content-range: bytes */12".into()));
+                assert!(!headers.iter().any(|h| h.starts_with("authorization:")));
+                stream.write_all(format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nRange: bytes=0-6\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            };
+            let drive = GoogleDrive::new(crate::http_client());
+            let (_, reply) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, drive.status_at(&url, 12))
+            })
+            .await
+            .unwrap();
+            let reply = reply.unwrap();
+            assert_eq!(reply.status().as_u16(), code);
+            if code == 308 {
+                assert_eq!(acknowledged(reply.headers(), 0, 12).unwrap(), 7)
+            }
+            if code == 404 {
+                let failure = provider_failure(reply, false).await.0.upload_failure();
+                assert!(!failure.rejected && !failure.permanent)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn q02_failed_publication_keeps_the_http_deadline_and_scope() {
+        struct Full(bool);
+        impl revolution_drive_application::ports::RequestLimits for Full {
+            fn check(&self, _: &AccountId) -> Result<(), PortError> {
+                Ok(())
+            }
+            fn delay(
+                &self,
+                owner: &AccountId,
+                seconds: u64,
+                project: bool,
+            ) -> Result<(), PortError> {
+                assert_eq!((owner.as_str(), seconds, project), ("one", 120, self.0));
+                Err(PortError::new(std::io::Error::from(
+                    std::io::ErrorKind::QuotaExceeded,
+                )))
+            }
+        }
+        let one = AccountId::new("one");
+        let two = AccountId::new("two");
+        for (code, reason, project) in [
+            (429, "rateLimitExceeded", true),
+            (403, "rateLimitExceeded", true),
+            (403, "userRateLimitExceeded", false),
+        ] {
+            let drive = GoogleDrive::new(crate::http_client()).with_limits(Full(project));
+            let clone = drive.clone();
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/drive/v3/files/item",
+                socket.local_addr().unwrap()
+            );
+            let server = async {
+                let (conn, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(conn);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /drive/v3/files/item "));
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = serde_json::json!({"error":{"errors":[{"reason":reason}]}}).to_string();
+                stream.write_all(format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nRetry-After: 120\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            };
+            let (_, reply) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, drive.http.get(url).send())
+            })
+            .await
+            .unwrap();
+            let error = drive
+                .limited(Some(&one), reply.unwrap(), false)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is_project_limit(), project);
+            assert_eq!(error.upload_failure().delay, 120);
+            assert!(
+                clone
+                    .local_policy(Some(&one))
+                    .unwrap_err()
+                    .upload_failure()
+                    .delay
+                    >= 119
+            );
+            assert_eq!(clone.local_policy(Some(&two)).is_err(), project);
+            assert_eq!(
+                clone
+                    .check_dispatch(&AccessToken::new("synthetic"))
+                    .is_err(),
+                project
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn up16_generate_ids_transport_validates_context_count_and_quota() {
+        for (code, body, ok, permanent) in [
+            (
+                200,
+                r#"{"kind":"drive#generatedIds","space":"drive","ids":["one","two"]}"#,
+                true,
+                false,
+            ),
+            (
+                200,
+                r#"{"kind":"drive#generatedIds","space":"drive","ids":["one","one"]}"#,
+                false,
+                false,
+            ),
+            (
+                200,
+                r#"{"kind":"drive#generatedIds","space":"drive","ids":["one"]}"#,
+                false,
+                false,
+            ),
+            (
+                200,
+                r#"{"kind":"drive#generatedIds","space":"other","ids":["one","two"]}"#,
+                false,
+                false,
+            ),
+            (200, "{}", false, false),
+            (
+                403,
+                r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+                false,
+                false,
+            ),
+            (
+                403,
+                r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"#,
+                false,
+                false,
+            ),
+            (
+                403,
+                r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#,
+                false,
+                true,
+            ),
+            (429, "{}", false, false),
+            (503, "{}", false, false),
+            (409, "{}", false, false),
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/drive/v3/files/generateIds",
+                socket.local_addr().unwrap()
+            ))
+            .unwrap();
+            let server = async move {
+                let (conn, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(conn);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(
+                    "GET /drive/v3/files/generateIds?space=drive&type=files&count=2 "
+                ));
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let message = format!(
+                    "HTTP/1.1 {code} Test\r\nConnection: close\r\nRetry-After: 71\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(message.as_bytes()).await.unwrap();
+            };
+            let drive = GoogleDrive::new(crate::http_client());
+            let token = AccessToken::new("synthetic");
+            let (_, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(server, drive.generate_at(&token, 2, url))
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), ok);
+            if code != 200 {
+                let failure = result.unwrap_err().upload_failure();
+                assert_eq!((failure.permanent, failure.delay), (permanent, 71));
+                assert_eq!(
+                    drive.project_pause.lock().unwrap().is_some(),
+                    body.contains("rateLimitExceeded")
+                );
+            }
+        }
+        let conflict =
+            request_failure(StatusCode::CONFLICT, &header::HeaderMap::new(), true).upload_failure();
+        assert!(!conflict.rejected && !conflict.permanent);
+    }
+
+    #[tokio::test]
+    async fn up01_exact_resumable_metadata_and_up06_negative_lookup_are_single_requests() {
+        use tokio::io::AsyncReadExt;
+        let id = DriveItemId::new("reserved");
+        let parent = DriveItemId::new("folder");
+        let stamp = "2026-01-01T00:00:00.000Z";
+        let metadata =
+            GoogleDrive::create_metadata(Some(&id), &parent, "file.docx", stamp).unwrap();
+        assert!(GoogleDrive::create_metadata(None, &parent, "file.docx", stamp).is_err());
+        let drive = GoogleDrive::new(crate::http_client());
+        let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let server = async {
+            for opening in [true, false] {
+                let (conn, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(conn);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(if opening {
+                    "POST /upload/drive/v3/files?"
+                } else {
+                    "GET /drive/v3/files/reserved?"
+                }));
+                assert!(line.contains("supportsAllDrives=true"));
+                if opening {
+                    assert!(line.contains("uploadType=resumable"));
+                }
+                let mut len = 0usize;
+                let mut size = false;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let header = line.to_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        len = value.trim().parse().unwrap();
+                    }
+                    if header.trim() == "x-upload-content-length: 17" {
+                        size = true;
+                    }
+                }
+                if opening {
+                    assert!(size && len > 0);
+                    let mut data = vec![0; len];
+                    stream.read_exact(&mut data).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+                        serde_json::json!({"id":"reserved","parents":["folder"],"name":"file.docx","modifiedTime":stamp})
+                    );
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nLocation: https://example.invalid/synthetic-session\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    assert_eq!(len, 0);
+                    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                }
+            }
+        };
+        let client = async {
+            let url = Url::parse(&format!("{base}/upload/drive/v3/files")).unwrap();
+            assert_eq!(
+                drive
+                    .start_session(&token, Method::POST, url, metadata, 17)
+                    .await
+                    .unwrap(),
+                "https://example.invalid/synthetic-session"
+            );
+            let url = Url::parse(&format!("{base}/drive/v3/files/reserved")).unwrap();
+            assert!(drive.item_at(&token, &id, url).await.is_err());
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), socket.accept())
+                .await
+                .is_err()
+        );
+        let reply = serde_json::json!({"id":"reserved","name":"file.docx","size":"17","mimeType":"application/octet-stream","parents":["folder"],"driveId":"one","version":"1","modifiedTime":stamp,"trashed":false,"capabilities":{"canDownload":true,"canEdit":true}});
+        for root in ["one", "other"] {
+            let drive = Drive {
+                root: DriveItemId::new(root),
+                kind: DriveKind::Shared {
+                    name: "same".into(),
+                },
+            };
+            let file: LiveFile = serde_json::from_value(reply.clone()).unwrap();
+            assert_eq!(file.recovery(&id, &drive).is_ok(), root == "one");
+        }
+    }
 
     #[tokio::test]
     async fn ordinary_metadata_and_receipts_require_positive_active_identity() {

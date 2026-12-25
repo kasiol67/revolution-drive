@@ -60,6 +60,8 @@ pub enum UploadTarget<'a> {
     New {
         parent: &'a DriveItemId,
         name: &'a str,
+        planned: Option<&'a DriveItemId>,
+        demand: usize,
     },
     /// The exact provider revision selected for replacement, including its identity.
     /// Reviewed updates also bind the drive and monotonic version through
@@ -105,10 +107,228 @@ impl UploadTarget<'_> {
     }
 }
 
+/// Resolve the live parent chain. Never use a display name to select a root.
+pub async fn creation_root(
+    drive: &impl DriveService,
+    token: &AccessToken,
+    parent: &DriveItemId,
+) -> Result<Drive, PortError> {
+    creation_route(drive, token, parent, &[]).await
+}
+/// Add permission is independent of permission to edit the directory.
+/// Check it for creation receipts only, never for a PATCH of an existing file.
+pub async fn receipt_route(
+    drive: &impl DriveService,
+    token: &AccessToken,
+    parent: &DriveItemId,
+    expected: &[DriveItemId],
+) -> Result<Drive, PortError> {
+    checked_route(drive, token, parent, expected, true).await
+}
+
+/// Verify every selected ancestor, even when both the old and new
+/// locations share one Drive root.
+pub async fn creation_route(
+    drive: &impl DriveService,
+    token: &AccessToken,
+    parent: &DriveItemId,
+    expected: &[DriveItemId],
+) -> Result<Drive, PortError> {
+    checked_route(drive, token, parent, expected, false).await
+}
+
+async fn checked_route(
+    drive: &impl DriveService,
+    token: &AccessToken,
+    parent: &DriveItemId,
+    expected: &[DriveItemId],
+    creating: bool,
+) -> Result<Drive, PortError> {
+    // Folder exclusions apply even when temporary files are permitted.
+    // The same ID can acquire a protected name during a resumable upload.
+    let policy = revolution_drive_domain::local_name::TemporaryFiles::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut id = parent.clone();
+    for depth in 0..256 {
+        if expected.get(depth).is_some_and(|want| want != &id) {
+            return Err(PortError::isolation());
+        }
+        if id.as_str().is_empty() || !seen.insert(id.clone()) {
+            return Err(PortError::isolation());
+        }
+        let folder = if depth == 0 && creating {
+            drive.creation_parent(token, &id).await?
+        } else {
+            drive.item(token, &id).await?
+        };
+        if folder.id != id
+            || folder.kind != revolution_drive_domain::ItemKind::Folder
+            || !policy.permits_provider(&folder.name, &folder.kind)
+            || (id == *parent && !folder.capabilities.edit)
+        {
+            return Err(PortError::isolation());
+        }
+        if folder.parents.is_empty() {
+            let root = drive.drive_root(token, &id).await?;
+            if matches!(&root.kind, revolution_drive_domain::DriveKind::Shared{name} if !policy.permits_provider(name, &folder.kind))
+                || depth + 1 < expected.len()
+                || root.root != id
+            {
+                return Err(PortError::isolation());
+            }
+            return Ok(root);
+        }
+        let [ancestor] = folder.parents.as_slice() else {
+            return Err(PortError::isolation());
+        };
+        id = ancestor.clone();
+    }
+    Err(PortError::isolation())
+}
+
+pub(crate) struct CheckedBody<'a, R> {
+    pub bytes: &'a mut R,
+    pub proof: Option<super::PatchProof>,
+}
+impl<R: FileReader> FileReader for CheckedBody<'_, R> {
+    fn patch_proof(&self) -> Option<&super::PatchProof> {
+        self.proof.as_ref()
+    }
+    fn check_source(&self) -> Result<(), PortError> {
+        self.bytes.check_source()
+    }
+    fn stage_key(&self) -> Option<&str> {
+        self.bytes.stage_key()
+    }
+    fn stage_digest(&self) -> Option<&str> {
+        self.bytes.stage_digest()
+    }
+    async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
+        self.bytes.read(out).await
+    }
+}
+impl UploadTarget<'_> {
+    pub(crate) async fn prepare(
+        self,
+        drive: &impl DriveService,
+        token: &AccessToken,
+        journal: Option<&dyn super::Journal>,
+        owner: &revolution_drive_domain::AccountId,
+        route: &[DriveItemId],
+    ) -> Result<Option<super::PatchProof>, PortError> {
+        let (Self::Existing(prior, reviewed), Some(journal)) = (self, journal) else {
+            return Ok(None);
+        };
+        let [parent] = prior.parents.as_slice() else {
+            return Err(PortError::isolation());
+        };
+        let root = creation_route(drive, token, parent, route).await?;
+        let (observed, base) = drive.update_base(token, &prior.id, &root).await?;
+        self.check_existing(&observed)?;
+        if reviewed.is_some_and(|(r, v)| *r != root || v != base) {
+            return Err(PortError::isolation());
+        }
+        let op = journal.sending(&prior.id)?;
+        if &op.intent.account != owner
+            || op.intent.parent.as_ref() != Some(parent)
+            || op.intent.provider_name.as_ref() != Some(&prior.name)
+        {
+            return Err(PortError::isolation());
+        }
+        if op.intent.action == "update"
+            && (route.is_empty()
+                || creation_route(drive, token, parent, route).await?.root != root.root)
+        {
+            return Err(PortError::isolation());
+        }
+        journal
+            .prepare_patch(&op, &root.root, base, route)
+            .map(Some)
+    }
+}
+
+/// A denied destination must not consume an ID, a write round or all
+/// sibling requests. Keep the parent schedule separate from account quota.
+pub(crate) async fn check_destination(
+    drive: &impl DriveService,
+    journal: &dyn super::Journal,
+    owner: &revolution_drive_domain::AccountId,
+    token: &AccessToken,
+    parent: &DriveItemId,
+) -> Result<(), PortError> {
+    journal.check_request(owner)?;
+    journal.parent_ready(owner, parent)?;
+    let result = drive.check_add_children(token, parent).await;
+    journal.parent_result(
+        owner,
+        parent,
+        result.as_ref().err().map(PortError::upload_failure),
+    )?;
+    result
+}
 /// Google Drive API.
 pub trait DriveService: Sync {
     fn journal(&self) -> Option<&dyn super::Journal> {
         None
+    }
+    /// Distinct from editing the parent folder itself. Providers with
+    /// separate child permissions must supply the live capability here.
+    fn check_add_children(
+        &self,
+        _token: &AccessToken,
+        _parent: &DriveItemId,
+    ) -> impl Future<Output = Result<(), PortError>> + Send {
+        async { Ok(()) }
+    }
+    /// Use the same observation for permissions and ancestry when the
+    /// provider exposes them in one response.
+    fn creation_parent(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
+        async {
+            self.check_add_children(token, parent).await?;
+            self.item(token, parent).await
+        }
+    }
+    fn creation_revision(&self) -> Result<i64, PortError> {
+        Ok(0)
+    }
+    fn publish_recovered(
+        &self,
+        _observed: i64,
+        _token: &AccessToken,
+        _item: &DriveItem,
+    ) -> impl Future<Output = Result<(), PortError>> + Send {
+        async { Ok(()) }
+    }
+    fn verify_folder(
+        &self,
+        _token: &AccessToken,
+        _op: &super::Operation,
+    ) -> impl Future<Output = Result<(), PortError>> + Send {
+        async { Err(PortError::isolation()) }
+    }
+    fn update_base(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+    ) -> impl Future<Output = Result<(DriveItem, u64), PortError>> + Send {
+        async move {
+            let (item, v) = self.recovery_item(token, id, root).await?;
+            Ok((item, v.filter(|v| *v > 0).ok_or_else(PortError::isolation)?))
+        }
+    }
+    fn verified_patch(
+        &self,
+        _token: &AccessToken,
+        _proof: &super::PatchProof,
+        _item: &DriveItem,
+        _sha256: &str,
+    ) -> impl Future<Output = Result<bool, PortError>> + Send {
+        async { Ok(false) }
     }
     fn account_info(
         &self,
@@ -120,6 +340,14 @@ pub trait DriveService: Sync {
         &self,
         token: &AccessToken,
     ) -> impl Future<Output = Result<Vec<Drive>, PortError>> + Send;
+
+    /// Resolve exactly one observed top-level folder with a live read.
+    /// Full drive enumeration is reserved for inventory and discovery.
+    fn drive_root(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+    ) -> impl Future<Output = Result<Drive, PortError>> + Send;
 
     /// Bypass the projection before changing a shared drive name binding.
     fn fresh_drives(
@@ -181,6 +409,18 @@ pub trait DriveService: Sync {
         id: &DriveItemId,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
 
+    /// Confirm provider checksums for an attempted binary upload. Providers
+    /// exposing additional checksums must compare them on this same response.
+    fn recovery_binary(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: &Drive,
+        _sha256: &str,
+    ) -> impl Future<Output = Result<(DriveItem, Option<u64>), PortError>> + Send {
+        self.recovery_item(token, id, root)
+    }
+
     /// Positive membership and a provider revision for a recovery inventory.
     /// Adapters without a version counter still compare the entire item.
     fn recovery_item(
@@ -223,11 +463,43 @@ pub trait DriveService: Sync {
         out: &mut W,
     ) -> impl Future<Output = Result<(), PortError>> + Send;
 
+    fn generate_ids(
+        &self,
+        _token: &AccessToken,
+        _count: usize,
+    ) -> impl Future<Output = Result<Vec<DriveItemId>, PortError>> + Send {
+        async { Err(PortError::isolation()) }
+    }
+
     fn create_folder(
         &self,
         token: &AccessToken,
         parent: &DriveItemId,
         name: &str,
+    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
+        self.create_reserved_folder(token, parent, name, None, &|| Ok(()))
+    }
+
+    /// Share the visible Stream backlog when the adapter owns the
+    /// persistent bindings. Other callers have no queue to draw from.
+    fn create_queued_folder(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+        name: &str,
+        _demand: usize,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
+        self.create_reserved_folder(token, parent, name, None, guard)
+    }
+
+    fn create_reserved_folder(
+        &self,
+        token: &AccessToken,
+        parent: &DriveItemId,
+        name: &str,
+        planned: Option<&DriveItemId>,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
 
     /// Uploads `size` bytes from `content`; Drive records `modified` as the

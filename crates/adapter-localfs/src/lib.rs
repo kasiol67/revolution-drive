@@ -163,6 +163,8 @@ fn move_unique(from: &Path, to: &Path) -> io::Result<()> {
 
 pub struct Writer {
     written: u64,
+    reserved: Option<u64>,
+    balance: Option<Box<dyn revolution_drive_application::ports::CopyBalance>>,
     parent: fs::File,
     original: Option<LocalMetadata>,
     original_change: Option<(i64, i64)>,
@@ -183,6 +185,9 @@ impl Drop for Writer {
 }
 
 fn error(path: &Path, e: io::Error) -> PortError {
+    if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) {
+        return PortError::new(e);
+    }
     PortError::new(format!("{}: {e}", path.display()))
 }
 
@@ -238,7 +243,54 @@ fn partial_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}{PARTIAL_SUFFIX}"))
 }
 
+impl Writer {
+    fn allocate_copy(
+        &mut self,
+        device: u64,
+        len: u64,
+        expected: Option<LocalMetadata>,
+    ) -> Result<bool, PortError> {
+        use rustix::fs::{FallocateFlags, fallocate};
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(PortError::isolation)?
+            .get_ref();
+        let info = rustix::fs::fstat(file).map_err(PortError::new)?;
+        if self.reserved.is_some()
+            || self.written != 0
+            || info.st_size != 0
+            || info.st_dev != device
+            || info.st_ino != self.temporary_inode
+            || info.st_nlink != 1
+            || self.original != expected
+        {
+            return Err(PortError::isolation());
+        }
+        // Some copy-on-write filesystems acknowledge fallocate with
+        // sparse extents. Keep an explicit claim there instead.
+        let kind = rustix::fs::fstatfs(file).map_err(PortError::new)?.f_type as u32;
+        let native = matches!(kind, 0x01021994 | 0xef53 | 0x58465342);
+        if native && len > 0 {
+            fallocate(file, FallocateFlags::empty(), 0, len)
+                .map_err(|e| PortError::new(io::Error::from(e)))?;
+        }
+        self.reserved = Some(len);
+        Ok(len == 0 || native)
+    }
+}
 impl FileWriter for Writer {
+    fn reserve_copy(
+        &mut self,
+        permit: Box<dyn revolution_drive_application::ports::CopyCapacity>,
+        len: u64,
+        expected: Option<LocalMetadata>,
+    ) -> Result<(), PortError> {
+        if !self.allocate_copy(permit.device(), len, expected)? {
+            self.balance = Some(permit.track(len)?);
+        }
+        Ok(())
+    }
     fn written(&self) -> u64 {
         self.written
     }
@@ -247,10 +299,20 @@ impl FileWriter for Writer {
             .written
             .checked_add(chunk.len() as u64)
             .ok_or_else(PortError::isolation)?;
+        if self.reserved.is_some_and(|limit| written > limit) {
+            return Err(PortError::isolation());
+        }
+        if let Some(balance) = &mut self.balance {
+            balance.recheck(self.reserved.ok_or_else(PortError::isolation)? - self.written)?;
+        }
         let file = self.file.as_mut().expect("writer used after commit");
         file.write_all(chunk)
             .await
             .map_err(|e| error(&self.partial, e))?;
+        if let Some(balance) = &mut self.balance {
+            file.flush().await.map_err(PortError::new)?;
+            balance.recheck(self.reserved.ok_or_else(PortError::isolation)? - written)?;
+        }
         self.hasher.update(chunk);
         self.written = written;
         Ok(())
@@ -326,6 +388,13 @@ fn detects_nested_and_escaped_mountpoints() {
 }
 
 impl LocalFileSystem for Filesystem {
+    fn inspect_stages(
+        &self,
+        base: &Path,
+        account: &revolution_drive_domain::AccountId,
+    ) -> Result<Vec<revolution_drive_application::ports::StagedFile>, PortError> {
+        DiskStaging::records(base, account)
+    }
     fn ensure_unmounted(&self, root: &Path) -> Result<(), PortError> {
         let info = fs::read("/proc/self/mountinfo").map_err(PortError::new)?;
         if contains_mount(root, &info)? {
@@ -403,6 +472,8 @@ impl LocalFileSystem for Filesystem {
         let temporary_inode = file.metadata().await.map_err(|e| error(path, e))?.ino();
         Ok(Writer {
             written: 0,
+            reserved: None,
+            balance: None,
             parent,
             original,
             original_change,
@@ -607,6 +678,53 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn rp05_copy_io_preserves_full_and_quota_causes() {
+        for cause in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            let err = error(Path::new("private"), io::Error::from(cause));
+            assert_eq!(err.allocation_error(), Some(cause));
+            assert!(!err.to_string().contains("private"));
+        }
+        assert_eq!(
+            error(Path::new("private"), io::Error::from(ErrorKind::NotFound)).allocation_error(),
+            None
+        );
+    }
+    #[tokio::test]
+    async fn rp05_displaced_copy_allocates_before_transfer_and_releases_on_cancellation() {
+        // The isolated regression namespace provides a private tmpfs here.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dev = fs::metadata(dir.path()).unwrap().dev();
+        let target = dir.path().join("evidence");
+        let mut writer = Filesystem.begin_write(&target).await.unwrap();
+        assert!(writer.allocate_copy(dev ^ 1, 8192, None).is_err());
+        assert!(writer.allocate_copy(dev, 8192, None).unwrap());
+        let meta = fs::metadata(&writer.partial).unwrap();
+        assert_eq!(meta.len(), 8192);
+        assert!(meta.blocks() * 512 >= 8192);
+        assert_eq!(writer.written(), 0);
+        assert!(writer.allocate_copy(dev, 16384, None).is_err());
+        writer.write(&[1; 4096]).await.unwrap();
+        assert!(writer.write(&[2; 4097]).await.is_err());
+        assert_eq!(writer.written(), 4096);
+        drop(writer);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        for size in [0, 8192] {
+            let target = target.with_extension(size.to_string());
+            let mut writer = Filesystem.begin_write(&target).await.unwrap();
+            writer.allocate_copy(dev, size, None).unwrap();
+            writer.write(&vec![2; size as usize]).await.unwrap();
+            assert!(writer.write(&[3]).await.is_err());
+            assert!(
+                Filesystem
+                    .commit_checked(writer, SystemTime::now(), || Err(PortError::isolation()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn content_appears_only_on_commit() {

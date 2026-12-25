@@ -1,5 +1,7 @@
 # Recovery from an older SQLite backup
 
+**Phase 3.2.3 amendment.** [Journal v2 and J7](journal-v2.md) govern new file grouping, the active boundary and archive audit timing. [Recovery points](recovery-points.md) govern coverage and safe retirement. [Creation identity](drive-upload-identity.md) requires each supported new object to have an independently persisted Drive ID before dispatch. Preserve the earlier durable publication and recovery rules.
+
 **Approved for Revolution Drive 0.1.0, phase 3.2.** This is the contract for the independent, local, segmented binary operation journal and recovery across a snapshot gap. The [SQLite recovery procedure](sqlite-recovery.md) governs startup, backup policy, comparison and activation. The [diagnostics guide](diagnostics.md) governs what people can see and approve. Use the [acceptance scenarios](recovery-tests.md) when implementing a path. Baseline behavior is recorded in [database status](database.md#phase-3-implementation).
 
 ## What users can expect
@@ -47,7 +49,7 @@ Use a maintained Rust serialization library with explicit versioning and bounded
 
 Use an established checksum or digest implementation. Integrity checks must cover framing and semantic data. Treat them as corruption detection. They do not prove that an authorized local writer acted honestly. Check lengths before allocation, then validate types, identity, order, references and checksums. Bound the total memory and work of scans. Use numeric segment names independent of filenames and user data. Never deserialize arbitrary executable objects.
 
-Record the minimum private evidence needed to rebuild a transition. Include account and drive identities, stable IDs, old and new relative paths where needed, parent, revision, digest if available, staged object reference, conflicts, choices, dependencies, attempt state, provider deadline and confirmed result. A new item may lack a provider ID until receipt. Bind its original parent and operation identity. Record cancellation, deferral and safe retirement explicitly. Never record contents, credentials, login material, raw responses, session URLs or translated text. Keep necessary private names and IDs out of exports.
+Record the minimum private evidence needed to rebuild a transition. Include account and drive identities, stable IDs, old and new relative paths where needed, parent, revision, digest if available, staged object reference, conflicts, choices, dependencies, attempt state, provider deadline and confirmed result. Bind supported new items to their generated provider ID, original parent and operation before sending. Preserve uncertainty when a legacy or unsupported operation has no reliable identity. Record cancellation, deferral and safe retirement explicitly. Never record contents, credentials, login material, raw responses, session URLs or translated text. Keep necessary private names and IDs out of exports.
 
 ## Durable write order
 
@@ -65,9 +67,9 @@ Do not reuse a sequence after interruption. Resolve abandoned reservations with 
 
 Keep the existing fixed [automatic backup policy](sqlite-recovery.md#automatic-backup-policy). Capture a consistent commit and position under the writer barrier or an equivalent verified snapshot protocol. A live tail observed after copying cannot label an earlier SQLite image. Include references to open intents that started before the snapshot. A paired test must cover an attempt that straddles the cut.
 
-Publish verified manifests last. Rotate automatically by bounded segment size, without a user schedule or retention editor. Pin the entire evidence range required by every retained backup, including manual copies, pre-migration copies, open incidents, pending work, interrupted publication, rollback and active readers. Maintain the predecessor anchor for the oldest required position. Rotate only sealed, fully verified, unreferenced segments after rechecking references under the writer barrier. Crash during retirement must preserve the last valid route to each protected state.
+Publish verified manifests last. Rotate automatically by bounded segment size, without a user schedule or retention editor. Pin the entire evidence range required by every retained backup, including legacy manual copies, technical points, pre-migration copies, open incidents, pending work, interrupted publication, rollback and active readers. Maintain the predecessor anchor for the oldest required position. Rotate only sealed, fully verified, unreferenced segments after rechecking references under the writer barrier. Crash during retirement must preserve the last valid route to each protected state.
 
-Manual copies can pin old history. Show space usage and the reason in Diagnostics. Never silently expire them, shorten required history or let cache cleanup remove segments. Follow [storage management](storage-management.md) on pressure. If safe persistence becomes impossible, stop affected effects and report the shortage. Do not add a cleanup control that destroys recovery evidence.
+Previously created manual copies can pin archived history. Keep older routes separate from active verification. Show space usage and the reason in Diagnostics. Never silently expire them, shorten required history or let cache cleanup remove segments. Follow [storage management](storage-management.md) on pressure. If safe persistence becomes impossible, stop affected effects and report the shortage. Do not add a cleanup control that destroys recovery evidence.
 
 ## Reconcile a snapshot gap
 

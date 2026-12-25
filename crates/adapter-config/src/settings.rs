@@ -191,6 +191,7 @@ impl SettingsRepository for TomlSettingsRepository {
         let private = [
             crate::credentials_dir(),
             crate::data_dir(),
+            revolution_drive_application::ports::capacity_directory(),
             crate::config_dir(),
             crate::cache_dir(),
         ];

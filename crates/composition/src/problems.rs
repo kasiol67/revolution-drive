@@ -28,6 +28,7 @@ pub fn title(category: Category) -> &'static str {
         Category::SignIn => "problem-signin",
         Category::Storage => "problem-storage",
         Category::Mount => "problem-mount",
+        Category::Schedule => "problem-schedule",
         Category::Mass => "mass-notification",
     }
 }
@@ -137,8 +138,18 @@ impl LocalServices {
         }
         let root = settings.account_dir(account);
         let path = root.join(&issue.path);
-        (path.starts_with(&root) && path.canonicalize().ok()? == path && path.is_file())
-            .then_some(path)
+        let folder = issue
+            .upload
+            .as_ref()
+            .is_some_and(|s| s.operation.intent.action == "mkdir" && s.operation.planned.is_some());
+        (path.starts_with(&root)
+            && path.canonicalize().ok()? == path
+            && if folder {
+                path.is_dir()
+            } else {
+                path.is_file()
+            })
+        .then_some(path)
     }
 
     pub fn request_retry(
@@ -148,6 +159,14 @@ impl LocalServices {
         i18n: &Localizer,
     ) -> Result<(), PortError> {
         let _lock = self.accounts.begin_change()?;
+        if issue.allocation() && (snapshot.valid)() {
+            let owner = snapshot
+                .accounts
+                .iter()
+                .find(|a| a.id.as_str() == issue.account)
+                .ok_or_else(PortError::isolation)?;
+            return self.state.retry_allocation(&owner.id, issue);
+        }
         let upload = issue
             .upload
             .as_ref()
@@ -163,12 +182,13 @@ impl LocalServices {
             return Err(PortError::isolation());
         }
         let policy = self.settings.load()?.temporary;
+        let folder = matches!(op.intent.action.as_str(), "mkdir" | "stream-mkdir");
         if op
             .intent
             .provider_name
             .as_ref()
-            .is_some_and(|name| !policy.permits(name, false))
-            || (op.intent.stage.is_none() && !policy.path(&op.intent.path, false))
+            .is_some_and(|name| !policy.permits(name, folder))
+            || (op.intent.stage.is_none() && !policy.path(&op.intent.path, folder))
         {
             return Err(PortError::isolation());
         }
@@ -182,7 +202,7 @@ impl LocalServices {
         {
             return Err(PortError::isolation());
         }
-        let _worker = if op.intent.stage.is_none() {
+        let _worker = if op.intent.stage.is_none() && op.intent.action != "stream-mkdir" {
             Some(
                 self.state
                     .try_lock(&account.id)?
@@ -191,6 +211,18 @@ impl LocalServices {
         } else {
             None
         };
+        if op.intent.action == "stream-mkdir"
+            && matches!(op.phase.as_str(), "uncertain" | "retry")
+            && op.planned.is_some()
+            && self.settings.load()?.mode(&account.id) == SyncMode::Stream
+            && (snapshot.valid)()
+        {
+            let _claim = revolution_drive_application::ports::Journal::folder_lease(
+                &self.state,
+                &account.id,
+            )?;
+            return self.state.retry_upload(op);
+        }
         let path = if let Some(key) = &op.intent.stage {
             if self.settings.load()?.mode(&account.id) != SyncMode::Stream {
                 return Err(PortError::isolation());
@@ -216,6 +248,16 @@ impl LocalServices {
         };
         let meta = self.fs.metadata(&path)?.ok_or_else(PortError::isolation)?;
         if op.intent.stage.is_none() {
+            if op.intent.action == "mkdir"
+                && matches!(op.phase.as_str(), "retry" | "uncertain")
+                && op.planned.is_some()
+                && meta.is_dir
+                && op.intent.revision == format!("directory/1/{}/{}", meta.device, meta.inode)
+                && op.intent.path == std::path::Path::new(&issue.path)
+                && (snapshot.valid)()
+            {
+                return self.state.retry_upload(op);
+            }
             let valid = match op.intent.action.as_str() {
                 "create" => op.intent.local_source() == Some(meta.inode),
                 "update" => self.state.items(&account.id)?.iter().any(|saved| {
@@ -247,6 +289,19 @@ impl LocalServices {
             .find(|a| a.id.as_str() == issue.account)
         {
             lines.push(format!("{:?}", a.email.to_string()));
+        }
+        if issue.category == Category::Schedule {
+            lines.push(i18n.tr("problem-schedule-detail"));
+        }
+        if issue.protection() {
+            lines.push(i18n.tr("diag-protection-check"));
+        }
+        if issue.allocation() {
+            lines.push(i18n.tr(if issue.parent_permission() {
+                "problem-parent-access"
+            } else {
+                "problem-allocation"
+            }));
         }
         let mut bytes = None;
         if let Some(path) = self.problem_path(snapshot, issue) {

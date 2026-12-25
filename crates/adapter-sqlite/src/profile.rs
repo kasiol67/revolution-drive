@@ -17,6 +17,19 @@ pub(crate) fn id() -> Result<String> {
     getrandom::fill(&mut random).map_err(|_| "storage.random")?;
     Ok(u128::from_le_bytes(random).to_string())
 }
+/// Relative provider waits start at an instant, but the durable format
+/// stores whole seconds. Round only the deadline base up. Eligibility and
+/// observed timestamps continue to use elapsed whole seconds.
+pub(super) fn deadline_base(elapsed: std::time::Duration) -> u64 {
+    elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
+}
+pub(super) fn retry_start() -> Result<u64> {
+    Ok(deadline_base(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
+    ))
+}
 pub(crate) fn now() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -49,6 +62,7 @@ pub(crate) struct Lease {
     files: [(u64, u64); 2],
     pins: [i64; 2],
     failed_pause: Mutex<Option<storage::Guard>>,
+    storage_failed: std::sync::atomic::AtomicBool,
     pausing: std::sync::atomic::AtomicBool,
 }
 pub(crate) fn manual_marker(root: &Path, owner: &str) -> Result<bool> {
@@ -70,15 +84,29 @@ impl Lease {
         }];
         schema::verify_pin(c, kind, &self.owner, pinned)
     }
+    pub(crate) fn hold_failed_storage(&self) {
+        // A failed incident write cannot authorize effects. Keep this
+        // handle paused even if the shared emergency marker also fails.
+        self.storage_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = storage::json(&self.root.join("maintenance.json"), &self.owner, false);
+    }
     pub fn check(&self) -> Result<()> {
         self.validate(false)
     }
     fn validate(&self, allow_manual: bool) -> Result<()> {
+        self.validate_for(allow_manual, false)
+    }
+    fn record(&self, allow_manual: bool) -> Result<Installation> {
         use std::os::unix::fs::MetadataExt;
         let dir = storage::directory(&self.root, false)?;
         let current = dir.metadata()?;
         let original = self.guard.metadata()?;
-        if !allow_manual && self.pausing.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .storage_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+            || !allow_manual && self.pausing.load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err("profile.paused".into());
         }
         let record: Installation = storage::read(&self.root.join("installation.json"))?;
@@ -95,6 +123,9 @@ impl Lease {
         {
             return Err("profile.paused".into());
         }
+        Ok(record)
+    }
+    fn validate_files(&self, record: &Installation, effect: bool) -> Result<()> {
         for (kind, identity) in [Kind::State, Kind::Stream].into_iter().zip(self.files) {
             let path = self.root.join(kind.file());
             for suffix in &storage::SUFFIXES[1..] {
@@ -113,9 +144,24 @@ impl Lease {
                     return Err("profile.rollback".into());
                 }
                 schema::occupancy(&snapshot)?;
-                super::segments::verify(&snapshot, &self.root, &record)?;
+                if effect {
+                    storage::recheck(&self.root, super::segments::outstanding(&snapshot)?)?;
+                }
+                if let Err(error) = super::segments::verify(&snapshot, &self.root, record) {
+                    // An unlocked read may race an append. Before latching a
+                    // fault, distinguish that race from stable group damage.
+                    let barrier = storage::lock(&self.root.join("locks/authority"))?;
+                    if barrier.try_lock().is_ok() {
+                        super::segments::guard(&self.root, &self.owner)?;
+                    }
+                    return Err(error);
+                }
             }
         }
+        Ok(())
+    }
+    fn validate_for(&self, allow_manual: bool, effect: bool) -> Result<()> {
+        self.validate_files(&self.record(allow_manual)?, effect)?;
         if !allow_manual {
             // No SQLite probe while a shared manual lock is held.
             storage::directory(&self.root.join("locks"), false)?;
@@ -139,7 +185,7 @@ fn existing(path: &Path, kind: Kind, owner: &str) -> Result<i64> {
 
 fn create(path: &Path, kind: Kind, owner: &str) -> Result<Connection> {
     let mut db = storage::connect(path, true, false)?;
-    schema::upgrade(&mut db, kind, owner, true)?;
+    schema::initialize(&mut db, kind, owner)?;
     Ok(db)
 }
 
@@ -220,6 +266,17 @@ pub(crate) fn start(
         }
         Err(e) => return Err(e.into()),
     };
+    let _joining = if !exclusive {
+        let path = root.join("locks/authority");
+        if !storage::inspect(&path)? {
+            return Err("profile.authority".into());
+        }
+        let view = storage::lock(&path)?;
+        view.try_lock_shared()?;
+        Some(view)
+    } else {
+        None
+    };
     let marker = root.join("installation.json");
     let state_path = root.join(Kind::State.file());
     let index_path = root.join(Kind::Stream.file());
@@ -251,6 +308,11 @@ pub(crate) fn start(
     }
     let mut installation: Installation = if initialized {
         let record: Installation = storage::read(&marker)?;
+        // An older process can still issue v1 transactions under a
+        // shared lease. Only exclusive startup may cross the format fence.
+        if !exclusive && !record.journal.as_ref().is_some_and(|b| b.format2) {
+            return Err("journal.upgrade".into());
+        }
         if record.id.is_empty()
             || (!record.initialized && !exclusive)
             || record.generation < 0
@@ -427,7 +489,7 @@ pub(crate) fn start(
         backup::migrate(&mut state, root, Kind::State, owner)?
     }
     if index_version == Some(0) {
-        schema::transfer_names(&mut state, &index)?;
+        schema::transfer_names(root, &mut state, &index)?;
         backup::capture(&state, root, Kind::State, owner, "pre-migration")?;
     }
     if index_version.is_some_and(|v| v < Kind::Stream.version()) {
@@ -470,6 +532,7 @@ pub(crate) fn start(
             [],
         )?;
         super::segments::commit(tx, root, &mut installation, false, None)?;
+        super::segments::points::progress(&state, root, false)?;
         backup::due(&state, root, owner, now()?)?;
         if interrupted {
             if storage::read::<String>(&maintenance)? != *owner {
@@ -485,6 +548,7 @@ pub(crate) fn start(
         owner: owner.clone(),
         guard: dir,
         failed_pause: Mutex::new(None),
+        storage_failed: std::sync::atomic::AtomicBool::new(false),
         pausing: std::sync::atomic::AtomicBool::new(false),
         pins,
         files: [
@@ -492,10 +556,15 @@ pub(crate) fn start(
             storage::identity(&index_path)?,
         ],
     });
-    lease.validate(true)?;
-    if !exclusive {
-        super::segments::audit(root)?;
+    if !exclusive && let Err(error) = super::segments::audit(root) {
+        // The joining reader holds shared authority. Publish the stop
+        // before any existing writer can regain exclusive dispatch.
+        if !storage::inspect(&maintenance)? {
+            storage::json(&maintenance, owner, false)?
+        }
+        return Err(error);
     }
+    lease.validate(true)?;
     let reader = storage::connect(&index_path, false, true)?;
     let state = SqliteSyncState {
         connection: Arc::new(Mutex::new(state)),
@@ -534,6 +603,7 @@ impl Profile {
             storage::inspect(&root.join("recovery.json")).map_err(PortError::new)?
                 || record.mass_paused
                 || record.storage_paused
+                || storage::pressure(root).map_err(PortError::new)?.0
                 || record.manual_paused
                 || manual_marker(root, &record.id).map_err(PortError::new)?
                 || record.committing.is_some()
@@ -633,36 +703,100 @@ impl SqliteSyncState {
         Ok(())
     }
     pub fn check_dispatch(&self) -> std::result::Result<(), PortError> {
-        self.lease
-            .check()
-            .and_then(|_| super::segments::audit(&self.lease.root))
-            .and_then(|_| self.lease.check())
-            .map_err(|_| PortError::isolation())
+        let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
+        writer.try_lock().map_err(PortError::new)?;
+        self.dispatch_locked()
+    }
+    pub(crate) fn dispatch_locked(&self) -> std::result::Result<(), PortError> {
+        let root = &self.lease.root;
+        super::segments::guard(root, &self.lease.owner).map_err(|_| PortError::isolation())?;
+        if let Err(error) = self.lease.validate_for(false, true) {
+            // The final lease validation can also observe a damaged newest
+            // group. Only the journal guard may latch that distinct cause.
+            super::segments::guard(root, &self.lease.owner).map_err(|_| PortError::isolation())?;
+            if error.is::<storage::Deferred>() {
+                return Err(PortError::new(error));
+            }
+            return Err(PortError::isolation());
+        }
+        Ok(())
+    }
+    /// Only a space pause can be retried automatically. A successful
+    /// allocation check never substitutes for the full dispatch guard.
+    pub fn critical_space(&self) -> bool {
+        storage::pressure(&self.lease.root).is_ok_and(|(blocked, _)| blocked)
     }
     pub fn maintain(&self) -> std::result::Result<(), PortError> {
         fn run(state: &SqliteSyncState) -> Result<()> {
-            state.lease.validate(true)?;
+            // The authority may currently be publishing a valid transaction.
+            // Classify contention before interpreting its provisional state.
             let maintenance = storage::lock(&state.lock_dir.join("maintenance"))?;
             maintenance.try_lock()?;
             let owner = &state.lease.owner;
             let root = &state.lease.root;
             let writer = storage::lock(&state.lock_dir.join("authority"))?;
             writer.try_lock()?;
-            state.lease.validate(true)?;
+            let record = state.lease.record(true)?;
+            // This client already owns authority. Publish the shared hold
+            // before the first pinned schema, database or journal probe.
             let marker = root.join("maintenance.json");
             storage::json(&marker, owner, false)?;
-            let c = storage::connect(&root.join(Kind::State.file()), false, true)?;
-            schema::validate(&c, Kind::State, owner)?;
-            existing(&root.join(Kind::Stream.file()), Kind::Stream, owner)?;
-            super::segments::audit(root)?;
-            backup::due(&c, root, owner, now()?)?;
-            super::segments::retire(root, &c)?;
+            // Keep the inode pinned throughout the audit. Even another
+            // marker for the same installation must survive this pass.
+            use rustix::fs::{Mode, OFlags, openat};
+            use std::os::unix::fs::MetadataExt;
+            let pinned = File::from(openat(
+                &*state.lease.guard,
+                "maintenance.json",
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let owns_marker = || -> Result<bool> {
+                let original = pinned.metadata()?;
+                let current = marker.symlink_metadata()?;
+                Ok(original.is_file()
+                    && (original.dev(), original.ino()) == (current.dev(), current.ino())
+                    && storage::read::<String>(&marker)? == *owner)
+            };
+            let maintenance_pass = || -> Result<()> {
+                state.lease.validate_files(&record, true)?;
+                let c = storage::connect(&root.join(Kind::State.file()), false, true)?;
+                schema::validate(&c, Kind::State, owner)?;
+                existing(&root.join(Kind::Stream.file()), Kind::Stream, owner)?;
+                super::segments::audit(root)?;
+                super::segments::points::progress(&c, root, false)?;
+                backup::due(&c, root, owner, now()?)?;
+                super::recovery::release_approved(root, owner)?;
+                super::segments::retire(root, &c)?;
+                super::protection::record(root, &c)
+            };
+            let result = maintenance_pass();
+            // The final retention rehearsal or order file may be refused
+            // after earlier work succeeded. Only a proven refusal before
+            // allocation may release our own marker. Latch all other errors.
+            if let Err(error) = &result
+                && !error.is::<storage::Deferred>()
+            {
+                return result;
+            }
+            let current: Installation = storage::read(&root.join("installation.json"))?;
+            if current.id != *owner || current.committing.is_some() {
+                return Err("maintenance.changed".into());
+            }
+            state.lease.validate_files(&current, false)?;
+            if result.is_err() {
+                super::segments::audit(root)?;
+            }
+            if !owns_marker()? {
+                return Err("maintenance.changed".into());
+            }
             fs::remove_file(marker)?;
             state.lease.guard.sync_all()?;
-            state.lease.validate(true)
+            result
         }
         run(self).map_err(PortError::new)
     }
+    #[cfg(any(test, feature = "legacy-fixtures"))]
     pub fn create_backup(&self) -> std::result::Result<(), PortError> {
         self.check_dispatch()?;
         let maintenance =
@@ -671,7 +805,7 @@ impl SqliteSyncState {
         let db = self.connection.lock().map_err(|_| PortError::isolation())?;
         let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
         writer.try_lock().map_err(PortError::new)?;
-        self.check_dispatch()?;
+        self.dispatch_locked()?;
         backup::capture(
             &db,
             &self.lease.root,

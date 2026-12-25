@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Reserve a Google Drive ID before creating a binary file or folder in Mirror or Stream. Keep the ID when an upload is interrupted. Review verified Mirror operations, Stream folders and staged files before separately approving recovery. Conflicting checksums keep the original transfer on hold.
+
+- Save automatic recovery points during long sync runs. View verified images and storage usage under Diagnostics. Existing manual copies remain available for recovery. The manual backup command and button have been retired.
+
+- Group independent journal transactions in append-only files. Preserve existing journal history and exact recovery positions during upgrade.
+
 - Recover a verified Mirror edit after an editor replaces a file at the same path. Review the two versions once, even with an exact unsent update. A second replacement invalidates the old source. An identical save needs report approval but no file choice or transfer.
 - Add **Sync temporary files** and an editable list of filename patterns shared by all accounts. The default skips working files and still processes the final document. Preserve filtered mappings, pending data and local Stream edits. An authorized Drive deletion still goes to Trash.
 

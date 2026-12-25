@@ -236,6 +236,7 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
         let locale = Localizer::new(tag);
         let source = fs::read_to_string(format!("locales/{tag}/main.ftl")).unwrap();
         let signature = inspect(&source).unwrap();
+        assert!(!signature.contains_key("backup-create") && !signature.contains_key("diag-manual"));
         let notification = &signature["mass-notification"][&None];
         assert!(notification.args.is_empty() && notification.refs.is_empty());
         for id in [
@@ -259,8 +260,28 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
             "recovery-blocked",
             "profile-create",
             "profile-needed",
-            "backup-create",
+            "diag-automatic",
+            "diag-point",
+            "diag-audit",
+            "diag-active",
+            "diag-snapshot-size",
+            "diag-allocated",
+            "diag-incident-files",
+            "diag-incident-allocated",
+            "diag-reserved-here",
+            "diag-reserved-volume",
+            "diag-space-shortfall",
+            "diag-wal",
+            "diag-growth",
+            "diag-pinned",
+            "diag-interrupted-trial",
+            "diag-incomplete-copy",
+            "diag-retention-waiting",
             "backup-failed",
+            "problem-schedule",
+            "problem-schedule-detail",
+            "diag-protection-deferred",
+            "diag-protection-held",
             "analysis-run",
             "analysis-incomplete",
             "reconstruct-start",

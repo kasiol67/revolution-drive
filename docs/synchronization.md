@@ -87,6 +87,8 @@ Use [a single service gate](diagnostics.md#shared-decision-gate) for every direc
 
 ## Upload retries
 
+Use [generated IDs and quota-aware admission](drive-upload-identity.md) before supported creates. Reconcile from the same durable identity after a lost reply or older restore. Legacy unbound creates keep the original hold.
+
 Use one policy for Mirror, Stream, the CLI, the desktop and manual retry. Scope one retry budget to an account, operation and immutable content revision. A different file, unchanged rescan, worker restart or account switch cannot silently reset the original budget. Applying this policy must leave the Trash, retention, storage and recovery rules intact.
 
 | Evidence | Decision |
@@ -174,3 +176,89 @@ If an ID disappears from a prompted subtree, keep the unanswered prompt, local c
 Stream creates require a previously unknown ID, correct coordinates and a matching live read. A concurrent projection update may precede the receipt only if it matches the complete new item. Confirmation rejects competing durable identity claims, including previous results. Reused or contradictory IDs leave the operation uncertain and staged content protected.
 
 Snapshot durable aliases alongside projection IDs before dispatch. A matching name newly assigned while displaying an early change event is compatible with a verified live Stream creation. An older assignment, a different parent or a different name keeps the receipt uncertain.
+
+### Interrupted creates
+
+For supported new items, the service obtains Drive IDs for the ready
+queue in batches of up to 100. It records each assignment before sending
+the file or folder request. When a reply is lost, keep the original file
+in place and check Problems. The service can verify the assigned item.
+Another file with the same name is insufficient. A changed source, an
+unreadable item or inconsistent details can keep the operation paused.
+Review the affected account before retrying. Existing updates retain their
+original ID. Recovery comparisons never send pending writes.
+
+### Bound requests and interruption
+
+Mirror records the directory device and inode for a folder. A replacement at
+the same path cannot receive the earlier result. Both modes walk the live
+parent chain before assignment. Stream records the root separately from its
+parent. Reconciliation checks the planned ID and the selected root. A missing
+or conflicting object cannot authorize a new create. A selected manual retry
+of an exhausted transfer enables one further round. An uncertain transfer
+can use that round only to verify the prior outcome.
+
+An interrupted live content PUT keeps its buffer and session address in
+memory. The durable budget records the wait and a compare-and-set claim
+before an empty status PUT. The client can continue from a valid acknowledged
+offset only after rechecking the attempted source. Loss of the process or
+expiry of the session returns the work to object verification.
+
+Separate per-account generation locks coordinate overlapping requests
+without SQLite writes during HTTP. The private schedule keeps only hashed
+account keys, backoff counts and deadlines. Project rate limits also gate
+generation for the other accounts in the profile. An unused ID lives only
+in its grant. A competing client without that grant cannot take IDs from it.
+
+The adapter applies a provider pause locally before publishing the shared
+schedule. All transports, including metadata reads, observe the pause.
+Under the policy lock and a device reservation, the client syncs the next
+schedule before replacing the current file. Normal and recovery clients
+must finish a pending publication before granting a request. Concurrent
+replies extend the pending schedule using the original absolute deadlines.
+If even the intent cannot be stored, a nonempty policy lock marks the
+schedule as uncertain. Keep dispatch stopped for investigation. Do not
+clear the marker merely because free space returns.
+
+### Verifying a binary update after a lost response
+
+During the same resumable PATCH the adapter sets the private
+`rdUpdateAttempt` property to a fresh random value. It replaces that
+property on the next update. There is no separate metadata write or
+additional OAuth scope. If Drive refuses this property or the version
+cannot be obtained, the adapter cannot assume success. An ambiguous
+result requires a fresh read of the original ID. Check the original
+root and parent, name, permissions, content and source, the attempt
+property, the current user as last modifier and the immediate successor
+of the base version. A version jump stays unresolved even when bytes
+match. Provider reads cannot guarantee an atomic compare and exchange
+against another editor.
+
+If a confirmed Stream stage survives a stop before local cleanup,
+verify the same stage, digest and provider item before finishing it.
+A changed stage stays protected. Never initiate another create solely
+because its local stage remains. During database recovery, verified Mirror operations and Stream
+uploads with intact, independently checked stages can be adopted in
+the private candidate. Stream bytes remain staged until the next
+verified cleanup. Orphaned stages, missing data or mismatches block
+approval.
+
+For a Stream folder the host verifies the assigned ID and accepts the
+current index projection before confirming the operation. Failed projection
+leaves the send unresolved. A fresh parent listing also prevents a repeated
+mkdir from creating another folder under the same name. During recovery
+the review verifies folder type, name, parent, account, root, accessibility
+and provider revision. A surviving stage of a confirmed file requires
+the same read-only verification as an interrupted upload.
+
+An unusable ID or a failed durable binding counts against the shared
+allocation budget. A replenishment clears its failure count only after
+the assignment is durable. Stream checks pending source and parent
+eligibility in bounded groups before asking for additional IDs.
+
+The adapter hashes the uploaded stream once, including a partially
+acknowledged buffer only once. On recovery or an uncertain receipt,
+Mirror reopens the same local revision and Stream reads the protected
+stage. Compare the SHA-256 checksum when Drive returns one, alongside
+the required size and MD5 evidence. A contradictory digest cannot be
+resolved by a matching name, provider version or application property.

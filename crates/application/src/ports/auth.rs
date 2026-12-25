@@ -54,8 +54,24 @@ impl Rejections {
     }
 }
 
+/// Only a queue-local token clone carries this negative collision set.
+/// Fresh permission and ancestry checks must never consult it.
+#[derive(Default)]
+pub(crate) struct StreamInventory {
+    pub(crate) roots: tokio::sync::OnceCell<(
+        revolution_drive_domain::AccountId,
+        Vec<revolution_drive_domain::DriveItemId>,
+    )>,
+    pub(crate) observed:
+        std::sync::Mutex<std::collections::HashSet<revolution_drive_domain::DriveItemId>>,
+}
+pub(crate) type StreamRoots = Arc<StreamInventory>;
+
 #[derive(Clone)]
 pub struct AccessToken {
+    pub(crate) stream_roots: Option<StreamRoots>,
+    pub(crate) owner: Option<revolution_drive_domain::AccountId>,
+    pub(super) ids: Arc<tokio::sync::Mutex<super::allocation::Available>>,
     secret: Arc<Zeroizing<String>>,
     invalidated: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,
@@ -65,6 +81,9 @@ pub struct AccessToken {
 impl AccessToken {
     pub fn new(token: impl Into<String>) -> Self {
         Self {
+            owner: None,
+            ids: Arc::default(),
+            stream_roots: None,
             secret: Arc::new(Zeroizing::new(token.into())),
             invalidated: Arc::default(),
             rejected: Arc::default(),
@@ -74,6 +93,9 @@ impl AccessToken {
     }
     pub fn secret(&self) -> &str {
         &self.secret
+    }
+    pub fn owner(&self) -> Option<&revolution_drive_domain::AccountId> {
+        self.owner.as_ref()
     }
     pub fn bind_session(&mut self, session: Arc<dyn Session>) {
         self.session = Some(session);

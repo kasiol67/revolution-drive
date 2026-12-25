@@ -292,7 +292,7 @@ where
             .map(|item| (item.id.clone(), item))
             .collect();
         let token = self.tokens.access_token(account).await?;
-        let (mut remote, roots) = remote::list(
+        let (mut remote, roots, observed) = remote::list(
             self.drive,
             &token,
             account,
@@ -705,7 +705,8 @@ where
                     }
                     continue;
                 }
-                if operation.intent.is_upload()
+                if operation.budgeted()
+                    && operation.intent.action != "stream-mkdir"
                     && operation.intent.stage.is_none()
                     && operation.phase == "sending"
                 {
@@ -719,14 +720,28 @@ where
                 {
                     continue;
                 }
-                let upload = target.is_upload();
+                let upload = operation.budgeted();
                 let protect = || crate::ports::ConflictHold {
-                    item: target.item.clone(),
+                    item: target.item.clone().or_else(|| operation.planned.clone()),
                     path: target.path.clone(),
                     reason: "unknown-outcome".into(),
                     inode: 0,
                     digest: target.digest.clone(),
                 };
+                if target.action == "mkdir" {
+                    for (path, meta) in &local {
+                        if meta.is_dir
+                            && path != &target.path
+                            && target.revision
+                                == format!("directory/1/{}/{}", meta.device, meta.inode)
+                        {
+                            protected.push(crate::ports::ConflictHold {
+                                path: path.clone(),
+                                ..protect()
+                            });
+                        }
+                    }
+                }
                 if target.action == "create" {
                     let source = target.local_source();
                     let at_origin = source.is_some_and(|inode| {
@@ -753,6 +768,35 @@ where
                         protected.push(protect());
                     }
                 }
+                // The intent survives the worker even before ID binding.
+                // A listing cannot transfer
+                // it to a namesake, even after a definitive rejection. Hold
+                // both projected paths (including descendants) and identities.
+                // Uncertain requests still need the targeted checks below.
+                if matches!(target.action.as_str(), "create" | "mkdir")
+                    && matches!(operation.phase.as_str(), "queued" | "retry")
+                {
+                    let mut collision = false;
+                    for found in remote.values().filter(|w| {
+                        operation.planned.as_ref() == Some(&w.item.id)
+                            || w.path == target.path
+                            || (target.parent.is_some()
+                                && target.parent.as_slice() == w.item.parents
+                                && target.provider_name.as_ref() == Some(&w.item.name))
+                    }) {
+                        collision = true;
+                        protected.push(crate::ports::ConflictHold {
+                            item: Some(found.item.id.clone()),
+                            path: found.path.clone(),
+                            ..protect()
+                        });
+                    }
+                    if collision {
+                        protected.push(protect());
+                        report.conflict(dir.join(&target.path), ConflictReason::LocalVersion);
+                        continue;
+                    }
+                }
                 if target.action == "update"
                     && target.stage.is_none()
                     && operation.phase == "queued"
@@ -770,7 +814,7 @@ where
                     continue;
                 }
                 if upload {
-                    if target.stage.is_some() {
+                    if target.stage.is_some() || target.action == "stream-mkdir" {
                         continue;
                     }
                     if !journal.due(&operation).map_err(AppError::Storage)?
@@ -788,7 +832,8 @@ where
                             .map_err(AppError::Storage)?;
                         // A create without a stable receipt cannot be inferred from
                         // a listing, even when it contains exactly one matching name.
-                        if target.action == "create"
+                        if operation.planned.is_none()
+                            && target.action == "create"
                             && let Some(parent) = &target.parent
                             && let Err(e) = self.drive.fresh_children(&token, parent).await
                         {
@@ -805,6 +850,125 @@ where
                     continue;
                 }
                 let confirmation = async {
+                    let path = dir.join(&target.path);
+                    let mut content = None;
+                    // The last provider request can outlive a replacement or
+                    // in-place edit. Bind confirmation to the bytes proved
+                    // earlier, even when size and mtime have been restored.
+                    let unchanged =
+                        async |meta, expected: Option<&String>| -> Result<bool, AppError> {
+                            if self.fs.metadata(&path).map_err(AppError::Storage)? != Some(meta) {
+                                return Ok(false);
+                            }
+                            if let Some(expected) = expected {
+                                return Ok(self
+                                    .fs
+                                    .sha256_hex(&path, meta)
+                                    .await
+                                    .map_err(AppError::Storage)?
+                                    == *expected);
+                            }
+                            Ok(true)
+                        };
+                    if operation.phase == "uncertain"
+                        && let Some(id) = &operation.planned
+                        && let Some(parent) = &target.parent
+                    {
+                        let root =
+                            crate::ports::creation_route(self.drive, &token, parent, &target.route)
+                                .await
+                                .map_err(AppError::Drive)?;
+                        if root.root.as_str() != target.drive {
+                            return Err(AppError::Storage(crate::ports::PortError::isolation()));
+                        }
+                        let direct = if target.action == "create"
+                            && let Some(meta) = local.get(&target.path).filter(|m| !m.is_dir)
+                        {
+                            let sha = self
+                                .fs
+                                .sha256_hex(&dir.join(&target.path), *meta)
+                                .await
+                                .map_err(AppError::Storage)?;
+                            self.drive
+                                .recovery_binary(&token, id, &root, content.insert(sha))
+                                .await
+                        } else {
+                            self.drive.recovery_item(&token, id, &root).await
+                        }
+                        .map_err(AppError::Drive)?
+                        .0;
+                        if let Some(found) = remote.get(id)
+                            && let Some(meta) = local.get(&target.path)
+                            && !state.contains_key(id)
+                            && found.drive == target.drive
+                            && found.path == target.path
+                            && found.item.id == *id
+                            && found.item.capabilities.edit
+                            && target.provider_name.as_ref() == Some(&found.item.name)
+                            && target.parent.is_some()
+                            && target.parent.as_slice() == found.item.parents
+                            && settings.is_selected(&account.id, &found.selection)
+                            && meta.inode != 0
+                            && direct == found.item
+                            && target.route.last() == Some(&found.selection)
+                            && match (&found.item.kind, target.action.as_str()) {
+                                (ItemKind::Folder, "mkdir") => {
+                                    meta.is_dir
+                                        && target.revision
+                                            == format!("directory/1/{}/{}", meta.device, meta.inode)
+                                }
+                                (
+                                    ItemKind::File {
+                                        size,
+                                        md5: Some(digest),
+                                    },
+                                    "create",
+                                ) => {
+                                    !meta.is_dir
+                                        && *size == meta.size
+                                        && target.revision
+                                            == format!(
+                                                "source:{}:{}:{:?}",
+                                                meta.inode, meta.size, meta.modified
+                                            )
+                                        && target.digest.as_ref() == Some(digest)
+                                        && self
+                                            .fs
+                                            .md5_hex(&dir.join(&target.path))
+                                            .await
+                                            .map_err(AppError::Storage)?
+                                            == *digest
+                                }
+                                _ => false,
+                            }
+                            && self
+                                .fs
+                                .metadata(&dir.join(&target.path))
+                                .map_err(AppError::Storage)?
+                                .as_ref()
+                                == Some(meta)
+                        {
+                            if crate::ports::receipt_route(
+                                self.drive,
+                                &token,
+                                parent,
+                                &target.route,
+                            )
+                            .await
+                            .map_err(AppError::Drive)?
+                                != root
+                                || !unchanged(*meta, content.as_ref()).await?
+                            {
+                                return Ok(None);
+                            }
+                            let matched =
+                                apply::baseline(&found.item, &found.selection, &found.path, meta);
+                            journal
+                                .confirm(&operation, id, &[Mapping::Save(matched.clone())])
+                                .map_err(AppError::Storage)?;
+                            return Ok(Some((id.clone(), matched)));
+                        }
+                    }
                     if operation.phase == "uncertain"
                         && matches!(
                             target.action.as_str(),
@@ -841,6 +1005,31 @@ where
                             .map_err(AppError::Storage)?
                             == *digest
                         && self.drive.item(&token, id).await.map_err(AppError::Drive)? == found.item
+                        && (target.action != "update"
+                            || match operation.patch.as_ref() {
+                                Some(proof)
+                                    if proof.attempt <= operation.attempts
+                                        && proof.root.as_str() == target.drive
+                                        && proof.route.last() == Some(&found.selection)
+                                        && found.item.capabilities.edit =>
+                                {
+                                    self.drive
+                                        .verified_patch(
+                                            &token,
+                                            proof,
+                                            &found.item,
+                                            content.insert(
+                                                self.fs
+                                                    .sha256_hex(&path, *meta)
+                                                    .await
+                                                    .map_err(AppError::Storage)?,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(AppError::Drive)?
+                                }
+                                _ => false,
+                            })
                         && self
                             .fs
                             .metadata(&dir.join(&target.path))
@@ -848,6 +1037,26 @@ where
                             .as_ref()
                             == Some(meta)
                     {
+                        if target.action == "update" {
+                            let (Some(proof), Some(parent)) = (&operation.patch, &target.parent)
+                            else {
+                                return Ok(None);
+                            };
+                            if crate::ports::creation_route(
+                                self.drive,
+                                &token,
+                                parent,
+                                &proof.route,
+                            )
+                            .await
+                            .map_err(AppError::Drive)?
+                            .root
+                                != proof.root
+                                || !unchanged(*meta, content.as_ref()).await?
+                            {
+                                return Ok(None);
+                            }
+                        }
                         let matched =
                             apply::baseline(&found.item, &found.selection, &found.path, meta);
                         journal
@@ -1231,6 +1440,8 @@ where
             })
         };
         let mut executor = apply::Executor {
+            queued: None,
+            ready_creates: 0,
             current_policy: &current_policy,
             reviewed,
             active: None,
@@ -1244,6 +1455,7 @@ where
             account,
             dir: dir.clone(),
             remote: plan.remote,
+            observed,
             state,
             folders,
             report,
@@ -1272,6 +1484,12 @@ where
                 }
             }
         }
+        if executor.report.failures.is_empty()
+            && executor.report.conflicts.is_empty()
+            && let Some(j) = self.state.journal()
+        {
+            j.finish_sync().map_err(AppError::Storage)?;
+        }
         Ok(executor.report)
     }
 }
@@ -1282,6 +1500,8 @@ where
 pub struct Survey {
     pub differences: Vec<Discrepancy>,
     pub verified: Vec<SyncedItem>,
+    /// Both sides matched, including new objects that have no earlier mapping.
+    pub verified_sources: BTreeMap<DriveItemId, crate::ports::LocalMetadata>,
     /// Stable observations for uniquely identified regular Mirror pairs only.
     pub sources: BTreeMap<DriveItemId, crate::ports::LocalMetadata>,
     pub unresolved: usize,
@@ -1519,6 +1739,7 @@ pub async fn survey(
         differences: vec![],
         verified: vec![],
         sources: Default::default(),
+        verified_sources: Default::default(),
         connected: HashSet::new(),
         unresolved: 0,
         metadata: vec![],
@@ -1592,7 +1813,7 @@ pub async fn survey(
     }
     let saved = previous.into_iter().map(|s| (s.id.clone(), s)).collect();
     let mut report = SyncReport::default();
-    let (remote, roots) = remote::list(
+    let (remote, roots, _) = remote::list(
         drive,
         token,
         account,
@@ -1704,6 +1925,7 @@ pub async fn survey(
                     && checked.remote_md5 == digest
                     && !matches!(&item.kind,ItemKind::File{size,..} if *size!=m.size))
             {
+                result.verified_sources.insert(item.id.clone(), m);
                 result.verified.push(checked);
                 continue;
             }

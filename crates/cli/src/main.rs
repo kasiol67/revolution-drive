@@ -48,10 +48,6 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
     let app_error = |e: AppError| i18n.app_error(&e);
     match command {
         Command::Initialize => LocalServices::initialize(i18n)?,
-        Command::Backup => LocalServices::new(i18n)?
-            .state
-            .create_backup()
-            .map_err(|_| i18n.tr("backup-failed"))?,
         Command::Problems | Command::RetryUpload(_) => {
             let services = LocalServices::new(i18n)?;
             let unavailable = || i18n.tr("problem-stale");
@@ -749,6 +745,7 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
         StreamEvent::ConflictCopy { name, .. } => eprintln!("{name}"),
         StreamEvent::UploadFailed { name, message, .. } => eprintln!("{name}: {message}"),
     });
+    let audit = revolution_drive_composition::host::monitor_archive(services.local.state.clone());
     let mount = revolution_drive_composition::stream::mount(
         services,
         cache,
@@ -768,6 +765,10 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
+        _ = audit => {
+            drop(mount);
+            return Err(i18n.tr("diag-protection-held"));
+        }
     }
     drop(mount);
     println!("{}", i18n.tr("cli-stream-unmounted"));

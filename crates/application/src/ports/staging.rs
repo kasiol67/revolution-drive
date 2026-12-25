@@ -45,6 +45,11 @@ pub trait StagingArea: Sync {
     /// Return pending edits only. Block recovery on uncertain writes.
     fn list(&self) -> Result<Vec<StagedFile>, PortError>;
 
+    /// Detect writes to a staged inode while a provider call is pending.
+    /// The timestamp is an additional guard, never a content fingerprint.
+    fn change_time(&self, _key: &str) -> Result<Option<(i64, i64)>, PortError> {
+        Ok(None)
+    }
     fn len(&self, key: &str) -> Result<u64, PortError>;
 
     fn read_at(&self, key: &str, offset: u64, size: usize) -> Result<Vec<u8>, PortError>;

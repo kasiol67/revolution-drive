@@ -12,15 +12,16 @@ This guide describes the approved behavior and acceptance tests. For the current
 
 | When a copy is made | How many are kept |
 | --- | --- |
+| [Technical point](recovery-points.md#when-to-capture) on volume or changed-state triggers | Two newest verified points |
 | Once per hour if the saved state has changed | Six most recent verified hourly copies |
 | Once per day while the app runs | Seven most recent verified daily copies |
-| Before a database upgrade | Three most recent verified pre-migration copies |
+| Before a database upgrade | Up to three verified copies for up to 30 days after successful migration, except protected evidence |
 | Before a restore or repair | Until the outcome is confirmed |
-| When you choose **Create backup** | Listed separately, outside automatic rotation |
+| Legacy manual copies | Keep readable and protected. No new manual captures |
 
 If the computer was off, the app checks what is due when it starts or wakes. It makes only the currently due copies, even if several intervals have passed. Each new copy must pass verification before an older one can be retired. A failed copy leaves earlier good copies intact. A damaged database is preserved separately.
 
-Find the copies under `backups/` in the [local app data folder](#backup-policy). **Advanced → Diagnostics → Databases** shows health, last successful backup, verified count and space used. It offers manual checks, backup and restore. If a copy fails, open **Problems** for the reason and the safe next step. A backup can be restored automatically. Synchronization stays paused until you review the report and approve. [If every usable copy is lost](#when-no-backup-is-usable), keep your old files and set up the accounts in new empty folders.
+Find the copies under `backups/` in the [local app data folder](#backup-policy). **Advanced → Diagnostics → Databases** shows health, last successful backup, verified count and space used. It offers integrity checks, read-only inspection and verified recovery. [Safety dependencies](recovery-points.md#retention-and-protected-state) take priority over expiry. If a copy fails, open **Problems** for the reason and the safe next step. A backup can be restored automatically. Synchronization stays paused until you review the report and approve. [If every usable copy is lost](#when-no-backup-is-usable), keep your old files and set up the accounts in new empty folders.
 
 Read [Recovery rules](#recovery-rules) first. Then use the relevant section for [backups](#backup-policy), [diagnosis](#diagnosis), [recovery](#recovery-procedure), [user approval](#review-and-resume), [index rebuilds](#index-rebuilds) or [tests](#acceptance-tests).
 
@@ -214,7 +215,7 @@ Use the [diagnostics center](diagnostics.md) even when the main database cannot 
 
 Add **Settings → Advanced → Diagnostics → Databases**. For each database, display purpose, status, size, last successful check, last verified backup if applicable and any unresolved recovery. Distinguish a restored database awaiting approval from a healthy, actively syncing profile.
 
-Offer **Check integrity**, **Create backup**, **View backups**, **Restore selected backup**, **Rebuild Drive index**, **Rebuild version history**, **View recovery report** and read-only backup status. Do not expose schedule or retention editors in the GUI or CLI. File history preferences remain separate. Show progress and a safe cancellation point. Cancellation preserves the previous generation and never resumes sync implicitly. Keep reports free of credentials, tokens, upload session URLs and file contents. Keep account-specific paths inside the authorized review view.
+Offer **Check integrity**, **View backups**, **Restore selected backup**, **Rebuild Drive index**, **Rebuild version history**, **View recovery report** and read-only backup status. Do not expose manual database backup creation, deletion, scheduling or retention controls through any public entry point. File history preferences remain separate. Show progress and a safe cancellation point. Cancellation preserves the previous generation and never resumes sync implicitly. Keep reports free of credentials, tokens, upload session URLs and file contents. Keep account-specific paths inside the authorized review view.
 
 Follow the [interface guide](interface.md) and [localization rules](localization.md). Use Fluent message IDs and parameters. Update all shipped catalogs. Keep application decisions independent of translated labels.
 
@@ -281,3 +282,13 @@ A changed Mirror file can also have a queued update. When [the operation and bot
 If the operation cannot be verified, preserve the files and run the comparison again after checking access or searching for a newer backup. A saved file choice cannot clear an independent operation hold.
 
 The old external queued example used an opaque synthetic revision. Its journal interval is now accounted for, while the mismatched intent itself requires further verification. The executable R4 pair distinguishes this case from an update bound to the exact mapped revision. The latter is eligible for preservation after deliberate approval. A persisted choice with a failed replacement cannot authorize the earlier action in that review. Approval with another independent hold is reported as successful recovery with sync still paused.
+
+### Space during activation
+
+After copying the reviewed image, acquire the device lock before the
+first private transaction. Bound page growth using SQLite and reserve
+space for its rollback journal. Pass the same lock to journal publication
+and recheck the combined outstanding bytes before commit. Preserve both
+the existing claims and competing profiles' reservations. A failed
+allocation leaves the damaged original, incident and reviewed image in
+place. Verify capacity and the current comparison again before approval.

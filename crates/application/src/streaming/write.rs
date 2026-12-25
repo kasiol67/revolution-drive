@@ -45,12 +45,14 @@ struct StagedReader<'a, G> {
     staging: &'a G,
     key: String,
     offset: u64,
+    stamp: Option<(i64, i64)>,
     digest: Option<String>,
 }
 
 impl<G: StagingArea> FileReader for StagedReader<'_, G> {
     fn check_source(&self) -> Result<(), PortError> {
         if !(self.permitted)()
+            || self.staging.change_time(&self.key)? != self.stamp
             || self.state.table().staged.get(&self.key).is_none_or(|s| {
                 s.file.editing || &s.file != self.expected || s.generation != self.generation
             })
@@ -244,8 +246,14 @@ where
             }
             match item.parents.as_slice() {
                 [] => {
-                    let roots = self.drive.drives(token).await.map_err(AppError::Drive)?;
-                    let root = roots.iter().find(|r| r.root == id).ok_or_else(denied)?;
+                    let root = self
+                        .drive
+                        .drive_root(token, &id)
+                        .await
+                        .map_err(AppError::Drive)?;
+                    if root.root != id {
+                        return Err(denied());
+                    }
                     if let revolution_drive_domain::DriveKind::Shared { name } = &root.kind
                         && (!policy.permits_provider(name, &item.kind)
                             || !self
@@ -272,6 +280,171 @@ where
             }
         }
         Err(denied())
+    }
+
+    // A restart can leave both folders and files ready to create.
+    // Count each eligible destination once, sharing reads per parent
+    // only for this estimate. Dispatch repeats all permission checks.
+    async fn ready_folders(
+        &self,
+        policy: &TemporaryFiles,
+        token: &AccessToken,
+        pending: &[crate::ports::Operation],
+        first: (&DriveItemId, &str),
+    ) -> std::collections::HashSet<String> {
+        use std::collections::{HashMap, HashSet};
+        let mut ready = HashSet::new();
+        let Some(j) = self.drive.journal() else {
+            return ready;
+        };
+        let owner = &self.account.id;
+        let mut parents = HashMap::new();
+        let mut seen = HashSet::from([first]);
+        for op in pending {
+            if ready.len() == 99 {
+                break;
+            }
+            if op.intent.action != "stream-mkdir"
+                || op.intent.account != *owner
+                || op.planned.is_some()
+                || op.phase != "queued"
+                || op.attempts != 0
+            {
+                continue;
+            }
+            let (Some(name), Some(parent)) = (
+                op.intent.provider_name.as_deref(),
+                op.intent.parent.as_ref(),
+            ) else {
+                continue;
+            };
+            if !policy.permits(name, true) || !seen.insert((parent, name)) {
+                continue;
+            }
+            if j.check_request(owner).is_err() || j.allocation_ready(owner).is_err() {
+                break;
+            }
+            if !parents.contains_key(parent) {
+                let route = async {
+                    j.parent_ready(owner, parent).map_err(AppError::Storage)?;
+                    let failed = |err| self.parent_read_error(parent, err);
+                    self.check_folders(token, parent).await.map_err(failed)?;
+                    let root = crate::ports::creation_root(self.drive, token, parent)
+                        .await
+                        .map_err(AppError::Drive)
+                        .map_err(failed)?;
+                    crate::ports::check_destination(self.drive, j, owner, token, parent)
+                        .await
+                        .map_err(AppError::Drive)?;
+                    let names = self
+                        .drive
+                        .fresh_children(token, parent)
+                        .await
+                        .map_err(AppError::Drive)
+                        .map_err(failed)?
+                        .into_iter()
+                        .map(|i| i.name)
+                        .collect::<HashSet<_>>();
+                    Ok::<_, AppError>((root.root, names))
+                }
+                .await;
+                parents.insert(parent.clone(), route.ok());
+            }
+            if let Some(Some((root, names))) = parents.get(parent)
+                && root.as_str() == op.intent.drive
+                && !names.contains(name)
+            {
+                ready.insert(op.id.clone());
+            }
+        }
+        ready
+    }
+
+    // Check a bounded group ahead of a refill without holding the table
+    // over an await. Every upload still claims and revalidates its own source.
+    async fn ready_creates(
+        &self,
+        policy: &TemporaryFiles,
+        keys: &[(String, String)],
+        assigned: &std::collections::HashSet<String>,
+        limit: usize,
+        roots: &crate::ports::StreamRoots,
+    ) -> std::collections::HashSet<String> {
+        let mut ready = std::collections::HashSet::new();
+        let Some(journal) = self.drive.journal() else {
+            return ready;
+        };
+        let Ok(mut token) = self.tokens.access_token(self.account).await else {
+            return ready;
+        };
+        // An ancestor seen while checking a later file must also veto a
+        // colliding ID for the first folder or file in this refill.
+        token.stream_roots = Some(roots.clone());
+        let mut parents = std::collections::HashMap::new();
+        for (key, _) in keys {
+            if ready.len() == limit {
+                break;
+            }
+            if assigned.contains(key) {
+                continue;
+            }
+            let (file, len, generation) = {
+                let table = self.state.table();
+                let Some(stage) = table.staged.get(key) else {
+                    continue;
+                };
+                if table.uploading.contains_key(key)
+                    || !stage.dirty()
+                    || stage.file.editing
+                    || stage.changed.elapsed() < self.state.config.new_file_quiet
+                {
+                    continue;
+                }
+                (stage.file.clone(), stage.len, stage.generation)
+            };
+            let StagedTarget::New { parent } = &file.target else {
+                continue;
+            };
+            if journal.check_request(&self.account.id).is_err() {
+                break;
+            }
+            if journal.parent_ready(&self.account.id, parent).is_err()
+                || !self.stage_permitted(policy, &file).unwrap_or(false)
+                || !matches!(journal.completed_stage(&self.account.id, key), Ok(None))
+                || self.staging.len(key).ok() != Some(len)
+                || self.fingerprint(key, len).is_err()
+            {
+                continue;
+            }
+            if !parents.contains_key(parent) {
+                let eligible = journal.parent_ready(&self.account.id, parent).is_ok()
+                    && self
+                        .check_folders(&token, parent)
+                        .await
+                        .map_err(|e| self.parent_read_error(parent, e))
+                        .is_ok()
+                    && crate::ports::check_destination(
+                        self.drive,
+                        journal,
+                        &self.account.id,
+                        &token,
+                        parent,
+                    )
+                    .await
+                    .is_ok()
+                    && self.drive.item(&token, parent).await.is_ok_and(|i| {
+                        i.id == *parent && i.capabilities.edit && i.kind == ItemKind::Folder
+                    });
+                parents.insert(parent.clone(), eligible);
+            }
+            if parents.get(parent) == Some(&true)
+                && self.check_stage_source(&file, generation).is_ok()
+                && !self.state.table().uploading.contains_key(key)
+            {
+                ready.insert(key.clone());
+            }
+        }
+        ready
     }
 
     fn stage_permitted(
@@ -338,16 +511,44 @@ where
         Ok(files.len())
     }
 
+    // Account for a failed provider read before any upload claim. The
+    // persistent parent schedule also gates other workers and later mounts.
+    fn parent_read_error(&self, parent: &DriveItemId, error: AppError) -> AppError {
+        if let AppError::Drive(e) = &error
+            && !e.deferred_request()
+            && !e.contended()
+            && let Some(j) = self.drive.journal()
+            && let Err(failure) =
+                j.parent_result(&self.account.id, parent, Some(e.upload_failure()))
+        {
+            return AppError::Storage(failure);
+        }
+        error
+    }
+
     /// Uploads staged files with changes not in Drive yet: edits of existing
     /// files, and new files left unchanged for `new_file_quiet`. Files whose
     /// last upload failed wait for `retry_backoff`.
     pub async fn upload_pending(&self) -> Vec<(String, Result<UploadOutcome, AppError>)> {
+        self.upload_queue(false).await
+    }
+
+    /// The periodic worker reports actual failures once. A durable wait is
+    /// already visible to the caller that initiated it.
+    pub async fn poll_pending(&self) -> Vec<(String, Result<UploadOutcome, AppError>)> {
+        self.upload_queue(true).await
+    }
+
+    async fn upload_queue(
+        &self,
+        background: bool,
+    ) -> Vec<(String, Result<UploadOutcome, AppError>)> {
         let config = self.state.config;
         let policy = match self.policy() {
             Ok(policy) => policy,
             Err(e) => return vec![(String::new(), Err(e))],
         };
-        let keys: Vec<(String, String)> = {
+        let mut keys: Vec<(String, String)> = {
             let table = self.state.table();
             table
                 .staged
@@ -361,16 +562,239 @@ where
                 .map(|s| (s.file.key.clone(), s.file.name.clone()))
                 .collect()
         };
+        // This inventory is scoped to one account and queue pass. It
+        // is filled only if a create actually needs collision checks.
+        let roots = crate::ports::StreamRoots::default();
+        // Keep refill membership stable across retries and HashMap seeds.
+        keys.sort_unstable();
         let mut results = Vec::new();
-        for (key, name) in keys {
+        let mut completed_folder = false;
+        let mut remaining = std::collections::HashSet::new();
+        let assigned = match self
+            .drive
+            .journal()
+            .map(|j| j.pending(&self.account.id))
+            .transpose()
+        {
+            Ok(ops) => {
+                let ops = ops.unwrap_or_default();
+                let assigned = ops
+                    .iter()
+                    .filter(|op| op.planned.is_some() || op.attempts != 0)
+                    .filter_map(|op| op.intent.stage.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                if let Some(j) = self.drive.journal() {
+                    if !keys.is_empty()
+                        && let Err(e) = j.check_request(&self.account.id)
+                    {
+                        if background && e.deferred_request() {
+                            return Vec::new();
+                        }
+                        return vec![(keys[0].1.clone(), Err(AppError::Drive(e)))];
+                    }
+                    // Skip known waits before inspecting or hashing stages.
+                    // Dispatch still rechecks the exact operation under its lease.
+                    let mut deferred = std::collections::HashSet::new();
+                    for op in &ops {
+                        if let Some(key) = op.intent.stage.as_ref()
+                            && op.intent.is_upload()
+                            && matches!(op.phase.as_str(), "retry" | "uncertain" | "held")
+                        {
+                            match j.due(op) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    deferred.insert(key);
+                                }
+                                Err(e) => return vec![(String::new(), Err(AppError::Storage(e)))],
+                            }
+                        }
+                    }
+                    keys.retain(|(key, _)| !deferred.contains(key));
+                    let mut folders = std::collections::HashSet::new();
+                    for (pos, op) in ops.iter().enumerate().filter(|(_, op)| {
+                        op.intent.action == "stream-mkdir"
+                            && ((op.phase == "queued" && op.attempts == 0)
+                                || matches!(op.phase.as_str(), "sending" | "uncertain" | "retry")
+                                    && op.planned.is_some())
+                    }) {
+                        let (Some(name), Some(parent)) =
+                            (&op.intent.provider_name, &op.intent.parent)
+                        else {
+                            continue;
+                        };
+                        if !policy.permits(name, true)
+                            || (op.phase != "sending"
+                                && (j.parent_ready(&self.account.id, parent).is_err()
+                                    || j.check_request(&self.account.id).is_err()
+                                    || (op.planned.is_none()
+                                        && j.allocation_ready(&self.account.id).is_err())))
+                        {
+                            continue;
+                        }
+                        let outcome = async {
+                            if op.phase == "sending" {
+                                // A separate lease spans the live request and its
+                                // final journal transition, even across processes.
+                                if let Ok(_claim) = j.folder_lease(&self.account.id) {
+                                    j.abandoned(op).map_err(AppError::Storage)?;
+                                }
+                            } else if (op.phase == "queued" && op.attempts == 0)
+                                || j.due(op).map_err(AppError::Storage)?
+                            {
+                                j.check().map_err(AppError::Storage)?;
+                                let mut token = self.tokens.access_token(self.account).await?;
+                                token.stream_roots = Some(roots.clone());
+                                let lookup_failed = |err| self.parent_read_error(parent, err);
+                                self.check_folders(&token, parent)
+                                    .await
+                                    .map_err(lookup_failed)?;
+                                if op.phase == "uncertain" {
+                                    self.drive
+                                        .verify_folder(&token, op)
+                                        .await
+                                        .map_err(AppError::Drive)?;
+                                } else {
+                                    let root =
+                                        crate::ports::creation_root(self.drive, &token, parent)
+                                            .await
+                                            .map_err(AppError::Drive)
+                                            .map_err(lookup_failed)?;
+                                    if root.root.as_str() != op.intent.drive
+                                        || self
+                                            .drive
+                                            .fresh_children(&token, parent)
+                                            .await
+                                            .map_err(AppError::Drive)
+                                            .map_err(lookup_failed)?
+                                            .iter()
+                                            .any(|i| {
+                                                i.name == *name
+                                                    || Some(&i.id) == op.planned.as_ref()
+                                            })
+                                    {
+                                        return Err(AppError::Storage(PortError::isolation()));
+                                    }
+                                    let mut demand = 1;
+                                    if op.planned.is_none() {
+                                        if !folders.remove(&op.id) {
+                                            folders = self
+                                                .ready_folders(
+                                                    &policy,
+                                                    &token,
+                                                    &ops[pos + 1..],
+                                                    (parent, name),
+                                                )
+                                                .await;
+                                            remaining = if folders.len() < 99 && !keys.is_empty() {
+                                                self.ready_creates(
+                                                    &policy,
+                                                    &keys,
+                                                    &assigned,
+                                                    99 - folders.len(),
+                                                    &roots,
+                                                )
+                                                .await
+                                            } else {
+                                                std::collections::HashSet::new()
+                                            };
+                                        }
+                                        demand += folders.len() + remaining.len();
+                                    }
+                                    self.drive
+                                        .create_queued_folder(&token, parent, name, demand, &|| {
+                                            if !self.policy().is_ok_and(|p| p.permits(name, true)) {
+                                                return Err(PortError::isolation());
+                                            }
+                                            Ok(())
+                                        })
+                                        .await
+                                        .map_err(AppError::Drive)?;
+                                }
+                                completed_folder = true;
+                            }
+                            Ok::<_, AppError>(())
+                        }
+                        .await;
+                        if let Err(e) = outcome {
+                            results.push((name.clone(), Err(e)))
+                        }
+                    }
+                }
+                assigned
+            }
+            Err(e) => return vec![(String::new(), Err(AppError::Storage(e)))],
+        };
+        let mut keys = keys.into_iter();
+        while let Some((key, name)) = keys.next() {
             let Some(file) = self.staged_file(&key) else {
                 continue;
             };
-            match self.stage_permitted(&policy, &file) {
-                Ok(true) => results.push((name, self.upload(&key).await)),
-                Ok(false) => continue,
-                Err(e) => results.push((name, Err(e))),
+            if let Some(j) = self.drive.journal() {
+                if let Err(e) = j.check_request(&self.account.id) {
+                    if !e.deferred_request() {
+                        results.push((name, Err(AppError::Storage(e))));
+                    }
+                    break;
+                }
+                if let StagedTarget::New { parent } = &file.target
+                    && j.parent_ready(&self.account.id, parent).is_err()
+                {
+                    remaining.remove(&key);
+                    continue;
+                }
             }
+            match self.stage_permitted(&policy, &file) {
+                Ok(true) => {
+                    let mut demand = 1;
+                    if matches!(file.target, StagedTarget::New { .. }) && !assigned.contains(&key) {
+                        if let StagedTarget::New { parent } = &file.target
+                            && let Some(j) = self.drive.journal()
+                            && matches!(j.completed_stage(&self.account.id, &key), Ok(None))
+                            && (j.allocation_ready(&self.account.id).is_err()
+                                || j.parent_ready(&self.account.id, parent).is_err())
+                        {
+                            remaining.remove(&key);
+                            continue;
+                        }
+                        if !remaining.remove(&key)
+                            && self.drive.journal().is_some()
+                            && !keys.as_slice().is_empty()
+                        {
+                            remaining = self
+                                .ready_creates(&policy, keys.as_slice(), &assigned, 99, &roots)
+                                .await;
+                        }
+                        demand += remaining.len();
+                    } else {
+                        remaining.remove(&key);
+                    }
+                    if let Some(j) = self.drive.journal() {
+                        if j.check_request(&self.account.id).is_err() {
+                            break;
+                        }
+                        if let Err(e) = j.check() {
+                            results.push((name, Err(AppError::Storage(e))));
+                            break;
+                        }
+                    }
+                    results.push((name, self.upload_ready(&key, demand, &roots).await))
+                }
+                Ok(false) => {
+                    remaining.remove(&key);
+                    continue;
+                }
+                Err(e) => {
+                    remaining.remove(&key);
+                    results.push((name, Err(e)));
+                }
+            }
+        }
+        if (completed_folder || !results.is_empty())
+            && results.iter().all(|(_, r)| r.is_ok())
+            && let Some(j) = self.drive.journal()
+            && let Err(e) = j.finish_sync()
+        {
+            results.push((String::new(), Err(AppError::Storage(e))));
         }
         results
     }
@@ -639,7 +1063,14 @@ where
         }
         let item = self
             .drive
-            .create_folder(&token, &parent, name)
+            .create_reserved_folder(&token, &parent, name, None, &|| {
+                if !self.policy().is_ok_and(|p| p.permits(name, true))
+                    || self.folder_of(dir).ok().as_ref() != Some(&parent)
+                {
+                    return Err(PortError::isolation());
+                }
+                Ok(())
+            })
             .await
             .map_err(AppError::Drive)?;
         let mut table = self.state.table();
@@ -1175,7 +1606,16 @@ where
     }
 
     async fn upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
-        let result = self.try_upload(key).await;
+        self.upload_ready(key, 1, &crate::ports::StreamRoots::default())
+            .await
+    }
+    async fn upload_ready(
+        &self,
+        key: &str,
+        demand: usize,
+        roots: &crate::ports::StreamRoots,
+    ) -> Result<UploadOutcome, AppError> {
+        let result = self.try_upload(key, demand, roots).await;
         if result.is_err() && self.drive.journal().is_none() {
             let mut table = self.state.table();
             if let Some(staging) = table.staged.get_mut(key) {
@@ -1185,7 +1625,12 @@ where
         result
     }
 
-    async fn try_upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
+    async fn try_upload(
+        &self,
+        key: &str,
+        demand: usize,
+        roots: &crate::ports::StreamRoots,
+    ) -> Result<UploadOutcome, AppError> {
         let Some((file, generation, _claim)) = self.claim_upload(key) else {
             return Ok(UploadOutcome::default());
         };
@@ -1199,7 +1644,7 @@ where
             created,
             current,
             len,
-        } = match self.send(key, &file, generation).await {
+        } = match self.send(key, &file, generation, demand, roots).await {
             Ok(sent) => sent,
             // Deleted or saved over meanwhile, and its content with it (which
             // is likely why this failed): nothing is left to upload.
@@ -1328,8 +1773,15 @@ where
     /// Sends a staged file's content to Drive: as a new file, a new version
     /// of the file it edits, or a conflict copy if that file changed in Drive
     /// since editing began.
-    async fn send(&self, key: &str, file: &StagedFile, generation: u64) -> Result<Sent, AppError> {
-        let (len, digest) = {
+    async fn send(
+        &self,
+        key: &str,
+        file: &StagedFile,
+        generation: u64,
+        demand: usize,
+        roots: &crate::ports::StreamRoots,
+    ) -> Result<Sent, AppError> {
+        let (len, digest, stamp) = {
             let table = self.state.table();
             if table
                 .staged
@@ -1339,8 +1791,9 @@ where
                 return Err(AppError::Storage(PortError::isolation()));
             }
             let len = self.staging.len(key).map_err(AppError::Storage)?;
+            let stamp = self.staging.change_time(key).map_err(AppError::Storage)?;
             let digest = Some(self.fingerprint(key, len)?);
-            (len, digest)
+            (len, digest, stamp)
         };
         self.check_stage_source(file, generation)?;
         let mut pending = if let Some(journal) = self.drive.journal() {
@@ -1368,16 +1821,63 @@ where
         {
             return Err(AppError::Storage(PortError::isolation()));
         }
-        let token = self.tokens.access_token(self.account).await?;
+        if let StagedTarget::New { parent } = &file.target
+            && let Some(j) = self.drive.journal()
+            && pending
+                .as_ref()
+                .is_none_or(|(_, op)| op.planned.is_none() && op.attempts == 0)
+            && j.completed_stage(&self.account.id, key)
+                .map_err(AppError::Storage)?
+                .is_none()
+        {
+            j.allocation_ready(&self.account.id)
+                .map_err(AppError::Drive)?;
+            j.parent_ready(&self.account.id, parent)
+                .map_err(AppError::Drive)?;
+        }
+        let mut token = self.tokens.access_token(self.account).await?;
+        token.stream_roots = Some(roots.clone());
         self.check_stage_source(file, generation)?;
+        // An abrupt stop may leave the original stage after a durable
+        // confirmation. Recheck only that exact revision. A newer edit of an
+        // existing file remains separate work under the normal base checks.
+        if pending.is_none()
+            && let Some(journal) = self.drive.journal()
+            && let Some(op) = journal
+                .completed_stage(&self.account.id, key)
+                .map_err(AppError::Storage)?
+        {
+            let same = match &file.target {
+                StagedTarget::New { .. } => true,
+                StagedTarget::Existing { id, base_version } => {
+                    op.intent.item.as_ref() == Some(id)
+                        && op.intent.revision.ends_with(&format!(":{base_version}"))
+                }
+            };
+            if same {
+                if op.intent.digest != digest {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+                pending = Some((journal, op));
+            }
+        }
         let fresh = pending.is_none();
         if let Some((journal, op)) = pending
-            && op.phase == "uncertain"
+            && matches!(op.phase.as_str(), "uncertain" | "confirmed")
         {
-            journal.verify_upload(&op).map_err(AppError::Storage)?;
-            let probe_error = |e: PortError| match journal.upload_failed(&op, e.upload_failure()) {
-                Ok(()) => AppError::Drive(e),
-                Err(err) => AppError::Storage(err),
+            let done = op.phase == "confirmed";
+            if !done {
+                journal.verify_upload(&op).map_err(AppError::Storage)?;
+            }
+            let probe_error = |e: PortError| {
+                if done {
+                    AppError::Drive(e)
+                } else {
+                    match journal.upload_failed(&op, e.upload_failure()) {
+                        Ok(()) => AppError::Drive(e),
+                        Err(err) => AppError::Storage(err),
+                    }
+                }
             };
             let target = &op.intent;
             let stamp = file
@@ -1396,11 +1896,24 @@ where
                         && target.parent == file.expected_parent =>
                 {
                     let item = self.drive.item(&token, id).await.map_err(probe_error)?;
-                    if item.id == *id
+                    if let Some(proof) = op.patch.as_ref()
+                        && item.id == *id
+                        && item.capabilities.edit
+                        && self
+                            .drive
+                            .verified_patch(&token, proof, &item, &self.stage_sha256(key, len)?)
+                            .await
+                            .map_err(probe_error)?
                         && crate::ports::revision_evidence(&item)
                         && target.provider_name.as_ref() == Some(&item.name)
                         && file.name == item.name
                         && item.parents.as_slice() == target.parent.as_slice()
+                        && let Some(parent) = &target.parent
+                        && crate::ports::creation_route(self.drive, &token, parent, &proof.route)
+                            .await
+                            .map_err(probe_error)?
+                            .root
+                            == proof.root
                         && matches!(&item.kind,ItemKind::File{size,md5:Some(actual)} if *size==len && Some(actual)==digest.as_ref())
                         && self
                             .state
@@ -1410,7 +1923,9 @@ where
                             .is_some_and(|s| s.generation == generation && !s.file.editing)
                         && self.fingerprint(key, len).ok() == digest
                     {
-                        journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
+                        if !done {
+                            journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
+                        }
                         return Ok(Sent {
                             token,
                             item,
@@ -1421,51 +1936,111 @@ where
                     }
                 }
                 StagedTarget::New { parent } if target.parent.as_ref() == Some(parent) => {
-                    self.drive
-                        .fresh_children(&token, parent)
-                        .await
-                        .map_err(probe_error)?;
+                    if let Some(id) = &op.planned
+                        && target.action == "stream-create"
+                        && target.revision == format!("{len}:{stamp}")
+                        && target.provider_name.as_ref() == Some(&file.name)
+                    {
+                        let root = crate::ports::creation_root(self.drive, &token, parent)
+                            .await
+                            .map_err(probe_error)?;
+                        if root.root.as_str() != target.drive {
+                            return Err(probe_error(PortError::isolation()));
+                        }
+                        let observed = self.drive.creation_revision().map_err(probe_error)?;
+                        let item = self
+                            .drive
+                            .recovery_binary(&token, id, &root, &self.stage_sha256(key, len)?)
+                            .await
+                            .map_err(probe_error)?
+                            .0;
+                        if item.id == *id
+                            && item.name == file.name
+                            && item.capabilities.edit
+                            && item.parents.as_slice() == std::slice::from_ref(parent)
+                            && crate::ports::revision_evidence(&item)
+                            && matches!(&item.kind,ItemKind::File{size,md5:Some(actual)} if *size==len && Some(actual)==digest.as_ref())
+                            && self.check_stage_source(file, generation).is_ok()
+                            && self.fingerprint(key, len).ok() == digest
+                        {
+                            if crate::ports::receipt_route(
+                                self.drive,
+                                &token,
+                                parent,
+                                &target.route,
+                            )
+                            .await
+                            .map_err(probe_error)?
+                                != root
+                            {
+                                return Err(probe_error(PortError::isolation()));
+                            }
+                            self.drive
+                                .publish_recovered(observed, &token, &item)
+                                .await
+                                .map_err(probe_error)?;
+                            if self.check_stage_source(file, generation).is_err()
+                                || self.fingerprint(key, len).ok() != digest
+                            {
+                                return Err(probe_error(PortError::isolation()));
+                            }
+                            if !done {
+                                journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
+                            }
+                            return Ok(Sent {
+                                token,
+                                item,
+                                created: Some((parent.clone(), file.name.clone())),
+                                current: None,
+                                len,
+                            });
+                        }
+                    }
                 }
                 _ => {}
             }
-            journal.uncertain(&op).map_err(AppError::Storage)?;
+            if !done {
+                journal.uncertain(&op).map_err(AppError::Storage)?;
+            }
             return Err(AppError::Storage(PortError::isolation()));
         }
         // (parent and name of a new file, or the file to update), and what
         // the original file is now if this became a conflict copy.
         let (created, existing, current) = match &file.target {
             StagedTarget::Existing { id, base_version } => {
+                if let Some(j) = self.drive.journal() {
+                    j.check_request(&self.account.id).map_err(AppError::Drive)?;
+                }
+                let failed = |e: PortError| -> Result<PortError, AppError> {
+                    if e.deferred_request() {
+                        return Ok(e);
+                    }
+                    if let Some(journal) = self.drive.journal() {
+                        let mut intent = crate::ports::Intent::provider(
+                            &self.account.id,
+                            "stream-update",
+                            Some(id),
+                            file.expected_parent.as_ref(),
+                            "",
+                        );
+                        intent.provider_name = Some(file.name.clone());
+                        intent.stage = Some(key.to_owned());
+                        intent.digest = digest.clone();
+                        intent.revision =
+                            super::update_revision(len, file.modified, &file.name, base_version);
+                        self.check_stage_source(file, generation)?;
+                        let operation = journal.enqueue(intent).map_err(AppError::Storage)?;
+                        let error = e.before_upload();
+                        journal
+                            .preflight_failed(&operation, error.upload_failure())
+                            .map_err(AppError::Storage)?;
+                        return Ok(error);
+                    }
+                    Ok(e)
+                };
                 let current = match self.drive.item(&token, id).await {
                     Ok(item) => item,
-                    Err(e) => {
-                        if let Some(journal) = self.drive.journal() {
-                            let mut intent = crate::ports::Intent::provider(
-                                &self.account.id,
-                                "stream-update",
-                                Some(id),
-                                file.expected_parent.as_ref(),
-                                "",
-                            );
-                            intent.provider_name = Some(file.name.clone());
-                            intent.stage = Some(key.to_owned());
-                            intent.digest = digest.clone();
-                            intent.revision = super::update_revision(
-                                len,
-                                file.modified,
-                                &file.name,
-                                base_version,
-                            );
-                            self.check_stage_source(file, generation)?;
-                            let operation = journal.enqueue(intent).map_err(AppError::Storage)?;
-                            journal.dispatch(&operation).map_err(AppError::Storage)?;
-                            let error = e.before_upload();
-                            journal
-                                .upload_failed(&operation, error.upload_failure())
-                                .map_err(AppError::Storage)?;
-                            return Err(AppError::Drive(error));
-                        }
-                        return Err(AppError::Drive(e));
-                    }
+                    Err(e) => return Err(AppError::Drive(failed(e)?)),
                 };
                 if current.id != *id
                     || !self
@@ -1483,6 +2058,12 @@ where
                         .is_none_or(|parent| !current.parents.contains(parent))
                 {
                     return Err(AppError::Storage(PortError::isolation()));
+                }
+                if let Err(e) = self.check_folders(&token, &current.parents[0]).await {
+                    return Err(match e {
+                        AppError::Drive(cause) => AppError::Drive(failed(cause)?),
+                        other => other,
+                    });
                 }
                 if super::staged_version(&current) == *base_version {
                     if current.name != file.name {
@@ -1530,9 +2111,18 @@ where
             .map(|(p, _)| p)
             .or(file.expected_parent.as_ref())
             .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
-        self.check_folders(&token, parent).await?;
+        if created.is_some() {
+            self.check_folders(&token, parent)
+                .await
+                .map_err(|e| self.parent_read_error(parent, e))?;
+        }
         let target = match (&created, &existing) {
-            (Some((parent, name)), _) => UploadTarget::New { parent, name },
+            (Some((parent, name)), _) => UploadTarget::New {
+                parent,
+                name,
+                demand,
+                planned: None,
+            },
             (None, Some(item)) => UploadTarget::Existing(item, None),
             (None, None) => unreachable!("one of them is set"),
         };
@@ -1552,15 +2142,34 @@ where
                     && created.as_ref().is_none_or(|(_, n)| p.permits(n, false))
             })
         };
-        let mut reader = StagedReader {
+        let open = || StagedReader {
             expected: file,
             permitted: &permitted,
             state: self.state,
             generation,
-            digest,
+            stamp,
+            digest: digest.clone(),
             staging: self.staging,
             key: key.to_owned(),
             offset: 0,
+        };
+        // The stage can change outside the in-memory generation counter.
+        // Verify each whole block before exposing even a short prefix.
+        let hashes = crate::ports::reviewed_blocks(
+            open(),
+            len,
+            digest
+                .as_deref()
+                .ok_or_else(|| AppError::Storage(PortError::isolation()))?,
+        )
+        .await
+        .map_err(AppError::Storage)?;
+        let mut reader = crate::ports::ReviewedSource {
+            inner: open(),
+            hashes,
+            buffer: Vec::new(),
+            at: 0,
+            check: || Ok(()),
         };
         reader.check_source().map_err(AppError::Storage)?;
         let item = self
@@ -1608,6 +2217,18 @@ where
     fn fingerprint(&self, key: &str, len: u64) -> Result<String, AppError> {
         use md5::{Digest, Md5};
         let mut hash = Md5::new();
+        self.hash_stage(key, len, |part| hash.update(part))?;
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn stage_sha256(&self, key: &str, len: u64) -> Result<String, AppError> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        self.hash_stage(key, len, |part| hash.update(part))?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn hash_stage(&self, key: &str, len: u64, mut feed: impl FnMut(&[u8])) -> Result<(), AppError> {
         let mut offset = 0;
         while offset < len {
             let part = self
@@ -1618,12 +2239,12 @@ where
                 return Err(AppError::Storage(PortError::isolation()));
             }
             offset += part.len() as u64;
-            hash.update(part);
+            feed(&part);
         }
         if offset != len || self.staging.len(key).map_err(AppError::Storage)? != len {
             return Err(AppError::Storage(PortError::isolation()));
         }
-        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        Ok(())
     }
 
     /// Records an upload. `current` is the original file when the upload

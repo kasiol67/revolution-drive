@@ -1,5 +1,7 @@
 # Local state and recovery
 
+**Phase 3.2.3 design.** Use [format 2](journal-v2.md), [automatic recovery points](recovery-points.md) and [reserved Drive identities](drive-upload-identity.md). The single-transaction files, combined scan bounds and manual capture paths below describe the historical v1 implementation. Keep the v1 reader. Document exact new encodings, schema versions, lock order and proof of compatibility alongside implementation.
+
 ## Phase 2 physical layout
 
 Before phase 3, [LocalServices::new](../crates/composition/src/lib.rs) opened two SQLite files under `$XDG_DATA_HOME/revolution-drive/`. The adapter uses bundled SQLite via rusqlite 0.44.0, requests WAL and creates tables inline. Account metadata in `accounts.toml` and settings in `settings.toml` use the corresponding XDG config prefix. These files contain no login secrets by design. Neither database provides encrypted credential storage.
@@ -82,7 +84,7 @@ Hold the profile lease before per-account work. For a state write, acquire the c
 | Activation or post-activation verification | Keep the prior lineage and originals. Interrupted activation rolls back and needs a fresh review. |
 | New retention floor, interrupted unlink | The prefix may use extra space. The surviving chain remains independently checkable. |
 
-A changed transaction writes a synced reservation, a synced prepare, SQLite WAL commit, a synced sealed copy and the final synced marker, with directory syncs and a verified reread. Preparation temporarily duplicates the first frame. One segment per commit trades space and metadata I/O for simple bounded publication. The 2 GiB free-space reserve still applies. Scans stop at 65,536 transactions or 1 GiB. Opening a shared client, dispatch checks and maintenance scan the retained interval even with a pinned floor. Dispatch latency grows with the retained history. A failed maintenance audit leaves the shared maintenance hold in place until an exclusive verified restart. Publication tracks the exact sealed bytes since the retained floor. Before enqueue and every transition, the writer budgets positions for remaining claim and outcome pairs plus an interruption boundary. It retains 256 KiB of headroom per expected transition and space for two maximum segments per sending attempt and one per uncertain attempt, with at least two such segments available while work is queued. It tests free space for both the prepare and sealed files again before commit. Diagnostics flag a partial view after the latest 10,000 events. These limits can require intervention on heavily pinned installations. Each manual or other retained snapshot can pin history. Pending work, unreadable dependencies and incidents inhibit retirement. The maintenance pass advances the durable floor before unlinking verified, earlier segments. Orphaned temporary or interrupted branch files can remain. Generic cache cleanup has no authority over this tree.
+In format 1 a changed transaction writes a synced reservation, a synced prepare, SQLite WAL commit, a synced sealed copy and the final synced marker, with directory syncs and a verified reread. Preparation temporarily duplicates the first frame. One segment per commit trades space and metadata I/O for simple bounded publication. The 2 GiB free-space reserve still applies. Scans stop at 65,536 transactions or 1 GiB. Opening a shared client, dispatch checks and maintenance scan the retained interval even with a pinned floor. Dispatch latency grows with the retained history. A failed maintenance audit leaves the shared maintenance hold in place until an exclusive verified restart. Publication tracks the exact sealed bytes since the retained floor. Before enqueue and every transition, the writer budgets positions for remaining claim and outcome pairs plus an interruption boundary. It retains 256 KiB of headroom per expected transition and space for two maximum segments per sending attempt and one per uncertain attempt, with at least two such segments available while work is queued. It tests free space for both the prepare and sealed files again before commit. Diagnostics flag a partial view after the latest 10,000 events. These limits can require intervention on heavily pinned installations. Each manual or other retained snapshot can pin history. Pending work, unreadable dependencies and incidents inhibit retirement. The maintenance pass advances the durable floor before unlinking verified, earlier segments. Orphaned temporary or interrupted branch files can remain. Generic cache cleanup has no authority over this tree.
 
 ## Phase 3.2.2 evidence requirements
 
@@ -108,7 +110,7 @@ State also defines operations keyed by operation_id, with account, drive, item a
 
 If the Stream projection is missing after name migration, exclusive startup moves any detached sidecars together under recovery/damaged before creating an unbuilt index. It never attaches those sidecars to a fresh projection. An unverified legacy index cannot use this path.
 
-[Journal transitions](../crates/adapter-sqlite/src/journal.rs) run in immediate transactions. Duplicate enqueue returns only a matching queued or deferred intent. Dispatch claims that exact revision. State v3 adds upload_budget with per-operation writes, probes, round, last attempt, reason and terminal status. An unclassified prior attempt from v1 or v2 requires review. Only a proven rejection can queue another upload. A pending verification cannot become a send through a manual retry. Exclusive startup converts interrupted sends to uncertain. Confirmation and Mirror mapping changes commit together. Cursor advancement refuses pending work. A lost create response currently needs review, even when a name and digest match. A path is never a substitute for provider identity.
+[Journal transitions](../crates/adapter-sqlite/src/journal.rs) run in immediate transactions. Duplicate enqueue returns only a matching queued or deferred intent. Dispatch claims that exact revision. State v3 adds upload_budget with per-operation writes, probes, round, last attempt, reason and terminal status. An unclassified prior attempt from v1 or v2 requires review. Only a proven rejection can queue another upload. A pending verification cannot become a send through a manual retry. Exclusive startup converts interrupted sends to uncertain. Confirmation, terminal budget status and Mirror mapping changes commit together. Direct confirmations record the reason `confirmed`, isolated recovery uses `recovered`. Both retain all attempt counters. An untouched queued or preserved edit keeps its pending budget. Cursor advancement refuses pending work. A lost create response without a durable ID still needs review, even when a name and digest match. A path is never a substitute for provider identity.
 
 A refused local removal with a proven unchanged outcome ends in preserved. Keep the mapping and remote-deletion conflict. An interrupted or unverified removal instead remains uncertain.
 
@@ -120,7 +122,7 @@ Approval prepares a distinct activation file and keeps the reviewed candidate im
 
 The [recovery session](../crates/composition/src/recovery.rs) obtains a fresh account revision, configuration, selected Mirror trees, local digests and provider identities without the normal dispatcher. Stream surveys enumerate metadata and check saved item and parent identities. The SQLite adapter independently gates on staging, conflicts, pending operations, orphaned accounts and lost generations. At the phase 3.1 baseline a generation gap is held even when visible listings match. Phase 3.2 requires [evidence-based reconciliation](operation-journal.md#reconcile-a-snapshot-gap).
 
-Background verification writes a maintenance marker before the first check. Every client must stop while the marker exists. After interruption or a failed check, only an exclusive startup with both databases revalidated and successful backup checks may remove the matching marker. Stream recovery checks assigned names against the original item and folder or virtual shared-drive root. Production Stream uploads bind the stage key and fingerprint, validate provider size and digest and recheck unchanged staging before cleanup.
+Background verification writes a maintenance marker before the first check. Every client must stop while the marker exists. A proven capacity refusal before allocation is retryable, even for a small shortfall or another profile's device hold. Revalidate both databases and audit the journal before removing only the marker created by that pass. The host must pass maintenance and the entire dispatch guard before automatic resume. After interruption or a failed check, only an exclusive startup with both databases revalidated and successful backup checks may remove the matching marker. Stream recovery checks assigned names against the original item and folder or virtual shared-drive root. Production Stream uploads bind the stage key and fingerprint, validate provider size and digest and recheck unchanged staging before cleanup.
 
 The host persists a manual pause separately from recovery. Reopening for inspection does not enable dispatch. Only explicit Resume can clear the manual flag. A provisional COMMIT cannot be resolved from an older backup after state loss. Quarantine remains in effect. SQLite subdirectories stay on the profile device. A required version reference in an operation blocks dispatch until support for verified capture is implemented.
 
@@ -166,7 +168,7 @@ Every Stream recovery survey validates account-wide root and item identities, pa
 
 Validate all Stream parent edges in each account, including disconnected components, on opening or migrating a projection and before publishing a rebuild or ordered batch. Reject cycles and known nonfolder parents. Invisible parents alone are not proof of corruption. Validation uses memory proportional to the membership graph. A new Stream upload or folder also snapshots known IDs before dispatch. Large accounts still require performance and peak memory testing.
 
-Stream receipt checks include IDs reserved in prior tree manifests and parent-only evidence. Publication conditionally inserts the new item or accepts an identical projection. When an index is ready, Stream publishes the checked file before confirming the upload journal. A refused projection leaves the upload available for verification. A folder receipt is journaled before projection publication. A newer conflicting observation is never overwritten by that publication.
+Stream receipt checks include IDs reserved in prior tree manifests and parent-only evidence. Publication conditionally inserts the new item or accepts an identical projection. When an index is ready, Stream publishes the checked file before confirming the upload journal. A refused projection leaves the upload available for verification. For a folder, Stream also publishes to a ready index before confirming the journal. A refused projection keeps the folder pending for verification. A newer conflicting observation is never overwritten by that publication.
 
 Mirror recovery requires consistent drive roots, parentless canonical roots and exactly one observed parent per nonroot edge, including ancestors of the selection. Compare each current provider item, ordinary file length, digest and stable local metadata on both surveys. An ordinary reconciliation can still present an ambiguous multi-parent update as a conflict.
 
@@ -174,7 +176,7 @@ A private pending-choices file reserves each proposed replacement before the pre
 
 At the 3.2.1 baseline, a queued Mirror edit has two separate digests. The original in-place eligibility checks follow. See the [replacement requirements](#phase-322-evidence-requirements) for the additional case. The saved mapping describes the Drive baseline. The update carries the current local digest. Require a fully covered journal interval, one unclaimed update with its original pending budget, one eligible difference, the same account, drive, item, selection, parent, provider name, path and local inode, and current edit access. Recompute the survey proof with the queued digest. Verify the mapped revision and the remote modified time, length and digest. The intent has no separate historical provider version or permission snapshot. The survey binds the current capabilities and any available provider version from comparison through dispatch.
 
-The choice key also binds the operation ID. A prior file-only choice cannot authorize the upload. Recheck the link in the activation transaction. A local choice leaves the exact operation queued for an identical replan. Drive and Both retire it as `preserved` without a result or a spent round. The operation, budget and journal history remain available. No activation reports a successful upload.
+The choice key also binds the operation ID. A prior file-only choice cannot authorize the upload. Recheck the link in the activation transaction. A local choice leaves the exact operation queued for an identical replan. Drive and Both retire it as `preserved` without a result or a spent round. The operation, budget and journal history remain available. A queued choice alone cannot report a successful upload. Separate verified provider confirmations can be adopted in the private activation transaction.
 
 The activated conflict revision keeps a SHA-256 digest of the complete reviewed observation plus the provider version when available. The planner and executor recompute the binding independently. A representation change fails closed and requires a fresh comparison. The activation is a single bounded transaction. Long paths, unusually large metadata or enough accumulated changes can exceed the 8 MiB limit even with compact bindings. The incident then stays paused.
 
@@ -187,3 +189,233 @@ When a verified account is absent, its unresolved rows keep blocking activation.
 For reviewed Mirror updates the client hashes the approved local content in a separate pass. It checks each 1 MiB block against those SHA-256 fingerprints before exposing the bytes to the provider. This adds a block buffer and 32 bytes per block plus allocation overhead. The adapter checks the current source, provider version and drive before opening the upload session and before every content request. Rechecking the local digest can be expensive for large files. A recheck cannot make a provider read and subsequent write atomic. After an interrupted content request the attempt remains uncertain and needs reconciliation.
 
 Profile, review, account and maintenance locks use separate open file descriptions. The owner explicitly unlocks at the end of its critical section so a descriptor temporarily inherited during a concurrent process launch cannot extend the lease into the next restart. Independent clients still contend until the owner releases the lock. Kernel close remains the crash fallback.
+
+## Grouped journal implementation
+
+[The format 2 writer](../crates/adapter-sqlite/src/segments/group.rs) reuses the v4 SQLite row, binary row transitions and the installation publication barrier. WAL and FULL protect SQLite commits. Neither WAL recycling nor an Online Backup stores an independent dispatch receipt after database loss. The grouped file addresses that gap without a second queue or a custom page store.
+
+A format 1 cut keeps its decimal epoch and single pair. The reader remains available including its recovery of pending prepares. An exclusive upgrade verifies that history, saves and reopens a pre-migration image and checks the new installation representation against that cut before publication. Unknown installation fields stop legacy clients. A format 2 cut uses the string `2.<segment>.<start>.<extent>`. Segment is a random decimal u128. Start is the first completion position. Extent is the eight-digit decimal byte count at the last committed pair. The corresponding numeric directory and 20-digit start filename with extension .bin address the group. Every cut holds SHA-256 over exactly that prefix. An in-segment backup therefore keeps its original identity after more commits.
+
+The bytes start with `52 44 4a 00 02 00 00 00` and a type 3 frame using the earlier frame codec. Postcard fields in order are owner, segment, first preparation position, predecessor cut, predecessor seal digest (legacy anchor at the transition), private branch flag. Each following pair uses types 1 and 2 as above with the new cut address. The optional fixed 56-byte footer has the same eight format bytes, little-endian i64 last position, u32 extent, u32 transaction count and the 32-byte prefix digest. Its SHA-256 is bound by the next header. The 16 MiB ceiling includes this footer. Rotation starts at 256 pairs or earlier to fit the next complete pair. The reader accepts up to 512 for compatibility with the comparison fixture.
+
+With authority held, reserve offset, prepared length, digest, exact future cut and generation outside SQLite. Append and sync header if needed and PREPARE, then commit SQLite, append and sync completion, verify the prefix and publish the cut. New directory entries also require directory sync. On an exact committed match, finish only a compatible missing suffix of the completion. For the prior database generation, retain the incomplete append with an abandonment witness and require a fresh segment. A separately reserved close can finish only a matching footer. Private activation starts a separate sealed group. It leaves the old prefix untouched. Startup and replay decode complete groups, while a protected dispatch checks the independent cut, prefix hashes, headers, links and extents under authority. A failed integrity check leaves a shared maintenance marker for exclusive restart. Snapshot retention discards only complete physical files. The capacity limits apply to active work after a verified point.
+
+### Verified points and space accounting
+
+The writer evaluates [the point policy](../crates/adapter-sqlite/src/segments/points.rs) after a state commit while still holding authority. It uses a closed, revalidated image from SQLite Online Backup. It reads the stored dependency digest and the precise cut back from that image. The persistent counters count additions and seals since the last verified capture, independent of the retained floor. A volume trigger flags a large run. A successful Mirror pass or Stream pending batch captures the remaining changed generation. Capture is synchronous with the writer and does not hold a SQLite transaction across a network request.
+
+The installation book separates retained history from the active floor. A verified point permits advancing through whole closed groups only after checking the chain. For an open file the boundary stays at its predecessor. Unresolved operations or conflicts conservatively pin the previous active range. Admission reserves positions and bytes for outstanding outcomes within a 65,536-transaction, 1 GiB window. When a manual verification or safe retry cannot fit, first verify all retained history and publish a new technical point under the writer lock. The independently checked image can start another bounded admission window. Carry every outstanding reservation forward and count all new physical appends, including footers. This does not move the dependency floor. Every protected dispatch still checks the entire pinned history, including transactions before that point. With outstanding work, verification time can therefore grow beyond one window. A failed checkpoint cannot rearm a transfer. One exact active snapshot reference, the covered cut and the excluded logical extent are kept with the installation. A separately synced numeric segment witness detects a former active group. The open prefix digest catches rollback within a group. Recovery and startup check every required group. Full verification runs at maintenance and when a protected check or writer observes elapsed time of 900 seconds, suspend or discontinuity using UTC and Linux uptime. A failed sweep prevents admission. The host and the standalone Stream mount run the same periodic checks while idle. The mount stops on an audit error. A stalled worker can delay a sweep until the next opportunity. The reader decodes one physical group at a time. Reverse traversal for replay and retirement uses an anonymous private scratch file. Directory scans still cost time during full validation.
+
+Technical images participate in selection, fresh searches, diagnostics and retention. Keep two after publication. New pre-migration images use a success witness only after a validated upgrade. Unknown completion, an unfinished upgrade and missing successors protect an image. After a clock rollback keep future images separate from normal rotation. An image matching the current generation and journal cut can cover the unchanged hourly state. Record at most one daily period against that verified image in private profile metadata. Subsequent days require their own images even after restart without any changes. Legacy manual images remain readable. Their original creation hook compiles only for tests or the development fixture feature. Production CLI, desktop and service actions do not request new manual images.
+
+[Protection accounting](../crates/adapter-sqlite/src/protection.rs) inspects private journal and backup files on maintenance, point publication and diagnosis. It separates WAL bytes and allocated blocks from logical lengths and rejects aliases. Above 512 MiB the result flags examination. Above 1 GiB missing partners or unclassified files produce a grouped storage problem. Size alone never deletes a file. The adapter checks available space at publication, including outstanding
+outcomes. Under exclusive startup or the writer lock, protection work
+uses a single allowance for outstanding transactions. Critical pressure
+below the 2 GiB reserve requires a fresh allocation check and 3 GiB to
+resume. A separate low-space warning starts at 5 GiB. A device-wide
+hold covers clients with different profile roots on the same filesystem
+and clients whose synchronization destination is on that filesystem.
+A profile also keeps private, separate observations for synchronization
+destinations on other devices. Group their warnings in Problems. Show
+the largest individual shortfall without adding bytes across devices.
+A fresh check on that destination can clear its warning. A low
+destination never pauses independent writes on the profile device.
+Requests that merely exceed
+the current allowance do not place a hold on the entire device.
+If SQLite, a file write or a manifest publication actually runs out of
+space or quota, record the affected directory and full peak under the
+same device lease. This also covers coincident daily images, segment creation,
+preparation, completion, SQLite commit, witnesses, rotation and
+interrupted journal publication. Recheck a real failure before
+finishing or abandoning a pending entry. Preserve damaged state
+and its SQLite sidecars in bounded steps. Reserve their combined
+peak and keep partial evidence when a quota interrupts the copy.
+Retry only after a new allocation check in the affected directory.
+For replay keep SQLite's native page ceiling. A single row already
+larger than the entire capped image cannot fit and defers the local
+replay. Treat ambiguous SQLITE_FULL as a device allocation failure.
+Probe the original candidate directory using the rollback allowance,
+observed growth, current row payload and another page. Never use the
+entire free-space allowance as a failed allocation size. Recovery
+replay and other clients on the device must wait for an allocating
+client to recheck the original directory. A successful allocation in
+the profile root alone cannot clear a child quota.
+
+An open verified image holds a shared lease on the manifest. If the
+lease is unavailable, the recovery search remains incomplete. Neither
+initial selection nor the last check before profile replacement may
+classify a busy image as evidence of loss. Diagnostics can repeat the
+interrupted search under the exclusive profile lease after the reader
+releases the image. Require a matching installation and retain the
+previous evidence and all approval steps. Rotation
+requires an exclusive lease before unlinking, so a busy copy can exceed
+the normal retention count. Exclusive startup and maintenance retry
+rotation even with an unchanged database. Preserve the active image
+and skip retirement on incomplete inventories. Diagnostics distinguish
+retained copies from unexplained excess above the warning threshold.
+An hourly and daily capture in one pass
+can use a filesystem copy-on-write clone of the verified image. Filesystems
+without that operation use a checked copy. Both classes keep independent
+manifests. Reported allocation uses file blocks, which can include shared
+extents on copy-on-write storage.
+
+### Phase 3.2.3 implementation
+
+The state schema stays at version 4. A provisional Google ID occupies
+`operations.item_id` for a create with the explicit `drive-create/1/` revision
+envelope. The queue decodes this as a separate planned identity. The old
+source revision follows the prefix verbatim. Only a confirmed operation
+has a result ID. Older unbound operations keep their original interpretation.
+A binding and any folder budget are one typed journal transaction.
+A pending bound row contributes the target, source, account and counters
+to the snapshot dependency digest. Historical unbound manifests keep the
+previous digest algorithm.
+
+A v2 cut encodes a random segment identifier, first completion sequence
+and exact committed extent in the epoch column. The binary header links
+the previous cut. Each append has its own independent preparation,
+completion and prefix digest. The footer closes a physical file.
+The installation record keeps a separate coverage position and retention
+floor. A verified technical image can move coverage only across closed
+segments. Unresolved work conservatively pins the prior active interval.
+The independent head witness stores the complete latest cut, including its prefix digest. Startup and restoration compare it before accepting a lineage. A live dependency in a restored state requires the entire retained interval. The older
+binary reader is still needed for backups crossing the format boundary.
+
+Checks on startup and maintenance traverse all retained history. Dispatch
+checks hash every active segment under the authority lock and force an
+overdue audit before proceeding. When a technical point establishes the
+active boundary, the installation record binds the verified image and
+its manifest by digest. Each dispatch verifies both files and rejects
+sidecars. Missing evidence latches a shared maintenance hold even if a
+later read succeeds. A missing partner in a backup pair prevents history
+retirement independently of its size. The background host starts an archive pass after ten minutes, processes one archived segment at a time and publishes the start time only on completion. A changed coverage record invalidates partial work. Overdue audit work can still run synchronously
+and delay writers. Replay and retirement spill one descriptor per physical segment to an anonymous private scratch file. Verification walks a single physical segment at a time. These limits matter when evaluating long histories.
+
+### Update evidence and request limits
+
+For a binary update the v4 revision column can contain a
+`drive-patch/1/` envelope with the attempt number, provider base version,
+a random 128-bit marker, the verified root and the complete original
+revision. The typed row change and the dependency digest include this
+evidence. The writer reserves and commits the envelope before opening a
+session. A legacy update without this evidence cannot acquire it after a
+possibly successful dispatch. The raw marker belongs only in private
+state and [Drive application metadata](https://developers.google.com/workspace/drive/api/guides/properties).
+It contains no account name, path or local operation identifier.
+
+The private Drive schedule records deadlines and failure counts keyed
+by account digest and quota scope. A short file lock protects updates.
+A separate account lock coordinates replenishment without holding an
+SQLite transaction over HTTP. Unbound IDs stay in memory. A permanent
+allocation failure or four consecutive failures require an explicit retry
+from Problems after the deadline. The retry authorizes one new attempt
+to obtain IDs. It cannot grant an upload or clear a protection hold.
+
+For Mirror, the revision of a new file or folder also carries the ordered
+parent IDs through the selected folder in a `mirror-route/1/` envelope.
+An update writes the corresponding `patch-route/1/` evidence inside its
+attempt envelope. Validate the original parent chain at the provider
+before the session and before sending additional content. An unchanged
+Drive root alone is insufficient. Receipt checks read the observed root
+by ID. Resolve the personal root alias and, for another root, request
+that shared drive by its exact ID. Check its current name against the
+folder policy. Keep full drive discovery separate from these receipt
+checks. Mirror retains the IDs of all roots and entries observed during
+the account scan as a collision check, including items excluded from
+the final plan. Stream uses one lazy root inventory per account and queue pass
+to reject collisions before binding or dispatch. The check covers
+both staged files and folders even if a visible shared root has not
+yet reached the local index. Only the local token clones for
+that pass share the inventory. Sibling IDs from raw listings and observed ancestor IDs in the
+same queue pass also veto a binding, including names omitted from display.
+The dispatch check includes the projection after route verification.
+This evidence can reject a proposed identity but
+cannot authorize a write or confirm a receipt. Re-read the current
+projection, parent path and root by ID for each operation. Parent
+permission failures use a
+separate digest per account and folder. Siblings share the waiting
+period and a stopped permission check appears in Problems.
+
+### Space and recovery evidence
+
+The private `revolution-drive-capacity` directory under the XDG data
+home coordinates profiles on one device. The device lock is acquired
+after the profile locks and held during publication. The ledger contains
+future outcome allowances keyed by profile directory inode. A failed
+release can leave a conservative reservation until the next publication.
+During an explicit diagnosis, take a nonblocking shared lock to sample
+the installation and volume reservations. The volume total includes
+the current installation. Report an unavailable sample if another
+writer holds the lock or the ledger cannot be read safely.
+
+Before a reviewed overwrite, check the displaced copy against the same
+device ledger, including claims from other profiles. Under the device
+lock use Linux [fallocate](https://man7.org/linux/man-pages/man2/fallocate.2.html)
+on tmpfs, ext and XFS for the full private temporary file. That allocation
+consumes free space directly. Elsewhere, including ZFS, use a locked
+transfer record per profile and device. Keep one such reservation at
+a time for that profile on the device. Separate profiles can transfer
+concurrently within the shared allowance. Each live balance records
+the profile filesystem and inode. Reuse unlocked records after
+cancellation or process exit, under the device lock. Recheck
+before each extension and account for the remaining bytes after flushing.
+Ignore the counter only after the transfer lease is released or its
+process terminates. Release the device lock before network reads. Reject
+writes beyond the reserved length. Recheck space after admission and
+before publication. Cancellation discards only the writer's own partial
+file. Allocation errors leave the conflict unresolved. Before publishing
+a sibling or downloading a reviewed replacement, repeat admission for
+the temporary file on the destination device. Count the already written
+copies through the new free-space sample. Keep coordination data out of
+the synchronized tree, even when it is on another volume. Check the
+aggregate remaining peak under device locks in ascending order before
+writing the private binding. A retry addresses the same private copy
+by the exact installation, account, item, decision, source revision,
+path, length and digest. Verify its metadata and content before reuse.
+Compare SHA-256 with the current reviewed local file when available.
+Never replace unexpected evidence or count local disk errors as Drive
+upload attempts.
+
+If effective free space on a profile or destination device drops below
+2 GiB, record a shared pause under its device lock in private storage.
+Across clients and restarts, wait for at least 3 GiB on that device,
+then recheck real allocation errors and each job's remaining peak.
+A rejected estimate alone does not pause smaller jobs. Apply the same
+destination checks to ordinary Mirror downloads, including shortcuts,
+before opening temporary data, before transfer and before publication. Keep unrelated
+profile volumes independent.
+
+The recovery directory has separate logical and allocated totals.
+Moving the saved pre-recovery pair out of the backup directory leaves
+both files accounted for. The growth thresholds include the incident
+files, journal and backups. Never add a future reservation or WAL length
+to these totals.
+
+The available byte count is the user-visible filesystem value. A narrower
+external quota may still cause an allocation failure. No quota is raised.
+A full filesystem or quota error during a reviewed copy records the peak,
+cause and private directory identity in the device ledger. Probe the
+parent of the exact entry whose creation failed. A writable profile
+root cannot clear a quota failure in a child directory. It blocks other
+allocating clients of the same volume. A 3 GiB counter alone does not clear
+the hold. Recheck the device, directory and peak using an anonymous temporary
+file. Where native allocation is insufficient, the probe can write the full
+failed peak and sync it before retry. Inability to verify leaves work paused.
+Neither the directory path nor quota details belong in exported reports.
+
+Retirement records the class, installation, exact image identity, digest
+and completion proof before removing a manifest. A surviving manifest
+cancels the intent on restart. A committed deletion can only finish for
+the matching image. Historical claims in a pre-migration image require
+a verified successor and a terminal replay before expiry. Diagnostics
+distinguish active verification, archive verification and continuity
+from each recorded image. No status grants approval to resume.
+
+### Interrupted database rehearsals
+
+The private `migration/` and `retention/` directories stay in place so
+a quota check can retry the same device and directory after closing a trial.
+Each rehearsal owns a separate temporary database. Diagnostics include
+leftover files and SQLite sidecars in backup totals, physical usage and
+unexplained growth. Treat them as incomplete evidence. Never promote or
+delete them on the strength of a filename or size threshold.

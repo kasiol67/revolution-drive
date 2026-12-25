@@ -31,6 +31,8 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     pub current_policy: &'a (dyn Fn() -> bool + Sync),
     pub reviewed: HashMap<DriveItemId, crate::ports::Reviewed>,
     pub active: Option<Operation>,
+    pub ready_creates: usize,
+    pub queued: Option<Operation>,
     pub protected: Vec<crate::ports::ConflictHold>,
     pub effects: Vec<Mapping>,
     pub tokens: &'a TokenProvider<A, C>,
@@ -42,6 +44,7 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     /// Absolute account folder; every other path is relative to it.
     pub dir: PathBuf,
     pub remote: BTreeMap<DriveItemId, Wanted>,
+    pub observed: HashSet<DriveItemId>,
     pub state: HashMap<DriveItemId, SyncedItem>,
     /// Drive folder id for each local folder path.
     pub folders: BTreeMap<PathBuf, DriveItemId>,
@@ -80,9 +83,22 @@ where
             }
         }
         on_progress(&self.progress);
+        let mut allowed_parents = HashMap::new();
         let mut blocked: Vec<PathBuf> = Vec::new();
         let mut recreated = HashSet::new();
-        for op in ops {
+        let assigned = self
+            .store
+            .journal()
+            .map(|j| j.pending(&self.account.id))
+            .transpose()
+            .map_err(AppError::Storage)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|op| op.planned.is_some() || op.attempts != 0)
+            .map(|op| op.intent.path)
+            .collect::<HashSet<_>>();
+        let mut remaining = ops.into_iter();
+        while let Some(op) = remaining.next() {
             self.check_policy()?;
             let counted = matches!(
                 op,
@@ -116,6 +132,8 @@ where
                 || label
                     .as_ref()
                     .is_some_and(|p| blocked.iter().any(|parent| p.starts_with(parent)));
+            let updating = matches!(&op, Op::UploadUpdate { .. });
+            let allocating = matches!(&op, Op::UploadNew { .. } | Op::MakeRemoteDir { .. });
             let failed_move = match &op {
                 Op::MoveLocal { id, from, .. } => Some((id.clone(), from.clone())),
                 Op::Trash(id) => self.state.get(id).map(|s| (id.clone(), s.path.clone())),
@@ -124,7 +142,71 @@ where
             let previous_revision = saved.map(revision);
             let previous_path = saved.map(|entry| entry.path.clone());
             let prior = self.report.conflicts.len();
-            let result = if held { Ok(()) } else { self.apply(op).await };
+            let needs_id =
+                !held && allocating && label.as_ref().is_some_and(|p| !assigned.contains(p));
+            let allocation_error = if needs_id {
+                self.store
+                    .journal()
+                    .and_then(|j| j.allocation_ready(&self.account.id).err())
+            } else {
+                None
+            };
+            if needs_id && allocation_error.is_none() {
+                let mut ready = HashSet::new();
+                for candidate in std::iter::once(&op).chain(remaining.as_slice()) {
+                    let (Op::UploadNew { path, .. } | Op::MakeRemoteDir { path, .. }) = candidate
+                    else {
+                        continue;
+                    };
+                    if !assigned.contains(path)
+                        && !blocked.iter().any(|b| path.starts_with(b))
+                        && !self.protected.iter().any(|h| h.protects(None, path))
+                        && self.folder_id(path).is_ok_and(|id| {
+                            self.remote
+                                .get(&id)
+                                .is_some_and(|p| p.item.capabilities.edit)
+                        })
+                        && self.fs.metadata(&self.dir.join(path)).is_ok_and(|m| {
+                            m.is_some_and(|m| {
+                                m.inode != 0
+                                    && m.is_dir == matches!(candidate, Op::MakeRemoteDir { .. })
+                            })
+                        })
+                    {
+                        let id = self.folder_id(path)?;
+                        if let Some(journal) = self.store.journal() {
+                            if !allowed_parents.contains_key(&id) {
+                                let token = self.tokens.access_token(self.account).await?;
+                                let allowed = crate::ports::check_destination(
+                                    self.drive,
+                                    journal,
+                                    &self.account.id,
+                                    &token,
+                                    &id,
+                                )
+                                .await
+                                .is_ok();
+                                allowed_parents.insert(id.clone(), allowed);
+                            }
+                            if allowed_parents.get(&id) != Some(&true) {
+                                continue;
+                            }
+                        }
+                        ready.insert(path);
+                        if ready.len() == 100 {
+                            break;
+                        }
+                    }
+                }
+                self.ready_creates = ready.len();
+            }
+            let result = if held {
+                Ok(())
+            } else if let Some(e) = allocation_error {
+                Err(AppError::Drive(e))
+            } else {
+                self.apply(op).await
+            };
             if let Some(journal) = self.store.journal() {
                 for conflict in &self.report.conflicts[prior..] {
                     let relative = conflict
@@ -198,9 +280,18 @@ where
                 }
                 if let Some(active) = self.active.take() {
                     if let Err(error) = result {
-                        if active.intent.is_upload() {
+                        if active.budgeted() {
                             let failure = match &error {
                                 AppError::Drive(e) => e.upload_failure(),
+                                // A contradictory receipt is positive evidence
+                                // of an identity problem. A later matching item
+                                // cannot silently override it.
+                                AppError::Storage(_) if active.planned.is_some() => {
+                                    crate::ports::UploadFailure {
+                                        permanent: true,
+                                        ..PortError::isolation().upload_failure()
+                                    }
+                                }
                                 _ => PortError::isolation().upload_failure(),
                             };
                             journal
@@ -256,7 +347,9 @@ where
                     if let Some(path) = &label {
                         blocked.push(path.clone());
                     }
-                    if let Some(path) = &label {
+                    if !(allocating || updating && matches!(&e, AppError::Drive(_)))
+                        && let Some(path) = &label
+                    {
                         let proof = item
                             .as_ref()
                             .and_then(|id| self.remote.get(id))
@@ -294,6 +387,42 @@ where
         self.begin_checked(action, id, parent, path, digest, None)
     }
 
+    fn selected_route(
+        &self,
+        parent: Option<&DriveItemId>,
+        drive: &str,
+    ) -> Result<Vec<DriveItemId>, AppError> {
+        let mut route = Vec::new();
+        let mut id = parent.ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let selected = &self
+            .remote
+            .get(id)
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?
+            .selection;
+        loop {
+            let w = self
+                .remote
+                .get(id)
+                .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+            if route.len() >= 256
+                || route.contains(id)
+                || w.drive != drive
+                || w.item.kind != ItemKind::Folder
+            {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            route.push(id.clone());
+            if id == selected {
+                break;
+            }
+            let [ancestor] = w.item.parents.as_slice() else {
+                return Err(AppError::Storage(PortError::isolation()));
+            };
+            id = ancestor;
+        }
+        Ok(route)
+    }
+
     fn begin_checked(
         &mut self,
         action: &str,
@@ -306,6 +435,29 @@ where
         let Some(journal) = self.store.journal() else {
             return Ok(());
         };
+        let op = self.enqueue_checked(action, id, parent, path, digest, source)?;
+        if matches!(action, "create" | "mkdir") {
+            self.queued = Some(op);
+            return Ok(());
+        }
+        journal.dispatch(&op).map_err(AppError::Storage)?;
+        self.active = Some(op);
+        Ok(())
+    }
+
+    fn enqueue_checked(
+        &mut self,
+        action: &str,
+        id: Option<&DriveItemId>,
+        parent: Option<&DriveItemId>,
+        path: &Path,
+        digest: Option<String>,
+        source: Option<&LocalMetadata>,
+    ) -> Result<Operation, AppError> {
+        let journal = self
+            .store
+            .journal()
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
         if self.active.is_some() {
             return Err(AppError::Storage(PortError::isolation()));
         }
@@ -322,6 +474,12 @@ where
                 return Err(AppError::Storage(PortError::isolation()));
             }
             format!("source:{}:{}:{:?}", meta.inode, meta.size, meta.modified)
+        } else if action == "mkdir" {
+            let meta = self.local_meta(path)?;
+            if !meta.is_dir || meta.inode == 0 {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            format!("directory/1/{}/{}", meta.device, meta.inode)
         } else {
             saved.map(revision).unwrap_or_default()
         };
@@ -351,7 +509,13 @@ where
         {
             return Err(AppError::Storage(PortError::isolation()));
         }
+        let route = if matches!(action, "create" | "mkdir") {
+            self.selected_route(parent, &drive)?
+        } else {
+            Vec::new()
+        };
         let intent = Intent {
+            route,
             source: source.filter(|_| action == "update").map(Into::into),
             account: self.account.id.clone(),
             drive,
@@ -374,9 +538,103 @@ where
         {
             return Err(AppError::Storage(PortError::isolation()));
         }
+        Ok(op)
+    }
+
+    async fn confirm_route(
+        &self,
+        token: &crate::ports::AccessToken,
+        item: &DriveItem,
+        selection: &DriveItemId,
+    ) -> Result<(), AppError> {
+        let Some(journal) = self.store.journal() else {
+            return Ok(());
+        };
+        let op = journal.sending(&item.id).map_err(AppError::Storage)?;
+        let route = op
+            .patch
+            .as_ref()
+            .map_or(&op.intent.route, |proof| &proof.route);
+        let parent = op
+            .intent
+            .parent
+            .as_ref()
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        if route.last() != Some(selection) || route.first() != Some(parent) {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
+        let root = if op.planned.is_some() {
+            crate::ports::receipt_route(self.drive, token, parent, route).await
+        } else {
+            crate::ports::creation_route(self.drive, token, parent, route).await
+        }
+        .map_err(|e| AppError::Drive(e.after_dispatch()))?;
+        if root.root.as_str() != op.intent.drive {
+            return Err(AppError::Drive(PortError::isolation()));
+        }
+        self.check_policy()
+    }
+    async fn reserve_create(
+        &mut self,
+        token: &crate::ports::AccessToken,
+        path: &Path,
+        source: &LocalMetadata,
+    ) -> Result<Option<DriveItemId>, AppError> {
+        let Some(journal) = self.store.journal() else {
+            return Ok(None);
+        };
+        let queued = self
+            .queued
+            .take()
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let parent = queued
+            .intent
+            .parent
+            .clone()
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        crate::ports::check_destination(self.drive, journal, &self.account.id, token, &parent)
+            .await
+            .map_err(AppError::Drive)?;
+        let root = crate::ports::creation_route(self.drive, token, &parent, &queued.intent.route)
+            .await
+            .map_err(AppError::Drive)?;
+        if queued.intent.route.is_empty() || root.root.as_str() != queued.intent.drive {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        self.check_policy()?;
+        if self.local_meta(path)? != *source {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        let op = token
+            .bind_create(self.drive, journal, queued, self.ready_creates, |id| {
+                std::future::ready(Ok(self.observed.contains(&id)
+                    || self.state.contains_key(&id)
+                    || self.remote.contains_key(&id)))
+            })
+            .await
+            .map_err(AppError::Drive)?;
+        self.check_policy()?;
+        let current = crate::ports::creation_route(self.drive, token, &parent, &op.intent.route)
+            .await
+            .map_err(AppError::Drive)?;
+        crate::ports::check_destination(self.drive, journal, &self.account.id, token, &parent)
+            .await
+            .map_err(AppError::Drive)?;
+        self.check_policy()?;
+        if current.root != root.root
+            || self.local_meta(path)? != *source
+            || op.planned.as_ref().is_none_or(|id| {
+                self.observed.contains(id)
+                    || self.remote.contains_key(id)
+                    || self.state.contains_key(id)
+            })
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
         journal.dispatch(&op).map_err(AppError::Storage)?;
+        let planned = op.planned.clone();
         self.active = Some(op);
-        Ok(())
+        Ok(planned)
     }
 
     fn save(&mut self, item: &SyncedItem) -> Result<(), AppError> {
@@ -893,19 +1151,47 @@ where
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let token = self.tokens.access_token(self.account).await?;
-        self.begin("mkdir", None, Some(&parent), path, None)?;
+        let source = self.local_meta(path)?;
+        self.begin_checked("mkdir", None, Some(&parent), path, None, Some(&source))?;
+        let planned = self.reserve_create(&token, path, &source).await?;
         let item = self
             .drive
-            .create_folder(&token, &parent, &name)
+            .create_reserved_folder(&token, &parent, &name, planned.as_ref(), &|| {
+                if self.check_policy().is_err() || self.local_meta(path).ok() != Some(source) {
+                    return Err(PortError::isolation());
+                }
+                Ok(())
+            })
             .await
             .map_err(AppError::Drive)?;
         if item.id.as_str().is_empty()
+            || planned.as_ref().is_some_and(|id| item.id != *id)
             || item.parents.as_slice() != std::slice::from_ref(&parent)
             || self.remote.contains_key(&item.id)
             || self.state.contains_key(&item.id)
             || item.name != name
             || item.kind != ItemKind::Folder
         {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        if planned.is_some()
+            && (self.local_meta(path)? != source
+                || !item.capabilities.edit
+                || self
+                    .drive
+                    .item(&token, &item.id)
+                    .await
+                    .map_err(|e| AppError::Drive(e.after_dispatch()))?
+                    != item)
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        self.check_policy()?;
+        if self.local_meta(path)? != source {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        self.confirm_route(&token, &item, selection).await?;
+        if self.local_meta(path)? != source {
             return Err(AppError::Storage(PortError::isolation()));
         }
         self.folders.insert(path.to_owned(), item.id.clone());
@@ -1078,44 +1364,10 @@ where
         if decision.effect == "both" {
             self.review_copy_target(id, &digest).await?;
         }
-        let target = journal
-            .displaced(&self.account.id, decision, size, &digest)
-            .map_err(AppError::Storage)?;
-        let mut out = self
-            .fs
-            .begin_write(&target)
-            .await
-            .map_err(AppError::Storage)?;
-        if decision.effect == "local" {
-            self.drive
-                .download(&token, id, &mut out)
-                .await
-                .map_err(AppError::Drive)?;
-        } else {
-            let mut reader = self.fs.open_read(&local).await.map_err(AppError::Storage)?;
-            let mut buf = vec![0; 65536];
-            loop {
-                let n = reader.read(&mut buf).await.map_err(AppError::Storage)?;
-                if n == 0 {
-                    break;
-                }
-                out.write(&buf[..n]).await.map_err(AppError::Storage)?;
-            }
-        }
-        if out.written() != size || out.md5_hex() != digest {
-            return Err(invalid());
-        }
-        self.fs
-            .commit_checked(out, modified, || journal.check())
-            .await
-            .map_err(AppError::Storage)?;
-        if self.fs.cleanup_digest(&target).map_err(AppError::Storage)? != digest {
-            return Err(invalid());
-        }
-        self.check_review(id)?;
-        if decision.effect == "both" {
+        let sibling_plan = if decision.effect == "both" {
             let copy = super::sibling(&row.path, &digest);
             let publication = Intent {
+                route: Vec::new(),
                 source: None,
                 account: self.account.id.clone(),
                 drive: row.drive.clone(),
@@ -1131,10 +1383,105 @@ where
                 version: None,
             };
             let sibling = self.dir.join(&copy);
-            if journal
+            let published = journal
                 .review_copy_confirmed(&publication)
-                .map_err(AppError::Storage)?
+                .map_err(AppError::Storage)?;
+            Some((sibling, publication, published))
+        } else {
+            None
+        };
+        let follow = if decision.effect == "local" {
+            None
+        } else {
+            let download = match &row.item.kind {
+                ItemKind::GoogleDoc { url } => {
+                    google_doc_shortcut(&row.item.name, url).len() as u64
+                }
+                ItemKind::File { size, .. } => *size,
+                _ => return Err(invalid()),
+            };
+            let additional = if matches!(sibling_plan, Some((_, _, false))) {
+                download.checked_add(size).ok_or_else(invalid)?
+            } else {
+                download
+            };
+            Some((local.as_path(), additional))
+        };
+        let (target, reuse) = journal
+            .prepare_displaced(&self.account.id, decision, size, &digest, follow)
+            .map_err(AppError::Storage)?;
+        if !reuse {
+            let copy_error = |e| AppError::Storage(journal.copy_error(&target, size, e));
+            let mut out = self.fs.begin_write(&target).await.map_err(copy_error)?;
             {
+                // Allocate or register the entire outstanding copy under
+                // the device lock. Never retain that lock during transfer.
+                let permit = journal.displaced_capacity(size).map_err(copy_error)?;
+                out.reserve_copy(permit, size, None).map_err(copy_error)?;
+            }
+            drop(journal.displaced_capacity(0).map_err(copy_error)?);
+            if decision.effect == "local" {
+                self.drive
+                    .download(&token, id, &mut out)
+                    .await
+                    .map_err(|e| {
+                        if e.allocation_error().is_some() {
+                            copy_error(e)
+                        } else {
+                            AppError::Drive(e)
+                        }
+                    })?;
+            } else {
+                let mut reader = self.fs.open_read(&local).await.map_err(AppError::Storage)?;
+                let mut buf = vec![0; 65536];
+                loop {
+                    let n = reader.read(&mut buf).await.map_err(AppError::Storage)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write(&buf[..n]).await.map_err(copy_error)?;
+                }
+            }
+            if out.written() != size || out.md5_hex() != digest {
+                return Err(invalid());
+            }
+            self.fs
+                .commit_checked(out, modified, || {
+                    journal.check()?;
+                    journal.displaced_capacity(0).map(drop)
+                })
+                .await
+                .map_err(copy_error)?;
+        } else if decision.effect != "local" {
+            // The local source is still available. Compare the complete
+            // revisions independently of the provider's MD5.
+            let meta = |p: &Path| {
+                self.fs
+                    .metadata(p)
+                    .map_err(AppError::Storage)?
+                    .ok_or_else(invalid)
+            };
+            if self
+                .fs
+                .sha256_hex(&local, meta(&local)?)
+                .await
+                .map_err(AppError::Storage)?
+                != self
+                    .fs
+                    .sha256_hex(&target, meta(&target)?)
+                    .await
+                    .map_err(AppError::Storage)?
+            {
+                return Err(invalid());
+            }
+        }
+        if self.fs.cleanup_digest(&target).map_err(AppError::Storage)? != digest {
+            return Err(invalid());
+        }
+        self.check_review(id)?;
+        if let Some((sibling, publication, published)) = sibling_plan {
+            let copy = publication.path.clone();
+            if published {
                 // Publication committed before a previous interruption. Do
                 // not create a second copy, or replace a missing/edited one.
                 if self
@@ -1169,23 +1516,37 @@ where
             {
                 return Err(invalid());
             }
+            // The private preservation already consumes space. The sibling
+            // and replacement may be on a different device from the profile.
+            drop(
+                journal
+                    .destination_capacity(&sibling, size)
+                    .map_err(AppError::Storage)?,
+            );
             let mut reader = self
                 .fs
                 .open_read(&target)
                 .await
                 .map_err(AppError::Storage)?;
-            let mut out = self
-                .fs
-                .begin_write(&sibling)
-                .await
-                .map_err(AppError::Storage)?;
+            let sibling_error = |e| AppError::Storage(journal.copy_error(&sibling, size, e));
+            let mut out = self.fs.begin_write(&sibling).await.map_err(sibling_error)?;
+            let permit = journal
+                .destination_capacity(&sibling, size)
+                .map_err(sibling_error)?;
+            out.reserve_copy(permit, size, None)
+                .map_err(sibling_error)?;
+            drop(
+                journal
+                    .destination_capacity(&sibling, 0)
+                    .map_err(sibling_error)?,
+            );
             let mut bytes = vec![0; 65536];
             loop {
                 let got = reader.read(&mut bytes).await.map_err(AppError::Storage)?;
                 if got == 0 {
                     break;
                 }
-                out.write(&bytes[..got]).await.map_err(AppError::Storage)?;
+                out.write(&bytes[..got]).await.map_err(sibling_error)?;
             }
             if out.written() != size || out.md5_hex() != digest {
                 return Err(invalid());
@@ -1198,12 +1559,14 @@ where
                 .fs
                 .commit_checked(out, modified, || {
                     journal.check()?;
+                    drop(journal.destination_capacity(&sibling, 0)?);
                     if self.fs.metadata(&sibling)?.is_some() {
                         return Err(PortError::isolation());
                     }
                     self.check_review(id).map_err(|_| PortError::isolation())
                 })
-                .await;
+                .await
+                .map_err(sibling_error);
             if result.is_err() || self.fs.cleanup_digest(&sibling).ok().as_ref() != Some(&digest) {
                 journal.uncertain(&op).map_err(AppError::Storage)?;
                 return Err(invalid());
@@ -1274,25 +1637,64 @@ where
         if let Some(parent) = path.parent() {
             self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
         }
-        let mut writer = self
-            .fs
-            .begin_write(&path)
-            .await
-            .map_err(AppError::Storage)?;
+        // An ordinary download and a reviewed replacement use the same
+        // physical device. Neither may bypass its reservations or holds.
+        let reservation = if let Some(journal) = self.store.journal() {
+            let size = match &w.item.kind {
+                ItemKind::GoogleDoc { url } => google_doc_shortcut(&w.item.name, url).len() as u64,
+                ItemKind::File { size, .. } => *size,
+                _ => return Err(AppError::NotAFolder(id.clone())),
+            };
+            drop(
+                journal
+                    .destination_capacity(&path, size)
+                    .map_err(AppError::Storage)?,
+            );
+            Some((journal, size))
+        } else if self.reviewed.contains_key(id) {
+            return Err(AppError::Storage(PortError::isolation()));
+        } else {
+            None
+        };
+        let record_failure = |e| match reservation {
+            Some((journal, size)) => journal.copy_error(&path, size, e),
+            None => e,
+        };
+        let download_error = |e| AppError::Storage(record_failure(e));
+        let mut writer = self.fs.begin_write(&path).await.map_err(download_error)?;
+        if let Some((journal, size)) = reservation {
+            let permit = journal
+                .destination_capacity(&path, size)
+                .map_err(download_error)?;
+            writer
+                .reserve_copy(permit, size, existing)
+                .map_err(download_error)?;
+            drop(
+                journal
+                    .destination_capacity(&path, 0)
+                    .map_err(download_error)?,
+            );
+        }
         match &w.item.kind {
             ItemKind::GoogleDoc { url } => {
                 let shortcut = google_doc_shortcut(&w.item.name, url);
                 writer
                     .write(shortcut.as_bytes())
                     .await
-                    .map_err(AppError::Storage)?;
+                    .map_err(download_error)?;
             }
             ItemKind::File { md5, size } => {
                 let token = self.tokens.access_token(self.account).await?;
                 self.drive
                     .download(&token, id, &mut writer)
                     .await
-                    .map_err(AppError::Drive)?;
+                    .map_err(|e| {
+                        if e.allocation_error().is_some() {
+                            download_error(e)
+                        } else {
+                            AppError::Drive(e)
+                        }
+                    })?;
                 if writer.written() != *size
                     || self.drive.item(&token, id).await.map_err(AppError::Drive)? != w.item
                 {
@@ -1337,10 +1739,13 @@ where
                 if let Some(journal) = self.store.journal() {
                     journal.check()?;
                 }
+                if let Some((journal, _)) = reservation {
+                    drop(journal.destination_capacity(&path, 0)?);
+                }
                 Ok(())
             })
             .await
-            .map_err(AppError::Storage)?;
+            .map_err(download_error)?;
         if meta.size != expected_len {
             return Err(AppError::Storage(PortError::isolation()));
         }
@@ -1415,6 +1820,8 @@ where
         let target = match (&original, &parent) {
             (Some(item), _) => UploadTarget::Existing(item, None),
             (None, Some(parent)) => UploadTarget::New {
+                planned: None,
+                demand: self.ready_creates,
                 parent,
                 name: &name,
             },
@@ -1435,8 +1842,11 @@ where
         } else {
             None
         };
-        if self.store.journal().is_some() {
+        if let Some(journal) = self.store.journal() {
             if let Some(id) = id {
+                journal
+                    .check_request(&self.account.id)
+                    .map_err(AppError::Drive)?;
                 let preparation = async {
                     self.preserve_review(id).await?;
                     self.drive.item(&token, id).await.map_err(AppError::Drive)
@@ -1444,12 +1854,15 @@ where
                 .await;
                 let current = match preparation {
                     Ok(item) => item,
+                    Err(AppError::Drive(error)) if error.deferred_request() => {
+                        return Err(AppError::Drive(error));
+                    }
                     Err(AppError::Drive(error)) => {
                         // Persist a failed read in the very same budget. It
                         // never counts as a content dispatch.
                         crate::ports::FileReader::check_source(&reader)
                             .map_err(AppError::Storage)?;
-                        self.begin_checked(
+                        let op = self.enqueue_checked(
                             "update",
                             Some(id),
                             parent.as_ref(),
@@ -1457,7 +1870,11 @@ where
                             digest.clone(),
                             Some(&meta),
                         )?;
-                        return Err(AppError::Drive(error.before_upload()));
+                        let error = error.before_upload();
+                        journal
+                            .preflight_failed(&op, error.upload_failure())
+                            .map_err(AppError::Storage)?;
+                        return Err(AppError::Drive(error));
                     }
                     Err(error) => return Err(error),
                 };
@@ -1493,7 +1910,7 @@ where
                 .open_read(&self.dir.join(path))
                 .await
                 .map_err(AppError::Storage)?;
-            let hashes = reviewed_blocks(
+            let hashes = crate::ports::reviewed_blocks(
                 source,
                 meta.size,
                 digest
@@ -1518,8 +1935,27 @@ where
             digest.clone(),
             Some(&meta),
         )?;
+        let planned = if id.is_none() {
+            self.reserve_create(&token, path, &meta).await?
+        } else {
+            None
+        };
+        let target = match target {
+            UploadTarget::New {
+                parent,
+                name,
+                demand,
+                ..
+            } => UploadTarget::New {
+                parent,
+                name,
+                demand,
+                planned: planned.as_ref(),
+            },
+            existing => existing,
+        };
         let item = if let Some(hashes) = guarded {
-            let mut source = ReviewedSource {
+            let mut source = crate::ports::ReviewedSource {
                 inner: reader,
                 hashes,
                 buffer: Vec::new(),
@@ -1535,8 +1971,32 @@ where
                     Ok(())
                 },
             };
+            let route = if let Some(id) = id {
+                let file = self.wanted(id)?;
+                let route = self.selected_route(file.item.parents.first(), &file.drive)?;
+                if route.last() != Some(&file.selection) {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+                route
+            } else {
+                Vec::new()
+            };
+            let proof = target
+                .prepare(
+                    self.drive,
+                    &token,
+                    self.store.journal(),
+                    &self.account.id,
+                    &route,
+                )
+                .await
+                .map_err(|e| AppError::Drive(e.before_upload()))?;
+            let mut body = crate::ports::CheckedBody {
+                bytes: &mut source,
+                proof,
+            };
             self.drive
-                .upload(&token, target, meta.size, meta.modified, &mut source)
+                .upload(&token, target, meta.size, meta.modified, &mut body)
                 .await
         } else {
             self.drive
@@ -1558,96 +2018,32 @@ where
                 && !self.remote.contains_key(&item.id)
                 && !self.state.contains_key(&item.id)
         };
-        if !matches_target || item.id.as_str().is_empty()
+        if !matches_target || !item.capabilities.edit || item.id.as_str().is_empty() || planned.as_ref().is_some_and(|id|item.id!=*id)
             || digest.as_ref().is_some_and(|d| !matches!(&item.kind,ItemKind::File{md5:Some(actual),size} if *size==meta.size && actual==d))
-            || (self.store.journal().is_some() && (self.local_meta(path)?!=meta ||
-                self.fs.md5_hex(&self.dir.join(path)).await.map_err(AppError::Storage)?.as_str()!=digest.as_deref().unwrap_or_default()
-                || self.local_meta(path)?!=meta)){
+{
             return Err(AppError::Storage(PortError::isolation()))
+        }
+        self.confirm_route(&token, &item, selection).await?;
+        // The last provider read can outlive an in-place edit with
+        // restored timestamps. Prove the bytes after that await.
+        if self.store.journal().is_some()
+            && (self.local_meta(path)? != meta
+                || self
+                    .fs
+                    .md5_hex(&self.dir.join(path))
+                    .await
+                    .map_err(AppError::Storage)?
+                    .as_str()
+                    != digest.as_deref().unwrap_or_default()
+                || self.local_meta(path)? != meta)
+        {
+            return Err(AppError::Storage(PortError::isolation()));
         }
         self.progress.bytes_done += meta.size;
         self.report.uploaded += 1;
         self.report.uploaded_bytes += meta.size;
         self.track_remote(&item, path, selection);
         self.record(&item, selection, path, &meta)
-    }
-}
-
-// A live file descriptor is mutable. Verify complete blocks against a
-// preflight pass over the approved content before exposing any of their
-// bytes to the provider, even if an edit preserves length and timestamps.
-struct ReviewedSource<R, C> {
-    inner: R,
-    check: C,
-    hashes: std::collections::VecDeque<[u8; 32]>,
-    buffer: Vec<u8>,
-    at: usize,
-}
-const REVIEW_BLOCK: usize = 1024 * 1024;
-async fn reviewed_blocks(
-    mut source: impl crate::ports::FileReader,
-    size: u64,
-    digest: &str,
-) -> Result<std::collections::VecDeque<[u8; 32]>, PortError> {
-    use sha2::{Digest, Sha256};
-    let mut list = std::collections::VecDeque::new();
-    let mut buffer = vec![0; REVIEW_BLOCK];
-    use md5::Digest as _;
-    let mut full = md5::Md5::new();
-    let mut left = size;
-    while left > 0 {
-        let n = source.read(&mut buffer).await?;
-        if n == 0 || n as u64 > left || (n < REVIEW_BLOCK && n as u64 != left) {
-            return Err(PortError::isolation());
-        }
-        list.try_reserve(1).map_err(|_| PortError::isolation())?;
-        list.push_back(Sha256::digest(&buffer[..n]).into());
-        full.update(&buffer[..n]);
-        left -= n as u64;
-    }
-    if source.read(&mut buffer).await? != 0
-        || full
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            != digest
-    {
-        return Err(PortError::isolation());
-    }
-    Ok(list)
-}
-impl<R: crate::ports::FileReader, C: Fn() -> Result<(), PortError> + Send> crate::ports::FileReader
-    for ReviewedSource<R, C>
-{
-    fn check_source(&self) -> Result<(), PortError> {
-        self.inner.check_source()?;
-        (self.check)()
-    }
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
-        use sha2::{Digest, Sha256};
-        self.check_source()?;
-        let mut copied = 0;
-        while copied < buf.len() {
-            if self.at == self.buffer.len() {
-                let Some(expected) = self.hashes.pop_front() else {
-                    break;
-                };
-                self.buffer.resize(REVIEW_BLOCK, 0);
-                let read = self.inner.read(&mut self.buffer).await?;
-                self.buffer.truncate(read);
-                if read == 0 || <[u8; 32]>::from(Sha256::digest(&self.buffer)) != expected {
-                    return Err(PortError::isolation());
-                }
-                self.at = 0;
-            }
-            let n = (buf.len() - copied).min(self.buffer.len() - self.at);
-            buf[copied..copied + n].copy_from_slice(&self.buffer[self.at..self.at + n]);
-            self.at += n;
-            copied += n;
-        }
-        self.check_source()?;
-        Ok(copied)
     }
 }
 

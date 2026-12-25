@@ -49,7 +49,34 @@ impl SyncStateStore for AtDispatch<'_> {
 }
 
 impl Journal for AtDispatch<'_> {
+    fn bind(&self, op: &Operation, id: &DriveItemId) -> Result<Operation, PortError> {
+        let directory = matches!(
+            std::env::var(CHILD).as_deref(),
+            Ok("reserved-folder" | "before-folder")
+        );
+        assert_eq!(op.intent.action, if directory { "mkdir" } else { "create" });
+        assert!(self.drive.requests().is_empty());
+        assert_eq!(*self.drive.id_batches.lock().unwrap(), [1]);
+        if matches!(
+            std::env::var(CHILD).as_deref(),
+            Ok("before" | "before-folder" | "before-file")
+        ) {
+            stop_worker()
+        }
+        self.state.bind(op, id)
+    }
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
+        if matches!(op.intent.action.as_str(), "create" | "mkdir") {
+            assert!(op.planned.is_some() && self.drive.requests().is_empty());
+            assert_eq!(
+                self.state.pending(&op.intent.account).unwrap().as_slice(),
+                std::slice::from_ref(op)
+            );
+            if std::env::var(CHILD).as_deref() == Ok("sending") {
+                self.state.dispatch(op)?;
+            }
+            stop_worker()
+        }
         assert_eq!(op.intent.action, "update");
         assert_eq!(
             self.state.pending(&op.intent.account).unwrap().as_slice(),
@@ -83,6 +110,12 @@ impl Journal for AtDispatch<'_> {
     }
 }
 
+fn stop_worker() -> ! {
+    println!("reserved-before-transport");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    panic!("worker was not stopped")
+}
 async fn worker() {
     let dir = std::env::current_dir().unwrap();
     assert_eq!(dir, std::env::temp_dir());
@@ -143,6 +176,34 @@ fn check_budget(root: &Path, op: &Operation, phase: &str) {
     )
     .unwrap();
     let sent = i64::from(phase == "confirmed");
+    let original = match op.intent.source {
+        Some(s) => format!(
+            "mirror-source/1/{}/{}/{}/{}",
+            s.device, s.inode, s.size, op.intent.revision
+        ),
+        None => op.intent.revision.clone(),
+    };
+    let stored = if sent == 1 {
+        let raw: String = db
+            .query_row(
+                "SELECT revision FROM operations WHERE operation_id=?1",
+                [&op.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut fields = raw.strip_prefix("drive-patch/1/1/").unwrap().splitn(4, '/');
+        assert!(fields.next().unwrap().parse::<u64>().unwrap() > 0);
+        fields.next().unwrap().parse::<u128>().unwrap();
+        assert_eq!(fields.next(), Some("root"));
+        let prior = fields.next().unwrap();
+        assert_eq!(
+            prior.strip_prefix("patch-route/1/docs/"),
+            Some(original.as_str())
+        );
+        raw
+    } else {
+        original
+    };
     let expected = (sent == 1).then_some("sample");
     let row = db
         .prepare(
@@ -150,20 +211,15 @@ fn check_budget(root: &Path, op: &Operation, phase: &str) {
         WHERE operation_id=?1 AND account_id='A' AND drive_id='root' AND item_id='sample'
         AND parent_id='docs' AND provider_name='résumé.txt' AND path=?2 AND revision=?3
         AND digest=?4 AND phase=?5 AND result_id IS ?6 AND attempts=?7 AND writes=?7
-        AND probes=0 AND rounds=?7 AND terminal=0 AND intent='update'
-        AND (?7=1 OR (last_at=0 AND retry_at=0 AND reason='pending'))",
+        AND probes=0 AND rounds=?7 AND intent='update'
+        AND ((?7=1 AND terminal=1 AND last_at>0 AND reason='confirmed')
+          OR (?7=0 AND terminal=0 AND last_at=0 AND retry_at=0 AND reason='pending'))",
         )
         .unwrap()
         .exists(rusqlite::params![
             op.id,
             op.intent.path.to_str(),
-            match op.intent.source {
-                Some(s) => format!(
-                    "mirror-source/1/{}/{}/{}/{}",
-                    s.device, s.inode, s.size, op.intent.revision
-                ),
-                None => op.intent.revision.clone(),
-            },
+            stored,
             op.intent.digest,
             phase,
             expected,
@@ -494,6 +550,7 @@ async fn r4_unproven_updates_remain_blocked() {
         state.create_backup().unwrap();
         fs::write(&file, EDIT).unwrap();
         let mut intent = Intent {
+            route: Vec::new(),
             account: f.owner.id.clone(),
             drive: "root".into(),
             item: Some(prior.id.clone()),
@@ -2264,4 +2321,219 @@ async fn t03_suppressed_folder_move_never_publishes_to_the_previous_parent() {
     assert!(f.drive.find("private", "Sub").is_some());
     let saved = f.drive.find("sub", "final.txt").unwrap();
     assert_eq!(f.drive.raw(saved.id.as_str()), EDIT);
+}
+
+#[tokio::test]
+async fn up02_stop_before_and_after_binding_keeps_one_identity_across_processes() {
+    use std::os::unix::process::ExitStatusExt;
+    if std::env::var_os(CHILD).is_some() {
+        return worker().await;
+    }
+    for mode in ["before", "bound", "sending", "restore"] {
+        let f = Fixture::new();
+        f.pass().await;
+        f.state().create_backup().unwrap();
+        let file = f.root.join("reserved.bin");
+        fs::write(&file, b"local").unwrap();
+        let root = f.tmp.path().join("profile");
+        let mut child=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","queued_edit::up02_stop_before_and_after_binding_keeps_one_identity_across_processes","--nocapture"])
+            .env(CHILD,mode).env("TMPDIR",f.tmp.path()).current_dir(f.tmp.path())
+            .stdout(Stdio::piped()).spawn().unwrap();
+        let reached = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|l| l.unwrap().ends_with("reserved-before-transport"));
+        assert!(reached, "{mode}");
+        let other = f.state();
+        assert!(other.try_lock(&f.owner.id).unwrap().is_none());
+        let op = other.pending(&f.owner.id).unwrap().remove(0);
+        let id = op.planned.clone();
+        assert_eq!(id.is_some(), mode != "before");
+        assert_eq!(op.attempts, u32::from(mode == "sending"));
+        assert!(other.retry_upload(&op).is_err());
+        let rescan = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &other)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await;
+        assert!(matches!(
+            rescan,
+            Err(revolution_drive_application::AppError::SyncInProgress(_))
+        ));
+        assert!(other.retry_upload(&op).is_err());
+        assert_eq!(
+            other.pending(&f.owner.id).unwrap().as_slice(),
+            std::slice::from_ref(&op)
+        );
+        assert!(f.drive.id_batches.lock().unwrap().is_empty());
+        assert!(f.drive.requests().is_empty());
+        assert!(
+            other
+                .items(&f.owner.id)
+                .unwrap()
+                .iter()
+                .all(|i| Some(&i.id) != id.as_ref())
+        );
+        drop(other);
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        if mode == "restore" {
+            // The previous backup predates the create. Only independent
+            // replay can supply this exact assignment.
+            fs::remove_file(root.join("state.sqlite3")).unwrap();
+            assert!(Profile::open(&root).is_err());
+            let inventory = capture(&f, &root).await;
+            let mut r = recovery::compare(&root, inventory).unwrap();
+            r.acknowledge();
+            assert!(!r.ready());
+            let candidate = fs::read_dir(root.join("recovery"))
+                .unwrap()
+                .filter_map(|d| {
+                    let p = d.unwrap().path().join("candidate/state.sqlite3");
+                    p.is_file().then_some(p)
+                })
+                .next()
+                .unwrap();
+            let db = rusqlite::Connection::open_with_flags(
+                candidate,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert!(db.prepare("SELECT 1 FROM operations WHERE operation_id=? AND item_id=? AND attempts=0 AND phase='queued' AND result_id IS NULL AND revision LIKE 'drive-create/1/%'").unwrap().exists(rusqlite::params![op.id,id.unwrap().as_str()]).unwrap());
+        } else if mode == "sending" {
+            let u = f.state().uploads().unwrap().remove(0);
+            assert_eq!(u.operation.planned, id);
+            assert_eq!(u.operation.phase, "uncertain");
+            f.advance_upload_deadline();
+            f.pass().await;
+            let u = f.state().uploads().unwrap().remove(0);
+            assert_eq!(u.operation.planned, id);
+            assert_eq!((u.writes, u.probes), (1, 1));
+            assert!(f.drive.id_batches.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(f.pass().await.uploaded, 1);
+            f.idle().await;
+            let remote = f.drive.find("docs", "reserved.bin").unwrap();
+            f.check(remote.id.as_str(), "reserved.bin", b"local");
+            if let Some(id) = id {
+                assert_eq!(remote.id, id);
+            }
+            assert_eq!(
+                f.drive.id_batches.lock().unwrap().len(),
+                usize::from(mode == "before")
+            );
+            assert_eq!(f.drive.requests().len(), 1);
+            continue;
+        }
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"local");
+    }
+}
+
+#[tokio::test]
+async fn up14_reserved_namesake_blocks_adoption_and_child_upload_after_restart() {
+    use std::os::unix::process::ExitStatusExt;
+    if std::env::var_os(CHILD).is_some() {
+        return worker().await;
+    }
+    for mode in [
+        "before-folder",
+        "before-file",
+        "reserved-folder",
+        "retry-folder",
+        "reserved-file",
+    ] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let path = f.root.join("pending");
+        let folder = mode.ends_with("-folder");
+        if folder {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, EDIT).unwrap();
+        }
+        if mode == "retry-folder" {
+            f.drive.retry_folder.store(true, Ordering::Relaxed);
+            let report =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                    .await
+                    .unwrap();
+            assert_eq!(report.failures.len(), 1);
+            f.advance_upload_deadline();
+        } else {
+            let mut child=Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","queued_edit::up14_reserved_namesake_blocks_adoption_and_child_upload_after_restart","--nocapture"])
+                .env(CHILD,mode).env("TMPDIR",f.tmp.path()).current_dir(f.tmp.path())
+                .stdout(Stdio::piped()).spawn().unwrap();
+            assert!(
+                BufReader::new(child.stdout.take().unwrap())
+                    .lines()
+                    .any(|l| l.unwrap().ends_with("reserved-before-transport")),
+                "{mode}"
+            );
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+        }
+        let pending = f.state().pending(&f.owner.id).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].planned.is_some(), !mode.starts_with("before-"));
+        assert_eq!(
+            pending[0].phase,
+            if mode == "retry-folder" {
+                "retry"
+            } else {
+                "queued"
+            }
+        );
+        let prior = f.state().items(&f.owner.id).unwrap();
+        // Only the rejected attempt ran in this process. Allocations by the
+        // killed worker belong to its own simulator.
+        let prior_batches = f.drive.id_batches.lock().unwrap().clone();
+        assert_eq!(
+            prior_batches,
+            if mode == "retry-folder" {
+                vec![1]
+            } else {
+                vec![]
+            }
+        );
+        let local = if folder {
+            f.drive = f.drive.with_folder("docs", "namesake", "pending");
+            let file = path.join("private.txt");
+            fs::write(&file, EDIT).unwrap();
+            file
+        } else {
+            f.drive = f
+                .drive
+                .with_content("docs", "namesake", "pending", "unsent local revision");
+            path.clone()
+        };
+        for _ in 0..2 {
+            let report =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                    .await
+                    .unwrap();
+            assert!(
+                report.failures.is_empty(),
+                "{mode} {} failures, writes {:?}, bound to other ID {}",
+                report.failures.len(),
+                f.drive.requests(),
+                f.state()
+                    .items(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.id.as_str() == "namesake")
+            );
+            assert!(
+                f.drive.requests().is_empty(),
+                "{mode} {:?}",
+                f.drive.requests()
+            );
+            assert!(report.conflicts.iter().any(|c| c.path == path), "{mode}");
+            assert_eq!(fs::read(&local).unwrap(), EDIT);
+            assert_eq!(f.state().pending(&f.owner.id).unwrap(), pending);
+            assert_eq!(*f.drive.id_batches.lock().unwrap(), prior_batches);
+            assert_eq!(f.state().items(&f.owner.id).unwrap(), prior);
+        }
+    }
 }

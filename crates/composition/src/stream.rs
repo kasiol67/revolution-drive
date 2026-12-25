@@ -152,7 +152,7 @@ impl AccountStream {
     }
 
     async fn retry_uploads(&self) {
-        for (name, result) in self.fs().upload_pending().await {
+        for (name, result) in self.fs().poll_pending().await {
             match result {
                 Ok(outcome) => self.log_outcome(&outcome),
                 Err(e) => (self.events)(StreamEvent::UploadFailed {

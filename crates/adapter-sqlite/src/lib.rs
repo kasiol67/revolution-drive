@@ -4,10 +4,13 @@ mod backup;
 #[cfg(test)]
 mod checks;
 mod drive_index;
+mod generation;
+pub use generation::RecoveryLimits;
 mod journal;
 pub mod problems;
 pub use journal::UploadStatus;
 mod profile;
+pub mod protection;
 pub mod recovery;
 mod schema;
 pub mod segments;
@@ -61,11 +64,21 @@ impl SqliteSyncState {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
-        self.publish(false, f)
+        self.publish(false, false, f)
     }
     fn publish<T>(
         &self,
         technical: bool,
+        claim: bool,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
+        self.publish_checked(technical, claim, None, f)
+    }
+    fn publish_checked<T>(
+        &self,
+        technical: bool,
+        claim: bool,
+        manual: Option<(&revolution_drive_application::ports::Operation, i64)>,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
         self.lease.check().map_err(|_| PortError::isolation())?;
@@ -78,6 +91,24 @@ impl SqliteSyncState {
         if schema::generation(&connection).map_err(PortError::new)? < profile.generation {
             return Err(PortError::isolation());
         }
+        // A failed copy must never turn a committed dispatch claim into
+        // a phantom send. Check due work before claiming and defer a
+        // threshold crossed by the claim itself to the next safe boundary.
+        if let Some((op, now)) = manual {
+            journal::manual_ready(&connection, op, now).map_err(PortError::new)?;
+            segments::points::prepare_manual(&connection, &self.lease.root, &mut profile)
+                .map_err(PortError::new)?;
+        }
+        if claim {
+            segments::points::checkpoint(
+                &connection,
+                &self.lease.root,
+                &mut profile,
+                profile::now().map_err(PortError::new)?,
+                false,
+            )
+            .map_err(PortError::new)?;
+        }
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(PortError::new)?;
@@ -89,6 +120,27 @@ impl SqliteSyncState {
         self.lease.check().map_err(|_| PortError::isolation())?;
         segments::commit(tx, &self.lease.root, &mut profile, technical, None)
             .map_err(PortError::new)?;
+        // A post-commit protection fault must stop new effects without
+        // changing an already durable confirmation into a failed transfer.
+        if !claim
+            && profile::now()
+                .and_then(|now| {
+                    segments::points::checkpoint(
+                        &connection,
+                        &self.lease.root,
+                        &mut profile,
+                        now,
+                        false,
+                    )
+                })
+                .is_err_and(|e| !e.is::<storage::Deferred>())
+        {
+            let marker = self.lease.root.join("maintenance.json");
+            if !storage::inspect(&marker).map_err(|_| PortError::durability())? {
+                storage::json(&marker, &self.lease.owner, false)
+                    .map_err(|_| PortError::durability())?;
+            }
+        }
         Ok(result)
     }
 
@@ -225,7 +277,7 @@ impl SyncStateStore for SqliteSyncState {
         if account.as_str().trim().is_empty() || cursor.trim().is_empty() {
             return Err(PortError::isolation());
         }
-        self.publish(true,|c| {
+        self.publish(true,false,|c| {
             if c.prepare("SELECT 1 FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
                 UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1 AND decision IS NULL")?
                 .exists([account.as_str()])?

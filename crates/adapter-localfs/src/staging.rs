@@ -63,6 +63,11 @@ impl DiskStaging {
     }
     /// Read only validated metadata. Never create a directory, replay a
     /// queue or expose another account's records during recovery.
+    pub(super) fn records(base: &Path, account: &AccountId) -> Result<Vec<StagedFile>, PortError> {
+        let stage = Self::open_dir(base, account, false)?;
+        stage.acquire_mount()?;
+        stage.list()
+    }
     pub fn inspection(base: &Path, account: &AccountId) -> Result<Vec<(String, u64)>, PortError> {
         let stage = Self::open_dir(base, account, false)?;
         stage.acquire_mount()?;
@@ -276,6 +281,10 @@ impl StagingArea for DiskStaging {
         Ok(files)
     }
 
+    fn change_time(&self, key: &str) -> Result<Option<(i64, i64)>, PortError> {
+        let metadata = self.data(key, false)?.metadata().map_err(PortError::new)?;
+        Ok(Some((metadata.ctime(), metadata.ctime_nsec())))
+    }
     fn len(&self, key: &str) -> Result<u64, PortError> {
         self.data(key, false)?
             .metadata()

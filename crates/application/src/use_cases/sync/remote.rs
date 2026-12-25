@@ -56,7 +56,14 @@ pub(super) async fn list<D: DriveService>(
     state: &HashMap<DriveItemId, SyncedItem>,
     report: &mut SyncReport,
     survey_roots: Option<&[Drive]>,
-) -> Result<(BTreeMap<DriveItemId, Wanted>, Vec<Root>), AppError> {
+) -> Result<
+    (
+        BTreeMap<DriveItemId, Wanted>,
+        Vec<Root>,
+        HashSet<DriveItemId>,
+    ),
+    AppError,
+> {
     let mut drives = drive.drives(token).await.map_err(AppError::Drive)?;
     if let Some(expected) = survey_roots {
         drives.sort_by(|a, b| a.root.cmp(&b.root));
@@ -178,7 +185,12 @@ pub(super) async fn list<D: DriveService>(
             }
         }
     }
-    Ok((wanted, roots))
+    // Keep only identities, scoped to this pass and grant. The list
+    // includes unselected roots and items without a local representation.
+    // These can veto allocation, never authorize a path or an effect.
+    let mut observed = names.seen.into_keys().collect::<HashSet<_>>();
+    observed.extend(drives.into_iter().map(|d| d.root));
+    Ok((wanted, roots, observed))
 }
 
 /// A selected folder and the folders above it.

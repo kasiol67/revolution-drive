@@ -16,6 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod group;
+pub(crate) mod points;
+pub use points::ArchiveAudit;
 const MAGIC: &[u8; 8] = b"RDJ\0\x01\0\0\0";
 const MAX: usize = 8 << 20;
 const WINDOW: usize = 65536;
@@ -44,7 +47,13 @@ pub(crate) struct Cut {
     anchor: [u8; 32],
 }
 impl Cut {
-    fn path(&self, root: &Path) -> Result<PathBuf> {
+    pub(super) fn path(&self, root: &Path) -> Result<PathBuf> {
+        if let Some(a) = self.group()? {
+            return Ok(root
+                .join("journal")
+                .join(a.id)
+                .join(format!("{:020}.bin", a.start)));
+        }
         if self.epoch.parse::<u128>()?.to_string() != self.epoch
             || self.position < 0
             || self.position % 2 != 0
@@ -85,18 +94,43 @@ pub(super) fn cut(c: &Connection) -> Result<Cut> {
     Ok(c.query_row("SELECT epoch,position,technical_generation,sync_generation,anchor FROM journal_cut WHERE singleton=1",[],|r|Ok(Cut{epoch:r.get(0)?,position:r.get(1)?,technical_generation:r.get(2)?,sync_generation:r.get(3)?,anchor:r.get(4)?}))?)
 }
 pub(super) fn snapshot(c: &Connection, kind: Kind) -> Result<Option<(Cut, String)>> {
+    snapshot_version(c, kind, true)
+}
+pub(super) fn snapshot_version(
+    c: &Connection,
+    kind: Kind,
+    grants: bool,
+) -> Result<Option<(Cut, String)>> {
     if kind != Kind::State || schema::version(c)? < 4 {
         return Ok(None);
     }
     let mut hash = Sha256::new();
-    let mut stmt=c.prepare("SELECT o.operation_id, o.phase, o.stage, o.attempts, o.retry_at, b.rounds, b.last_at FROM operations o LEFT JOIN upload_budget b USING(operation_id) WHERE phase NOT IN ('confirmed','preserved') ORDER BY o.operation_id")?;
+    let mut stmt=c.prepare("SELECT o.operation_id, o.phase, o.stage, o.attempts, o.retry_at, b.rounds, b.last_at,o.revision,o.item_id,o.account_id,o.drive_id,o.parent_id,o.intent,o.path,o.digest,o.provider_name,b.writes,b.probes,b.terminal,b.reason FROM operations o LEFT JOIN upload_budget b USING(operation_id) WHERE phase NOT IN ('confirmed','preserved') ORDER BY o.operation_id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        for i in 0..7 {
+        // Preserve the digest of historical manifests for unbound rows.
+        let raw = row.get::<_, String>(7)?;
+        let bound = raw.starts_with("drive-create/") || raw.starts_with("drive-patch/");
+        if bound {
+            hash.update(b"drive-create/1\0");
+        }
+        for i in 0..if bound { 20 } else { 7 } {
             hash.update(format!("{:?}\0", row.get_ref(i)?));
         }
     }
-    Ok(Some((cut(c)?, format!("{:x}", hash.finalize()))))
+    let mut prefix = "";
+    if grants {
+        let mut stmt=c.prepare("SELECT account_id,item_id,path,reason,revision,decision FROM conflicts WHERE decision IS NULL OR (reason='review' AND decision IN ('both','local','drive')) ORDER BY account_id,item_id,path,reason,revision,decision")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            prefix = "dependencies/2/";
+            hash.update(b"review/1\0");
+            for i in 0..6 {
+                hash.update(format!("{:?}\0", row.get_ref(i)?));
+            }
+        }
+    }
+    Ok(Some((cut(c)?, format!("{prefix}{:x}", hash.finalize()))))
 }
 
 // These private TEMP triggers are installed only on the writer connection.
@@ -297,15 +331,24 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take((MAX + 1025) as u64)
+        .take((group::LIMIT + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX + 1024 {
+    if bytes.len() > group::LIMIT {
         return Err("journal.limit".into());
     }
     Ok(bytes)
 }
 fn read(root: &Path, owner: &str, end: &Cut, generation: i64) -> Result<Prepare> {
+    if end.group()?.is_some() {
+        return group::Segment::load(root, owner, end, false)?
+            .records(end, generation)?
+            .pop()
+            .ok_or_else(|| "journal.empty".into());
+    }
     let bytes = read_bytes(&end.path(root)?)?;
+    if bytes.len() > MAX + 1024 {
+        return Err("journal.limit".into());
+    }
     let (p, tail) = unpack::<Prepare>(&bytes, 1)?;
     let (body, seal, expected) = p.encode()?;
     if p.owner != owner
@@ -325,6 +368,14 @@ fn read(root: &Path, owner: &str, end: &Cut, generation: i64) -> Result<Prepare>
 #[serde(deny_unknown_fields)]
 pub(crate) struct Book {
     pub cut: Cut,
+    #[serde(default)]
+    policy: points::Policy,
+    #[serde(default)]
+    pub(super) format2: bool,
+    #[serde(default)]
+    closing: bool,
+    #[serde(default)]
+    reservation: Option<group::Reservation>,
     pending: Option<Cut>,
     rotate: bool,
     floor: Cut,
@@ -341,25 +392,7 @@ fn boundary(_point: &str) {
     crate::checks::boundary(_point)
 }
 #[cfg(test)]
-thread_local! { static FAULT:std::cell::Cell<&'static str>=const {std::cell::Cell::new("")}; }
-fn write_segment(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = storage::directory(path.parent().ok_or("journal.path")?, true)?;
-    let mut f = storage::fresh(path)?;
-    #[cfg(test)]
-    if FAULT.get() == "write" {
-        f.write_all(&bytes[..bytes.len() / 2])?;
-        return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-    }
-    f.write_all(bytes)?;
-    #[cfg(test)]
-    if FAULT.get() == "flush" {
-        return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
-    }
-    boundary("journal-append");
-    f.sync_all()?;
-    dir.sync_all()?;
-    Ok(())
-}
+thread_local! { pub(crate) static FAULT:std::cell::Cell<&'static str>=const {std::cell::Cell::new("")}; }
 fn seal_segment(path: &Path, body: &[u8], seal: &[u8]) -> Result<()> {
     // Atomically publish the sealed bytes. A partial temporary must never
     // replace a valid prepare or be mistaken for a completion.
@@ -392,18 +425,31 @@ fn clean_prepare(path: &Path, body: &[u8]) -> Result<()> {
 // private activation branch cannot have dispatched without approved.json.
 fn tail(root: &Path, p: &Installation) -> Result<()> {
     let dir = root.join("journal");
-    if p.journal.is_none() && !dir.try_exists()? {
+    if let Some(b) = &p.journal {
+        points::verify_head(root, b)?;
+    } else if storage::inspect(&root.join("journal-head.json"))? {
+        return Err("journal.rollback".into());
+    } else if !dir.try_exists()? {
         return Ok(());
     }
     storage::directory(&dir, false)?;
     let head = p.journal.as_ref().map_or(0, |b| b.cut.position);
-    let mut budget = 4 * WINDOW;
+    // A previous marker may point into the middle of today's open file.
+    if let Some(b) = &p.journal
+        && let Some(a) = b.cut.group()?
+    {
+        let path = b.cut.path(root)?;
+        if path.parent().unwrap().try_exists()?
+            && storage::inspect(&path)?
+            && path.metadata()?.len() > a.len as u64
+        {
+            group::Segment::load(root, &p.id, &b.cut, false)?;
+        }
+    }
     for epoch in fs::read_dir(&dir)? {
-        budget = budget.checked_sub(1).ok_or("journal.limit")?;
         let epoch = epoch?.path();
         storage::directory(&epoch, false)?;
         for entry in fs::read_dir(&epoch)? {
-            budget = budget.checked_sub(1).ok_or("journal.limit")?;
             let path = entry?.path();
             let ext = path.extension().and_then(|s| s.to_str());
             if !matches!(ext, Some("bin" | "prepare")) {
@@ -424,6 +470,9 @@ fn tail(root: &Path, p: &Installation) -> Result<()> {
             }
             if !storage::inspect(&path)? {
                 return Err("journal.tail".into());
+            }
+            if ext == Some("bin") && group::unused(&path)? {
+                continue;
             }
             let tomb = path.with_extension("aborted");
             if ext == Some("prepare") && storage::inspect(&tomb)? {
@@ -470,22 +519,25 @@ pub(super) fn ensure_origin(c: &Connection, root: &Path, p: &Installation) -> Re
     }
     Ok(())
 }
-fn chain_size(root: &Path, chain: &[(Cut, i64)], floor: &Cut) -> Result<u64> {
-    chain
-        .iter()
-        .take_while(|(at, _)| at.position > floor.position)
-        .try_fold(0u64, |size, (at, _)| {
-            size.checked_add(at.path(root)?.symlink_metadata()?.len())
-                .ok_or_else(|| "journal.limit".into())
-        })
+fn span(root: &Path, at: &Cut, base: &Cut) -> Result<u64> {
+    if let Some(a) = at.group()? {
+        let prefix = base.group()?.filter(|b| b.id == a.id).map_or(0, |b| b.len);
+        return Ok(u64::try_from(
+            a.len.checked_sub(prefix).ok_or("journal.extent")?,
+        )?);
+    }
+    Ok(at.path(root)?.symlink_metadata()?.len())
 }
 // Reserve the outstanding claim/result pairs from enqueue. Allow for a
 // crash transition and keep a full-size completion lane for each in-flight
 // claim and at least one queued attempt. Recompute under the writer barrier.
 fn remaining(c: &Connection) -> Result<(u64, u64)> {
     let (steps, inflight, waiting): (i64, i64, bool) = c.query_row(
-        "SELECT coalesce(sum(CASE WHEN b.rounds IS NULL THEN
+        "SELECT coalesce(sum(CASE WHEN item_id IS NULL AND phase='queued' AND attempts=0
+             AND intent IN ('create','stream-create','mkdir','stream-mkdir') THEN 10
+          WHEN b.rounds IS NULL THEN
              CASE phase WHEN 'queued' THEN 3 WHEN 'retry' THEN 3 WHEN 'sending' THEN 2 ELSE 1 END
+          WHEN intent IN ('update','stream-update') THEN 3*(4-b.rounds)+1+2*(phase='sending')
           ELSE 2*(4-b.rounds)+1+(phase='sending') END),0),
           coalesce(sum(CASE phase WHEN 'sending' THEN 2 WHEN 'uncertain' THEN 1 ELSE 0 END),0),
           coalesce(max(phase IN ('queued','retry')),0)
@@ -495,32 +547,62 @@ fn remaining(c: &Connection) -> Result<(u64, u64)> {
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let frames = u64::try_from(inflight)?.max(if waiting { 2 } else { 0 });
-    Ok((u64::try_from(steps)?, frames))
+    // Independent cursor changes may not consume the last space needed
+    // to close a conflict. An unconsumed grant can also require a queued
+    // upload, its attempts and the decision's retirement.
+    // A Drive choice needs the download lifecycle, never four PATCH
+    // attempts. Budget the compact grant separately from an actual queued
+    // operation. On enqueue its concrete task takes over this reservation.
+    let (decisions,bytes):(i64,i64)=c.query_row("SELECT
+        coalesce(sum(CASE WHEN decision IS NULL THEN 1 WHEN decision='drive' THEN 4 WHEN decision='both' THEN 8 ELSE 14 END),0),
+        coalesce(sum(24576+4*(length(CAST(path AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(item_id AS BLOB)))),0)
+        FROM conflicts h WHERE (decision IS NULL OR (reason='review' AND decision IN ('both','local','drive')))
+        AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.account_id=h.account_id AND o.item_id=h.item_id AND o.path=h.path
+          AND o.phase IN ('queued','retry','sending','uncertain') AND o.intent IN ('update','download'))",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    let frames = frames.max(if decisions > 0 { 2 } else { 0 });
+    let reserve = u64::try_from(steps)?
+        .checked_add(u64::try_from(decisions)?)
+        .ok_or("journal.limit")?;
+    let extra = allowance(u64::try_from(steps)?, frames)?
+        .checked_add(u64::try_from(bytes)?)
+        .ok_or("journal.limit")?;
+    Ok((reserve, extra))
 }
 
-fn room(b: &Book, len: u64, reserve: u64, frames: u64) -> Result<u64> {
-    let slots = u64::try_from(
-        b.cut
-            .position
-            .checked_sub(b.floor.position)
-            .ok_or("journal.limit")?,
-    )? / 2;
-    let extra = frames
+fn allowance(reserve: u64, frames: u64) -> Result<u64> {
+    frames
         .checked_mul((MAX + 1024) as u64)
         .and_then(|bytes| bytes.checked_add(reserve.checked_mul(256 << 10)?))
-        .ok_or("journal.limit")?;
+        .ok_or_else(|| "journal.limit".into())
+}
+pub(crate) fn outstanding(c: &Connection) -> Result<u64> {
+    remaining(c)?
+        .1
+        .checked_mul(2)
+        .ok_or_else(|| "journal.limit".into())
+}
+#[cfg(test)]
+fn room(b: &Book, len: u64, reserve: u64, frames: u64) -> Result<u64> {
+    admission(b, len, reserve, allowance(reserve, frames)?)
+}
+fn admission(b: &Book, len: u64, reserve: u64, extra: u64) -> Result<u64> {
+    let (start, size) = b.admission_range()?;
+    let slots = u64::try_from(b.cut.position.checked_sub(start).ok_or("journal.limit")?)? / 2;
+
     let window = WINDOW as u64;
     #[cfg(test)]
     let window = match FAULT.get() {
         "last-slot" => 1,
         "ten-slots" => 10,
+        "eleven-slots" => 11,
+        "fourteen-slots" => 14,
         _ => window,
     };
     if slots
         .checked_add(1)
         .and_then(|v| v.checked_add(reserve))
         .is_none_or(|v| v > window)
-        || b.bytes
+        || size
             .checked_add(len)
             .and_then(|v| v.checked_add(extra))
             .is_none_or(|v| v > 1 << 30)
@@ -537,6 +619,8 @@ fn room(b: &Book, len: u64, reserve: u64, frames: u64) -> Result<u64> {
 pub(crate) fn verify(c: &Connection, root: &Path, p: &Installation) -> Result<()> {
     let b = p.journal.as_ref().ok_or("journal.required")?;
     if b.pending.is_some()
+        || b.closing
+        || b.reservation.is_some()
         || p.committing.is_some()
         || cut(c)? != b.cut
         || schema::generation(c)? != p.generation
@@ -544,17 +628,101 @@ pub(crate) fn verify(c: &Connection, root: &Path, p: &Installation) -> Result<()
         return Err("journal.boundary".into());
     }
     if b.cut.position > 0 {
-        read(root, &p.id, &b.cut, p.generation)?;
+        if b.cut.group()?.is_some() {
+            group::Segment::load(root, &p.id, &b.cut, b.rotate)?;
+        } else {
+            read(root, &p.id, &b.cut, p.generation)?;
+        }
     }
     Ok(())
+}
+pub(super) fn hold_damage<T>(root: &Path, owner: &str, result: Result<T>) -> Result<T> {
+    if result.is_err() {
+        let marker = root.join("maintenance.json");
+        if !storage::inspect(&marker)? {
+            storage::json(&marker, &owner, false)?;
+        }
+    }
+    result
 }
 /// Audit the retained interval even if no floor will move. An ordinary
 /// SQLite read only checks the immediate cut. Effects need the full proof.
 pub(super) fn audit(root: &Path) -> Result<()> {
     let p: Installation = storage::read(&root.join("installation.json"))?;
-    tail(root, &p)?;
+    points::check(root, &p)
+}
+// Called under the profile authority barrier. A stable segment digest covers
+// every byte up to the exact cut including each interior transaction.
+pub(super) fn guard(root: &Path, owner: &str) -> Result<()> {
+    // A selected recovery captures the exact book, including audit times.
+    // Even an overdue cycle must not change its evidence.
+    if storage::inspect(&root.join("recovery.json"))? {
+        return Err("recovery.review".into());
+    }
+    let mut p: Installation = storage::read(&root.join("installation.json"))?;
+    if p.id != owner || p.committing.is_some() {
+        return Err("journal.boundary".into());
+    }
     let b = p.journal.as_ref().ok_or("journal.required")?;
-    verify_chain(root, &p, &b.floor, |_| Ok(()))?;
+    if !b.format2 || b.closing || b.pending.is_some() || b.reservation.is_some() {
+        return Err("journal.pending".into());
+    }
+    let mut check = || -> Result<()> {
+        points::ensure_audit(root, &mut p, profile::now()?)?;
+        let b = p.journal.as_ref().unwrap();
+        points::verify_head(root, b)?;
+        points::guard_image(root, &p)?;
+        if b.cut.group()?.is_none() {
+            tail(root, &p)?
+        }
+        // The lease independently reads the latest physical file. Its loss
+        // must latch under this barrier even when a checkpoint just covered it.
+        if b.cut.position > 0 && b.active() == &b.cut {
+            if b.cut.group()?.is_some() {
+                group::Segment::load(root, owner, &b.cut, b.rotate)?;
+            } else {
+                read(root, owner, &b.cut, p.generation)?;
+            }
+        }
+        let mut at = b.cut.clone();
+        let mut sealed = b.rotate;
+        let mut n = p.generation;
+        let mut bytes = 0u64;
+        while &at != b.active() {
+            if at.position <= b.active().position {
+                return Err("journal.range".into());
+            }
+            bytes = bytes
+                .checked_add(span(root, &at, b.active())?)
+                .ok_or("journal.size")?;
+            if let Some(a) = at.group()? {
+                let segment = group::Segment::load(root, owner, &at, sealed)?;
+                if segment.prior().position < b.active().position {
+                    verify_chain(root, &p, b.active(), |_| Ok(()))?;
+                    return Ok(());
+                }
+                n = n
+                    .checked_sub(i64::try_from(a.count)?)
+                    .ok_or("journal.generation")?;
+                sealed = !segment.branch();
+                at = segment.prior().clone();
+            } else {
+                at = read(root, owner, &at, n)?.prior;
+                n = n.checked_sub(1).ok_or("journal.generation")?;
+            }
+        }
+        if bytes != b.active_size()? {
+            return Err("journal.size".into());
+        }
+        Ok(())
+    };
+    if let Err(e) = check() {
+        let marker = root.join("maintenance.json");
+        if !storage::inspect(&marker)? {
+            storage::json(&marker, &owner, false)?;
+        }
+        return Err(e);
+    }
     Ok(())
 }
 pub(super) fn start(c: &Connection, root: &Path, p: &mut Installation) -> Result<()> {
@@ -564,18 +732,36 @@ pub(super) fn start(c: &Connection, root: &Path, p: &mut Installation) -> Result
         if here.position != 0 || p.committing.is_some() || p.generation != schema::generation(c)? {
             return Err("journal.origin".into());
         }
-        storage::directory(&root.join("journal").join(&here.epoch), true)?;
+        // The zero cut contains an epoch for v1 compatibility, but no
+        // physical records. Only a published group needs a child directory.
+        storage::directory(&root.join("journal"), true)?;
         p.journal = Some(Book {
             cut: here.clone(),
             floor: here.clone(),
             bytes: 0,
+            policy: Default::default(),
+            format2: true,
+            closing: false,
+            reservation: None,
             pending: None,
             rotate: false,
         });
         storage::json(&marker, p, true)?;
     }
+    if p.journal.as_ref().unwrap().reservation.is_none() {
+        points::verify_head(root, p.journal.as_ref().unwrap())?;
+    }
+    if p.journal.as_ref().unwrap().closing {
+        group::close(root, p)?;
+    }
+    if p.journal.as_ref().unwrap().reservation.is_some() {
+        group::interrupted(root, p, &here, schema::generation(c)?)?;
+    }
     let b = p.journal.as_mut().unwrap();
     if let Some(next) = b.pending.take() {
+        if next.group()?.is_some() {
+            return Err("journal.reservation".into());
+        }
         let n = increment(p.generation)?;
         if p.committing != Some(n) || next.position != increment(increment(b.cut.position)?)? {
             return Err("journal.reservation".into());
@@ -620,29 +806,63 @@ pub(super) fn start(c: &Connection, root: &Path, p: &mut Installation) -> Result
         storage::json(&marker, p, true)?;
     }
     verify(c, root, p)?;
-    tail(root, p)?;
-    verify_chain(root, p, &p.journal.as_ref().unwrap().floor, |_| Ok(()))?;
-    Ok(())
+    points::check(root, p)?;
+    if !p.journal.as_ref().unwrap().format2 {
+        let saved = backup::capture(c, root, Kind::State, &p.id, "pre-migration")?;
+        let (_, test) = backup::verified(&saved, Kind::State, &p.id)?;
+        verify(&test, root, p)?;
+        let mut trial: Installation = storage::read(&marker)?;
+        trial.journal.as_mut().unwrap().format2 = true;
+        let checked: Installation = serde_json::from_slice(&serde_json::to_vec(&trial)?)?;
+        verify(&test, root, &checked)?;
+        boundary("journal-upgrade");
+        storage::json(&marker, &checked, true)?;
+        *p = checked;
+        backup::migration_complete(&saved, &p.id)?;
+    }
+    points::activate(p, profile::now()?)?;
+    points::attest(root, p.journal.as_ref().unwrap())?;
+    storage::json(&marker, p, true)
+}
+// Activation has already begun a private, page-limited transaction.
+// Its device lock must survive through the journal and SQLite commit.
+pub(super) struct Activation<'a> {
+    pub incident: &'a str,
+    pub volume: &'a mut storage::Volume,
+    pub space: &'a mut ReplaySpace,
 }
 pub(super) fn commit(
     tx: Transaction<'_>,
     root: &Path,
     p: &mut Installation,
     technical: bool,
-    branch: Option<&str>,
+    branch: Option<Activation<'_>>,
 ) -> Result<()> {
     let activation = branch.is_some();
-    let marker = root.join("installation.json");
     let changes = take_delta(&tx)?;
     if changes.is_empty() && !activation {
         tx.commit()?;
         return Ok(());
+    }
+    if !activation
+        && changes.iter().any(|d| {
+            d.table == 3
+                && d.after
+                    .as_ref()
+                    .is_some_and(|row| field(row, 13) == "sending")
+        })
+    {
+        guard(root, &p.id)?;
     }
     schema::record_occupancy(&tx)?;
     let current = cut(&tx)?;
     if activation && p.journal.is_none() && current.position == 0 {
         p.journal = Some(Book {
             cut: current.clone(),
+            policy: Default::default(),
+            format2: true,
+            closing: false,
+            reservation: None,
             pending: None,
             rotate: true,
             floor: current.clone(),
@@ -650,6 +870,11 @@ pub(super) fn commit(
         });
     }
     if !activation {
+        hold_damage(
+            root,
+            &p.id,
+            points::verify_head(root, p.journal.as_ref().ok_or("journal.required")?),
+        )?;
         verify(&tx, root, p)?;
     } else if p.committing.is_some()
         || p.journal
@@ -660,9 +885,12 @@ pub(super) fn commit(
         return Err("journal.activation".into());
     }
     let b = p.journal.as_ref().unwrap();
+    if !activation && b.admission_range()?.0 != b.active().position {
+        hold_damage(root, &p.id, points::guard_image(root, p))?;
+    }
     if b.cut
         .position
-        .checked_sub(b.floor.position)
+        .checked_sub(b.admission_range()?.0)
         .ok_or("journal.limit")?
         >= 2 * WINDOW as i64
     {
@@ -684,82 +912,145 @@ pub(super) fn commit(
         technical: technical && changes.iter().all(|d| d.table == 1),
         changes,
     };
-    let (body, seal, end) = prep.encode()?;
-    let path = end.path(root)?;
-    let len = u64::try_from(body.len() + seal.len())?;
-    // One segment to persist an uncertain outcome after a crash and a
-    // second to reconcile it. Keep these slots free across all writers.
-    let (reserve, frames) = remaining(&tx)?;
-    let extra = room(b, len, reserve, frames)?;
-    storage::reserve(root, 2 * len + (2 << 20) + extra)?;
-    storage::directory(path.parent().unwrap(), true)?;
-    tx.execute("UPDATE identity SET generation=?1", [next])?;
-    end.save(&tx)?;
-    p.committing = Some(next);
-    p.journal.as_mut().unwrap().pending = Some(end.clone());
-    // An activation is a private, unreachable branch until recovery.json
-    // advances to activating. It cannot change the active writer's record.
-    if let Some(incident) = branch {
-        storage::json(&path.with_extension("branch"), &(incident, &end), false)?;
+    if !b.format2 && !activation {
+        return Err("journal.upgrade".into());
+    }
+    p.journal.as_mut().unwrap().format2 = true;
+    group::publish(tx, root, p, prep, branch)
+}
+fn records(
+    root: &Path,
+    owner: &str,
+    end: &Cut,
+    generation: i64,
+    closed: bool,
+) -> Result<(Vec<Prepare>, bool)> {
+    if end.group()?.is_some() {
+        let segment = group::Segment::load(root, owner, end, closed)?;
+        Ok((segment.records(end, generation)?, segment.branch()))
     } else {
-        storage::json(&marker, p, true)?;
+        Ok((vec![read(root, owner, end, generation)?], false))
     }
-    boundary("journal-reserved");
-    write_segment(&path.with_extension("prepare"), &body)?;
-    boundary("journal-flushed");
-    storage::reserve(root, len + (1 << 20) + extra)?;
-    tx.commit()?;
-    boundary("commit");
-    seal_segment(&path, &body, &seal)?;
-    read(root, &p.id, &end, next)?;
-    p.committing = None;
-    p.generation = next;
-    let b = p.journal.as_mut().unwrap();
-    b.bytes = b.bytes.checked_add(len).ok_or("journal.limit")?;
-    b.cut = end;
-    b.pending = None;
-    b.rotate = false;
-    if !activation {
-        storage::json(&marker, p, true)?;
-    }
-    boundary("journal-marker");
-    clean_prepare(&path, &body)?;
-    Ok(())
 }
 fn verify_chain(
     root: &Path,
     p: &Installation,
     base: &Cut,
+    visit: impl FnMut(&Prepare) -> Result<()>,
+) -> Result<u64> {
+    walk_chain(root, p, base, visit, |_, _| Ok(()))
+}
+fn walk_chain(
+    root: &Path,
+    p: &Installation,
+    base: &Cut,
     mut visit: impl FnMut(&Prepare) -> Result<()>,
-) -> Result<Vec<(Cut, i64)>> {
+    mut segment: impl FnMut(&Cut, i64) -> Result<()>,
+) -> Result<u64> {
     let book = p.journal.as_ref().ok_or("journal.legacy")?;
     if book.pending.is_some() || p.committing.is_some() {
         return Err("journal.pending".into());
     }
     let mut at = book.cut.clone();
     let mut generation = p.generation;
-    let mut chain = Vec::new();
+
     let mut scanned = 0u64;
+    let mut closed = book.rotate && !book.closing;
     while &at != base {
-        if at.position <= base.position || chain.len() >= WINDOW {
+        if at.position <= base.position {
             return Err("journal.interval".into());
         }
         scanned = scanned
-            .checked_add(at.path(root)?.symlink_metadata()?.len())
+            .checked_add(span(root, &at, base)?)
             .ok_or("journal.limit")?;
-        if scanned > 1 << 30 {
-            return Err("journal.limit".into());
+        let (batch, branch) = records(root, &p.id, &at, generation, closed)?;
+        segment(&at, generation)?;
+        closed = !branch;
+        for prep in batch.into_iter().rev() {
+            if &at == base {
+                break;
+            }
+            if at.position <= base.position {
+                return Err("journal.interval".into());
+            }
+            visit(&prep)?;
+            at = prep.prior;
+            generation = generation.checked_sub(1).ok_or("journal.generation")?;
         }
-        let prep = read(root, &p.id, &at, generation)?;
-        visit(&prep)?;
-        chain.push((at, generation));
-        at = prep.prior;
-        generation = generation.checked_sub(1).ok_or("journal.generation")?;
     }
     if base == &book.floor && scanned != book.bytes {
         return Err("journal.size".into());
     }
-    Ok(chain)
+    Ok(scanned)
+}
+
+// Replaying in commit order requires walking the physical file descriptors
+// backwards. Spill them into an anonymous file inside the private profile.
+// Each entry includes its predecessor digest. The final digest and file
+// extent stay in memory, so a damaged scratch file cannot select a new cut.
+struct ReplayOrder {
+    file: File,
+    end: u64,
+    digest: [u8; 32],
+}
+impl ReplayOrder {
+    fn new(root: &Path) -> Result<Self> {
+        let mut volume = storage::protect(root, 1 << 20)?;
+        Ok(Self {
+            file: volume.allocate_at(root, 1 << 20, |_| Ok(tempfile::tempfile_in(root)?))?,
+            end: 0,
+            digest: [0; 32],
+        })
+    }
+    fn push(&mut self, root: &Path, at: &Cut, generation: i64) -> Result<()> {
+        let data =
+            postcard::to_allocvec(&(at, generation, self.digest)).map_err(|_| "journal.order")?;
+        if data.len() > 512 {
+            return Err("journal.order".into());
+        }
+        let len = u16::try_from(data.len())?.to_le_bytes();
+        let next = self
+            .end
+            .checked_add(u64::try_from(data.len())? + 2)
+            .ok_or("journal.order")?;
+        // Do not monopolize admission while verifying the preceding
+        // physical segment. The scratch bytes are charged as written.
+        storage::protect(root, 1 << 20)?.allocate_at(root, 1 << 20, |_| {
+            self.file.write_all(&data)?;
+            self.file.write_all(&len)?;
+            Ok(())
+        })?;
+        self.end = next;
+        self.digest = Sha256::digest(data).into();
+        Ok(())
+    }
+    fn pop(&mut self) -> Result<Option<(Cut, i64)>> {
+        use std::io::{Seek, SeekFrom};
+        if self.end == 0 {
+            if self.digest != [0; 32] {
+                return Err("journal.order".into());
+            }
+            return Ok(None);
+        }
+        let at = self.end.checked_sub(2).ok_or("journal.order")?;
+        self.file.seek(SeekFrom::Start(at))?;
+        let mut size = [0; 2];
+        self.file.read_exact(&mut size)?;
+        let len = u16::from_le_bytes(size);
+        if len > 512 {
+            return Err("journal.order".into());
+        }
+        self.end = at.checked_sub(u64::from(len)).ok_or("journal.order")?;
+        self.file.seek(SeekFrom::Start(self.end))?;
+        let mut data = vec![0; usize::from(len)];
+        self.file.read_exact(&mut data)?;
+        if Sha256::digest(&data)[..] != self.digest {
+            return Err("journal.order".into());
+        }
+        let (cut, generation, prior) = postcard::from_bytes(&data).map_err(|_| "journal.order")?;
+        self.digest = prior;
+        Ok(Some((cut, generation)))
+    }
 }
 
 fn row_values(row: &[Field]) -> Vec<Value> {
@@ -847,6 +1138,399 @@ fn apply(c: &Connection, changes: &[Change]) -> Result<()> {
     }
     Ok(())
 }
+/// Bound the unverified interval for display only. Walk back from the
+/// independent tip and exclude the verified suffix. No part of a failed
+/// replay can authorize an effect. Old snapshots without a cut stay unknown.
+pub(super) fn unverified(
+    root: &Path,
+    p: &Installation,
+    c: &Connection,
+    source: Option<&Cut>,
+) -> Option<(i64, i64)> {
+    let b = p.journal.as_ref()?;
+    let at = source?;
+    let start = if points::live(c).unwrap_or(true) {
+        &b.floor
+    } else {
+        at
+    };
+    let mut through = interval(b).1;
+    if let Ok(witness) = storage::read::<Cut>(&root.join("journal-head.json"))
+        && witness.position > through
+    {
+        through = witness.position;
+    }
+    let mut from = start.position.checked_add(1)?;
+    if from > through {
+        return None;
+    }
+    if through == b.cut.position && points::verify_head(root, b).is_ok() {
+        let mut edge = b.cut.clone();
+        let result = verify_chain(root, p, start, |pair| {
+            edge = pair.prior.clone();
+            Ok(())
+        });
+        if result.is_err() && edge.position >= from && edge.position <= through {
+            // The independently witnessed successor identifies the entire
+            // missing group, even when there are earlier unvisited groups.
+            through = edge.position;
+            if let Ok(group) = edge.group() {
+                from = from.max(group.map_or(edge.position, |g| g.start) - 1);
+            }
+        }
+    }
+    Some((from, through))
+}
+
+pub(super) fn retained_size(root: &Path, p: &Installation) -> Result<u64> {
+    let b = p.journal.as_ref().ok_or("journal.required")?;
+    let mut bytes = 0u64;
+    let floor = (b.floor.position > 0)
+        .then(|| b.floor.path(root))
+        .transpose()?;
+    let mut included = false;
+    let mut count = |at: &Cut| -> Result<()> {
+        let path = at.path(root)?;
+        bytes = bytes
+            .checked_add(path.metadata()?.len())
+            .ok_or("journal.size")?;
+        let branch = path.with_extension("branch");
+        if storage::inspect(&branch)? {
+            let (_, end): (String, Cut) = storage::read(&branch)?;
+            if end != *at {
+                return Err("journal.branch".into());
+            }
+            bytes = bytes
+                .checked_add(branch.metadata()?.len())
+                .ok_or("journal.size")?;
+        }
+        Ok(())
+    };
+    walk_chain(
+        root,
+        p,
+        &b.floor,
+        |_| Ok(()),
+        |at, _| {
+            if let Some(path) = &floor {
+                included |= *path == at.path(root)?;
+            }
+            count(at)
+        },
+    )?;
+    // A cut on a segment boundary leaves its physical file in place.
+    // A cut inside a group already shares a file with the verified suffix.
+    if let Some(path) = floor
+        && !included
+        && storage::inspect(&path)?
+    {
+        let span = b
+            .cut
+            .position
+            .checked_sub(b.floor.position)
+            .ok_or("journal.interval")?;
+        let generation = p
+            .generation
+            .checked_sub(span / 2)
+            .ok_or("journal.generation")?;
+        read(root, &p.id, &b.floor, generation)?;
+        count(&b.floor)?;
+    }
+    Ok(bytes)
+}
+
+// Diagnostics never authorize replay. Record exactly which cuts were
+// reached while walking back from the independently witnessed head.
+pub(super) fn diagnose(
+    root: &Path,
+    p: &Installation,
+    health: &mut crate::recovery::Health,
+    routes: &[(Option<Cut>, bool)],
+) -> Result<()> {
+    let Some(b) = p.journal.as_ref() else {
+        return Ok(());
+    };
+    let witnessed = tail(root, p).is_ok() && p.committing.is_none() && b.pending.is_none();
+    let active = witnessed
+        && points::validate_image(root, p).is_ok()
+        && verify_chain(root, p, b.active(), |_| Ok(())).is_ok();
+    let mut candidates: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (index, (cut, _)) in routes.iter().enumerate() {
+        if let Some(at) = cut {
+            candidates.entry(at.position).or_default().push(index)
+        }
+    }
+    let mut reached = vec![false; routes.len()];
+    let mut see = |at: &Cut| {
+        if let Some(indexes) = candidates.remove(&at.position) {
+            for index in indexes {
+                reached[index] = routes[index].0.as_ref() == Some(at);
+            }
+        }
+    };
+    see(&b.cut);
+    let mut edge = b.cut.clone();
+    let complete = witnessed
+        && verify_chain(root, p, &b.floor, |pair| {
+            see(&pair.prior);
+            edge = pair.prior.clone();
+            Ok(())
+        })
+        .is_ok();
+    for (i, copy) in health.backups.iter_mut().enumerate() {
+        if routes[i].0.is_some() && witnessed {
+            copy.continuous = Some(reached[i] && (complete || !routes[i].1));
+        }
+    }
+    health.active_valid = Some(active);
+    if b.active().position > b.floor.position && active {
+        health.archive_valid = Some(complete);
+    }
+    if !complete || !active {
+        if !health.recovery {
+            let marker = root.join("maintenance.json");
+            if !storage::inspect(&marker)? {
+                storage::json(&marker, &p.id, false)?
+            }
+            health.maintenance = true;
+            health.storage = true;
+        }
+        if witnessed
+            && !complete
+            && edge.position > b.floor.position
+            && let Ok(group) = edge.group()
+        {
+            health.interval = Some((
+                (group.map_or(edge.position, |g| g.start) - 1).max(b.floor.position + 1),
+                edge.position,
+            ));
+        }
+    }
+    Ok(())
+}
+// The private image is a standalone DELETE-mode database. Its rollback
+// journal can contain each original page once, plus its 8-byte record
+// overhead, a padded sector header and alignment at each spill. Reserve
+// that peak separately. SQLite enforces the remaining growth budget even
+// for index splits and overflow pages not predictable from encoded rows.
+pub(super) struct ReplaySpace {
+    previous_limit: u64,
+    wal: bool,
+    original: u64,
+    page: u64,
+    sidecar: u64,
+    maximum: u64,
+    peak: u64,
+    directory: PathBuf,
+}
+impl ReplaySpace {
+    pub(super) fn admit(root: &Path, c: &Connection, volume: &mut storage::Volume) -> Result<Self> {
+        let limit: u64 = c.query_row("PRAGMA max_page_count", [], |row| {
+            row.get::<_, u32>(0).map(u64::from)
+        })?;
+        let (page, pages): (u64, u64) = c.query_row(
+            "SELECT page_size,page_count FROM pragma_page_size,pragma_page_count",
+            [],
+            |r| {
+                Ok((
+                    u64::from(r.get::<_, u32>(0)?),
+                    u64::from(r.get::<_, u32>(1)?),
+                ))
+            },
+        )?;
+        let original = pages.checked_mul(page).ok_or("space.overflow")?;
+        let sidecar = pages
+            .checked_mul(page + 2 * 4096 + 8)
+            .and_then(|n| n.checked_add(1 << 20))
+            .ok_or("space.overflow")?;
+        let extra = volume.remaining(root, sidecar)?;
+        // In WAL mode new pages can occupy both the log (frame header
+        // plus payload) and the main file at checkpoint. Existing pages
+        // and sidecar setup are covered by the original rollback allowance.
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let wal = mode.eq_ignore_ascii_case("wal");
+        let cost = if wal {
+            page.checked_mul(2)
+                .and_then(|n| n.checked_add(24))
+                .ok_or("space.overflow")?
+        } else {
+            page
+        };
+        let allowed = limit.min(pages.checked_add(extra / cost).ok_or("space.overflow")?);
+        let actual: u64 = c.query_row(&format!("PRAGMA max_page_count={allowed}"), [], |r| {
+            r.get::<_, u32>(0).map(u64::from)
+        })?;
+        if actual != allowed || actual < pages {
+            return Err("space.maximum".into());
+        }
+        Ok(Self {
+            previous_limit: limit,
+            wal,
+            original,
+            page,
+            sidecar,
+            maximum: actual.checked_mul(page).ok_or("space.overflow")?,
+            peak: sidecar.checked_add(page).ok_or("space.overflow")?,
+            directory: Path::new(c.path().ok_or("space.path")?)
+                .parent()
+                .ok_or("space.path")?
+                .to_owned(),
+        })
+    }
+    // The page ceiling is a guard, not a request to probe all free space.
+    // A row whose text alone exceeds the entire capped image cannot fit.
+    // Reject that known limit separately from ambiguous SQLITE_FULL.
+    fn account_batch(&mut self, root: &Path, c: &Connection, changes: &[Change]) -> Result<()> {
+        let mut payload = 0u64;
+        for row in changes
+            .iter()
+            .filter(|d| d.table != 1)
+            .filter_map(|d| d.after.as_ref())
+        {
+            let text = row
+                .iter()
+                .try_fold(0u64, |sum, value| match value {
+                    Field::Text(s) => sum.checked_add(s.len() as u64),
+                    _ => Some(sum),
+                })
+                .ok_or("space.overflow")?;
+            if text > self.maximum {
+                storage::allocation_failed(root, 0)?;
+                return Err("space.reserve".into());
+            }
+            payload = payload.checked_add(text).ok_or("space.overflow")?;
+        }
+        let pages: u64 = c.query_row("PRAGMA page_count", [], |row| {
+            row.get::<_, u32>(0).map(u64::from)
+        })?;
+        self.observe(pages, payload)
+    }
+    fn observe(&mut self, pages: u64, payload: u64) -> Result<()> {
+        let growth = pages
+            .checked_mul(self.page)
+            .ok_or("space.overflow")?
+            .saturating_sub(self.original);
+        let growth = growth
+            .checked_add(self.wal_growth(pages)?)
+            .ok_or("space.overflow")?;
+        let needed = self
+            .sidecar
+            .checked_add(growth)
+            .and_then(|n| n.checked_add(payload))
+            .and_then(|n| n.checked_add(self.page))
+            .ok_or("space.overflow")?;
+        self.peak = self.peak.max(needed);
+        Ok(())
+    }
+    pub(super) fn finish(&self, volume: &mut storage::Volume, result: Result<()>) -> Result<()> {
+        match volume.allocate_at(&self.directory, self.peak, |_| result) {
+            Err(e)
+                if e.downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code)
+                    == Some(rusqlite::ErrorCode::DiskFull) =>
+            {
+                Err("space.reserve".into())
+            }
+            result => result,
+        }
+    }
+    fn wal_growth(&self, pages: u64) -> Result<u64> {
+        if !self.wal {
+            return Ok(0);
+        }
+        Ok(pages
+            .saturating_sub(self.original / self.page)
+            .checked_mul(self.page + 24)
+            .ok_or("space.overflow")?)
+    }
+    pub(super) fn restore_limit(&self, c: &Connection) -> Result<()> {
+        let actual = c.query_row(
+            &format!("PRAGMA max_page_count={}", self.previous_limit),
+            [],
+            |r| r.get::<_, u32>(0),
+        )?;
+        if u64::from(actual) != self.previous_limit {
+            return Err("space.maximum".into());
+        }
+        Ok(())
+    }
+    pub(super) fn before_commit(
+        &mut self,
+        root: &Path,
+        c: &Connection,
+        volume: &mut storage::Volume,
+    ) -> Result<()> {
+        volume.remaining(root, self.outstanding(c)?)?;
+        Ok(())
+    }
+    fn outstanding(&mut self, c: &Connection) -> Result<u64> {
+        let pages: u64 = c.query_row("PRAGMA page_count", [], |row| {
+            row.get::<_, u32>(0).map(u64::from)
+        })?;
+        let path = Path::new(c.path().ok_or("space.path")?);
+        let mut rollback = path.as_os_str().to_os_string();
+        rollback.push("-journal");
+        let written = if storage::inspect(Path::new(&rollback))? {
+            fs::symlink_metadata(rollback)?.len()
+        } else {
+            0
+        };
+        self.observe(pages, 0)?;
+        let size = pages.checked_mul(self.page).ok_or("space.overflow")?;
+        let growth = size.saturating_sub(fs::symlink_metadata(path)?.len().max(self.original));
+        let remaining = self
+            .sidecar
+            .saturating_sub(written)
+            .checked_add(self.wal_growth(pages)?)
+            .and_then(|n| n.checked_add(growth))
+            .ok_or("space.overflow")?;
+        Ok(remaining)
+    }
+}
+
+// Automatic selection may skip a checked but disconnected source. An
+// explicit selection remains visible with its missing interval instead.
+pub(super) fn source_route(
+    root: &Path,
+    p: &Installation,
+    c: &Connection,
+    at: Option<&Cut>,
+) -> Result<()> {
+    tail(root, p)?;
+    let image = schema::generation(c)?;
+    let Some(base) = at else {
+        return if image == p.generation
+            && p.journal.as_ref().is_none_or(|b| {
+                b.pending.is_none()
+                    && !b.closing
+                    && b.reservation.is_none()
+                    && b.cut.position == 0
+                    && b.cut == b.floor
+                    && b.cut.technical_generation == 0
+                    && b.cut.sync_generation == 0
+            }) {
+            Ok(())
+        } else {
+            Err("journal.legacy".into())
+        };
+    };
+    let book = p.journal.as_ref().ok_or("journal.required")?;
+    let distance = book
+        .cut
+        .position
+        .checked_sub(base.position)
+        .ok_or("journal.range")?
+        / 2;
+    if image.checked_add(distance) != Some(p.generation) {
+        return Err("journal.range".into());
+    }
+    if points::live(c)? {
+        verify_chain(root, p, &book.floor, |_| Ok(()))?;
+    }
+    verify_chain(root, p, base, |_| Ok(()))?;
+    Ok(())
+}
+
 pub(super) fn restore(
     root: &Path,
     p: &Installation,
@@ -866,6 +1550,8 @@ pub(super) fn restore(
             // Only a gapless pre-migration image can be compared at the
             // attested origin. The old manifest is never rewritten.
             if b.pending.is_some()
+                || b.closing
+                || b.reservation.is_some()
                 || b.cut.position != 0
                 || b.cut != b.floor
                 || b.cut.technical_generation != 0
@@ -873,61 +1559,119 @@ pub(super) fn restore(
             {
                 return Err("journal.legacy".into());
             }
-            b.cut.save(c)?;
+            let mut volume = storage::protect(root, 1 << 20)?;
+            let space = ReplaySpace::admit(root, c, &mut volume)?;
+            space.finish(&mut volume, b.cut.save(c))?;
         }
         return Ok(0);
     }
     let base = cut(c)?;
-    let chain = verify_chain(root, p, &base, |_| Ok(()))?;
-    if schema::generation(c)?.checked_add(i64::try_from(chain.len())?) != Some(p.generation) {
+    // An image can carry a live claim whose reservation precedes its
+    // cut. Require the complete retained chain in that case.
+    if points::live(c)? {
+        verify_chain(
+            root,
+            p,
+            &p.journal.as_ref().ok_or("journal.required")?.floor,
+            |_| Ok(()),
+        )?;
+    }
+    let mut order = ReplayOrder::new(root)?;
+    walk_chain(root, p, &base, |_| Ok(()), |at, n| order.push(root, at, n))?;
+    let distance = p
+        .journal
+        .as_ref()
+        .unwrap()
+        .cut
+        .position
+        .checked_sub(base.position)
+        .ok_or("journal.range")?
+        / 2;
+    if schema::generation(c)?.checked_add(distance) != Some(p.generation) {
         return Err("journal.range".into());
     }
-    let tx = c.transaction()?;
-    // Foreign key cascades must not erase a still-active budget when an
-    // operation changes phase. Use UPDATE for surviving parent rows.
-    // Keep every cursor owner until comparison. No provider token is
-    // recovered or dispatched. The incident holds just the owner IDs.
-    for id in tx
-        .prepare("SELECT account_id FROM cursors")?
-        .query_map([], |r| r.get::<_, String>(0))?
-    {
-        owners.insert(id?);
-    }
-    tx.execute("DELETE FROM cursors", [])?;
-    for (end, n) in chain.iter().rev() {
-        let prep = read(root, &p.id, end, *n)?;
-        for change in prep.changes.iter().filter(|d| d.table == 1) {
-            for row in [change.before.as_deref(), change.after.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                let owner = field(row, 0);
-                if owner.is_empty() || row.len() != 1 {
-                    return Err("journal.cursor".into());
+    let mut volume = storage::replay(root)?;
+    let mut space = ReplaySpace::admit(root, c, &mut volume)?;
+    let result = (|| -> Result<()> {
+        let tx = c.transaction()?;
+        // Foreign key cascades must not erase a still-active budget when an
+        // operation changes phase. Use UPDATE for surviving parent rows.
+        // Keep every cursor owner until comparison. No provider token is
+        // recovered or dispatched. The incident holds just the owner IDs.
+        for id in tx
+            .prepare("SELECT account_id FROM cursors")?
+            .query_map([], |r| r.get::<_, String>(0))?
+        {
+            owners.insert(id?);
+        }
+        tx.execute("DELETE FROM cursors", [])?;
+        while let Some((end, n)) = order.pop()? {
+            for prep in records(root, &p.id, &end, n, false)?.0 {
+                if prep.first <= base.position {
+                    continue;
                 }
-                owners.insert(owner.to_owned());
+                for change in prep.changes.iter().filter(|d| d.table == 1) {
+                    for row in [change.before.as_deref(), change.after.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let owner = field(row, 0);
+                        if owner.is_empty() || row.len() != 1 {
+                            return Err("journal.cursor".into());
+                        }
+                        owners.insert(owner.to_owned());
+                    }
+                }
+                space.account_batch(root, &tx, &prep.changes)?;
+                apply(&tx, &prep.changes)?;
             }
         }
-        apply(&tx, &prep.changes)?;
-    }
-    let head = &p.journal.as_ref().unwrap().cut;
-    head.save(&tx)?;
-    tx.execute("UPDATE identity SET generation=?1", [p.generation])?;
-    schema::record_occupancy(&tx)?;
-    schema::validate(&tx, Kind::State, &p.id)?;
-    tx.commit()?;
-    Ok(chain.len())
+        let head = &p.journal.as_ref().unwrap().cut;
+        head.save(&tx)?;
+        tx.execute("UPDATE identity SET generation=?1", [p.generation])?;
+        schema::record_occupancy(&tx)?;
+        schema::validate(&tx, Kind::State, &p.id)?;
+        space.before_commit(root, &tx, &mut volume)?;
+        #[cfg(test)]
+        if FAULT.get() == "quota-replay" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            )
+            .into());
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    space.finish(&mut volume, result)?;
+    Ok(usize::try_from(distance)?)
 }
-pub(super) fn continuation(root: &Path, p: &mut Installation, source: Option<&Cut>) -> Result<()> {
-    if let (Some(b), Some(at)) = (&p.journal, source)
+pub(super) fn continuation(
+    root: &Path,
+    p: &mut Installation,
+    source: Option<&Cut>,
+    c: &Connection,
+) -> Result<()> {
+    if let Some(b) = &p.journal
         && verify_chain(root, p, &b.floor, |_| Ok(())).is_err()
     {
-        let chain = verify_chain(root, p, at, |_| Ok(()))?;
+        let at = source.ok_or("journal.dependency")?;
+        let bytes = verify_chain(root, p, at, |_| Ok(()))?;
         let b = p.journal.as_mut().unwrap();
-        b.bytes = chain_size(root, &chain, at)?;
+        b.bytes = bytes;
         b.floor = at.clone();
+        b.policy = Default::default();
+    } else if p.journal.is_some() && points::validate_image(root, p).is_err() {
+        // A superseded technical image cannot pin activation to a broken
+        // coverage witness. Revalidate every retained byte and restore the
+        // full active range inside the isolated candidate.
+        let b = p.journal.as_ref().ok_or("journal.required")?;
+        let bytes = verify_chain(root, p, &b.floor, |_| Ok(()))?;
+        let b = p.journal.as_mut().ok_or("journal.required")?;
+        b.bytes = bytes;
+        b.policy = Default::default();
     }
-    Ok(())
+    points::replacement(root, p, c)
 }
 pub(super) fn covered(root: &Path, p: &Installation, c: &Connection, source: Option<&Cut>) -> bool {
     if p.committing.is_some()
@@ -940,7 +1684,15 @@ pub(super) fn covered(root: &Path, p: &Installation, c: &Connection, source: Opt
         Some(b) => {
             cut(c).is_ok_and(|at| at == b.cut)
                 && source.is_none_or(|s| s.position <= b.cut.position)
-                && verify_chain(root, p, source.unwrap_or(&b.floor), |_| Ok(())).is_ok()
+                && {
+                    // Only at distance zero does the candidate itself still
+                    // describe the original snapshot's dependencies.
+                    let start = match source {
+                        Some(at) if at != &b.cut || matches!(points::live(c), Ok(false)) => at,
+                        _ => &b.floor,
+                    };
+                    verify_chain(root, p, start, |_| Ok(())).is_ok()
+                }
         }
         None => cut(c).is_ok_and(|at| at.position == 0),
     }
@@ -956,21 +1708,13 @@ pub(super) fn retire(root: &Path, c: &Connection) -> Result<()> {
         || storage::inspect(&root.join("recovery.json"))?
         || p.committing.is_some()
         || p.incident.is_some()
-        || c.prepare("SELECT 1 FROM operations WHERE phase NOT IN ('confirmed','preserved')")?
-            .exists([])?
+        || points::live(c)?
     {
         return Ok(());
     }
     let b = p.journal.as_ref().unwrap();
     let mut limit = b.cut.clone();
-    let classes = [
-        "hourly",
-        "daily",
-        "manual",
-        "pre-migration",
-        "pre-recovery",
-        "epoch",
-    ];
+    let classes = backup::CLASSES;
     // Persist directory removals from any prior interrupted rotation as
     // well, before computing which old segments may be unlinked.
     let base = root.join("backups");
@@ -981,6 +1725,9 @@ pub(super) fn retire(root: &Path, c: &Connection) -> Result<()> {
             storage::directory(&path, false)?.sync_all()?;
         }
     }
+    if backup::incomplete(root)? {
+        return Ok(());
+    }
     for manifest in backup::snapshots(root, &classes)? {
         let Ok((m, db)) = backup::verified(&manifest, Kind::State, &p.id) else {
             if backup::verified(&manifest, Kind::Stream, &p.id).is_ok() {
@@ -989,10 +1736,7 @@ pub(super) fn retire(root: &Path, c: &Connection) -> Result<()> {
             return Ok(());
         };
         if let Some((at, _)) = m.cut {
-            if db
-                .prepare("SELECT 1 FROM operations WHERE phase NOT IN ('confirmed','preserved')")?
-                .exists([])?
-            {
+            if points::live(&db)? {
                 return Ok(());
             }
             if at.position < limit.position {
@@ -1003,36 +1747,73 @@ pub(super) fn retire(root: &Path, c: &Connection) -> Result<()> {
     if limit.position <= b.floor.position {
         return Ok(());
     }
-    let mut chain = verify_chain(root, &p, &b.floor, |_| Ok(()))?;
-    // The chain stops just above its trusted floor. Retire that previous
-    // anchor file too when it exists and is still verifiable.
+    let mut order = ReplayOrder::new(root)?;
+    let mut boundary_cut = None;
+    let oldest = limit.path(root)?;
+    walk_chain(
+        root,
+        &p,
+        &b.floor,
+        |_| Ok(()),
+        |end, n| {
+            if end.path(root)? == oldest {
+                if end.group()?.is_some()
+                    && (end != &limit || end.group()?.is_some_and(|a| a.count > 1))
+                {
+                    let segment = group::Segment::load(root, &p.id, end, false)?;
+                    if end != &limit && !segment.records(end, n)?.iter().any(|r| r.prior == limit) {
+                        return Err("journal.retention".into());
+                    }
+                    boundary_cut = Some(segment.prior().clone());
+                } else if end == &limit {
+                    boundary_cut = Some(end.clone());
+                }
+            }
+            order.push(root, end, n)
+        },
+    )?;
+    limit = boundary_cut.ok_or("journal.retention")?;
+    if limit.position <= b.floor.position {
+        return Ok(());
+    }
     if b.floor.position > 0 && storage::inspect(&b.floor.path(root)?)? {
-        let generation = p
+        let n = p
             .generation
-            .checked_sub(i64::try_from(chain.len())?)
+            .checked_sub((b.cut.position - b.floor.position) / 2)
             .ok_or("journal.generation")?;
-        if read(root, &p.id, &b.floor, generation).is_ok() {
-            chain.push((b.floor.clone(), generation));
+        if read(root, &p.id, &b.floor, n).is_ok() {
+            order.push(root, &b.floor, n)?
         }
     }
-    if !chain.iter().any(|(at, _)| at == &limit) {
-        return Err("journal.retention".into());
+    let bytes = verify_chain(root, &p, &limit, |_| Ok(()))?;
+    p.journal.as_mut().unwrap().move_retention(&limit, bytes)?;
+    match storage::publish_json(root, &path, &p, true) {
+        Err(err) if err.is::<storage::Deferred>() => return Ok(()),
+        result => result?,
     }
-    let b = p.journal.as_mut().unwrap();
-    b.bytes = chain_size(root, &chain, &limit)?;
-    b.floor = limit.clone();
-    storage::json(&path, &p, true)?;
     boundary("journal-floor");
-    for (at, n) in chain
-        .into_iter()
-        .rev()
-        .take_while(|(at, _)| at.position < limit.position)
-    {
+    while let Some((at, n)) = order.pop()? {
+        if at.position >= limit.position {
+            break;
+        }
+        if at.path(root)? == limit.path(root)? {
+            continue;
+        }
         read(root, &p.id, &at, n)?;
         let name = at.path(root)?;
         fs::remove_file(&name)?;
         boundary("journal-retired");
-        storage::directory(name.parent().unwrap(), false)?.sync_all()?;
+        let dir = name.parent().ok_or("journal.path")?;
+        storage::directory(dir, false)?.sync_all()?;
+        // A v2 group owns a separate directory. Remove only an empty
+        // directory of this verified retired file, never additional evidence.
+        if at.group()?.is_some() {
+            match fs::remove_dir(dir) {
+                Ok(()) => storage::directory(&root.join("journal"), false)?.sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         boundary("journal-retire");
     }
     Ok(())
@@ -1045,6 +1826,8 @@ pub struct Status {
     pub position: i64,
     pub first: i64,
     pub bytes: u64,
+    pub active_bytes: u64,
+    pub last_audit: u64,
     pub events: Vec<Event>,
     pub partial: bool,
 }
@@ -1079,66 +1862,75 @@ pub fn status(root: &Path) -> Result<Status> {
         sync_generation: b.cut.sync_generation,
         position: b.cut.position,
         first: b.floor.position,
+        active_bytes: b.active_size()?,
+        last_audit: b.policy.audit,
         ..Status::default()
     };
-    tail(root, &p)?;
-    verify_chain(root, &p, &b.floor, |prep| {
-        for change in &prep.changes {
-            if result.events.len() >= 10000 {
-                result.partial = true;
-                break;
-            }
-            let Some(row) = change.after.as_ref().or(change.before.as_ref()) else {
-                continue;
-            };
-            let (account, path, kind, phase) = match change.table {
-                0 => (field(row, 0), field(row, 3), "mapping", "saved"),
-                1 => (field(row, 0), "", "cursor", "saved"),
-                2 => (field(row, 0), field(row, 3), "name", "saved"),
-                3 => (
-                    field(row, 1),
-                    field(row, 6),
-                    match field(row, 5) {
-                        "create" | "update" | "stream-create" | "stream-update" => "upload",
-                        "trash" | "stream-trash" => "trash",
-                        "download" => "download",
-                        _ => "operation",
-                    },
-                    match field(row, 13) {
-                        "confirmed" => "confirmed",
-                        "queued" => "queued",
-                        "sending" => "sending",
-                        "uncertain" => "uncertain",
-                        "held" => "held",
-                        "preserved" => "preserved",
-                        "retry" => "retry",
-                        _ => "saved",
-                    },
-                ),
-                5 => (field(row, 0), field(row, 2), "conflict", "saved"),
-                _ => continue,
-            };
-            result.events.push(Event {
-                utc: prep.utc,
-                position: prep.first,
-                account: account.to_owned(),
-                path: path.to_owned(),
-                kind,
-                result: phase,
-            });
-        }
-        Ok(())
-    })?;
+    hold_damage(
+        root,
+        &p.id,
+        (|| {
+            tail(root, &p)?;
+            points::validate_image(root, &p)?;
+            verify_chain(root, &p, &b.floor, |prep| {
+                for change in &prep.changes {
+                    if result.events.len() >= 10000 {
+                        result.partial = true;
+                        break;
+                    }
+                    let Some(row) = change.after.as_ref().or(change.before.as_ref()) else {
+                        continue;
+                    };
+                    let (account, path, kind, phase) = match change.table {
+                        0 => (field(row, 0), field(row, 3), "mapping", "saved"),
+                        1 => (field(row, 0), "", "cursor", "saved"),
+                        2 => (field(row, 0), field(row, 3), "name", "saved"),
+                        3 => (
+                            field(row, 1),
+                            field(row, 6),
+                            match field(row, 5) {
+                                "create" | "update" | "stream-create" | "stream-update" => "upload",
+                                "trash" | "stream-trash" => "trash",
+                                "download" => "download",
+                                _ => "operation",
+                            },
+                            match field(row, 13) {
+                                "confirmed" => "confirmed",
+                                "queued" => "queued",
+                                "sending" => "sending",
+                                "uncertain" => "uncertain",
+                                "held" => "held",
+                                "preserved" => "preserved",
+                                "retry" => "retry",
+                                _ => "saved",
+                            },
+                        ),
+                        5 => (field(row, 0), field(row, 2), "conflict", "saved"),
+                        _ => continue,
+                    };
+                    result.events.push(Event {
+                        utc: prep.utc,
+                        position: prep.first,
+                        account: account.to_owned(),
+                        path: path.to_owned(),
+                        kind,
+                        result: phase,
+                    });
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })(),
+    )?;
     let journal = root.join("journal");
     storage::directory(&journal, false)?;
-    let mut files = 0usize;
+
     for epoch in fs::read_dir(journal)? {
         let path = epoch?.path();
         storage::directory(&path, false)?;
         for entry in fs::read_dir(path)? {
             let item = entry?.path();
-            files += 1;
-            if files > WINDOW * 4 || !storage::inspect(&item)? {
+            if !storage::inspect(&item)? {
                 return Err("journal.limit".into());
             }
             result.bytes = result
@@ -1155,6 +1947,38 @@ mod tests {
     use super::*;
     use crate::{AccountId, Profile, SyncStateStore};
     use tempfile::tempdir;
+    #[test]
+    fn rp05_native_page_limit_guards_growth_even_without_a_known_large_text_field() {
+        let volume = tempdir().unwrap();
+        let own = tempfile::tempdir_in(volume.path()).unwrap();
+        let peer = tempfile::tempdir_in(volume.path()).unwrap();
+        let root = own.path();
+        let c = storage::connect(&root.join("candidate.sqlite3"), true, false).unwrap();
+        c.execute_batch("PRAGMA journal_mode=DELETE;CREATE TABLE growth(data BLOB);")
+            .unwrap();
+        let prior = FAULT.replace("replay-capacity");
+        drop(storage::admit(peer.path(), 32 << 20, 1).unwrap());
+        let mut lease = storage::replay(root).unwrap();
+        let space = ReplaySpace::admit(root, &c, &mut lease).unwrap();
+        assert!(space.maximum < 5 << 20);
+        let denied = c
+            .execute("INSERT INTO growth VALUES(zeroblob(?1))", [5 << 20])
+            .unwrap_err();
+        assert_eq!(
+            denied.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM growth", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(lease);
+        assert_eq!(storage::reservations(root).unwrap(), (0, 32 << 20));
+        storage::protect(peer.path(), 1).unwrap().published(0);
+        FAULT.set(prior);
+    }
     #[test]
     fn j1_fixed_format_rejects_bad_frames() {
         let bytes = frame(1, &300u32).unwrap();
@@ -1189,6 +2013,8 @@ mod tests {
     }
     #[test]
     fn j3_snapshot_and_writer_serialize_at_cut() {
+        // These fixtures remove or replace distinct physical files.
+        FAULT.set("rotate");
         for step in ["snapshot", "manifest", "journal-floor", "journal-retired"] {
             let d = tempfile::Builder::new()
                 .prefix("rd-worker-")
@@ -1242,9 +2068,12 @@ mod tests {
     }
     #[test]
     fn j4_manual_anchor_pins_then_releases_old_prefix() {
+        // These fixtures remove or replace distinct physical files.
+        FAULT.set("rotate");
         let d = tempdir().unwrap();
         let root = d.path();
         let s = Profile::initialize(root).unwrap().0;
+        assert!(fs::read_dir(root.join("journal")).unwrap().next().is_none());
         s.create_backup().unwrap();
         let first = profile::now().unwrap();
         let db = storage::connect(&root.join(Kind::Stream.file()), false, true).unwrap();
@@ -1265,9 +2094,29 @@ mod tests {
         let path = head.unwrap();
         assert!(path.exists());
         let manual = root.join("backups/manual");
+        let manifest = backup::snapshots(root, &["manual"]).unwrap().pop().unwrap();
+        let hidden = root.join("delayed-manifest");
+        fs::rename(&manifest, &hidden).unwrap();
+        assert!(
+            crate::protection::inspect(root, Some(&c))
+                .unwrap()
+                .incomplete
+        );
+        retire(root, &c).unwrap();
+        assert!(path.exists());
+        fs::rename(&hidden, &manifest).unwrap();
+        assert!(
+            !crate::protection::inspect(root, Some(&c))
+                .unwrap()
+                .incomplete
+        );
+        let (meta, _) = backup::verified(&manifest, Kind::State, &s.lease.owner).unwrap();
+        let record: Installation = storage::read(&root.join("installation.json")).unwrap();
+        verify_chain(root, &record, &meta.cut.unwrap().0, |_| Ok(())).unwrap();
         fs::rename(&manual, root.join("held-for-test")).unwrap();
         retire(root, &c).unwrap();
         assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
         assert!(status(root).unwrap().first > 0);
         let old = storage::read::<Installation>(&root.join("installation.json"))
             .unwrap()
@@ -1275,6 +2124,15 @@ mod tests {
             .unwrap()
             .floor;
         assert!(old.path(root).unwrap().exists());
+        let installed: Installation = storage::read(&root.join("installation.json")).unwrap();
+        let mut usage = crate::protection::inspect(root, Some(&c)).unwrap();
+        assert_eq!(retained_size(root, &installed).unwrap(), usage.journal);
+        usage.backups = (1 << 30) + 1;
+        crate::protection::assess(root, &mut usage, false).unwrap();
+        assert!(usage.investigate && !usage.abnormal);
+        usage.journal += 1;
+        crate::protection::assess(root, &mut usage, false).unwrap();
+        assert!(usage.abnormal);
         drop(c);
         s.set_cursor(&AccountId::new("one"), "day ten").unwrap();
         let c = s.connection.lock().unwrap();
@@ -1282,6 +2140,13 @@ mod tests {
         retire(root, &c).unwrap();
         assert!(status(root).unwrap().first > old.position);
         assert!(!old.path(root).unwrap().exists());
+        assert!(!old.path(root).unwrap().parent().unwrap().exists());
+        for entry in fs::read_dir(root.join("journal")).unwrap() {
+            let item = entry.unwrap();
+            if item.file_type().unwrap().is_dir() {
+                assert!(fs::read_dir(item.path()).unwrap().next().is_some());
+            }
+        }
         for f in backup::snapshots(root, &["daily", "hourly"]).unwrap() {
             let (m, _) = backup::verified(&f, Kind::State, &s.lease.owner).unwrap();
             let p: Installation = storage::read(&root.join("installation.json")).unwrap();
@@ -1307,19 +2172,29 @@ mod tests {
         use revolution_drive_application::ports::{Intent, Journal};
         let owner = AccountId::new("one");
         let intent = || {
-            Intent::provider(
+            let mut intent = Intent::provider(
                 &owner,
                 "stream-create",
                 None,
                 Some(&crate::DriveItemId::new("parent")),
                 "revision",
-            )
+            );
+            intent.revision = "4:1".into();
+            intent.stage = Some("stage".into());
+            intent.digest = Some("digest".into());
+            intent
         };
         FAULT.set("last-slot");
         assert!(state.enqueue(intent()).is_err());
         assert!(state.pending(&owner).unwrap().is_empty());
         FAULT.set("ten-slots");
+        assert!(state.enqueue(intent()).is_err());
+        assert!(state.pending(&owner).unwrap().is_empty());
+        FAULT.set("eleven-slots");
         let op = state.enqueue(intent()).unwrap();
+        let op = state
+            .bind(&op, &crate::DriveItemId::new("receipt"))
+            .unwrap();
         assert!(
             state
                 .set_cursor(&AccountId::new("other"), "competing")
@@ -1348,6 +2223,55 @@ mod tests {
             s.set_cursor(&owner, "verified").unwrap();
             s.check_dispatch().unwrap();
             assert!(status(root).is_ok());
+        }
+    }
+    #[test]
+    fn up16_failed_binding_never_opens_a_transport_or_substitutes_an_id() {
+        use revolution_drive_application::ports::{Intent, Journal};
+        let owner = AccountId::new("one");
+        let parent = crate::DriveItemId::new("parent");
+        let assigned = crate::DriveItemId::new("assigned");
+        for fault in ["write", "flush", "seal"] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let s = Profile::initialize(root).unwrap().0;
+            let mut intent = Intent::provider(&owner, "stream-create", None, Some(&parent), "one");
+            intent.revision = "4:1".into();
+            intent.stage = Some("stage".into());
+            intent.digest = Some("digest".into());
+            let op = s.enqueue(intent).unwrap();
+            FAULT.set(fault);
+            let result = s.bind(&op, &assigned);
+            FAULT.set("");
+            assert!(result.is_err());
+            assert!(s.check_dispatch().is_err());
+            drop(s);
+            let state = Profile::open(root).unwrap().0;
+            let queued = state.uploads().unwrap().remove(0);
+            assert_eq!(queued.operation.id, op.id);
+            assert_eq!(queued.operation.intent, op.intent);
+            assert_eq!((queued.probes, queued.writes), (0, 0));
+            assert_eq!(
+                queued.operation.planned.as_ref(),
+                (fault == "seal").then_some(&assigned)
+            );
+            let bound = if fault == "seal" {
+                queued.operation
+            } else {
+                state.bind(&op, &assigned).unwrap()
+            };
+            assert!(
+                state
+                    .bind(&bound, &crate::DriveItemId::new("substitute"))
+                    .is_err()
+            );
+            assert!(
+                state
+                    .bind(&op, &crate::DriveItemId::new("substitute"))
+                    .is_err()
+            );
+            state.dispatch(&bound).unwrap();
+            assert_eq!(state.uploads().unwrap()[0].writes, 1);
         }
     }
     #[test]
@@ -1406,6 +2330,8 @@ mod tests {
     }
     #[test]
     fn j7_gaps_torn_frames_and_marker_rollback_are_not_polls() {
+        // These fixtures remove or replace distinct physical files.
+        FAULT.set("rotate");
         // Two clients remain open while the interior disappears. A
         // maintenance pass with a pinned floor must still detect the gap.
         {
@@ -1509,8 +2435,21 @@ mod tests {
                 .restored_commits
                 .is_none()
         );
+        let first = crate::recovery::Incident::status(root).unwrap().unwrap();
+        assert_eq!(first.unverified, Some((1, 2)));
+        let mut old = crate::recovery::compare(root, crate::checks::empty()).unwrap();
+        old.acknowledge();
+        assert!(!old.ready());
         fs::rename(&held, &manual).unwrap();
         crate::recovery::Incident::redetect(root).unwrap();
+        assert!(old.approve(root, crate::checks::empty()).is_err());
+        assert_eq!(
+            crate::recovery::Incident::status(root)
+                .unwrap()
+                .unwrap()
+                .unverified,
+            None
+        );
         let mut r = crate::recovery::compare(root, crate::checks::empty()).unwrap();
         assert_eq!(r.details().0.restored_commits, Some(1));
         r.acknowledge();

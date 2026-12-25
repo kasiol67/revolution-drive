@@ -122,6 +122,11 @@ where
         on_event: &(dyn Fn(SyncEvent<'_>) + Sync),
     ) {
         let changes = async {
+            if let Some(journal) = self.state.journal() {
+                journal
+                    .check_request(&account.id)
+                    .map_err(AppError::Drive)?;
+            }
             let cursor = self.state.cursor(&account.id).map_err(AppError::Storage)?;
             let token = self.tokens.access_token(account).await?;
             self.drive
@@ -150,7 +155,21 @@ where
         let retry = self.state.journal().is_some_and(|j| {
             j.pending(&account.id).is_ok_and(|ops| {
                 ops.iter().any(|op| {
-                    op.intent.is_upload() && op.intent.stage.is_none() && j.due(op).unwrap_or(false)
+                    op.intent.mirror_transfer()
+                        && matches!(
+                            op.phase.as_str(),
+                            "queued" | "retry" | "uncertain" | "sending"
+                        )
+                        && (op.planned.is_some()
+                            || !matches!(op.intent.action.as_str(), "create" | "mkdir")
+                            || (j.allocation_ready(&account.id).is_ok()
+                                && op
+                                    .intent
+                                    .parent
+                                    .as_ref()
+                                    .is_some_and(|p| j.parent_ready(&account.id, p).is_ok())))
+                        && (op.phase == "queued" && op.intent.action == "mkdir" && op.attempts == 0
+                            || j.due(op).unwrap_or(false))
                 })
             })
         });

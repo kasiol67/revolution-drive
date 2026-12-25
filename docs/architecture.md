@@ -1,5 +1,7 @@
 # Revolution Drive architecture
 
+**Phase 3.2.3 target.** Keep Rust, GTK, Mirror, Stream, SQLite and the independent journal. Route [format 2](journal-v2.md), [technical points](recovery-points.md) and [Drive creation identity](drive-upload-identity.md) through existing shared services. Use [the matrix](phase-3.2.3-tests.md) to distinguish verified behavior from open paths. Later development phases remain separate.
+
 ## Provenance and boundaries
 
 The one-time import used [Next GDrive v1.0.3](https://github.com/diegofaraujo/nextgdrive/releases/tag/v1.0.3), annotated tag object `3e03532dd04da2f622236cc2c39d3a63924551bc`, peeled commit `c1c6b08c2224050109f3a7af00e9d1261b04c97a`. The commit-addressed codeload archive carried that commit in its tar header. SHA-256 was `87d4eaa4e38de38a979282b0696ce0abfbcc9a4004d688b4d80e4c0e52631f82`. The Revolution Drive import commit is `8f6ddb6db1774fffaa2cb2c0082e225a6cd7fc07e94a2002048e741d8e1005be`, tree `5c031f99b83cf244e873df6917360817434b439c90ba0ebb600ad0ecac4298df`. See [NOTICE](../NOTICE) and the original [GPL license](../LICENSE). The base history starts with the owner's initial commit. Development continues solely in this repository.

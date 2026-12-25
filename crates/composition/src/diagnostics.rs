@@ -35,9 +35,6 @@ pub fn inspect() -> View {
         private: false,
     }
 }
-pub fn manual(lang: &Localizer) -> bool {
-    super::LocalServices::new(lang).is_ok_and(|s| s.state.create_backup().is_ok())
-}
 pub fn select(id: &str) -> bool {
     active_data().is_some_and(|root| recovery::choose(&root, id).is_ok())
 }

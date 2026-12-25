@@ -103,4 +103,4 @@ Use Fluent in `en-US`, `pl`, `es` and `pt-BR` for the [temporary file switch and
 
 [Fluent variables](https://projectfluent.org/fluent/guide/variables.html) · [Plural selectors](https://projectfluent.org/fluent/guide/selectors.html) · [Static resource loading](https://docs.rs/fluent-templates/0.15.1/fluent_templates/) · [Loader API](https://docs.rs/fluent-templates/0.15.1/fluent_templates/trait.Loader.html)
 
-The profile setup action, manual backup, recovery analysis and review controls use the same four Fluent catalogs. Keep incident IDs opaque and format capture dates with the selected locale. The interactive CLI confirmation token APPROVE is a fixed protocol input. Enter without that token leaves recovery paused.
+The profile setup action, automatic protection status, recovery analysis and review controls use the same four Fluent catalogs. Keep incident IDs opaque and format capture dates with the selected locale. The interactive CLI confirmation token APPROVE is a fixed protocol input. Enter without that token leaves recovery paused.

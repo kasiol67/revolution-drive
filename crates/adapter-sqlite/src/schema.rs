@@ -245,7 +245,7 @@ pub(crate) fn occupancy(c: &Connection) -> Result<()> {
     if expected > 31 || actual & !expected != 0 {
         return Err("schema.unrecorded".into());
     }
-    if version(c)? >= 3 && c.prepare("SELECT 1 FROM operations o LEFT JOIN upload_budget u USING(operation_id) WHERE o.intent IN ('update','create','stream-update','stream-create') AND u.operation_id IS NULL")?.exists([])?{
+    if version(c)? >= 3 && c.prepare("SELECT 1 FROM operations o LEFT JOIN upload_budget u USING(operation_id) WHERE (o.intent IN ('update','create','stream-update','stream-create') OR o.revision LIKE 'drive-create/%') AND u.operation_id IS NULL")?.exists([])?{
         return Err("schema.occupancy".into())
     }
     if version(c)? >= 2 {
@@ -362,9 +362,10 @@ pub(crate) fn validate(c: &Connection, kind: Kind, profile: &str) -> Result<i64>
             OR local_size<0 OR local_modified<0 OR remote_modified<0 OR path='' OR path LIKE '/%' OR '/'||path||'/' LIKE '%/../%' OR instr(path,char(0))>0")?
             || (actual.keys().any(|(kind,name,_)|kind=="table" && name=="cursors") && invalid("SELECT 1 FROM cursors WHERE account_id IS NULL OR account_id='' OR cursor=''")?)
             || (v>0 && (invalid("SELECT 1 FROM operations WHERE account_id='' OR operation_id='' OR intent='' OR path='' OR drive_id='' OR path LIKE '/%' OR '/'||path||'/' LIKE '%/../%' OR instr(path,char(0))>0
-                OR item_id='' OR parent_id='' OR stage IN ('','.','..') OR instr(stage,'/')>0 OR instr(stage,char(0))>0 OR retry_at<0 OR (attempts>8 AND intent NOT IN ('create','update','stream-create','stream-update'))
+                OR item_id='' OR parent_id='' OR stage IN ('','.','..') OR instr(stage,'/')>0 OR instr(stage,char(0))>0 OR retry_at<0 OR (attempts>8 AND intent NOT IN ('create','update','stream-create','stream-update') AND NOT (intent IN ('mkdir','stream-mkdir') AND revision LIKE 'drive-create/1/%' AND item_id IS NOT NULL))
                 OR intent NOT IN ('trash','remove-local','mkdir-local','mkdir','move','move-local','download','update','create','stream-create','stream-update','stream-trash','stream-move','stream-replace','stream-mkdir','restore','review-copy')
                 OR (intent='review-copy' AND (item_id IS NULL OR parent_id IS NULL OR digest IS NULL OR digest='' OR revision NOT LIKE '%sha256/%' OR stage IS NOT NULL))
+                OR (revision LIKE 'drive-create/%' AND (revision NOT LIKE 'drive-create/1/%' OR item_id IS NULL OR parent_id IS NULL OR item_id=parent_id OR intent NOT IN ('mkdir','stream-mkdir','create','stream-create')))
                 OR (phase='confirmed' AND (result_id IS NULL OR result_id='' OR result_id!=item_id))
                 OR (phase!='confirmed' AND result_id IS NOT NULL) OR (phase IN ('sending','uncertain','confirmed') AND attempts=0)")?
                 ||invalid("SELECT 1 FROM synced_items WHERE local_inode<0")?
@@ -447,7 +448,46 @@ pub(crate) fn validate_graph(c: &Connection, account: Option<&str>) -> rusqlite:
     Ok(())
 }
 
-pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) -> Result<()> {
+pub(crate) fn initialize(c: &mut Connection, kind: Kind, profile: &str) -> Result<()> {
+    apply_upgrade(c, kind, profile, true, |_| Ok(()))
+}
+
+// A verified image does not reserve the next transaction. Hold the
+// device lease through validation and COMMIT on each independent DB.
+pub(crate) fn migrate(
+    root: &std::path::Path,
+    c: &mut Connection,
+    kind: Kind,
+    profile: &str,
+) -> Result<()> {
+    guarded_change(root, c, |c, check| {
+        apply_upgrade(c, kind, profile, false, check)
+    })
+}
+fn guarded_change(
+    root: &std::path::Path,
+    c: &mut Connection,
+    change: impl FnOnce(&mut Connection, &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    let mut device = super::storage::protect(root, 1 << 20)?;
+    let mut space = super::segments::ReplaySpace::admit(root, c, &mut device)?;
+    let outcome = change(c, &mut |tx| {
+        #[cfg(test)]
+        migration_fault(tx)?;
+        space.before_commit(root, tx, &mut device)
+    });
+    let outcome = space.finish(&mut device, outcome);
+    space.restore_limit(c)?;
+    outcome
+}
+
+fn apply_upgrade(
+    c: &mut Connection,
+    kind: Kind,
+    profile: &str,
+    new: bool,
+    before_commit: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !new {
         match (kind, validate(&tx, kind, profile)?) {
@@ -455,6 +495,7 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
                 tx.execute_batch(OBSERVED)?;
                 tx.pragma_update(None, "user_version", kind.version())?;
                 validate(&tx, kind, profile)?;
+                before_commit(&tx)?;
                 tx.commit()?;
                 return Ok(());
             }
@@ -478,6 +519,7 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
                 }
                 tx.pragma_update(None, "user_version", kind.version())?;
                 validate(&tx, kind, profile)?;
+                before_commit(&tx)?;
                 tx.commit()?;
                 return Ok(());
             }
@@ -513,10 +555,33 @@ pub(crate) fn upgrade(c: &mut Connection, kind: Kind, profile: &str, new: bool) 
     }
     tx.pragma_update(None, "user_version", kind.version())?;
     validate(&tx, kind, profile)?;
+    before_commit(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
+#[cfg(test)]
+fn migration_fault(tx: &Connection) -> Result<()> {
+    let trial = tx.path().is_some_and(|p| p.contains("/migration/"));
+    let fault = crate::segments::FAULT.get();
+    if matches!(
+        (fault, trial),
+        ("quota-migrate-test", true) | ("quota-migrate-live", false)
+    ) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        )
+        .into());
+    }
+    if matches!(
+        (fault, trial),
+        ("falling-migrate-test", true) | ("falling-migrate-live", false)
+    ) {
+        crate::segments::FAULT.set("migrate-low");
+    }
+    Ok(())
+}
 // Legacy listings recorded only numbered exceptions. Recover implicit plain
 // bindings from a complete projection before it becomes disposable. A unique
 // name collision without a recorded decision cannot safely be guessed.
@@ -564,7 +629,18 @@ fn implicit_names(tx: &Connection, index: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn transfer_names(state: &mut Connection, index: &Connection) -> Result<()> {
+pub(crate) fn transfer_names(
+    root: &std::path::Path,
+    state: &mut Connection,
+    index: &Connection,
+) -> Result<()> {
+    guarded_change(root, state, |state, check| transfer(state, index, check))
+}
+fn transfer(
+    state: &mut Connection,
+    index: &Connection,
+    before_commit: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     let source = index.unchecked_transaction()?;
     let index = &source;
     if validate(index, Kind::Stream, "")? != 0 {
@@ -595,6 +671,7 @@ pub(crate) fn transfer_names(state: &mut Connection, index: &Connection) -> Resu
     implicit_names(&tx, index)?;
     record_occupancy(&tx)?;
     tx.execute("UPDATE identity SET generation=generation+1", [])?;
+    before_commit(&tx)?;
     tx.commit()?;
     Ok(())
 }

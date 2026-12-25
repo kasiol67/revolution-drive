@@ -34,6 +34,8 @@ Start with [Safety rules](#safety-rules). Read the sections relevant to the chan
 | Pending versions, unpublished archive objects and unfinished restores | Only the owning workflow may release data after checking all dependencies. |
 | SQLite databases, journals, WAL, SHM, temporary database files, migrations, recovery evidence, configuration and credentials | Exclude from generic cleanup and cache relocation. Keep protected state local and private. |
 
+Use the separate [automatic protection thresholds](recovery-points.md#space-accounting) for journal and backup diagnosis. Keep those internal. The general storage preferences below retain their existing scope.
+
 ## Defaults
 
 Store limits in bytes using checked integer arithmetic. Use binary units in the UI. The settings below apply to the installation. Show usage per account and measure available capacity separately on each filesystem.
@@ -133,6 +135,8 @@ Rotate logs under their configured age and size rules. If protected logs prevent
 ### Journal and diagnostic files
 
 The internal operation journal is critical state. Reserve peak space for publication, seal, pending outcomes, anchors and recovery alongside SQLite. Never count protected ranges as disposable logs. History filters, clearing visible history and cache moves cannot release journal evidence. Under pressure report the reason and preserve unresolved work.
+
+When replaying a snapshot, including a retention check, take the volume lock for each write to the temporary ordering file and hold it throughout the SQLite replay transaction. Deduct outstanding reservations for every profile, including the current one. Recheck space as the ordering file grows. For a private recovery database, reserve space for the rollback journal and use [SQLite’s page limit](https://sqlite.org/pragma.html#pragma_max_page_count) to bound database growth by the remaining capacity. Recheck the unwritten balance before commit. If space runs out, keep the source and defer recovery. A space failure alone does not establish a gap in history.
 
 Use separate private scratch storage for the allowlisted [diagnostic export](diagnostics.md#safe-diagnostic-export). Reserve the required peak on each actual volume. On cancel or failure remove only owned partial output after verifying identity. Never rotate or collect a user-saved ZIP as a temporary log.
 

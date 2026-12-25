@@ -132,6 +132,11 @@ impl LocalServices {
             lang.tr("mass-notification")
         ))
     }
+    pub fn open_maintenance(token: &str) -> Option<String> {
+        let root = active_data()?;
+        client_storage(&root).ok()?;
+        Profile::open_maintenance(&root, token)
+    }
     pub fn pause_status(i18n: &Localizer) -> Option<String> {
         use revolution_drive_adapter_sqlite::recovery::Incident;
         let blocked = || Some(i18n.tr("recovery-blocked"));
@@ -142,6 +147,9 @@ impl LocalServices {
             return blocked();
         }
         match Incident::status(&data) {
+            Ok(Some(incident)) if incident.phase == "incomplete-search" => {
+                Some(i18n.tr("diag-incomplete-copy"))
+            }
             Ok(Some(incident)) if incident.needs_setup() => {
                 let reason = if !incident.missing {
                     "setup-damaged"

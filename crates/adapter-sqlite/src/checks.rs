@@ -7,6 +7,9 @@ use tempfile::tempdir;
 
 pub(crate) fn empty() -> recovery::Inventory {
     recovery::Inventory {
+        staged: Default::default(),
+        updates: Default::default(),
+        creates: Default::default(),
         accounts: Default::default(),
         settings: None,
         surveys: Vec::new(),
@@ -89,7 +92,7 @@ fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
         .execute_batch("INSERT INTO cursors VALUES('a','hello');")
         .unwrap();
     state.pragma_update(None, "query_only", true).unwrap();
-    assert!(schema::upgrade(&mut state, Kind::State, "test", false).is_err());
+    assert!(schema::migrate(root, &mut state, Kind::State, "test").is_err());
     assert_eq!(schema::validate(&state, Kind::State, "test").unwrap(), 0);
     drop(state);
     let path = root.join("drive-index.sqlite3");
@@ -237,6 +240,7 @@ fn journal_transactions_survive_reopen_and_reject_stale_acknowledgements() {
     let owner = AccountId::new("owner");
     let id = DriveItemId::new("local");
     let intent = Intent {
+        route: Vec::new(),
         account: owner.clone(),
         drive: "shared".into(),
         item: Some(id.clone()),
@@ -1134,7 +1138,7 @@ fn ambiguous_legacy_names_roll_back_the_entire_transfer() {
         INSERT INTO index_parents VALUES('a','root','a'),('a','root','b');",
         )
         .unwrap();
-    assert!(schema::transfer_names(&mut conn, &legacy).is_err());
+    assert!(schema::transfer_names(dir.path(), &mut conn, &legacy).is_err());
     assert!(
         !conn
             .prepare("SELECT 1 FROM stream_names")
@@ -1149,7 +1153,7 @@ fn ambiguous_legacy_names_roll_back_the_entire_transfer() {
             [],
         )
         .unwrap();
-    schema::transfer_names(&mut conn, &legacy).unwrap();
+    schema::transfer_names(dir.path(), &mut conn, &legacy).unwrap();
     assert!(
         conn.prepare("SELECT 1 FROM stream_names WHERE item_id='b' AND name='copy'")
             .unwrap()
@@ -1328,6 +1332,63 @@ fn paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publicatio
 }
 
 #[test]
+fn rp07_busy_images_never_establish_loss_or_allow_replacement() {
+    for (returning, rescan) in [(false, false), (true, true), (false, true)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        drop(Profile::initialize(root).unwrap());
+        let images = backup::snapshots(root, &backup::CLASSES).unwrap();
+        assert!(!images.is_empty());
+        let readers: Vec<_> = images
+            .iter()
+            .map(|path| {
+                let f = fs::File::open(path).unwrap();
+                f.try_lock().unwrap();
+                f
+            })
+            .collect();
+        if returning {
+            fs::rename(root.join("backups"), root.join("held")).unwrap();
+        }
+        fs::remove_file(root.join("state.sqlite3")).unwrap();
+        assert!(Profile::open(root).is_err());
+        let report = recovery::Incident::status(root).unwrap().unwrap();
+        if returning {
+            assert!(report.needs_setup());
+            let other = tempdir().unwrap();
+            let folder = other.path().join("empty");
+            let pin = storage::directory(&folder, true).unwrap();
+            let result = recovery::replace(root, &report, |_| {
+                fs::rename(root.join("held"), root.join("backups")).unwrap();
+                Ok(vec![(folder, pin)])
+            });
+            assert!(result.unwrap_err().contended());
+            assert!(root.join("backups").exists());
+            assert!(
+                recovery::replace(root, &report, |_| panic!("busy copy"))
+                    .unwrap_err()
+                    .contended()
+            );
+            assert!(recovery::Incident::redetect(root).is_err());
+        } else {
+            assert!(!report.needs_setup());
+            assert_eq!(report.phase, "selecting");
+        }
+        assert!(!root.join("successor.json").exists());
+        assert!(!root.join("state.sqlite3").exists());
+        drop(readers);
+        if rescan {
+            recovery::Incident::redetect(root).unwrap();
+        } else {
+            assert!(Profile::open(root).is_err());
+        }
+        let current = recovery::Incident::status(root).unwrap().unwrap();
+        assert!(current.selected.is_some());
+        assert!(!current.needs_setup());
+        assert!(images.iter().all(|p| p.exists()));
+    }
+}
+#[test]
 fn inaccessible_backup_and_returned_copy_prevent_reconfiguration() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -1385,6 +1446,11 @@ fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
                 .starts_with("rd-worker-")
         );
         match step.as_str() {
+            "schedule-synced" | "schedule-renamed" => {
+                let state = Profile::open(&root).unwrap().0;
+                crate::generation::throttle(&state, &AccountId::new("one"), 120, true, 100, 0)
+                    .unwrap();
+            }
             "copy-claim" | "copy-published" | "copy-result" => {
                 use revolution_drive_application::ports::Journal;
                 use std::io::Write;
@@ -1437,11 +1503,30 @@ fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
             "snapshot" | "manifest" => {
                 Profile::open(&root).unwrap().0.create_backup().unwrap();
             }
-            "migrate" | "rollback" | "rebuild" | "journal-origin" => {
+            "journal-closing" | "journal-closed" | "journal-created" | "journal-directory"
+            | "point-verified" | "point-published" => {
+                segments::FAULT.set("rotate");
+                let state = Profile::open(&root).unwrap().0;
+                for n in 1..=8 {
+                    state
+                        .set_cursor(&AccountId::new("one"), &n.to_string())
+                        .unwrap();
+                }
+            }
+            "migrate" | "rollback" | "rebuild" | "journal-origin" | "journal-upgrade" => {
                 let _ = Profile::open(&root);
             }
-            "commit" | "journal-reserved" | "journal-append" | "journal-flushed"
-            | "journal-seal" | "journal-published" | "journal-marker" => {
+            "journal-before-reservation"
+            | "journal-seal-append"
+            | "journal-verified"
+            | "journal-witness"
+            | "commit"
+            | "journal-reserved"
+            | "journal-append"
+            | "journal-flushed"
+            | "journal-seal"
+            | "journal-published"
+            | "journal-marker" => {
                 Profile::open(&root)
                     .unwrap()
                     .0
@@ -1594,6 +1679,10 @@ fn legacy_marker(root: &std::path::Path) {
     // A pre-v4 installation has neither a journal book nor segment files.
     // Preserve the fixture's modern files outside the simulated legacy tree.
     fs::rename(root.join("journal"), root.join("fixture-v4")).unwrap();
+    let witness = root.join("journal-head.json");
+    if witness.exists() {
+        fs::rename(witness, root.join("fixture-v4/head.json")).unwrap();
+    }
     let marker = root.join("installation.json");
     let mut p: profile::Installation = storage::read(&marker).unwrap();
     p.journal = None;
@@ -1769,6 +1858,7 @@ fn three_rows() -> recovery::Inventory {
             account,
             Survey {
                 sources: Default::default(),
+                verified_sources: Default::default(),
                 differences,
                 verified: vec![],
                 unresolved: 0,
@@ -2239,4 +2329,144 @@ fn b06_low_space_cannot_record_a_displaced_version() {
     );
     assert!(!root.join("recovery/displaced-metadata").exists());
     assert_eq!(state.reviewed(&owner).unwrap().len(), 2);
+}
+
+#[test]
+fn rp07_pre_repair_is_discoverable_and_an_unpaired_image_never_establishes_loss() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.set_cursor(&AccountId::new("one"), "first").unwrap();
+    let point = backup::capture(
+        &state.connection.lock().unwrap(),
+        root,
+        Kind::State,
+        &state.lease.owner,
+        "pre-repair",
+    )
+    .unwrap();
+    drop(state);
+    for class in backup::CLASSES {
+        let dir = root.join("backups").join(class);
+        if class != "pre-repair" && dir.exists() {
+            fs::rename(dir, root.join(class)).unwrap();
+        }
+    }
+    assert!(
+        recovery::health(root)
+            .unwrap()
+            .backups
+            .iter()
+            .any(|b| b.class == "pre-repair")
+    );
+    let held = root.join("missing");
+    fs::rename(&point, &held).unwrap();
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let partial = recovery::Incident::status(root).unwrap().unwrap();
+    assert_eq!(partial.phase, "incomplete-search");
+    assert!(!partial.needs_setup());
+    assert!(recovery::replace(root, &partial, |_| panic!("incomplete")).is_err());
+    fs::rename(&held, &point).unwrap();
+    recovery::Incident::redetect(root).unwrap();
+    let complete = recovery::Incident::status(root).unwrap().unwrap();
+    assert_eq!(
+        complete.selected.as_deref(),
+        point.file_stem().and_then(|s| s.to_str())
+    );
+    assert_eq!(complete.restored_commits, Some(0));
+    let mut inputs = empty();
+    inputs.accounts.insert("one".into());
+    let mut reviewed = recovery::compare(root, inputs.clone()).unwrap();
+    assert!(!reviewed.ready());
+    reviewed.acknowledge();
+    reviewed.approve(root, inputs).unwrap();
+    Profile::open(root).unwrap().0.check_dispatch().unwrap();
+}
+
+#[test]
+fn rp05_activation_protects_the_transaction_and_the_sibling_claim() {
+    use crate::{recovery::Choice, segments::FAULT};
+    for fault in [
+        "quota-activation",
+        "limited-activation",
+        "falling-activation",
+    ] {
+        let volume = tempdir().unwrap();
+        let own = tempfile::tempdir_in(volume.path()).unwrap();
+        let peer = tempfile::tempdir_in(volume.path()).unwrap();
+        let root = own.path();
+        storage::directory(peer.path(), true).unwrap();
+        drop(Profile::initialize(root).unwrap());
+        let live = root.join("state.sqlite3");
+        fs::write(&live, b"original damage").unwrap();
+        assert!(Profile::open(root).is_err());
+        let mut inv = three_rows();
+        let sample = inv.surveys[0].1.differences[0].clone();
+        inv.surveys.truncate(1);
+        inv.surveys[0].1.differences = (0..1024)
+            .map(|i| {
+                let mut row = sample.clone();
+                row.remote.as_mut().unwrap().id = DriveItemId::new(format!("stable-{i}"));
+                row.path = format!("folder/file-{i}").into();
+                row.evidence = format!("provider/44/{i}");
+                row
+            })
+            .collect();
+        let ids: Vec<_> = (0..1024).collect();
+        let mut r = recovery::compare(root, inv.clone()).unwrap();
+        assert_eq!(r.inspect(&ids, Choice::Drive), ids);
+        assert_eq!(r.decide(root, &ids, Choice::Drive).unwrap(), 1024);
+        r.acknowledge();
+        let id = r.details().0.incident.clone();
+        let folder = root.join("recovery").join(&id);
+        let candidate = folder.join("candidate/state.sqlite3");
+        let before = storage::digest(&candidate).unwrap();
+        let report = storage::digest(&root.join("recovery.json")).unwrap();
+        let original = FAULT.replace(fault);
+        drop(storage::admit(peer.path(), 32 << 20, 0).unwrap());
+        let err = r.approve(root, inv.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("space") || err.space_deferred(),
+            "{fault} {err:?}"
+        );
+        assert_eq!(fs::read(&live).unwrap(), b"original damage");
+        assert_eq!(
+            fs::read(root.join("recovery/damaged").join(id).join("state.sqlite3")).unwrap(),
+            b"original damage"
+        );
+        assert_eq!(storage::digest(&candidate).unwrap(), before);
+        assert_eq!(
+            storage::digest(&root.join("recovery.json")).unwrap(),
+            report
+        );
+        assert!(!folder.join("approved.json").exists());
+        if fault == "quota-activation" {
+            FAULT.set("quota-active");
+            assert!(storage::protect(peer.path(), 1).is_err());
+        } else {
+            assert_eq!(FAULT.get(), "migrate-low");
+        }
+        FAULT.set("quota-resolved");
+        drop(storage::protect(peer.path(), 1).unwrap());
+        assert_eq!(storage::reservations(peer.path()).unwrap().0, 32 << 20);
+        let mut retry = recovery::compare(root, inv.clone()).unwrap();
+        assert!(!retry.ready());
+        retry.acknowledge();
+        retry.approve(root, inv).unwrap();
+        let state = Profile::open(root).unwrap().0;
+        assert_eq!(
+            state
+                .with(|c| c.query_row(
+                    "SELECT COUNT(*) FROM conflicts WHERE decision='drive'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                ))
+                .unwrap(),
+            1024
+        );
+        assert_eq!(storage::reservations(peer.path()).unwrap().0, 32 << 20);
+        storage::admit(peer.path(), 0, 1).unwrap().published(0);
+        FAULT.set(original);
+    }
 }
