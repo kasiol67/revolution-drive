@@ -1,6 +1,6 @@
 # Revolution Drive
 
-These rules cover every path, agent and tool working on Revolution Drive 0.1.0, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity. Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
+These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity. Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
 
 ## Sources of Truth
 
@@ -12,7 +12,7 @@ Distinguish what the owner approved, what this checkout implements and what a sp
 | --- | --- |
 | Who owns the task, review or release? | [Agent workflow](docs/agent-workflow.md), [GitHub](docs/github.md), [Codex configuration](.codex/config.toml), matching role or [Antigravity instructions](GEMINI.md) |
 | What is in scope and what shipped? | [Requirements](docs/requirements.md), [architecture](docs/architecture.md), [changelog](CHANGELOG.md). Check source, actual entry points and approved release tags. |
-| How do files sync? | [Synchronization](docs/synchronization.md), [atomic saves](docs/atomic-save-recovery.md), [temporary files](docs/temporary-files.md), [upload identity](docs/drive-upload-identity.md) |
+| How do files sync? | [Synchronization](docs/synchronization.md), [file conflicts](docs/conflict-resolution.md), [atomic saves](docs/atomic-save-recovery.md), [temporary files](docs/temporary-files.md), [upload identity](docs/drive-upload-identity.md) |
 | What protects files and space? | [Versioning](docs/versioning.md), [mass changes](docs/mass-change-protection.md), [storage](docs/storage-management.md) |
 | What protects durable state? | [Database](docs/database.md), [SQLite recovery](docs/sqlite-recovery.md), [journal](docs/operation-journal.md), [format 2](docs/journal-v2.md), [recovery points](docs/recovery-points.md) |
 | What do users see? | [Interface](docs/interface.md), [diagnostics](docs/diagnostics.md), [localization](docs/localization.md) and the affected Fluent resources |
@@ -42,7 +42,7 @@ Work exclusively in `kasiol67/revolution-drive`. Verify every configured and eff
 
 **After every edit, immediately freeze all writes and run the complete automated suite on those exact inputs from the repository root with `bash scripts/test-regression.sh`.** Include documentation, agent instructions, TOML, tests, CI, packaging, translations, fixes and conflict resolution. Wait for verification before the next change. No batching independent edits, sampling, path filters, cached outcomes or replacement by CI. Keep all required index and revision checks.
 
-- Give `integration_tests` the frozen tree. Apply [first setup](docs/tests.md#first-setup), [reporting](docs/tests.md#local-regression-reporting) and the [coordinator fallback](docs/agent-workflow.md#subagent-workflow-for-revolution-drive). Record revision, actual input digest, command, status, counts, skips, coverage, both verdicts and evidence path. Missing or stale evidence, unsafe isolation, lost coverage, unexpected skips or failures block completion. Fix defects and rerun everything after each correction.
+- The coordinator runs the complete suite for LOW. Assign the frozen tree to `integration_tests` for MEDIUM and HIGH. Apply [first setup](docs/tests.md#first-setup), [reporting](docs/tests.md#local-regression-reporting) and the [coordinator fallback](docs/agent-workflow.md#subagent-workflow-for-revolution-drive). Record revision, actual input digest, command, status, counts, skips, coverage, both verdicts and evidence path. Missing or stale evidence, unsafe isolation, lost coverage, unexpected skips or failures block completion. Fix defects and rerun everything after each correction.
 - Keep all case IDs, assignments, Rust baselines, packaging inputs and protection checks. Exit 2 alone proves nothing. Only verified documented gaps may allow Regression Tests PASS with Release Readiness BLOCKED. Require both successes in Full regression for the same checkout, verified report, run and attempt before merging. CI must evaluate every PR revision including drafts and every push to dev. Never cancel previous runs.
 - Use disposable profiles, a simulated Drive, fake OAuth, synthetic files, capacity, clocks and mounts. Never use real accounts, existing sessions, live sync data, a real NAS or a filled host disk. Only the developer tests Google sign-in manually. Report installed Flatpak, FUSE, desktop keyring and CIFS evidence separately.
 
@@ -56,7 +56,19 @@ Plan a single behavior or policy change, including its related tests, documentat
 
 ### Subagent workflow for Revolution Drive
 
-Before editing, apply [role selection and gates](docs/agent-workflow.md#subagent-workflow-for-revolution-drive). Require impact_analysis and affected specialists. For risky work require security before editing and again independently on the final candidate. Require fresh independent contract_review for every final candidate. Renew required reviews after corrections. Reviewers never edit. Only the coordinator delegates, with at most three active subagent threads. Preserve Codex model and reasoning settings. Report missing roles explicitly. An unavailable mandatory review blocks completion and publication.
+Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) before writing and whenever scope changes. Report the highest applicable risk, why, required roles and test executor briefly. Use HIGH for uncertainty. One writer, coordinator-only delegation, at most three active subagent threads. Reviewers never edit. Required roles and evidence must be available. Follow the [execution and fallback rules](docs/agent-workflow.md#execution-and-review).
+
+| Risk | Mandatory minimum |
+| --- | --- |
+| LOW | Purely cosmetic, proven behavior-neutral changes only. Coordinator may work alone and must run the full suite. |
+| MEDIUM | Bounded noncritical changes. Assign affected specialists, `integration_tests` and fresh independent final `contract_review`. Add `impact_analysis` as needed. |
+| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Assign `integration_tests`. Require fresh independent final `security` and `contract_review` on the same frozen inputs. |
+
+Functional database changes always require HIGH and `database`. File conflict behavior always requires HIGH, `sync_engine` and independent verification of the [file conflict contract](docs/conflict-resolution.md). Include `database` for persisted choices and recovery. Critical GUI consequences and test or delivery controls are HIGH. Renew all required reviews after corrections. Preserve the approved model settings. Keep [role definitions](docs/agent-workflow.md#maintaining-roles) independent of milestones and product versions.
+
+### Autonomous work limits
+
+Apply [work limits](docs/agent-workflow.md#work-limits) across clients. Stop at 3 consecutive unsuccessful attempts on one issue, 5 local full suite starts per task or 60 minutes of autonomous work, whichever comes first. Reserve capacity before edits. Complete every owed full run, preserve progress, report and require explicit owner direction before further work. Never reset counters on handoff, skip checks or cancel CI to meet a limit.
 
 ### Prefer native and established mechanisms
 

@@ -1,9 +1,10 @@
 # Antigravity in Revolution Drive
 
-[AGENTS.md](AGENTS.md) is the common policy. Use it once, then read the applicable sections only. Never copy a second version of product requirements here.
+Use [AGENTS.md](AGENTS.md) as the common policy. Write code and project documentation in English. Follow the shared source map on demand. Product requirements and milestone checklists stay in their domain documents.
 
-- Identify the assigned task, coordinator, working directory, branch and allowed operations. LXD access does not confer GitHub write authority. Use a separate worktree for concurrent analysis. Never start a second writer in a shared checkout.
-- For GitHub inspection follow the [client table](docs/github.md#who-can-talk-to-github). The official plugin's own declared helper is acceptable for scoped reads. A system command with the same name is not. Never expose OAuth material, use raw API calls or try another account.
-- Codex TOML files configure Codex. Do not report those agents or models as running here. For a write task verify the [required roles](docs/agent-workflow.md#coordination-across-clients) and full test environment first. If a mandatory role cannot run, stay in analysis mode and hand the prepared proposal to the coordinator.
-- On every edit freeze all changes and require a fresh complete `bash scripts/test-regression.sh` run. Never edit during a run. Verify the report. Keep independent reviews and release controls intact.
-- Handoff privately with branch, full parent and candidate tree IDs, reviewed paths, evidence location, verified results, remaining risks and next step. Do not paste raw logs. No automatic transfer of write authority.
+- Verify task, coordinator, checkout, branch, allowed operations and exclusive write ownership. Use a separate worktree for concurrent analysis. LXD access gives no remote write authority.
+- From the first remote read use the [installed GitHub plugin](docs/github.md#who-can-talk-to-github). Its own documented helper is acceptable for scoped reads. Never substitute system tools, a generic API command, raw HTTP or alternate Git transports. Never expose OAuth material.
+- Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) and the [role table](docs/agent-workflow.md#specialist-selection). Implement required functions through actual Antigravity sessions. Codex TOMLs describe Codex configuration only. Report actual model and effort when known. Never count the writer as an independent reviewer. If a required role is unavailable before an edit, remain read-only and report the gap.
+- Follow the same [work limits](docs/agent-workflow.md#work-limits) and private task record across clients. Reserve a run before editing. LOW permits coordinator-only execution. MEDIUM and HIGH require a separate tester. Risk never reduces the suite.
+- Freeze after every edit. Run the entire `bash scripts/test-regression.sh` on the exact inputs. Follow [execution and fallback](docs/agent-workflow.md#execution-and-review). Never grant acceptance based on a missing review, stale result or an exit code alone.
+- Hand off privately with task, risk, active writer, elapsed time, counters, parent and candidate tree IDs, reviewed paths, verified evidence, blockers and next action. Stop writing before transferring control. Do not copy raw logs, reset budgets or infer publication authority.

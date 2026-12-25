@@ -321,23 +321,74 @@ def test_instructions(text):
         raise ValueError("test map")
 
 
+ROLE_NAMES = frozenset(
+    "impact_analysis sync_engine google_drive_api database filesystem gui "
+    "build_release integration_tests security contract_review".split()
+)
+PROTECTED_GUIDES = (
+    "versioning", "mass-change-protection", "sqlite-recovery", "storage-management",
+    "operation-journal", "diagnostics", "recovery-tests", "conflict-resolution",
+)
+# Limit this check to instructions. A model identifier can itself contain a version.
+TASK_REFERENCE = re.compile(
+    r"\b(?:phase|stage|milestone|release|version|etap)\s+v?\d|\bT\d+\b|"
+    r"\bv?\d+\.\d+\.\d+\b|\bPR\s*#?\d+\b|\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b",
+    re.IGNORECASE,
+)
+
+
+def check_role_contract(rules, roles, workflow):
+    """Check every role's route to the shared requirements without copying them into each TOML."""
+    if set(roles) != ROLE_NAMES:
+        raise ValueError(f"unexpected role differences: {sorted(set(roles) ^ ROLE_NAMES)}")
+    if rules.count("\n## Sources of Truth\n") != 1 or rules.count("\n## Mandatory Rules\n") != 1:
+        raise ValueError("missing or duplicate agent policy section")
+    sources, mandatory = rules.split("\n## Sources of Truth\n")[1].split("\n## Mandatory Rules\n")
+    for guide in PROTECTED_GUIDES:
+        path = f"docs/{guide}.md"
+        if not Path(path).is_file() or not all(f"]({path})" in section for section in (sources, mandatory)):
+            raise ValueError(f"missing protected guide or policy reference: {path}")
+    for role, definition in roles.items():
+        fields = ("description", "model", "model_reasoning_effort", "developer_instructions")
+        if definition.get("name") != role or any(
+            not isinstance(definition.get(k), str) or not definition[k].strip() for k in fields
+        ):
+            raise ValueError(f"invalid role: {role}")
+        if f"| `{role}` |" not in workflow:
+            raise ValueError(f"missing role in workflow: {role}")
+        instructions = definition["developer_instructions"]
+        for path in ("AGENTS.md", "docs/agent-workflow.md", "docs/agent-safeguards.md"):
+            if not Path(path).is_file() or path not in instructions:
+                raise ValueError(f"{role} must reference {path}")
+        if TASK_REFERENCE.search(definition["description"] + "\n" + instructions):
+            raise ValueError(f"move task-specific context out of role: {role}")
+
+
 def protection_sources():
-    import tomllib
     agents = Path("AGENTS.md")
     rules = agents.read_text()
     config = tomllib.loads(Path(".codex/config.toml").read_text())
     assert agents.stat().st_size <= config["project_doc_max_bytes"]
-    sources, mandatory = rules.split("\n## Mandatory Rules\n")
     roles = {p.stem: tomllib.loads(p.read_text()) for p in Path(".codex/agents").glob("*.toml")}
-    assert set(roles) == set("impact_analysis contract_review database filesystem sync_engine "
-                             "google_drive_api gui security integration_tests flatpak github_ci".split())
-    for name in ("versioning", "mass-change-protection", "sqlite-recovery", "storage-management",
-                 "operation-journal", "diagnostics", "recovery-tests"):
-        path = f"docs/{name}.md"
-        assert Path(path).is_file()
-        assert all(f"]({path})" in section for section in (sources, mandatory))
-        for role, definition in roles.items():
-            assert definition["name"] == role and path in definition["developer_instructions"]
+    workflow = Path("docs/agent-workflow.md").read_text()
+    check_role_contract(rules, roles, workflow)
+
+    # Exercise failures in memory, without changing a checked-out file.
+    sync = roles["sync_engine"]
+    instructions = sync["developer_instructions"]
+    for bad_rules, bad_roles in (
+        (rules, {k: v for k, v in roles.items() if k != "database"}),
+        (rules, {**roles, "extra_role": sync}),
+        (rules, {**roles, "sync_engine": {**sync, "name": "other"}}),
+        (rules.replace("](docs/sqlite-recovery.md)", "](missing)", 1), roles),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("AGENTS.md", "")}}),
+        (rules, {**roles, "sync_engine": {**sync, "description": "Review phase 5.2"}}),
+    ):
+        try:
+            check_role_contract(bad_rules, bad_roles, workflow)
+        except ValueError:
+            continue
+        raise AssertionError("invalid agent policy accepted")
 
 
 def docs():
