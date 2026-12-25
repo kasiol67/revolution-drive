@@ -1951,8 +1951,8 @@ mod tests {
     fn rp05_native_page_limit_guards_growth_even_without_a_known_large_text_field() {
         private_volume!();
         let volume = tempdir().unwrap();
-        let own = tempfile::tempdir_in(volume.path()).unwrap();
-        let peer = tempfile::tempdir_in(volume.path()).unwrap();
+        let own = crate::test_volume::private_dir_in(volume.path());
+        let peer = crate::test_volume::private_dir_in(volume.path());
         let root = own.path();
         let c = storage::connect(&root.join("candidate.sqlite3"), true, false).unwrap();
         c.execute_batch("PRAGMA journal_mode=DELETE;CREATE TABLE growth(data BLOB);")

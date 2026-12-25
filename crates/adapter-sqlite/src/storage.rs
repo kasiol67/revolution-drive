@@ -1021,6 +1021,19 @@ fn rp05_disposable_cases_isolate_claims_and_keep_shared_volume_holds() {
     let Some(group) = std::env::var_os(GROUP) else {
         let shared = home();
         let other = home();
+        // A synthetic root that skips profile initialization must already
+        // be private. A read-only check must never repair a public directory.
+        let empty = crate::test_volume::private_dir_in(shared.path());
+        let mode = || empty.path().metadata().unwrap().mode() & 0o777;
+        assert_eq!(mode(), 0o700);
+        directory(empty.path(), false).unwrap();
+        fs::set_permissions(empty.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            directory(empty.path(), false).unwrap_err().to_string(),
+            "storage.private"
+        );
+        assert_eq!(mode(), 0o755);
+
         for (dir, step) in [
             (&shared, "reserve"),
             (&shared, "reopen"),
@@ -1244,8 +1257,8 @@ fn rp05_concurrent_transfers_share_capacity_across_profiles_without_exchanging_o
     private_volume!();
     use crate::segments::FAULT;
     let base = tempfile::tempdir().unwrap();
-    let first = tempfile::tempdir_in(base.path()).unwrap();
-    let second = tempfile::tempdir_in(base.path()).unwrap();
+    let first = crate::test_volume::private_dir_in(base.path());
+    let second = crate::test_volume::private_dir_in(base.path());
     let a = first.path();
     let b = second.path();
     let old = FAULT.replace("conflict-volume");
@@ -1625,9 +1638,9 @@ fn rp05_maintenance_retries_a_small_shortfall_and_another_profiles_quota_without
 fn rp05_profile_and_sync_clients_share_actual_pressure_in_both_directions() {
     private_volume!();
     let tmp = tempfile::tempdir().unwrap();
-    let a = tempfile::tempdir_in(tmp.path()).unwrap();
-    let b = tempfile::tempdir_in(tmp.path()).unwrap();
-    let remote = tempfile::tempdir_in(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).unwrap();
+    let a = crate::test_volume::private_dir_in(tmp.path());
+    let b = crate::test_volume::private_dir_in(tmp.path());
+    let remote = crate::test_volume::private_dir_in(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
     let base = tmp.path().join("ledger");
     let (a, b, other) = (a.path(), b.path(), remote.path());
     assert_eq!(a.metadata().unwrap().dev(), b.metadata().unwrap().dev());

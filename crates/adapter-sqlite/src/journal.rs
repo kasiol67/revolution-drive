@@ -1391,7 +1391,7 @@ mod retry_tests {
         use revolution_drive_application::ports::Reviewed;
         use std::fs;
         let base = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir_in(base.path()).unwrap();
+        let other = crate::test_volume::private_dir_in(base.path());
         let profile = tempfile::tempdir_in(base.path()).unwrap();
         let root = profile.path();
         let target = base.path().join("download");
@@ -1503,7 +1503,7 @@ mod retry_tests {
         use crate::{segments::FAULT, storage};
         use std::os::unix::fs::MetadataExt;
         let volume = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir_in(volume.path()).unwrap();
+        let other = crate::test_volume::private_dir_in(volume.path());
         let profile = tempfile::tempdir_in(volume.path()).unwrap();
         let sync = tempfile::tempdir_in(volume.path()).unwrap();
         let state = crate::Profile::initialize(profile.path()).unwrap().0;
@@ -1568,7 +1568,7 @@ mod retry_tests {
         use crate::{segments::FAULT, storage};
         use revolution_drive_application::ports::Reviewed;
         let volume = tempfile::tempdir().unwrap();
-        let a = tempfile::tempdir_in(volume.path()).unwrap();
+        let a = crate::test_volume::private_dir_in(volume.path());
         let b = tempfile::tempdir_in(volume.path()).unwrap();
         let state = crate::Profile::initialize(b.path()).unwrap().0;
         let row = Reviewed {

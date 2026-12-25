@@ -8,10 +8,14 @@ use std::{env, path::Path, process::Command};
 pub(crate) const GROUP: &str = "RD_TEST_CAPACITY_HOME";
 
 pub(crate) fn home() -> tempfile::TempDir {
+    private_dir_in(env::temp_dir())
+}
+
+pub(crate) fn private_dir_in(parent: impl AsRef<Path>) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(parent)
         .unwrap()
 }
 
