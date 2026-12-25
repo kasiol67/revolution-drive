@@ -515,6 +515,7 @@ mod tests {
 
     #[test]
     fn permission_denial_and_new_file_evidence_do_not_acknowledge_unseen_issues() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owners = [AccountId::new("one")];
@@ -555,6 +556,7 @@ mod tests {
     }
     #[test]
     fn mount_failure_survives_restart_until_the_owner_recovers() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owners = [AccountId::new("one"), AccountId::new("two")];
@@ -589,6 +591,7 @@ mod tests {
     }
     #[test]
     fn rp06_protection_incident_is_grouped_without_redirecting_account_storage_alerts() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owners = [AccountId::new("one")];
@@ -625,6 +628,7 @@ mod tests {
     }
     #[test]
     fn rp06_maintenance_notification_is_acknowledged_only_for_the_active_hold() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let state = crate::Profile::initialize(root).unwrap().0;
@@ -668,6 +672,7 @@ mod tests {
     }
     #[test]
     fn grouped_targets_cannot_follow_a_switched_account_or_changed_revision() {
+        private_volume!();
         let mut data = Ledger::default();
         let mut issues = (0..200).map(|n| fake("a", n)).collect::<Vec<_>>();
         let first = data
@@ -729,6 +734,7 @@ mod tests {
 
     #[test]
     fn automatic_fixed_and_quiet_reminders_survive_restart_and_coalesce() {
+        private_volume!();
         let mut data = Ledger::default();
         let issues = vec![fake("a", 0)];
         for minute in [0, 5, 30, 60, 300, 540] {
@@ -815,6 +821,7 @@ mod tests {
 
     #[test]
     fn reading_a_real_pending_operation_is_navigation_only() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal, UploadFailure};
         use revolution_drive_domain::DriveItemId;
         let dir = tempfile::tempdir().unwrap();

@@ -3,6 +3,11 @@
 
 #[cfg(all(feature = "isolated-fixtures", not(debug_assertions)))]
 compile_error!("isolated-fixtures is restricted to regression debug builds");
+#[cfg(test)]
+#[macro_use]
+#[path = "../../adapter-sqlite/src/test_volume.rs"]
+mod test_volume;
+
 pub mod diagnostics;
 pub mod host;
 pub mod recovery;

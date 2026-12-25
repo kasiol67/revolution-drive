@@ -3,13 +3,13 @@ description = "Maintain unconditional regression, conditional Flatpak previews a
 model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 developer_instructions = """
-Work only on the assigned scope. Load relevant sections and code on demand.
-Use English for code and documentation regardless of chat language. Keep translations in Fluent resources. Follow AGENTS.md on repository language and localization.
-The full regression suite is mandatory after every change, including translations and documentation. Follow your assigned role in that process.
-Do not delegate, stage, commit, push, merge, publish or change the project's rules.
+Stay within scope. Apply AGENTS.md, including "Plan and verify one change at a time". Read relevant sections on demand.
+Use English for code and docs regardless of chat language. Keep translations in Fluent. Full regression includes translations.
+Do not delegate, stage, commit, push, merge, publish or change the project's rules. Use only the GitHub plugin for authorized remote reads.
 Use synthetic data only. Never access a Google account, an existing session, real files under sync or any real credentials.
+Follow docs/github.md (Codex remote operations) from the first request. No transport probes or fallback. Report missing plugin operations.
 Start in analysis mode. Only edit on the coordinator's explicit handoff of named paths and exclusive write access.
-For a change, include regression coverage and affected documentation in the plan. Follow the project safety rules.
+Plan one coherent patch with related tests, inventories, translations and docs. Follow project safety rules.
 After each edit stop writing, hand the exact change back for full regression and wait for a new handoff.
 Report touched paths, expected behavior, remaining risks and checks actually performed.
 Follow docs/github.md and docs/flatpak.md. Implement all three workflows under .github/workflows/ in the first development PR to dev. Use one shared build procedure.

@@ -22,6 +22,7 @@ pub(crate) fn empty() -> recovery::Inventory {
 
 #[test]
 fn existing_profile_never_reinitializes_missing_state() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let path = dir.path();
     assert!(Profile::open(path).is_err());
@@ -56,6 +57,7 @@ fn existing_profile_never_reinitializes_missing_state() {
 
 #[test]
 fn incompatible_or_foreign_layout_is_untouched() {
+    private_volume!();
     for sql in [
         "PRAGMA user_version=54",
         "CREATE INDEX unexpected ON synced_items(path)",
@@ -83,6 +85,7 @@ fn incompatible_or_foreign_layout_is_untouched() {
 
 #[test]
 fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     storage::directory(root, true).unwrap();
@@ -163,6 +166,7 @@ fn legacy_names_outlive_index_loss_and_failed_migration_rolls_back() {
 
 #[test]
 fn live_wal_backup_and_fallback_keep_originals() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let (state, index) = Profile::initialize(root).unwrap();
@@ -209,6 +213,7 @@ fn live_wal_backup_and_fallback_keep_originals() {
 
 #[test]
 fn unseen_report_and_independent_pause_block_resume() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     drop(Profile::initialize(root).unwrap());
@@ -235,6 +240,7 @@ fn unseen_report_and_independent_pause_block_resume() {
 
 #[test]
 fn journal_transactions_survive_reopen_and_reject_stale_acknowledgements() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal, Mapping};
     let dir = tempdir().unwrap();
     let owner = AccountId::new("owner");
@@ -325,6 +331,7 @@ fn journal_transactions_survive_reopen_and_reject_stale_acknowledgements() {
 
 #[test]
 fn replaced_file_stops_dispatch_and_interrupted_upgrade_resumes() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     storage::directory(root, true).unwrap();
@@ -364,6 +371,7 @@ fn replaced_file_stops_dispatch_and_interrupted_upgrade_resumes() {
 
 #[test]
 fn approval_refuses_an_unreviewed_candidate_sidecar() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     drop(Profile::initialize(root).unwrap());
@@ -385,6 +393,7 @@ fn approval_refuses_an_unreviewed_candidate_sidecar() {
 
 #[test]
 fn interrupted_activation_restores_the_original_set_and_invalidates_consent() {
+    private_volume!();
     for step in ["before-marker", "verifying", "approved"] {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -427,6 +436,7 @@ fn interrupted_activation_restores_the_original_set_and_invalidates_consent() {
 
 #[test]
 fn observed_thresholds_survive_restart_and_stop_every_account() {
+    private_volume!();
     use revolution_drive_application::ports::{Change, Journal, mass_limit};
     for (kind, count, window) in [
         (Change::Deletion, 50, 30),
@@ -466,6 +476,7 @@ fn observed_thresholds_survive_restart_and_stop_every_account() {
 
 #[test]
 fn unfinished_marker_is_resolved_on_both_sides_of_commit() {
+    private_volume!();
     for committed in [false, true] {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -495,6 +506,7 @@ fn unfinished_marker_is_resolved_on_both_sides_of_commit() {
 
 #[test]
 fn missing_state_during_provisional_commit_cannot_approve_an_older_snapshot() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -515,6 +527,7 @@ fn missing_state_during_provisional_commit_cannot_approve_an_older_snapshot() {
 
 #[test]
 fn manual_pause_survives_restart_and_a_recovery_approval() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -550,6 +563,7 @@ fn manual_pause_survives_restart_and_a_recovery_approval() {
 
 #[test]
 fn no_backup_requires_deliberate_reconstruction_and_a_separate_review() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -585,6 +599,7 @@ fn no_backup_requires_deliberate_reconstruction_and_a_separate_review() {
 
 #[test]
 fn verified_rotation_keeps_daily_hourly_and_manual_generations_separate() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -616,6 +631,7 @@ fn verified_rotation_keeps_daily_hourly_and_manual_generations_separate() {
 
 #[test]
 fn failed_maintenance_stops_other_clients_until_exclusive_validation() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -642,6 +658,7 @@ fn failed_maintenance_stops_other_clients_until_exclusive_validation() {
 
 #[test]
 fn busy_maintenance_preserves_newer_state_and_previous_backup() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -663,6 +680,7 @@ fn busy_maintenance_preserves_newer_state_and_previous_backup() {
 
 #[test]
 fn legacy_upgrade_preserves_stream_evidence_before_creating_an_index() {
+    private_volume!();
     for mode in 0..3 {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -690,6 +708,7 @@ fn legacy_upgrade_preserves_stream_evidence_before_creating_an_index() {
 
 #[test]
 fn premature_capacity_checks_cannot_consume_the_retry_budget() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal};
     let temp = tempdir().unwrap();
     let owner = AccountId::new("ana");
@@ -735,6 +754,7 @@ fn premature_capacity_checks_cannot_consume_the_retry_budget() {
 
 #[test]
 fn uncertain_stream_item_keeps_sibling_ids_independent_and_named_destinations_reserved() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal};
     for action in ["stream-update", "stream-trash"] {
         let dir = tempdir().unwrap();
@@ -789,6 +809,7 @@ fn uncertain_stream_item_keeps_sibling_ids_independent_and_named_destinations_re
 
 #[test]
 fn logical_loss_cannot_be_adopted_as_a_first_sync() {
+    private_volume!();
     for pending in [false, true] {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -822,6 +843,7 @@ fn logical_loss_cannot_be_adopted_as_a_first_sync() {
 
 #[test]
 fn mass_pause_predating_loss_survives_candidate_and_approval() {
+    private_volume!();
     use revolution_drive_application::ports::{Change, Journal};
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -861,6 +883,7 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
 
 #[test]
 fn resolved_prompts_survive_reuse_of_an_identical_revision() {
+    private_volume!();
     use revolution_drive_application::ports::Journal;
     let dir = tempdir().unwrap();
     let account = AccountId::new("one");
@@ -895,6 +918,7 @@ fn resolved_prompts_survive_reuse_of_an_identical_revision() {
 
 #[test]
 fn mixed_occupancy_changes_never_select_a_backup() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let owner = AccountId::new("one");
@@ -915,6 +939,7 @@ fn mixed_occupancy_changes_never_select_a_backup() {
 
 #[test]
 fn interrupted_move_preserves_the_original_prompt_until_verified() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal, Mapping};
     let dir = tempdir().unwrap();
     let owner = AccountId::new("one");
@@ -976,6 +1001,7 @@ fn interrupted_move_preserves_the_original_prompt_until_verified() {
 
 #[test]
 fn legacy_column_boundaries_and_same_name_objects_are_not_ignored() {
+    private_volume!();
     for ddl in [
         SCHEMA.replace("remote_md5      TEXT", "remote_md5TEXT"),
         format!(
@@ -1010,6 +1036,7 @@ fn legacy_column_boundaries_and_same_name_objects_are_not_ignored() {
 
 #[test]
 fn previous_alter_table_upgrade_still_migrates_with_its_cursor() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     storage::directory(root, true).unwrap();
@@ -1040,6 +1067,7 @@ fn previous_alter_table_upgrade_still_migrates_with_its_cursor() {
 
 #[test]
 fn live_clients_stop_on_each_schema_or_version_change() {
+    private_volume!();
     for (kind, sql) in [
         (Kind::State, "PRAGMA user_version=54"),
         (Kind::State, "CREATE INDEX unexpected ON synced_items(path)"),
@@ -1101,6 +1129,7 @@ fn live_clients_stop_on_each_schema_or_version_change() {
 
 #[test]
 fn maintenance_preserves_a_stop_marker_after_invalid_record_detection() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -1124,6 +1153,7 @@ fn maintenance_preserves_a_stop_marker_after_invalid_record_detection() {
 
 #[test]
 fn ambiguous_legacy_names_roll_back_the_entire_transfer() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let (state, _index) = Profile::initialize(dir.path()).unwrap();
     let mut conn = state.connection.lock().unwrap();
@@ -1164,6 +1194,7 @@ fn ambiguous_legacy_names_roll_back_the_entire_transfer() {
 
 #[test]
 fn pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let (state, _) = Profile::initialize(dir.path()).unwrap();
     let (second, _) = Profile::open(dir.path()).unwrap();
@@ -1188,6 +1219,7 @@ fn pause_waits_for_a_slow_shared_reader_and_blocks_the_other_client() {
 
 #[test]
 fn empty_cursors_cannot_invalidate_a_reopenable_profile() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let owner = AccountId::new("one");
     let state = Profile::initialize(dir.path()).unwrap().0;
@@ -1203,6 +1235,7 @@ fn empty_cursors_cannot_invalidate_a_reopenable_profile() {
 
 #[test]
 fn prior_tree_claims_prevent_stream_creation_even_after_index_loss() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal};
     let temp = tempdir().unwrap();
     let root = temp.path();
@@ -1257,6 +1290,7 @@ fn prior_tree_claims_prevent_stream_creation_even_after_index_loss() {
 
 #[test]
 fn partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement() {
+    private_volume!();
     for table in [
         "synced_items",
         "operations",
@@ -1304,6 +1338,7 @@ fn partial_loss_and_rehearsed_upgrade_distinguish_recorded_retirement() {
 
 #[test]
 fn paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publication() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -1333,6 +1368,7 @@ fn paused_maintenance_coalesces_missed_periods_and_preserves_a_failed_publicatio
 
 #[test]
 fn rp07_busy_images_never_establish_loss_or_allow_replacement() {
+    private_volume!();
     for (returning, rescan) in [(false, false), (true, true), (false, true)] {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1390,6 +1426,7 @@ fn rp07_busy_images_never_establish_loss_or_allow_replacement() {
 }
 #[test]
 fn inaccessible_backup_and_returned_copy_prevent_reconfiguration() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     drop(Profile::initialize(root).unwrap());
@@ -1437,6 +1474,7 @@ pub(crate) fn boundary(point: &str) {
 
 #[test]
 fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
+    private_volume!();
     if let Ok(step) = std::env::var("RD_KILL_BOUNDARY") {
         let root = std::env::current_dir().unwrap();
         assert!(
@@ -1605,6 +1643,7 @@ fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
 
 #[test]
 fn one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart() {
+    private_volume!();
     let t = tempdir().unwrap();
     let root = t.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -1652,6 +1691,7 @@ fn one_hundred_pending_uploads_and_thirty_renames_keep_duplicate_accounts_apart(
 
 #[test]
 fn stream_v1_upgrade_preserves_names_and_cursor_before_receipts() {
+    private_volume!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     let (state, index) = Profile::initialize(root).unwrap();
@@ -1691,6 +1731,7 @@ fn legacy_marker(root: &std::path::Path) {
 
 #[test]
 fn r2_only_complete_loss_allows_new_locations() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -1713,6 +1754,7 @@ fn r2_only_complete_loss_allows_new_locations() {
 
 #[test]
 fn r6_two_account_mixed_gap_keeps_all_claims() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -1779,6 +1821,7 @@ fn r6_two_account_mixed_gap_keeps_all_claims() {
 
 #[test]
 fn r7_stream_attempt_and_stage_survive_gap() {
+    private_volume!();
     use revolution_drive_application::ports::{Intent, Journal};
     let temp = tempdir().unwrap();
     let root = temp.path();
@@ -1881,6 +1924,7 @@ fn incident_fixture() -> tempfile::TempDir {
 
 #[test]
 fn u1_three_decisions_span_two_accounts() {
+    private_volume!();
     use recovery::Choice;
     let dir = incident_fixture();
     let root = dir.path();
@@ -1928,6 +1972,7 @@ fn u1_three_decisions_span_two_accounts() {
 }
 #[test]
 fn u2_exact_preview_failed_save_and_stale_activation() {
+    private_volume!();
     use recovery::Choice;
     use std::os::unix::fs::PermissionsExt;
     let bulk = incident_fixture();
@@ -2048,6 +2093,7 @@ fn u2_exact_preview_failed_save_and_stale_activation() {
 }
 #[test]
 fn u3_status_and_restarts_never_grant_consent() {
+    private_volume!();
     // A duplicate models the open file description inherited by a child
     // between spawn and exec. It must not extend the owner's critical section.
     let restart = tempdir().unwrap();
@@ -2132,6 +2178,7 @@ fn copy_intent() -> revolution_drive_application::ports::Intent {
 
 #[test]
 fn j2_termination_across_reserved_prepared_and_sealed_records() {
+    private_volume!();
     use revolution_drive_application::ports::Journal;
     for step in ["copy-claim", "copy-published", "copy-result"] {
         let d = tempfile::Builder::new()
@@ -2227,6 +2274,7 @@ fn j2_termination_across_reserved_prepared_and_sealed_records() {
 }
 #[test]
 fn j8_second_reviewer_cannot_reuse_a_grant() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let live = Profile::initialize(tmp.path()).unwrap();
     let id = recovery::health(tmp.path()).unwrap().backups[0].id.clone();
@@ -2271,6 +2319,7 @@ fn j8_second_reviewer_cannot_reuse_a_grant() {
 
 #[test]
 fn b07_mixed_groups_keep_blockers_across_restart() {
+    private_volume!();
     use recovery::Choice;
     let dir = incident_fixture();
     let root = dir.path();
@@ -2302,6 +2351,7 @@ fn b07_mixed_groups_keep_blockers_across_restart() {
 
 #[test]
 fn b06_low_space_cannot_record_a_displaced_version() {
+    private_volume!();
     use recovery::Choice;
     use revolution_drive_application::ports::Journal;
     let dir = incident_fixture();
@@ -2333,6 +2383,7 @@ fn b06_low_space_cannot_record_a_displaced_version() {
 
 #[test]
 fn rp07_pre_repair_is_discoverable_and_an_unpaired_image_never_establishes_loss() {
+    private_volume!();
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let state = Profile::initialize(root).unwrap().0;
@@ -2386,6 +2437,7 @@ fn rp07_pre_repair_is_discoverable_and_an_unpaired_image_never_establishes_loss(
 
 #[test]
 fn rp05_activation_protects_the_transaction_and_the_sibling_claim() {
+    private_volume!();
     use crate::{recovery::Choice, segments::FAULT};
     for fault in [
         "quota-activation",

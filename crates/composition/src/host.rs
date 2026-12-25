@@ -1117,6 +1117,7 @@ mod tests {
 
     #[test]
     fn rp01_idle_foreground_captures_changes_with_a_current_audit() {
+        private_volume!();
         use revolution_drive_application::ports::SyncStateStore;
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
@@ -1154,6 +1155,7 @@ mod tests {
 
     #[tokio::test]
     async fn j7_idle_foreground_stream_reports_a_failed_cycle_after_the_shared_hold() {
+        private_volume!();
         use revolution_drive_application::ports::SyncStateStore;
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
@@ -1245,6 +1247,7 @@ mod tests {
     }
     #[test]
     fn rp05_maintenance_automatically_rechecks_only_a_space_pause() {
+        private_volume!();
         use std::{fs, os::unix::fs::MetadataExt};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

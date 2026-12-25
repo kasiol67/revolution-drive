@@ -814,6 +814,7 @@ mod tests {
     use crate::{AccountId, Profile, SyncStateStore};
     #[test]
     fn rp03_maintenance_retries_reader_protected_points_without_a_write() {
+        private_volume!();
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -871,6 +872,7 @@ mod tests {
 
     #[test]
     fn rp05_recovery_copy_respects_another_profiles_future_outcome() {
+        private_volume!();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let one = Profile::initialize(a.path()).unwrap().0;
@@ -890,6 +892,7 @@ mod tests {
     }
     #[test]
     fn rp05_replay_reserves_growth_without_borrowing_another_profiles_outcome() {
+        private_volume!();
         use crate::{recovery, segments::FAULT};
         let volume = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir_in(volume.path()).unwrap();
@@ -945,6 +948,7 @@ mod tests {
 
     #[test]
     fn rp05_falling_capacity_during_backup_preserves_another_profiles_claim() {
+        private_volume!();
         use crate::segments::FAULT;
         for mode in ["falling-step", "falling-publication"] {
             let volume = tempfile::tempdir().unwrap();
@@ -982,6 +986,7 @@ mod tests {
 
     #[test]
     fn rp04_existing_manual_image_stays_selectable() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1013,6 +1018,7 @@ mod tests {
     }
     #[test]
     fn rp05_backup_child_quota_holds_other_profiles_and_replay_until_a_fresh_probe() {
+        private_volume!();
         use crate::segments::FAULT;
         for fault in [
             "quota-image",
@@ -1061,6 +1067,7 @@ mod tests {
 
     #[test]
     fn rp02_faults_before_publication_preserve_both_routes_and_capture_clock() {
+        private_volume!();
         for failure in [
             "image-copy",
             "image-close",
@@ -1116,6 +1123,7 @@ mod tests {
     }
     #[test]
     fn rp02_failed_third_point_preserves_both_images_and_deadline() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1155,6 +1163,7 @@ mod tests {
 
     #[test]
     fn rp03_coincident_copies_and_active_readers_rotate_independently() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1245,6 +1254,7 @@ mod tests {
 
     #[test]
     fn rp05_trial_migration_can_reprobe_after_a_failed_copy() {
+        private_volume!();
         use crate::segments::FAULT;
         let base = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir_in(base.path()).unwrap();
@@ -1276,10 +1286,12 @@ mod tests {
     }
     #[test]
     fn rp05_trial_retention_copy_can_reprobe_after_restart() {
+        private_volume!();
         retention_failure("quota-trial");
     }
     #[test]
     fn rp05_trial_retention_replay_can_reprobe_after_restart() {
+        private_volume!();
         retention_failure("quota-replay");
     }
     fn retention_failure(fault: &'static str) {
@@ -1351,6 +1363,7 @@ mod tests {
     }
     #[test]
     fn rp03_restarts_committed_retirement_and_expires_replayed_claims() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1413,6 +1426,7 @@ mod tests {
     }
     #[test]
     fn rp03_clock_rollback_keeps_future_images_and_resumes_both_schedules() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1454,6 +1468,7 @@ mod tests {
 
     #[test]
     fn rp03_unchanged_daily_schedule_after_rollback_survives_restart() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1501,6 +1516,7 @@ mod tests {
 
     #[test]
     fn rp03_missing_manual_partner_blocks_migration_retirement() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1530,6 +1546,7 @@ mod tests {
 
     #[test]
     fn rp03_age_starts_only_after_a_successful_upgrade() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;

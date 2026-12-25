@@ -1016,7 +1016,60 @@ pub(crate) fn recheck(root: &Path, pending: u64) -> Result<()> {
 }
 
 #[test]
+fn rp05_disposable_cases_isolate_claims_and_keep_shared_volume_holds() {
+    use crate::test_volume::{GROUP, home, run};
+    let Some(group) = std::env::var_os(GROUP) else {
+        let shared = home();
+        let other = home();
+        for (dir, step) in [
+            (&shared, "reserve"),
+            (&shared, "reopen"),
+            (&other, "independent"),
+            (&shared, "recheck"),
+        ] {
+            std::fs::write(dir.path().join("step"), step).unwrap();
+            run(dir.path());
+        }
+        return;
+    };
+    assert_eq!(std::env::var_os("XDG_DATA_HOME").as_ref(), Some(&group));
+    let group = Path::new(&group);
+    let step = std::fs::read_to_string(group.join("step")).unwrap();
+    let a = group.join("profile-a");
+    let b = group.join("profile-b");
+    let free = RESERVE + 100;
+    let open = |p: &Path| Volume::open(p, &ledger_directory(p).unwrap()).unwrap();
+    match step.as_str() {
+        "reserve" => {
+            directory(&a, true).unwrap();
+            open(&a).claim(&a, free, 60, 40).unwrap();
+        }
+        "reopen" | "recheck" => {
+            let alias = a.join(".");
+            let mut same = open(&alias);
+            assert_eq!(same.pending_for_test(&a), Some(60));
+            if step == "reopen" {
+                same.claim(&alias, free, 60, 40).unwrap();
+            }
+            drop(same);
+            directory(&b, true).unwrap();
+            let mut second = open(&b);
+            assert_eq!(second.pending_for_test(&a), Some(60));
+            assert!(second.claim(&b, free, 40, 1).is_err());
+        }
+        "independent" => {
+            directory(&b, true).unwrap();
+            let mut fresh = open(&b);
+            assert!(fresh.claims.is_empty());
+            fresh.claim(&b, free, 40, 1).unwrap();
+        }
+        _ => panic!("unknown capacity scenario"),
+    }
+}
+
+#[test]
 fn rp05_volume_lock_serializes_profiles_and_counts_each_future_claim_once() {
+    private_volume!();
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a");
     let b = tmp.path().join("b");
@@ -1074,6 +1127,7 @@ pub(crate) fn pressure(root: &Path) -> Result<(bool, bool)> {
 
 #[test]
 fn rp05_copy_failures_hold_the_device_until_a_real_write_succeeds() {
+    private_volume!();
     use crate::segments::FAULT;
     use revolution_drive_application::ports::Journal;
     use std::io::ErrorKind;
@@ -1111,6 +1165,7 @@ fn rp05_copy_failures_hold_the_device_until_a_real_write_succeeds() {
 
 #[test]
 fn rp05_displaced_binding_retries_in_the_failed_directory_even_when_the_root_is_writable() {
+    private_volume!();
     use crate::segments::FAULT;
     use revolution_drive_application::ports::{Journal, Reviewed};
     use revolution_drive_domain::{AccountId, DriveItemId};
@@ -1186,6 +1241,7 @@ pub(crate) fn check_quota_hold(root: &Path, peer: &Path, child: &Path, peak: u64
 
 #[test]
 fn rp05_concurrent_transfers_share_capacity_across_profiles_without_exchanging_owners() {
+    private_volume!();
     use crate::segments::FAULT;
     let base = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir_in(base.path()).unwrap();
@@ -1217,6 +1273,7 @@ fn rp05_concurrent_transfers_share_capacity_across_profiles_without_exchanging_o
 
 #[test]
 fn rp05_group_allocation_errors_hold_the_exact_journal_directory_across_profiles() {
+    private_volume!();
     use crate::{AccountId, Profile, SyncStateStore, segments::FAULT};
     for fault in ["quota-journal", "quota-seal"] {
         let volume = tempfile::tempdir().unwrap();
@@ -1271,6 +1328,7 @@ fn rp05_group_allocation_errors_hold_the_exact_journal_directory_across_profiles
 
 #[test]
 fn rp05_failed_preservation_holds_the_actual_incident_directory_until_rescan() {
+    private_volume!();
     use crate::{Profile, recovery, segments::FAULT};
     let volume = tempfile::tempdir().unwrap();
     let own = tempfile::tempdir_in(volume.path()).unwrap();
@@ -1338,6 +1396,7 @@ pub(crate) fn check_metadata_hold(root: &Path, peer: &Path, quota: bool) {
 
 #[test]
 fn rp05_selected_candidate_metadata_holds_peer_until_reprobe() {
+    private_volume!();
     use crate::{Profile, recovery, segments::FAULT};
     let base = tempfile::tempdir().unwrap();
     let own = tempfile::tempdir_in(base.path()).unwrap();
@@ -1370,6 +1429,7 @@ fn rp05_selected_candidate_metadata_holds_peer_until_reprobe() {
 
 #[test]
 fn rp05_migration_guards_trial_and_live_commits_and_preserves_a_sibling() {
+    private_volume!();
     use crate::{AccountId, Profile, SyncStateStore, schema::Kind, segments::FAULT};
     for (fault, trial, quota) in [
         ("quota-migrate-test", true, true),
@@ -1442,6 +1502,7 @@ fn rp05_migration_guards_trial_and_live_commits_and_preserves_a_sibling() {
 
 #[test]
 fn rp05_simulated_replay_full_records_a_bounded_peak_on_the_candidate_device() {
+    private_volume!();
     use crate::{Profile, recovery, segments::FAULT};
     let base = tempfile::tempdir().unwrap();
     let own = tempfile::tempdir_in(base.path()).unwrap();
@@ -1499,6 +1560,7 @@ fn rp05_simulated_replay_full_records_a_bounded_peak_on_the_candidate_device() {
 
 #[test]
 fn rp05_persistent_quota_refuses_recovery_despite_free_counters() {
+    private_volume!();
     use crate::segments::FAULT;
     let base = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir_in(base.path()).unwrap();
@@ -1518,6 +1580,7 @@ fn rp05_persistent_quota_refuses_recovery_despite_free_counters() {
 
 #[test]
 fn rp05_maintenance_retries_a_small_shortfall_and_another_profiles_quota_without_restart() {
+    private_volume!();
     use crate::segments::FAULT;
     let base = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir_in(base.path()).unwrap();
@@ -1560,6 +1623,7 @@ fn rp05_maintenance_retries_a_small_shortfall_and_another_profiles_quota_without
 
 #[test]
 fn rp05_profile_and_sync_clients_share_actual_pressure_in_both_directions() {
+    private_volume!();
     let tmp = tempfile::tempdir().unwrap();
     let a = tempfile::tempdir_in(tmp.path()).unwrap();
     let b = tempfile::tempdir_in(tmp.path()).unwrap();
@@ -1597,6 +1661,7 @@ fn rp05_profile_and_sync_clients_share_actual_pressure_in_both_directions() {
 
 #[test]
 fn rp05_foreign_volume_pause_survives_restart_and_is_shared_until_three_gib() {
+    private_volume!();
     use crate::segments::FAULT;
     let tmp = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir_in(tmp.path()).unwrap();
@@ -1674,6 +1739,7 @@ fn rp05_foreign_volume_pause_survives_restart_and_is_shared_until_three_gib() {
 
 #[test]
 fn rp05_unwritten_bytes_and_resume_hysteresis_are_shared_by_clients() {
+    private_volume!();
     for d in [-1, 0, 1] {
         let at = |n: u64| (n << 30).checked_add_signed(d).unwrap();
         assert_eq!(assess(at(2) + 8192, 4096, 4096, false), (d < 0, true));
@@ -2035,6 +2101,7 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_unknown_mounts_links_and_overflow() {
+        private_volume!();
         assert!(same_mount((7, 11), (7, 12)).is_err());
         assert!(same_mount((7, 11), (8, 11)).is_err());
         assert!(same_mount((7, 11), (7, 11)).is_ok());

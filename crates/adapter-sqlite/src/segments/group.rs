@@ -623,6 +623,7 @@ mod tests {
 
     #[test]
     fn rp05_falling_capacity_between_prepare_and_commit_or_footer_honors_sibling() {
+        private_volume!();
         for mode in ["falling-journal", "falling-footer"] {
             let d = tempfile::tempdir().unwrap();
             let a = tempfile::tempdir_in(d.path()).unwrap();
@@ -663,6 +664,7 @@ mod tests {
     // writes. The reader and the image replay below are the production paths.
     #[test]
     fn jv04_pinned_image_crosses_the_old_transaction_limit() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -797,6 +799,7 @@ mod tests {
     }
     #[test]
     fn jv03_real_pairs_across_the_byte_threshold_include_the_footer() {
+        private_volume!();
         for difference in [-1, 0, 1] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -884,6 +887,7 @@ mod tests {
     }
     #[test]
     fn jv03_exact_extent_rotation_and_snapshot_prefix() {
+        private_volume!();
         assert!(fits(255, 1, LIMIT - FOOTER - 2));
         assert!(fits(255, 1, LIMIT - FOOTER - 1));
         assert!(!fits(255, 1, LIMIT - FOOTER));
@@ -943,6 +947,7 @@ mod tests {
 
     #[test]
     fn j7_process_barrier_rotation_and_interior_loss() {
+        private_volume!();
         let owner = AccountId::new("one");
         if let Ok(mode) = std::env::var("RD_GROUP_CHILD") {
             let path = std::env::current_dir().unwrap();
@@ -1035,6 +1040,7 @@ mod tests {
 
     #[test]
     fn jv02_interrupted_append_preserves_committed_prefix() {
+        private_volume!();
         for step in [
             "journal-before-reservation",
             "journal-seal-append",
@@ -1082,6 +1088,7 @@ mod tests {
     }
     #[test]
     fn j7_interrupted_first_directory_footer_and_capture_continue_once() {
+        private_volume!();
         for step in [
             "journal-directory",
             "journal-created",
@@ -1116,6 +1123,7 @@ mod tests {
 
     #[test]
     fn jv01_fixed_header_rejects_foreign_types_and_incomplete_or_reordered_segments() {
+        private_volume!();
         let hex = "52444a000200000052444a000100000003014b000000014101310201300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ce8ba74893a0ff414bbea843f414ba8e4e4918b38871f6b0a377cc8b9651bc3e";
         let bytes: Vec<_> = (0..hex.len())
             .step_by(2)
@@ -1147,6 +1155,7 @@ mod tests {
     }
     #[test]
     fn up07_legacy_unassigned_attempt_survives_upgrade_and_loss_without_guessing_an_id() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1224,10 +1233,12 @@ mod tests {
     }
     #[test]
     fn jv01_mixed_format_and_in_file_rollback() {
+        private_volume!();
         mixed_rollback(false);
     }
     #[test]
     fn j7_mixed_downgrade_after_dispatch_without_live_database() {
+        private_volume!();
         mixed_rollback(true);
     }
     fn mixed_rollback(lost_database: bool) {

@@ -182,7 +182,7 @@ def verify(data, identity, floor, code):
     return rebuilt
 
 
-def summary(document):
+def summary(document, *, brief=False):
     verdict, obs, identity = (document[k] for k in ("verdict", "observed", "identity"))
     cases = verdict["cases"]
     counts = Counter(row["status"] for row in cases.values())
@@ -199,6 +199,9 @@ def summary(document):
              "No package built by regression.", ""]
     for problem in obs["errors"] + obs["failed"] + verdict["regressions"] + verdict["problems"]:
         lines.append("- Check issue · " + problem)
+    if brief and verdict["regression"] == "PASS":
+        lines.append("All case details and gap reasons are in RD_REPORT.")
+        return "\n".join(lines)
     for key, row in cases.items():
         if row["status"] != "PASS":
             lines.append(f"- {key} {row['status']} · {row.get('gap', 'see execution evidence')}")

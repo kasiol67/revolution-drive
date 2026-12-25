@@ -2573,6 +2573,7 @@ mod source_dependencies {
 
     #[test]
     fn j7_up09_recovery_uses_the_claims_of_the_image_before_replay() {
+        private_volume!();
         for (earlier_claim, extra) in [(true, false), (false, false), (false, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -2675,6 +2676,7 @@ mod source_dependencies {
 
 #[test]
 fn rp05_late_retention_deferral_retries_without_stranding_the_marker() {
+    private_volume!();
     use crate::segments::FAULT;
     use crate::{AccountId, Profile, backup::capture};
     use revolution_drive_application::ports::{Intent, Journal};

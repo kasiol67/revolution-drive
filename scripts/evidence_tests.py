@@ -80,6 +80,13 @@ def inventory_history(rows, rust):
 
 def verdicts(run_check):
     check_transport()
+    local = dict(RD_LOCAL_INCREMENTAL="1", RD_TARGET="/tmp/test", RD_REPORT="/tmp/report")
+    assert regression.local_options(local) == (True, True)
+    assert regression.local_options({}) == (False, False)
+    assert regression.local_options(dict(RD_LOCAL_INCREMENTAL="1")) == (False, False)
+    assert regression.local_options(dict(RD_TARGET="/tmp/test", RD_REPORT="/tmp/report")) == (False, True)
+    for key in ("CI", "GITHUB_ACTIONS", "RD_HOSTED_BOOTSTRAP"):
+        assert regression.local_options(local | {key: "1"}) == (False, False)
     source = dict(sha="a"*64, head="b"*64, run="42", attempt="1", digest="c"*64,
                   repository="fixture", ref="refs/pull/1/merge", event="pull_request")
     rows = {key: {"tests": [f"probe.{key}"]} for key in ev.REQUIRED}
@@ -98,6 +105,14 @@ def verdicts(run_check):
         data = json.dumps(document)
         result = ev.verify(data, source, inventory, code)["verdict"]
         assert (result["regression"], result["release"], result["reason"]) == (regression, release, cause)
+        brief = ev.summary(document, brief=True)
+        assert f"Regression Tests {regression}" in brief and f"Release Readiness {release}" in brief
+        if regression != "PASS":
+            assert ev.summary(document) == brief
+        elif cause == "coverage":
+            assert "untested duplicate event" in ev.summary(document)
+            assert "untested duplicate event" not in brief and "RD_REPORT" in brief
+        assert data == json.dumps(document)
         return data
 
     data = verify(observed, floor, "PASS", "BLOCKED", 2, "coverage")

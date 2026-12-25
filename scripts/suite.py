@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
+import time
 import traceback
 import evidence
 import evidence_tests
@@ -35,8 +36,20 @@ def execute():
         return dict(passed=sorted(executed), failed=sorted(failed), ignored=sorted(ignored),
                     commands=commands, errors=errors, blocked=sorted(blocked))
 
+    def elapsed(name, start):
+        seconds = time.monotonic() - start
+        if os.environ.get("RD_LOCAL_TIMINGS") == "1" and (name.startswith("cargo ") or seconds >= 1):
+            print(f"Timing {seconds:.3f}s | {name}", flush=True)
+
     def command(cmd, rust=False):
+        start = time.monotonic()
         result = sp.run(cmd.split(), stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace", timeout=1800)
+        elapsed(cmd, start)
+        if rust and os.environ.get("RD_LOCAL_TIMINGS") == "1":
+            duration = re.search(r"^ +Finished `test` profile [^\n]* target\(s\) in ((?:[0-9]+m )?[0-9]+(?:\.[0-9]+)?s)$",
+                                 result.stdout, re.MULTILINE)
+            if duration:
+                print(f"Cargo test build (included above) | {duration[1]}", flush=True)
         if result.returncode:
             errors.append(cmd)
             # Do not expose provider output, test messages, values or diff contents.
@@ -75,10 +88,12 @@ def execute():
         print("FAIL" if result.returncode else "OK",cmd,flush=True)
 
     def check(name, func):
+        start = time.monotonic()
         if run_check(name, func):
             executed.add(name)
         else:
             failed.add(name)
+        elapsed(name, start)
 
     check("inputs.package",inputs.package)
     check("inputs.docs",inputs.docs)

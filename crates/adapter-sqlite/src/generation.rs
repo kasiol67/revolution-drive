@@ -489,6 +489,7 @@ pub(super) fn begin(
 
 #[test]
 fn q02_deadlines_survive_clients_and_do_not_mix_account_and_project() {
+    private_volume!();
     let tmp = tempfile::tempdir().unwrap();
     let state = crate::Profile::initialize(tmp.path()).unwrap().0;
     let other = crate::Profile::open(tmp.path()).unwrap().0;
@@ -531,6 +532,7 @@ fn q02_deadlines_survive_clients_and_do_not_mix_account_and_project() {
 
 #[test]
 fn q02_project_and_user_limits_cover_reads_and_claims_and_keep_one_retry() {
+    private_volume!();
     use crate::problems::{Category, Request};
     let tmp = tempfile::tempdir().unwrap();
     let state = crate::Profile::initialize(tmp.path()).unwrap().0;
@@ -604,6 +606,7 @@ fn q02_project_and_user_limits_cover_reads_and_claims_and_keep_one_retry() {
 
 #[test]
 fn q02_sleep_never_grants_new_rounds_and_recovery_observes_account_deadlines() {
+    private_volume!();
     use revolution_drive_application::ports::RequestLimits;
     let tmp = tempfile::tempdir().unwrap();
     let state = crate::Profile::initialize(tmp.path()).unwrap().0;
@@ -644,6 +647,7 @@ fn q02_sleep_never_grants_new_rounds_and_recovery_observes_account_deadlines() {
 
 #[test]
 fn q02_unpublished_throttle_holds_a_peer_and_replays_its_original_scope() {
+    private_volume!();
     use crate::{Profile, segments::FAULT};
     use revolution_drive_application::ports::RequestLimits;
     for project in [true, false] {
@@ -692,6 +696,7 @@ fn q02_unpublished_throttle_holds_a_peer_and_replays_its_original_scope() {
 
 #[test]
 fn q02_later_reply_can_only_extend_a_pending_deadline() {
+    private_volume!();
     use crate::{Profile, segments::FAULT};
     let tmp = tempfile::tempdir().unwrap();
     let own = tempfile::tempdir_in(tmp.path()).unwrap();
@@ -716,6 +721,7 @@ fn q02_later_reply_can_only_extend_a_pending_deadline() {
 }
 #[test]
 fn q02_missing_intent_cannot_reenable_dispatch_on_a_stale_policy() {
+    private_volume!();
     use crate::{Profile, segments::FAULT};
     use revolution_drive_application::ports::RequestLimits;
     let tmp = tempfile::tempdir().unwrap();
@@ -739,6 +745,7 @@ fn q02_missing_intent_cannot_reenable_dispatch_on_a_stale_policy() {
 
 #[test]
 fn q02_process_death_before_and_after_schedule_rename_keeps_the_project_wait() {
+    private_volume!();
     for step in ["schedule-synced", "schedule-renamed"] {
         let d = tempfile::Builder::new()
             .prefix("rd-worker-")
@@ -766,6 +773,7 @@ fn q02_process_death_before_and_after_schedule_rename_keeps_the_project_wait() {
 
 #[test]
 fn q02_unreadable_previous_schedule_does_not_discard_a_project_wait() {
+    private_volume!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let state = crate::Profile::initialize(root).unwrap().0;
@@ -782,6 +790,7 @@ fn q02_unreadable_previous_schedule_does_not_discard_a_project_wait() {
 
 #[test]
 fn q02_unavailable_schedule_retains_other_problems_and_never_grants_a_retry() {
+    private_volume!();
     use crate::{
         Profile,
         problems::{Category, Request},

@@ -319,6 +319,7 @@ impl Recovery {
 
 #[tokio::test]
 async fn r4_mirror_edit_choices() {
+    private_volume!();
     if std::env::var_os(CHILD).is_some() {
         return worker().await;
     }
@@ -434,6 +435,7 @@ async fn r4_mirror_edit_choices() {
 
 #[tokio::test]
 async fn r4_changed_evidence_holds_the_upload() {
+    private_volume!();
     let case = Recovery::interrupted(true).await;
     let f = &case.f;
     for change in [
@@ -504,6 +506,7 @@ async fn r4_changed_evidence_holds_the_upload() {
 
 #[tokio::test]
 async fn r4_rechecks_after_approval() {
+    private_volume!();
     for choice in [Choice::Local, Choice::Drive, Choice::Both] {
         let case = Recovery::interrupted(false).await;
         let mut r = case.review().await;
@@ -528,6 +531,7 @@ async fn r4_rechecks_after_approval() {
 
 #[tokio::test]
 async fn r4_unproven_updates_remain_blocked() {
+    private_volume!();
     for fault in [
         "owner",
         "drive",
@@ -659,6 +663,7 @@ async fn run_pair(atomic: bool, missing: bool, queued: bool, choice: Choice) {
 
 #[tokio::test]
 async fn b06_long_copy_names_fit_the_destination_and_private_writer() {
+    private_volume!();
     for name in ["x".repeat(225), "文".repeat(85)] {
         named_pair(true, false, false, Choice::Both, &name).await;
     }
@@ -819,10 +824,12 @@ macro_rules! pair {
     ($atomic:ident,$control:ident,$missing:literal,$queued:literal,$choice:ident) => {
         #[tokio::test]
         async fn $atomic() {
+            private_volume!();
             run_pair(true, $missing, $queued, Choice::$choice).await
         }
         #[tokio::test]
         async fn $control() {
+            private_volume!();
             run_pair(false, $missing, $queued, Choice::$choice).await
         }
     };
@@ -842,6 +849,7 @@ pair!(a12_atomic, a12_in_place, true, true, Both);
 
 #[tokio::test]
 async fn b01_verified_refresh_requires_review() {
+    private_volume!();
     for atomic in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -876,6 +884,7 @@ async fn b01_verified_refresh_requires_review() {
 
 #[tokio::test]
 async fn b02_replacement_at_each_review_boundary() {
+    private_volume!();
     for when in 0..4 {
         for bytes in [EDIT, b"different"] {
             let f = Fixture::new();
@@ -940,6 +949,7 @@ async fn b02_replacement_at_each_review_boundary() {
 
 #[tokio::test]
 async fn b03_ambiguous_pairs_never_authorize_writes() {
+    private_volume!();
     for fault in [
         "moved",
         "alias",
@@ -1011,6 +1021,7 @@ async fn b03_ambiguous_pairs_never_authorize_writes() {
 
 #[tokio::test]
 async fn b04_concurrent_edit_needs_a_fresh_choice() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -1033,6 +1044,7 @@ async fn b04_concurrent_edit_needs_a_fresh_choice() {
 
 #[tokio::test]
 async fn b05_legacy_updates_cannot_guess_replacements() {
+    private_volume!();
     for atomic in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -1087,6 +1099,7 @@ async fn b05_legacy_updates_cannot_guess_replacements() {
 
 #[tokio::test]
 async fn b06_occupied_preview_and_private_failure_preserve_both() {
+    private_volume!();
     for collision in [false, true] {
         let case = Recovery::interrupted(true).await;
         let mut r = case.review().await;
@@ -1136,6 +1149,7 @@ fn policy(f: &Fixture, enabled: bool, patterns: Option<Vec<String>>) {
 
 #[tokio::test]
 async fn t02_filtered_files_and_user_companions_are_independent() {
+    private_volume!();
     for enabled in [false, true] {
         let mut f = Fixture::new();
         let long = format!("{}.revolution-drive-part", "x".repeat(240));
@@ -1196,6 +1210,7 @@ async fn t02_filtered_files_and_user_companions_are_independent() {
 
 #[tokio::test]
 async fn t03_rename_endpoints_rescan_without_transient_deletion() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let file = f.mapped("sample");
@@ -1247,6 +1262,7 @@ async fn t03_rename_endpoints_rescan_without_transient_deletion() {
 
 #[tokio::test]
 async fn t04_filter_changes_hold_work_and_never_grant_trash() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let file = f.mapped("sample");
@@ -1303,6 +1319,7 @@ async fn t04_filter_changes_hold_work_and_never_grant_trash() {
 
 #[tokio::test]
 async fn t05_stream_retains_dirty_bytes_and_pins_across_restart() {
+    private_volume!();
     use ports::{BlockCache, BlockKey, StagingArea};
     use revolution_drive_adapter_cache::DiskBlockCache;
     use revolution_drive_adapter_localfs::DiskStaging;
@@ -1437,6 +1454,7 @@ async fn t05_stream_retains_dirty_bytes_and_pins_across_restart() {
 
 #[tokio::test]
 async fn t06_replacement_before_session_sends_no_bytes() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let file = f.mapped("sample");
@@ -1460,6 +1478,7 @@ async fn t06_replacement_before_session_sends_no_bytes() {
 
 #[tokio::test]
 async fn b03_duplicate_after_approval_invalidates_the_pair() {
+    private_volume!();
     let mut case = Recovery::interrupted(false).await;
     let mut r = case.review().await;
     case.choose(&mut r, Choice::Local);
@@ -1486,6 +1505,7 @@ async fn b03_duplicate_after_approval_invalidates_the_pair() {
 
 #[tokio::test]
 async fn t02_custom_names_extensions_and_an_external_sentinel() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f
         .drive
@@ -1525,6 +1545,7 @@ async fn t02_custom_names_extensions_and_an_external_sentinel() {
 
 #[tokio::test]
 async fn b04_converged_versions_refresh_the_verified_mapping() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -1544,6 +1565,7 @@ async fn b04_converged_versions_refresh_the_verified_mapping() {
 
 #[tokio::test]
 async fn b03_selection_replaced_above_a_preserved_parent() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("child");
@@ -1572,6 +1594,7 @@ async fn b03_selection_replaced_above_a_preserved_parent() {
 
 #[tokio::test]
 async fn b06_approved_copy_rechecks_policy_and_cloud_occupancy() {
+    private_volume!();
     for fault in ["policy", "occupied", "both"] {
         let mut case = Recovery::interrupted(false).await;
         let mut r = case.review().await;
@@ -1601,6 +1624,7 @@ async fn b06_approved_copy_rechecks_policy_and_cloud_occupancy() {
 
 #[tokio::test]
 async fn t04_unchanged_filtered_mapping_survives_recovery() {
+    private_volume!();
     for changed in [false, true] {
         let mut f = Fixture::new();
         f.drive = f.drive.with_content("docs", "temp", "work.tmp", "same");
@@ -1642,6 +1666,7 @@ async fn t04_unchanged_filtered_mapping_survives_recovery() {
 
 #[tokio::test]
 async fn t03_former_temporary_mapping_does_not_hide_the_final_save() {
+    private_volume!();
     for (replace, enabled) in [(false, false), (true, false), (true, true)] {
         let mut f = Fixture::new();
         f.drive = f.drive.with_content("docs", "temp", "work.tmp", "draft");
@@ -1676,6 +1701,7 @@ async fn t03_former_temporary_mapping_does_not_hide_the_final_save() {
 
 #[tokio::test]
 async fn t04_filtered_uncertain_create_still_protects_the_moved_source() {
+    private_volume!();
     for replace in [false, true] {
         let f = Fixture::new();
         policy(&f, true, None);
@@ -1709,6 +1735,7 @@ async fn t04_filtered_uncertain_create_still_protects_the_moved_source() {
 
 #[tokio::test]
 async fn t04_manual_retry_requires_the_exact_bound_source() {
+    private_volume!();
     use ports::AccountRepository;
     use revolution_drive_composition::{LocalServices, problems::Request};
     let f = Fixture::new();
@@ -1761,6 +1788,7 @@ async fn t04_manual_retry_requires_the_exact_bound_source() {
 
 #[tokio::test]
 async fn t05_numbered_stream_edit_stays_filtered_across_remount() {
+    private_volume!();
     use ports::StagingArea;
     use revolution_drive_adapter_cache::DiskBlockCache;
     use revolution_drive_adapter_localfs::DiskStaging;
@@ -1830,6 +1858,7 @@ async fn t05_numbered_stream_edit_stays_filtered_across_remount() {
 
 #[tokio::test]
 async fn t04_interruption_before_enqueue_preserves_the_digest_recheck() {
+    private_volume!();
     let f = std::sync::Arc::new(Fixture::new());
     f.pass().await;
     let path = f.mapped("sample");
@@ -1877,6 +1906,7 @@ async fn t04_interruption_before_enqueue_preserves_the_digest_recheck() {
 
 #[tokio::test]
 async fn t06_selection_replaced_during_reviewed_preflight_sends_no_parts() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("child");
@@ -1912,6 +1942,7 @@ async fn t06_selection_replaced_during_reviewed_preflight_sends_no_parts() {
 
 #[tokio::test]
 async fn t05_protected_parent_holds_recovered_stages_and_open_handles() {
+    private_volume!();
     use ports::StagingArea;
     use revolution_drive_adapter_cache::DiskBlockCache;
     use revolution_drive_adapter_localfs::DiskStaging;
@@ -1989,6 +2020,7 @@ async fn t05_protected_parent_holds_recovered_stages_and_open_handles() {
 
 #[tokio::test]
 async fn t03_protected_directory_move_holds_the_mapped_subtree() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let old = [f.evidence("sub"), f.evidence("child")];
@@ -2012,6 +2044,7 @@ async fn t03_protected_directory_move_holds_the_mapped_subtree() {
 
 #[tokio::test]
 async fn t02_selected_descendant_cannot_bypass_a_truncated_protected_ancestor() {
+    private_volume!();
     let f = Fixture::new();
     f.drive.rename(
         "docs",
@@ -2035,6 +2068,7 @@ async fn t02_selected_descendant_cannot_bypass_a_truncated_protected_ancestor() 
 
 #[tokio::test]
 async fn t04_rule_change_precedes_disappearance_of_a_numbered_mapping() {
+    private_volume!();
     use ports::AccountRepository;
     use revolution_drive_adapter_config::TomlAccountRepository;
     use revolution_drive_composition::LocalServices;
@@ -2107,6 +2141,7 @@ async fn t04_rule_change_precedes_disappearance_of_a_numbered_mapping() {
 
 #[tokio::test]
 async fn b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies() {
+    private_volume!();
     let first = format!("{}a", "x".repeat(242));
     let mut second = format!("{}b", "x".repeat(242));
     for collision in [false, true] {
@@ -2175,6 +2210,7 @@ async fn b06_equal_edits_with_a_shared_long_prefix_reserve_distinct_copies() {
 
 #[tokio::test]
 async fn t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f
         .drive
@@ -2218,6 +2254,7 @@ async fn t03_remote_rename_chain_into_a_filtered_path_preserves_every_copy() {
 
 #[tokio::test]
 async fn t04_filtered_generated_shortcut_can_only_return_with_verified_bytes() {
+    private_volume!();
     for edited in [false, true] {
         let mut f = Fixture::new();
         f.drive = f.drive.with_item(
@@ -2281,6 +2318,7 @@ async fn t04_filtered_generated_shortcut_can_only_return_with_verified_bytes() {
 
 #[tokio::test]
 async fn t03_suppressed_folder_move_never_publishes_to_the_previous_parent() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f.drive.with_folder("docs", "private", "Private");
     f.pass().await;
@@ -2325,6 +2363,7 @@ async fn t03_suppressed_folder_move_never_publishes_to_the_previous_parent() {
 
 #[tokio::test]
 async fn up02_stop_before_and_after_binding_keeps_one_identity_across_processes() {
+    private_volume!();
     use std::os::unix::process::ExitStatusExt;
     if std::env::var_os(CHILD).is_some() {
         return worker().await;
@@ -2430,6 +2469,7 @@ async fn up02_stop_before_and_after_binding_keeps_one_identity_across_processes(
 
 #[tokio::test]
 async fn up14_reserved_namesake_blocks_adoption_and_child_upload_after_restart() {
+    private_volume!();
     use std::os::unix::process::ExitStatusExt;
     if std::env::var_os(CHILD).is_some() {
         return worker().await;

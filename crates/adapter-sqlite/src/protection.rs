@@ -203,6 +203,7 @@ mod tests {
     use super::*;
     #[test]
     fn rp06_interrupted_migration_and_retention_images_are_protected_and_counted() {
+        private_volume!();
         use std::os::unix::fs::symlink;
         for class in ["migration", "retention"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -253,6 +254,7 @@ mod tests {
     }
     #[test]
     fn rp05_growth_is_diagnostic_and_counts_physical_files_once() {
+        private_volume!();
         for d in [-1, 0, 1] {
             let low = (512 * MIB).checked_add_signed(d).unwrap();
             let high = (1024 * MIB).checked_add_signed(d).unwrap();
@@ -299,6 +301,7 @@ mod tests {
 
     #[test]
     fn rp05_outstanding_claims_are_distinct_from_stored_and_incident_bytes() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         // Use a private shared ledger for two real profiles. A held lease
         // must be reported as unavailable, even when held by the other

@@ -594,6 +594,7 @@ mod tests {
 
     #[test]
     fn removed_before_receipt_and_damaged_projection_survive_restart() {
+        private_volume!();
         let (dir, index) = open();
         let a = AccountId::new("ana");
         let target = item("late", "root", ItemKind::Folder);
@@ -684,6 +685,7 @@ mod tests {
 
     #[test]
     fn invalid_projection_cannot_replace_the_last_complete_index() {
+        private_volume!();
         let (dir, index) = open();
         let account = AccountId::new("ana");
         let parent = DriveItemId::new("docs");
@@ -771,6 +773,7 @@ mod tests {
 
     #[test]
     fn keeps_every_item_as_drive_reported_it() {
+        private_volume!();
         let (_dir, index) = open();
         let ana = AccountId::new("ana");
         assert_eq!(index.status(&ana).unwrap(), None);
@@ -820,6 +823,7 @@ mod tests {
 
     #[test]
     fn changes_report_the_folders_they_touch() {
+        private_volume!();
         let (_dir, index) = open();
         let ana = AccountId::new("ana");
         let a = item("a", "docs", ItemKind::Folder);
@@ -874,6 +878,7 @@ mod tests {
 
     #[test]
     fn rebuilding_and_forgetting_replace_only_that_account() {
+        private_volume!();
         let (_dir, index) = open();
         let (ana, bob) = (AccountId::new("ana"), AccountId::new("bob"));
         let now = SystemTime::now();
@@ -926,6 +931,7 @@ mod tests {
 
     #[test]
     fn local_names_survive_rebuilds_and_go_with_the_account() {
+        private_volume!();
         let (_dir, index) = open();
         let (ana, bob) = (AccountId::new("ana"), AccountId::new("bob"));
         let (docs, other) = (DriveItemId::new("docs"), DriveItemId::new("other"));

@@ -1,5 +1,9 @@
 //! Sync state, and the index of streamed Drives, in SQLite databases.
 
+#[cfg(test)]
+#[macro_use]
+mod test_volume;
+
 mod backup;
 #[cfg(test)]
 mod checks;
@@ -375,6 +379,7 @@ mod tests {
 
     #[test]
     fn stores_items_per_account_with_exact_times() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = SqliteSyncState::open(&dir.path().join("nested/state.sqlite3")).unwrap();
         let (ana, bob) = (AccountId::new("ana"), AccountId::new("bob"));
@@ -397,6 +402,7 @@ mod tests {
 
     #[test]
     fn lock_is_exclusive_until_dropped() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
         // Two handles, as two processes would have.
@@ -416,6 +422,7 @@ mod tests {
 
     #[test]
     fn stores_change_feed_cursor() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = SqliteSyncState::open(&dir.path().join("state.sqlite3")).unwrap();
         let ana = AccountId::new("ana");
@@ -427,6 +434,7 @@ mod tests {
 
     #[test]
     fn upgrades_databases_without_inodes() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
         Connection::open(&path)
@@ -452,6 +460,7 @@ mod tests {
 
     #[test]
     fn state_survives_reopening() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
         SqliteSyncState::open(&path)

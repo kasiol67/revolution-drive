@@ -1386,6 +1386,7 @@ mod retry_tests {
 
     #[test]
     fn rp05_repeat_decision_checks_the_total_before_preserving_and_reuses_after_restart() {
+        private_volume!();
         use crate::{segments::FAULT, storage};
         use revolution_drive_application::ports::Reviewed;
         use std::fs;
@@ -1468,6 +1469,7 @@ mod retry_tests {
     }
     #[test]
     fn rp05_metadata_failure_holds_the_profile_before_any_transfer() {
+        private_volume!();
         use crate::segments::FAULT;
         use revolution_drive_application::ports::Reviewed;
         let base = tempfile::tempdir().unwrap();
@@ -1497,6 +1499,7 @@ mod retry_tests {
 
     #[test]
     fn rp05_reviewed_sibling_and_download_use_the_actual_destination_volume() {
+        private_volume!();
         use crate::{segments::FAULT, storage};
         use std::os::unix::fs::MetadataExt;
         let volume = tempfile::tempdir().unwrap();
@@ -1561,6 +1564,7 @@ mod retry_tests {
 
     #[test]
     fn rp05_conflict_copy_cannot_spend_another_profiles_claim() {
+        private_volume!();
         use crate::{segments::FAULT, storage};
         use revolution_drive_application::ports::Reviewed;
         let volume = tempfile::tempdir().unwrap();
@@ -1627,6 +1631,7 @@ mod retry_tests {
 
     #[test]
     fn q02_fractional_retry_never_runs_early_in_another_worker_or_after_restart() {
+        private_volume!();
         use std::time::Duration;
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(tmp.path()).unwrap().0;
@@ -1686,6 +1691,7 @@ mod retry_tests {
     }
     #[test]
     fn q02_mirror_timer_combines_retry_and_shared_deadlines_after_restart() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(tmp.path()).unwrap().0;
         let a = AccountId::new("one");
@@ -1741,6 +1747,7 @@ mod retry_tests {
 
     #[test]
     fn throttled_preflight_is_retryable_without_recording_a_send() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owner = AccountId::new("one");
@@ -1787,6 +1794,7 @@ mod retry_tests {
     }
     #[test]
     fn up16_generated_id_cannot_claim_a_prior_subtree_after_projection_loss() {
+        private_volume!();
         for action in ["stream-trash", "stream-replace"] {
             for same in [true, false] {
                 let tmp = tempfile::tempdir().unwrap();
@@ -1829,6 +1837,7 @@ mod retry_tests {
 
     #[test]
     fn up03_server_error_persists_the_later_provider_or_shared_deadline() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owner = AccountId::new("one");
@@ -1864,6 +1873,7 @@ mod retry_tests {
 
     #[test]
     fn up03_session_probes_share_the_original_budget_across_restart() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
         let owner = AccountId::new("one");
@@ -1899,6 +1909,7 @@ mod retry_tests {
     }
     #[test]
     fn up04_budget_is_terminal_in_the_same_commit_and_after_replay() {
+        private_volume!();
         use crate::{backup, profile::Installation, schema::Kind, segments, storage};
         for action in ["stream-create", "stream-mkdir", "stream-update"] {
             let d = tempfile::tempdir().unwrap();
@@ -1968,6 +1979,7 @@ mod retry_tests {
 
     #[test]
     fn up12_manual_verification_at_full_admission_keeps_earlier_claims_active() {
+        private_volume!();
         use crate::{SyncStateStore, segments::FAULT, storage};
         for update in [false, true] {
             let d = tempfile::tempdir().unwrap();
@@ -2092,6 +2104,7 @@ mod retry_tests {
 
     #[test]
     fn deadlines_survive_restart_and_uncertain_rounds_cannot_write() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let owner = AccountId::new("one");
         let intent = Intent::provider(
@@ -2180,6 +2193,7 @@ mod retry_tests {
 
     #[test]
     fn capacity_pause_and_permanent_refusal_do_not_grant_extra_attempts() {
+        private_volume!();
         let dir = tempfile::tempdir().unwrap();
         let owner = AccountId::new("two");
         let state = crate::Profile::initialize(dir.path()).unwrap().0;
@@ -2231,6 +2245,7 @@ mod retry_tests {
 
 #[test]
 fn mirror_source_envelopes_fail_closed() {
+    private_volume!();
     for malformed in [
         "mirror-source",
         "mirror-source/2/1/2/3/old",

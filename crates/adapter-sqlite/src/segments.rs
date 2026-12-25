@@ -1949,6 +1949,7 @@ mod tests {
     use tempfile::tempdir;
     #[test]
     fn rp05_native_page_limit_guards_growth_even_without_a_known_large_text_field() {
+        private_volume!();
         let volume = tempdir().unwrap();
         let own = tempfile::tempdir_in(volume.path()).unwrap();
         let peer = tempfile::tempdir_in(volume.path()).unwrap();
@@ -1981,6 +1982,7 @@ mod tests {
     }
     #[test]
     fn j1_fixed_format_rejects_bad_frames() {
+        private_volume!();
         let bytes = frame(1, &300u32).unwrap();
         let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(
@@ -2013,6 +2015,7 @@ mod tests {
     }
     #[test]
     fn j3_snapshot_and_writer_serialize_at_cut() {
+        private_volume!();
         // These fixtures remove or replace distinct physical files.
         FAULT.set("rotate");
         for step in ["snapshot", "manifest", "journal-floor", "journal-retired"] {
@@ -2068,6 +2071,7 @@ mod tests {
     }
     #[test]
     fn j4_manual_anchor_pins_then_releases_old_prefix() {
+        private_volume!();
         // These fixtures remove or replace distinct physical files.
         FAULT.set("rotate");
         let d = tempdir().unwrap();
@@ -2155,6 +2159,7 @@ mod tests {
     }
     #[test]
     fn j5_short_write_or_lost_flush_never_authorizes_dispatch() {
+        private_volume!();
         let tmp = tempdir().unwrap();
         let state = Profile::initialize(tmp.path()).unwrap().0;
         let mut b = storage::read::<Installation>(&tmp.path().join("installation.json"))
@@ -2227,6 +2232,7 @@ mod tests {
     }
     #[test]
     fn up16_failed_binding_never_opens_a_transport_or_substitutes_an_id() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let owner = AccountId::new("one");
         let parent = crate::DriveItemId::new("parent");
@@ -2276,6 +2282,7 @@ mod tests {
     }
     #[test]
     fn j6_pre_journal_cut_is_never_invented() {
+        private_volume!();
         let d = tempfile::Builder::new()
             .prefix("rd-worker-")
             .tempdir()
@@ -2330,6 +2337,7 @@ mod tests {
     }
     #[test]
     fn j7_gaps_torn_frames_and_marker_rollback_are_not_polls() {
+        private_volume!();
         // These fixtures remove or replace distinct physical files.
         FAULT.set("rotate");
         // Two clients remain open while the interior disappears. A

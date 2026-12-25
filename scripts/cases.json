@@ -2307,7 +2307,8 @@
       "revolution_drive_adapter_sqlite/recovery::rp05_late_retention_deferral_retries_without_stranding_the_marker",
       "revolution_drive_adapter_sqlite/protection::tests::rp06_interrupted_migration_and_retention_images_are_protected_and_counted",
       "revolution_drive_adapter_sqlite/storage::rp05_migration_guards_trial_and_live_commits_and_preserves_a_sibling",
-      "revolution_drive_adapter_sqlite/checks::rp05_activation_protects_the_transaction_and_the_sibling_claim"
+      "revolution_drive_adapter_sqlite/checks::rp05_activation_protects_the_transaction_and_the_sibling_claim",
+      "revolution_drive_adapter_sqlite/storage::rp05_disposable_cases_isolate_claims_and_keep_shared_volume_holds"
     ],
     "gap": "Exercise competing processes, quota and reconciliation on multiple volumes."
   },

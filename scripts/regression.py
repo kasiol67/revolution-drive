@@ -74,6 +74,13 @@ def identity(sha, digest):
                 workflow=env["GITHUB_WORKFLOW_REF"])
 
 
+def local_options(env):
+    # Local acceleration is opt-in and disabled in CI.
+    if env.get("GITHUB_ACTIONS") or env.get("CI") or env.get("RD_HOSTED_BOOTSTRAP") == "1":
+        return False, False
+    return bool(env.get("RD_TARGET") and env.get("RD_LOCAL_INCREMENTAL") == "1"), bool(env.get("RD_REPORT"))
+
+
 def run(work):
     snapshot = work / "src"
     head = git("rev-parse", "HEAD").decode().strip()
@@ -150,9 +157,14 @@ def run(work):
             sysroot=str(rust)
         args += ["--ro-bind", sysroot, "/rust"]
         tools = "/rust/bin:" + tools
+    incremental, timing = local_options(os.environ)
+    incremental = incremental and (target.stat().st_mode & 0o077) == 0
+    if timing:
+        print(f"Local build | persistent target={bool(os.environ.get('RD_TARGET'))} | incremental={incremental}", flush=True)
+        args += ["--setenv", "RD_LOCAL_TIMINGS", "1"]
     env = dict(PATH=tools, HOME="/home/test", CARGO_HOME="/cargo", CARGO_TARGET_DIR="/target",
                CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="3", CARGO_PROFILE_DEV_DEBUG="0",
-               CARGO_INCREMENTAL="0", XDG_RUNTIME_DIR="/run/test", XDG_DATA_HOME="/home/test/data",
+               CARGO_INCREMENTAL="1" if incremental else "0", XDG_RUNTIME_DIR="/run/test", XDG_DATA_HOME="/home/test/data",
                XDG_CACHE_HOME="/home/test/cache", XDG_CONFIG_HOME="/home/test/config",
                LANG="C.UTF-8", GTK_A11Y="none", GSK_RENDERER="cairo", RD_SEED=str(SEED),
                PYTHONDONTWRITEBYTECODE="1")
@@ -207,7 +219,7 @@ def collect():
         path.touch(mode=0o600, exist_ok=False)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             stream.write(data)
-    print(evidence.summary(verified), flush=True)
+    print(evidence.summary(verified, brief=local_options(os.environ)[1]), flush=True)
     if destination:
         Path(stream.name).replace(path)
     return code

@@ -68,9 +68,14 @@ Apply all rules below together. The decision to build a Flatpak never changes th
 
 - **Codex MUST work exclusively in the `kasiol67/revolution-drive` repository.**
 - Canonical repository: https://github.com/kasiol67/revolution-drive
-- Before modifying files or performing Git operations, verify that the `origin` fetch and push URLs identify this repository. Accept both HTTPS and SSH.
+- Before edits or Git operations, inspect all local `origin` fetch and push URLs without network access. Accept SSH or HTTPS URL syntax only as repository identity. Never print embedded credentials or probe either transport.
 - If the repository identity cannot be verified or differs from the expected repository, stop and notify the owner.
 - Apply this restriction to all subagents and GitHub operations.
+
+### GitHub plugin required for remote work
+
+- **From the first remote operation, Codex and its subagents MUST use only the installed GitHub plugin for GitHub reads and authorized writes.** Follow [the handoff procedure](docs/github.md#codex-remote-operations). Local Git is for offline work. Do not try HTTPS or SSH Git transport, a dry-run push, `gh`, direct API calls or alternative credentials, even when the plugin lacks an operation.
+- If unavailable, identify the missing capability, preserve local work and continue independent local checks. Never infer remote success. All existing scope, review and branch restrictions apply. This instruction governs Codex sessions, leaving the owner's tools and GitHub Actions unchanged.
 
 ### Run the full regression suite after every change
 
@@ -130,7 +135,13 @@ Always apply this `AGENTS.md` and any applicable instructions for the paths you 
 
 - Start with the task, changed paths and targeted searches. Read only the relevant headings, sections or code ranges. Expand to related files only when needed to understand dependencies, risks or failures. Avoid repository-wide reviews unless the task calls for one.
 - Reuse unchanged material already available in the current context. Reopen only the necessary portions if the file changed, the context is missing or the earlier excerpt is insufficient.
-- For routine regression runs, execute the full command above directly. Read its exit status and concise summary, including case counts and skips. Inspect detailed, redacted logs only for failures or incomplete results, starting with the affected case. **Lazy loading never reduces test coverage or frequency.** The runner may read all inputs needed for full validation.
+- Run the full command above directly. Follow [local regression reporting](docs/tests.md#local-regression-reporting). Keep full evidence private and pass concise results between roles. **Lazy loading never reduces test coverage or frequency.** Expand relevant evidence whenever a check, review or decision requires it.
+
+### Plan and verify one change at a time
+
+- Plan one behavior or policy change per patch. Include its required tests, inventories, translations and documentation together where applicable. Check the proposed patch before applying it. Never bundle unrelated work or defer regression across separate edits. Every application or subsequent correction immediately triggers the full suite. Preserve required index and revision checks. Never repeat an unchanged valid run just to obtain a summary. Rerun whenever required by policy, changed inputs, invalid evidence or a demonstrated reliability issue.
+- Resolve in-scope defects. Report unrelated ideas once for later consideration. Escalate any blocking risk or conflicting requirement under the existing rules. Avoid new benchmarks, features or reports outside the agreed scope.
+- While inputs are frozen, use spare time for read-only analysis. Keep the single writer paused through validation. Give agents a focused question and evidence references. For long tasks, maintain a short private POSTEP-PL.md outside Git. Update it after each run or review with the verified input, decision, blocker and next action. Link detailed records instead of repeating them.
 
 ### Subagent workflow for Revolution Drive
 
@@ -138,8 +149,8 @@ This section applies to the primary Codex thread. Subagents follow their assigne
 
 1. For every task that will modify the repository, including changes to docs, CI, packaging or tests, explicitly spawn `impact_analysis` before the first edit. Wait for its scope, acceptance criteria, risk flags and relevant sources. Reassess if the scope changes. For questions and read-only analysis, delegate only when useful.
 2. Select the affected specialists below. Give each a question, relevant source paths, ownership boundaries, expected evidence and a stop condition. Read only the needed sections. Keep up to three subagent threads open at once. Close completed threads to free capacity. Parallelize analysis. Assign a single active writer for the shared working tree. The primary thread may implement simple changes itself.
-3. For each edit, including a fix, test update or documentation change, pause all writes and explicitly spawn or resume `integration_tests` on the current working tree. Wait for a complete run before the next edit. A running test never covers subsequent edits. Route defects to the writer. New coverage must be implemented by the writer or coordinator, separate from independent validation. Follow the first-setup procedure when checks are missing. Never declare a missing or incomplete suite successful.
-4. On the final candidate, explicitly spawn a fresh `contract_review` independent of the author. Give it the task, governing requirements, base and full candidate diff or paths. It may run alongside the last full test and a required final security review on the same frozen inputs. Wait for all results. Repeat validation on the new candidate after any correction.
+3. After each edit, freeze all writes and explicitly resume the same `integration_tests` agent when available with current instructions. Otherwise spawn it afresh. Require a new complete run on the exact current inputs. Never reuse results. Follow the [local build and reporting procedure](docs/tests.md#local-regression-reporting). Wait for verification before the next edit. Route defects to the writer. New coverage belongs to the writer or coordinator, separate from independent validation. Follow the first-setup procedure when checks are missing. Never declare a missing or incomplete suite successful.
+4. Reserve full final reviews for a candidate that meets the task criteria. Collect related issues in one review, use focused analysis during development and never suppress a blocker. For the final candidate, explicitly spawn a fresh independent `contract_review` and any required fresh `security` review. Give each the task, governing requirements, base and full candidate diff or paths. Run them alongside the final regression on identical frozen inputs when capacity and independence permit. Wait for every result. After a correction repeat full regression and renew all required final reviews on the corrected candidate.
 5. The coordinator verifies results, resolves disagreements against approved requirements, checks affected documentation and reports the tested revision, agents used, decisions, remaining risks and evidence. A failed or missing required review, incomplete test run or stale result blocks completion and merge. If the test agent cannot run, the coordinator must still run the full suite safely, disclose the missing role and retry that role when available. Report any unavailable role, model or reasoning level. Do not silently substitute models or claim an unperformed review.
 6. CI independently runs the full suite on every PR revision and every push to `dev`. The owner or the coordinator may request a preview. Subagents report the need to the coordinator. Follow the [Flatpak policy](#flatpak-is-the-primary-delivery-format). Only the owner promotes to `main` and authorizes public releases. Real Google login is a separate manual developer test. Codex and CI must never access a real account.
 

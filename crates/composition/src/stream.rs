@@ -564,6 +564,7 @@ pub fn is_empty_dir(path: &Path) -> bool {
 
 #[test]
 fn refresh_warnings_track_revocation_and_clear_independently_of_mounts() {
+    private_volume!();
     use crate::problems::{Category, Request};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::{AppError, ports::PortError};

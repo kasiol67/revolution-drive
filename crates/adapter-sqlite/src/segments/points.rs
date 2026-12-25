@@ -582,6 +582,7 @@ mod tests {
     use crate::{AccountId, Profile, SyncStateStore};
     #[test]
     fn rp01_independent_thresholds_and_missed_ticks() {
+        private_volume!();
         let mut policy = Policy {
             captured: 1000,
             ..Default::default()
@@ -606,6 +607,7 @@ mod tests {
     }
     #[test]
     fn rp02_failed_due_backup_never_charges_a_dispatch() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -642,6 +644,7 @@ mod tests {
     }
     #[test]
     fn rp02_post_commit_capture_failure_does_not_reverse_the_receipt() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -677,6 +680,7 @@ mod tests {
     }
     #[test]
     fn j7_accounting_after_audit_cannot_suppress_retained_chain_damage() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -717,6 +721,7 @@ mod tests {
     }
     #[test]
     fn j7_maintenance_as_first_observer_persists_the_hold() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let writer = Profile::initialize(root).unwrap().0;
@@ -738,6 +743,7 @@ mod tests {
     }
     #[test]
     fn j7_newest_interior_damage_latches_even_after_restoring_bytes() {
+        private_volume!();
         for before_claim in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -768,6 +774,7 @@ mod tests {
 
     #[test]
     fn rp07_newer_verified_source_replaces_broken_coverage_on_approval() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -806,6 +813,7 @@ mod tests {
 
     #[test]
     fn j7_unconsumed_review_grants_pin_the_cut_and_bind_the_snapshot() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -841,6 +849,7 @@ mod tests {
 
     #[test]
     fn j7_shared_join_and_dispatch_latch_a_damaged_tip_or_coverage_before_poll() {
+        private_volume!();
         for damage in ["tip", "json", "sqlite3"] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -888,6 +897,7 @@ mod tests {
 
     #[test]
     fn j7_rejected_coverage_in_diagnostics_latches_both_handles() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let first = Profile::initialize(root).unwrap().0;
@@ -920,6 +930,7 @@ mod tests {
     }
     #[test]
     fn j7_conflict_can_still_resolve_after_independent_admission_stops() {
+        private_volume!();
         use revolution_drive_application::ports::Journal;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -964,6 +975,7 @@ mod tests {
     }
     #[test]
     fn j7_conflict_without_pending_operation_pins_retirement() {
+        private_volume!();
         use revolution_drive_application::ports::Journal;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1007,6 +1019,7 @@ mod tests {
 
     #[test]
     fn j7_open_dependency_cannot_be_hidden_by_a_matching_snapshot() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1063,6 +1076,7 @@ mod tests {
 
     #[test]
     fn j7_damage_at_the_exact_technical_cut_requires_exclusive_restart() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let first = Profile::initialize(root).unwrap().0;
@@ -1092,6 +1106,7 @@ mod tests {
     }
     #[test]
     fn j7_observed_damage_holds_existing_clients_before_the_deadline() {
+        private_volume!();
         for diagnostic in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -1125,6 +1140,7 @@ mod tests {
 
     #[test]
     fn j7_lost_newest_group_cannot_erase_the_independent_witness() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1160,6 +1176,7 @@ mod tests {
 
     #[test]
     fn rp05_waiting_image_does_not_consume_a_reserved_receipt() {
+        private_volume!();
         use revolution_drive_application::ports::{Intent, Journal};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1216,6 +1233,7 @@ mod tests {
     }
     #[test]
     fn rp05_pre_copy_refusal_is_retryable_and_recovery_freezes_overdue_audit() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1259,6 +1277,7 @@ mod tests {
     }
     #[test]
     fn j7_cold_start_checks_covered_bytes_even_with_a_newer_image() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1312,6 +1331,7 @@ mod tests {
     }
     #[test]
     fn j7_archive_deadline_and_exclusive_restart() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1353,6 +1373,7 @@ mod tests {
     }
     #[test]
     fn rp05_refused_audit_timestamp_does_not_move_the_deadline() {
+        private_volume!();
         let volume = tempfile::tempdir().unwrap();
         let own = tempfile::tempdir_in(volume.path()).unwrap();
         let root = own.path();
@@ -1379,6 +1400,7 @@ mod tests {
     }
     #[test]
     fn j7_background_cycle_rechecks_coverage_and_never_renews_a_partial_scan() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let state = Profile::initialize(root).unwrap().0;
@@ -1416,6 +1438,7 @@ mod tests {
 
     #[test]
     fn j7_starved_audit_restarts_on_new_coverage_and_never_renews_a_damaged_range() {
+        private_volume!();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s = Profile::initialize(root).unwrap().0;
@@ -1469,6 +1492,7 @@ mod tests {
     }
     #[test]
     fn j7_audit_clock_and_sleep() {
+        private_volume!();
         let p = Policy {
             audit: 1100,
             uptime: 400,

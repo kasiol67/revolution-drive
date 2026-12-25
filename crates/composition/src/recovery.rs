@@ -478,6 +478,7 @@ impl Setup {
 
 #[test]
 fn fresh_locations_are_checked_again_for_every_account() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_domain::{AccountId, Email};
     use std::fs;

@@ -14,6 +14,13 @@ After the one-time import, develop only from this repository. For routine work u
 
 The original repository has no role in ongoing development. Do not configure a second remote for updates, use GitHub's **Sync fork** action, fetch new versions, import later commits or rebuild by applying local patches to a fresh copy. A GitHub fork relationship, if present, records ancestry only. Updates to Rust crates, SDKs and tools go through ordinary Revolution Drive PRs.
 
+## Codex remote operations
+
+1. Inspect local Git state offline, including every configured fetch and push URL, branch, HEAD, diff and index. Check the owner and repository without displaying credentials. Use the installed GitHub plugin immediately for remote state, objects, PRs, Actions and allowed writes. Confirm repository, PR number, source repository, head branch and SHA, base and draft status before changes. A local tracking ref is only a local observation.
+2. Keep offline status, diffs, history, tests, staging and authorized local commits in the working copy. For remote operations never run network Git commands such as fetch, pull, push, ls-remote, dry runs or SSH probes. Do not fall back to a GitHub CLI, browser, raw HTTP requests, other credentials or configuration changes. This policy applies to Codex and its agents. Existing CI checkout and owner workflows stay unchanged.
+3. Before an authorized publication, verify the expected remote parent again. Send only reviewed paths using a plugin operation that preserves the complete intended tree, executable modes and deletions. Require a safe, non-forced update based on the verified tip. If the plugin creates a different commit, verify its full tree, parentage and message, preserve the local commit and report both IDs. Use one authoritative commit when supported. Never substitute a different revision in test evidence.
+4. Verify the resulting tip, PR and actual workflow attempt through the plugin, including the tested merge and both verdicts. If a response is lost, read back before retrying. On divergence, missing capability, insufficient authorization or uncertain state, leave the affected operation pending. Preserve the local state and report the exact gap. Continue independent work. Do not manufacture Git metadata or claim local and remote alignment without evidence.
+
 ## Daily development
 
 | Stage | Responsibility | Required outcome |
@@ -127,7 +134,7 @@ The authenticated ruleset read showed no bypass on shared branch protection. The
 
 ### Repeat verification
 
-Read the branch protection flags and the linked GitHub endpoints using GET only. Compare the effective policies, source of the required check, exact PR revision, reviewer, branch type and administrator bypass setting. Record unavailable fields and distinguish owner confirmation from independent evidence. Do not fetch secrets. Do not change settings to match local files.
+Verify protection settings read-only. Codex uses the GitHub plugin exclusively. The linked endpoints are references for owner verification. Report fields the plugin cannot read. Compare the effective policies, source of the required check, exact PR revision, reviewer, branch type and administrator bypass setting. Record unavailable fields and distinguish owner confirmation from independent evidence. Do not fetch secrets. Do not change settings to match local files.
 
 [dev.json](github/dev.json), [main.json](github/main.json) and [production.json](github/production.json) contain inert test expectations. CI01 and CI06 compare those expectations with the workflows offline. They cannot establish live enforcement. Repeat the [complete suite](tests.md) after every change. Verify real integrated and preview runs separately when those events occur.
 

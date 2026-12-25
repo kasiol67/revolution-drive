@@ -1,4 +1,8 @@
 //! Exercise the real Mirror worker against disk, migrated SQLite and simulated Drive.
+#[macro_use]
+#[path = "../../adapter-sqlite/src/test_volume.rs"]
+mod test_volume;
+
 use revolution_drive_adapter_config::TomlSettingsRepository;
 use revolution_drive_adapter_localfs::Filesystem;
 use revolution_drive_adapter_sqlite::SqliteSyncState;
@@ -140,6 +144,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn fs01_real_bytes_and_mappings() {
+    private_volume!();
     for (name, data) in [
         ("empty", b"".as_slice()),
         ("binary", b"\0\xff\xfe"),
@@ -169,6 +174,7 @@ async fn fs01_real_bytes_and_mappings() {
 
 #[tokio::test]
 async fn fs02_remote_replay() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     f.check("sample", "résumé.txt", b"first");
@@ -182,6 +188,7 @@ async fn fs02_remote_replay() {
 
 #[tokio::test]
 async fn fs03_nested_moves() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     fs::rename(f.root.join("résumé.txt"), f.root.join("Sub/local")).unwrap();
@@ -201,6 +208,7 @@ async fn fs03_nested_moves() {
 
 #[tokio::test]
 async fn fs04_atomic_save() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.root.join("résumé.txt");
@@ -225,6 +233,7 @@ async fn fs04_atomic_save() {
 
 #[tokio::test]
 async fn tr01_trash_then_restore() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let evidence = f.evidence("sample");
@@ -244,6 +253,7 @@ async fn tr01_trash_then_restore() {
 
 #[tokio::test]
 async fn tr02_folder_is_one_mutation() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let evidence = f.evidence("sub");
@@ -255,6 +265,7 @@ async fn tr02_folder_is_one_mutation() {
 
 #[tokio::test]
 async fn ex01_protect_edits_across_reopen() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     fs::write(f.root.join("résumé.txt"), b"local change").unwrap();
@@ -286,6 +297,7 @@ async fn ex01_protect_edits_across_reopen() {
 
 #[tokio::test]
 async fn fs09_duplicate_survivors_and_other_account() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f
         .drive
@@ -339,6 +351,7 @@ async fn fs09_duplicate_survivors_and_other_account() {
 
 #[tokio::test]
 async fn ex01_equal_size_and_timestamp_do_not_prove_clean_content() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -356,6 +369,7 @@ async fn ex01_equal_size_and_timestamp_do_not_prove_clean_content() {
 
 #[tokio::test]
 async fn tr05_foreign_confirmation_and_symlink_are_not_deletions() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let mut evidence = f.evidence("sample");
@@ -374,6 +388,7 @@ async fn tr05_foreign_confirmation_and_symlink_are_not_deletions() {
 
 #[tokio::test]
 async fn ex04_remote_removal_preserves_local_edit_and_identity() {
+    private_volume!();
     for (excluded, selected) in [(true, "docs"), (true, "root"), (false, "docs")] {
         let f = Fixture::new();
         f.pass().await;
@@ -416,6 +431,7 @@ async fn ex04_remote_removal_preserves_local_edit_and_identity() {
 
 #[tokio::test]
 async fn ex01_replaced_entries_survive_cleanup() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -439,6 +455,7 @@ async fn ex01_replaced_entries_survive_cleanup() {
 
 #[tokio::test]
 async fn fs08_remote_update_never_traverses_a_replaced_parent() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let sub = f.root.join("Sub");
@@ -464,6 +481,7 @@ async fn fs08_remote_update_never_traverses_a_replaced_parent() {
 
 #[tokio::test]
 async fn cf01_reselection_never_overwrites_or_uploads_divergent_edits() {
+    private_volume!();
     for identical_timestamp in [true, false] {
         let f = Fixture::new();
         f.pass().await;
@@ -513,6 +531,7 @@ async fn cf01_reselection_never_overwrites_or_uploads_divergent_edits() {
 
 #[tokio::test]
 async fn gd05_ordinary_office_file_does_not_replace_native_document() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f
         .drive
@@ -543,6 +562,7 @@ async fn gd05_ordinary_office_file_does_not_replace_native_document() {
 
 #[tokio::test]
 async fn lc07_replay_actions_under_two_languages() {
+    private_volume!();
     let mut traces = Vec::new();
     let mut labels = Vec::new();
     for lang in ["pl", "en-US"] {
@@ -606,6 +626,7 @@ impl ports::CredentialStore for LockedStore {
 
 #[tokio::test]
 async fn au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     fs::write(f.mapped("sample"), b"pending").unwrap();
@@ -627,6 +648,7 @@ async fn au04_locked_store_blocks_reopened_worker_without_refresh_or_fallback() 
 
 #[tokio::test]
 async fn tr02_moved_in_child_invalidates_folder_confirmation() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let evidence = f.evidence("sub");
@@ -649,6 +671,7 @@ async fn tr02_moved_in_child_invalidates_folder_confirmation() {
 
 #[tokio::test]
 async fn ex04_renamed_edit_is_not_a_new_upload() {
+    private_volume!();
     for selected in ["docs", "root"] {
         for (atomic, before) in [(false, false), (true, false), (false, true), (true, true)] {
             let f = Fixture::new();
@@ -699,6 +722,7 @@ async fn ex04_renamed_edit_is_not_a_new_upload() {
 }
 #[tokio::test]
 async fn tr02_skipped_shortcut_prevents_trashing_its_parent() {
+    private_volume!();
     let mut f = Fixture::new();
     f.pass().await;
     let evidence = f.evidence("sub");
@@ -726,6 +750,7 @@ async fn tr02_skipped_shortcut_prevents_trashing_its_parent() {
 
 #[tokio::test]
 async fn ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f.drive.with_item(
         "docs",
@@ -769,6 +794,7 @@ async fn ex01_an_edited_shortcut_never_becomes_a_cleanup_baseline() {
 
 #[tokio::test]
 async fn ex04_renamed_edit_and_unrelated_replacement_are_both_held() {
+    private_volume!();
     for selected in ["docs", "root"] {
         for remote_removed in [true, false] {
             for atomic in [true, false] {
@@ -831,6 +857,7 @@ async fn ex04_renamed_edit_and_unrelated_replacement_are_both_held() {
 
 #[tokio::test]
 async fn ex03_matching_metadata_alone_never_rebinds_a_replacement() {
+    private_volume!();
     for identical in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -890,6 +917,7 @@ async fn ex03_matching_metadata_alone_never_rebinds_a_replacement() {
 
 #[tokio::test]
 async fn ex03_remote_rename_does_not_authorize_an_unrelated_local_file() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -920,6 +948,7 @@ async fn ex03_remote_rename_does_not_authorize_an_unrelated_local_file() {
 
 #[tokio::test]
 async fn ex03_cleanup_error_revokes_write_authority_before_reselection() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("sample");
@@ -952,6 +981,7 @@ async fn ex03_cleanup_error_revokes_write_authority_before_reselection() {
 
 #[tokio::test]
 async fn tr02_moved_out_child_blocks_parent_trash_and_new_upload() {
+    private_volume!();
     for (replace, occupied) in [(false, false), (true, false), (false, true), (true, true)] {
         let f = Fixture::new();
         f.pass().await;
@@ -997,6 +1027,7 @@ async fn tr02_moved_out_child_blocks_parent_trash_and_new_upload() {
 
 #[tokio::test]
 async fn ex04_narrow_selection_preserves_a_renamed_edit() {
+    private_volume!();
     for removed in [true, false] {
         let f = Fixture::new();
         f.pass().await;
@@ -1032,6 +1063,7 @@ async fn ex04_narrow_selection_preserves_a_renamed_edit() {
 
 #[tokio::test]
 async fn ex04_empty_narrow_scan_does_not_forget_a_moved_edit() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.mapped("child");
@@ -1063,6 +1095,7 @@ async fn ex04_empty_narrow_scan_does_not_forget_a_moved_edit() {
 
 #[tokio::test]
 async fn ex04_recreated_path_cannot_authorize_another_id() {
+    private_volume!();
     for removed in [true, false] {
         let f = Fixture::new();
         f.pass().await;
@@ -1105,6 +1138,7 @@ async fn ex04_recreated_path_cannot_authorize_another_id() {
 
 #[tokio::test]
 async fn fs03_occupied_move_is_neither_a_deletion_nor_an_update() {
+    private_volume!();
     use std::os::unix::fs::MetadataExt;
     for (replace, recreate, reuse) in [
         (false, false, false),
@@ -1162,6 +1196,7 @@ async fn fs03_occupied_move_is_neither_a_deletion_nor_an_update() {
 
 #[tokio::test]
 async fn fs03_atomic_save_then_unmapped_move_keeps_the_source() {
+    private_volume!();
     for confirmed in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -1191,6 +1226,7 @@ async fn fs03_atomic_save_then_unmapped_move_keeps_the_source() {
 
 #[tokio::test]
 async fn fs03_cross_root_move_and_replacement_preserve_the_original_id() {
+    private_volume!();
     use std::os::unix::fs::MetadataExt;
     for (atomic, reuse, collision, recreate) in [
         (false, false, false, true),
@@ -1266,6 +1302,7 @@ async fn fs03_cross_root_move_and_replacement_preserve_the_original_id() {
 
 #[tokio::test]
 async fn fs04_equal_metadata_replacement_verifies_bytes_before_rebinding() {
+    private_volume!();
     use std::os::unix::fs::MetadataExt;
     for identical in [true, false] {
         let f = Fixture::new();
@@ -1309,6 +1346,7 @@ async fn fs04_equal_metadata_replacement_verifies_bytes_before_rebinding() {
 
 #[tokio::test]
 async fn fs04_missing_remote_digest_defers_the_replacement() {
+    private_volume!();
     for bytes in [b"first", b"other"] {
         let mut f = Fixture::new();
         // Keep the fake media bytes but model a listing with no checksum.
@@ -1339,6 +1377,7 @@ async fn fs04_missing_remote_digest_defers_the_replacement() {
 
 #[tokio::test]
 async fn au05_disconnect_cannot_retarget_pending_edit() {
+    private_volume!();
     use ports::{AccountRepository, CredentialStore, RefreshToken};
     use revolution_drive_application::use_cases::RemoveAccount;
     let f = Fixture::new();
@@ -1412,6 +1451,7 @@ async fn au05_disconnect_cannot_retarget_pending_edit() {
 
 #[tokio::test]
 async fn au05_disconnect_is_busy_until_mirror_finishes_local_effects() {
+    private_volume!();
     use ports::AccountRepository;
     use revolution_drive_application::{AppError, use_cases::RemoveAccount};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1468,6 +1508,7 @@ async fn au05_disconnect_is_busy_until_mirror_finishes_local_effects() {
 
 #[tokio::test]
 async fn au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener_failure() {
+    private_volume!();
     use revolution_drive_adapter_config::TomlAccountRepository;
     use revolution_drive_application::{
         AppError,
@@ -1520,6 +1561,7 @@ async fn au04_sign_in_distinguishes_busy_configuration_locked_store_and_listener
 
 #[tokio::test]
 async fn lost_response_survives_reopen_without_duplicate_create_or_trash() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     for trash in [true, false] {
         let f = Fixture::new();
@@ -1619,6 +1661,7 @@ async fn lost_response_survives_reopen_without_duplicate_create_or_trash() {
 
 #[tokio::test]
 async fn restored_mirror_requires_live_identity_bytes_and_fresh_consent() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -1656,6 +1699,7 @@ async fn restored_mirror_requires_live_identity_bytes_and_fresh_consent() {
 
 #[tokio::test]
 async fn lost_update_or_move_needs_id_content_and_current_destination() {
+    private_volume!();
     for moved in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -1691,6 +1735,7 @@ async fn lost_update_or_move_needs_id_content_and_current_destination() {
 
 #[tokio::test]
 async fn provider_edit_after_planning_prevents_trash_and_update() {
+    private_volume!();
     for trash in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -1714,6 +1759,7 @@ async fn provider_edit_after_planning_prevents_trash_and_update() {
 
 #[tokio::test]
 async fn stream_rejects_an_unverified_digest_without_replaying() {
+    private_volume!();
     use ports::{DriveIndex, PortError, UploadTarget};
     use revolution_drive_application::streaming::IndexedDrive;
     struct Stage(bool);
@@ -1780,6 +1826,7 @@ async fn stream_rejects_an_unverified_digest_without_replaying() {
 
 #[tokio::test]
 async fn stale_or_incomplete_subtree_holds_every_mapping() {
+    private_volume!();
     for mode in [0, 1, 2, 3] {
         let mut f = Fixture::new();
         f.drive = f
@@ -1809,6 +1856,7 @@ async fn stale_or_incomplete_subtree_holds_every_mapping() {
 
 #[tokio::test]
 async fn metadata_only_replacements_do_not_trigger_a_global_pause() {
+    private_volume!();
     let mut f = Fixture::new();
     for n in 0..100 {
         let name = format!("match-{n}");
@@ -1829,6 +1877,7 @@ async fn metadata_only_replacements_do_not_trigger_a_global_pause() {
 
 #[tokio::test]
 async fn complete_multi_file_inventory_allows_only_a_fresh_clean_approval() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let mut f = Fixture::new();
     for n in 0..8 {
@@ -1867,6 +1916,7 @@ async fn complete_multi_file_inventory_allows_only_a_fresh_clean_approval() {
 
 #[tokio::test]
 async fn uncertain_folder_trash_confirms_all_or_none_on_restart() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let (owner, saved) = f.evidence("sub");
@@ -1920,6 +1970,7 @@ async fn uncertain_folder_trash_confirms_all_or_none_on_restart() {
 
 #[tokio::test]
 async fn unresolved_versions_survive_restart_and_only_hold_related_work() {
+    private_volume!();
     for moved in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -1959,6 +2010,7 @@ async fn unresolved_versions_survive_restart_and_only_hold_related_work() {
 
 #[tokio::test]
 async fn untracked_collision_is_not_a_new_upload_when_remote_disappears() {
+    private_volume!();
     let f = Fixture::new();
     fs::create_dir_all(&f.root).unwrap();
     let path = f.root.join("résumé.txt");
@@ -1974,6 +2026,7 @@ async fn untracked_collision_is_not_a_new_upload_when_remote_disappears() {
 
 #[tokio::test]
 async fn parent_trash_and_cleanup_cannot_consume_a_child_conflict() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let folder = f.evidence("sub");
@@ -2005,6 +2058,7 @@ async fn parent_trash_and_cleanup_cannot_consume_a_child_conflict() {
 
 #[tokio::test]
 async fn verified_restore_retires_only_the_matching_deletion_prompt() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -2050,6 +2104,7 @@ async fn verified_restore_retires_only_the_matching_deletion_prompt() {
 
 #[tokio::test]
 async fn successful_move_cannot_adopt_edits_made_during_dispatch() {
+    private_volume!();
     for remote in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -2090,6 +2145,7 @@ async fn successful_move_cannot_adopt_edits_made_during_dispatch() {
 
 #[tokio::test]
 async fn recreated_folder_retires_deletion_prompts_without_resuming_recovery() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     for denied in [false, true] {
         let f = Fixture::new();
@@ -2153,6 +2209,7 @@ async fn recreated_folder_retires_deletion_prompts_without_resuming_recovery() {
 
 #[tokio::test]
 async fn confirmed_subtree_retires_each_matching_member_prompt() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -2187,6 +2244,7 @@ async fn confirmed_subtree_retires_each_matching_member_prompt() {
 
 #[tokio::test]
 async fn renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     for prior_prompt in [false, true] {
         let f = Fixture::new();
@@ -2241,6 +2299,7 @@ async fn renamed_missing_folder_rebinds_by_id_and_preserves_sibling_progress() {
 
 #[tokio::test]
 async fn recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_prompt() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -2281,6 +2340,7 @@ async fn recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_p
 
 #[tokio::test]
 async fn missing_folder_cannot_take_over_an_occupied_rename_destination() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let original = f.evidence("sub");
@@ -2300,6 +2360,7 @@ async fn missing_folder_cannot_take_over_an_occupied_rename_destination() {
 
 #[tokio::test]
 async fn replacement_claims_both_ids_and_destination_before_trash() {
+    private_volume!();
     use ports::{Intent, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2395,6 +2456,7 @@ async fn replacement_claims_both_ids_and_destination_before_trash() {
 
 #[tokio::test]
 async fn parent_repath_carries_the_exact_child_prompt_to_restore() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -2456,6 +2518,7 @@ async fn parent_repath_carries_the_exact_child_prompt_to_restore() {
 
 #[tokio::test]
 async fn stream_move_holds_divergent_responses_without_changing_the_index() {
+    private_volume!();
     use ports::{DriveIndex, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2526,6 +2589,7 @@ async fn stream_move_holds_divergent_responses_without_changing_the_index() {
 
 #[tokio::test]
 async fn mirror_reconciliation_requires_the_raw_name_and_sole_parent() {
+    private_volume!();
     for moved in [true, false] {
         for parent in [false, true] {
             let f = Fixture::new();
@@ -2591,6 +2655,7 @@ async fn mirror_reconciliation_requires_the_raw_name_and_sole_parent() {
 
 #[tokio::test]
 async fn divergent_mirror_uploads_preserve_existing_identities() {
+    private_volume!();
     for create in [true, false] {
         for variant in 1..=3 {
             let f = Fixture::new();
@@ -2628,6 +2693,7 @@ async fn divergent_mirror_uploads_preserve_existing_identities() {
 
 #[tokio::test]
 async fn stream_moves_without_digests_require_the_original_timestamp() {
+    private_volume!();
     use ports::Journal;
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2711,6 +2777,7 @@ async fn stream_moves_without_digests_require_the_original_timestamp() {
 
 #[tokio::test]
 async fn mirror_trash_requires_usable_revisions_for_every_member() {
+    private_volume!();
     for folder in [true, false] {
         for (dated, empty) in [(false, false), (false, true), (true, false)] {
             let f = Fixture::new();
@@ -2747,6 +2814,7 @@ async fn mirror_trash_requires_usable_revisions_for_every_member() {
 
 #[tokio::test]
 async fn indexed_trash_needs_revision_evidence_before_reserving() {
+    private_volume!();
     use ports::{DriveIndex, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2802,6 +2870,7 @@ async fn indexed_trash_needs_revision_evidence_before_reserving() {
 
 #[tokio::test]
 async fn late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash() {
+    private_volume!();
     use ports::Journal;
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2862,6 +2931,7 @@ async fn late_child_cannot_turn_an_empty_folder_replacement_into_recursive_trash
 
 #[tokio::test]
 async fn stale_or_duplicate_trash_selections_cannot_authorize_restore() {
+    private_volume!();
     use revolution_drive_application::use_cases::DriveTrash;
     use std::sync::atomic::Ordering;
     for changed in [false, true] {
@@ -2898,6 +2968,7 @@ async fn stale_or_duplicate_trash_selections_cannot_authorize_restore() {
 
 #[tokio::test]
 async fn lost_or_divergent_restore_keeps_the_selected_revision_without_replay() {
+    private_volume!();
     use ports::Journal;
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::IndexedDrive;
@@ -2950,6 +3021,7 @@ async fn lost_or_divergent_restore_keeps_the_selected_revision_without_replay() 
 
 #[tokio::test]
 async fn stream_folder_trash_checks_nested_journal_evidence_and_reserves_children() {
+    private_volume!();
     use ports::{Intent, Journal};
     use revolution_drive_application::streaming::IndexedDrive;
     for scenario in ["conflict", "uncertain", "pending", "sibling"] {
@@ -3048,6 +3120,7 @@ async fn stream_folder_trash_checks_nested_journal_evidence_and_reserves_childre
 
 #[tokio::test]
 async fn incomplete_digestless_download_preserves_the_previous_mapping_and_bytes() {
+    private_volume!();
     for empty in [true, false] {
         let f = Fixture::new();
         f.pass().await;
@@ -3069,6 +3142,7 @@ async fn incomplete_digestless_download_preserves_the_previous_mapping_and_bytes
 
 #[tokio::test]
 async fn final_mirror_publication_rechecks_pause_and_metadata_preserving_edits() {
+    private_volume!();
     use ports::{FileWriter, LocalFileSystem};
     let f = Fixture::new();
     let state = f.state();
@@ -3114,6 +3188,7 @@ async fn final_mirror_publication_rechecks_pause_and_metadata_preserving_edits()
 
 #[tokio::test]
 async fn filtered_mirror_identity_does_not_authorize_deletion_or_path_reuse() {
+    private_volume!();
     for missing in [false, true] {
         let mut f = Fixture::new();
         f.pass().await;
@@ -3148,6 +3223,7 @@ async fn filtered_mirror_identity_does_not_authorize_deletion_or_path_reuse() {
 
 #[tokio::test]
 async fn overlapping_mirror_selections_require_complete_stable_membership() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f
         .drive
@@ -3175,6 +3251,7 @@ async fn overlapping_mirror_selections_require_complete_stable_membership() {
 
 #[tokio::test]
 async fn mirror_revision_change_before_session_preserves_both_copies() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let first = f.evidence("sample");
@@ -3199,6 +3276,7 @@ async fn mirror_revision_change_before_session_preserves_both_copies() {
 
 #[tokio::test]
 async fn manual_reappearance_and_verified_digestless_restore_retire_stale_prompts() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     for manual in [true, false] {
         let f = Fixture::new();
@@ -3261,6 +3339,7 @@ async fn manual_reappearance_and_verified_digestless_restore_retire_stale_prompt
 
 #[tokio::test]
 async fn unchanged_returned_file_and_subtree_close_only_verified_prompts() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     for id in ["sample", "sub"] {
         let f = Fixture::new();
@@ -3317,6 +3396,7 @@ async fn unchanged_returned_file_and_subtree_close_only_verified_prompts() {
 
 #[tokio::test]
 async fn edited_return_with_preserved_mtime_blocks_the_cursor_across_restart() {
+    private_volume!();
     use ports::LocalFileSystem;
     for (root, file, changed, original, sibling) in [
         ("sample", "sample", "other", "first", "child"),
@@ -3377,6 +3457,7 @@ async fn edited_return_with_preserved_mtime_blocks_the_cursor_across_restart() {
 
 #[tokio::test]
 async fn provider_absence_after_ask_preserves_local_copies_and_mappings() {
+    private_volume!();
     for (root, hidden, parent) in [
         ("sample", "sample", "docs"),
         ("sub", "sub", "docs"),
@@ -3426,6 +3507,7 @@ async fn provider_absence_after_ask_preserves_local_copies_and_mappings() {
 
 #[tokio::test]
 async fn stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_aliases() {
+    private_volume!();
     use ports::DriveIndex;
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     use revolution_drive_domain::SyncMode;
@@ -3479,6 +3561,7 @@ async fn stream_recovery_rejects_repeated_contradictory_ids_and_disconnected_ali
 
 #[tokio::test]
 async fn stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early_feed() {
+    private_volume!();
     use ports::{DriveIndex, ItemChange, PortError, UploadTarget};
     use revolution_drive_adapter_sqlite::{Profile, SqliteDriveIndex};
     use revolution_drive_application::streaming::IndexedDrive;
@@ -3691,6 +3774,7 @@ async fn stream_creation_receipts_preserve_known_ids_and_accept_a_matching_early
 
 #[tokio::test]
 async fn contradictory_mirror_membership_or_length_cannot_approve_recovery() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -3831,6 +3915,7 @@ async fn rp05_ordinary_mirror_download_respects_a_different_devices_pause_before
 }
 #[tokio::test]
 async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{
         Profile,
         recovery::{self, Choice},
@@ -4077,6 +4162,7 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
 
 #[tokio::test]
 async fn one_review_holds_renames_and_filters_incompatible_bulk_decisions() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{
         Profile,
         recovery::{self, Choice},
@@ -4129,6 +4215,7 @@ async fn one_review_holds_renames_and_filters_incompatible_bulk_decisions() {
 
 #[tokio::test]
 async fn rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_retry() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
     f.pass().await;
@@ -4172,6 +4259,7 @@ async fn rejected_uploads_stop_after_four_writes_and_resume_only_on_explicit_ret
 
 #[tokio::test]
 async fn paused_sending_reconciles_in_the_same_process_without_replay() {
+    private_volume!();
     use ports::{Intent, Journal};
     let f = Fixture::new();
     f.pass().await;
@@ -4201,6 +4289,7 @@ async fn paused_sending_reconciles_in_the_same_process_without_replay() {
 
 #[tokio::test]
 async fn touch_only_requires_approval_and_never_resends_identical_bytes() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     let f = Fixture::new();
     f.pass().await;
@@ -4251,6 +4340,7 @@ async fn touch_only_requires_approval_and_never_resends_identical_bytes() {
 
 #[tokio::test]
 async fn first_update_lookup_honors_the_provider_deadline_in_mirror_and_stream() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{IndexedDrive, StreamState, StreamingDrive};
     use std::{sync::atomic::Ordering, time::SystemTime};
@@ -4556,10 +4646,12 @@ async fn recovery_gap(gap: Gap, missing: bool, automatic: bool) {
 }
 #[tokio::test]
 async fn r1_matching_snapshot_needs_review() {
+    private_volume!();
     recovery_gap(Gap::Matching, false, false).await
 }
 #[tokio::test]
 async fn r3_background_cursor_restores_existing_root() {
+    private_volume!();
     for missing in [true, false] {
         for automatic in [false, true] {
             recovery_gap(Gap::Cursor, missing, automatic).await
@@ -4568,18 +4660,21 @@ async fn r3_background_cursor_restores_existing_root() {
 }
 #[tokio::test]
 async fn r4_queued_is_not_a_poll() {
+    private_volume!();
     for gap in [Gap::Queued, Gap::Claimed, Gap::Stale] {
         recovery_gap(gap, false, false).await
     }
 }
 #[tokio::test]
 async fn r5_returned_copy_expires_prior_review() {
+    private_volume!();
     for missing in [true, false] {
         recovery_gap(Gap::Returned, missing, false).await
     }
 }
 #[tokio::test]
 async fn r8_incomplete_root_blocks_until_rechecked() {
+    private_volume!();
     recovery_gap(Gap::Offline, true, false).await
 }
 
@@ -4588,6 +4683,7 @@ mod queued_edit;
 
 #[tokio::test]
 async fn up04_bound_receipt_survives_restart_and_idle() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
     f.pass().await;
@@ -4628,6 +4724,7 @@ async fn up04_bound_receipt_survives_restart_and_idle() {
 
 #[tokio::test]
 async fn q01_ready_mirror_batch_binds_five_unique_ids() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     for n in 0..5 {
@@ -4644,6 +4741,7 @@ async fn q01_ready_mirror_batch_binds_five_unique_ids() {
 
 #[tokio::test]
 async fn up09_restore_bound_create_requires_fresh_approval_and_never_resends() {
+    private_volume!();
     for folder in [false, true] {
         restore_bound_create(folder, false, "recovered").await;
     }
@@ -4651,11 +4749,13 @@ async fn up09_restore_bound_create_requires_fresh_approval_and_never_resends() {
 
 #[tokio::test]
 async fn rp03_approved_create_releases_pre_recovery_pin_after_verified_successor() {
+    private_volume!();
     restore_bound_create(false, true, "recovered").await;
 }
 
 #[tokio::test]
 async fn up09_recovery_uses_the_folder_policy_for_a_file_only_suffix() {
+    private_volume!();
     restore_bound_create(true, false, "data.tmp").await;
     let f = Fixture::new();
     f.pass().await;
@@ -4668,6 +4768,7 @@ async fn up09_recovery_uses_the_folder_policy_for_a_file_only_suffix() {
 
 #[tokio::test]
 async fn up09_recovery_requires_current_parent_access_for_bound_files_and_folders() {
+    private_volume!();
     for folder in [true, false] {
         restore_with_parent_check(folder, false, "pending", true).await;
     }
@@ -4805,6 +4906,7 @@ async fn restore_with_parent_check(folder: bool, selected: bool, name: &str, den
 
 #[tokio::test]
 async fn up14_folder_confirmation_checks_the_original_directory_before_children() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     for (replace, moved) in [(false, false), (true, false), (true, true)] {
         let f = Fixture::new();
@@ -4854,6 +4956,7 @@ async fn up14_folder_confirmation_checks_the_original_directory_before_children(
 
 #[tokio::test]
 async fn up18_stream_reopen_verifies_only_the_bound_revision_and_never_issues_a_second_create() {
+    private_volume!();
     use ports::DriveIndex;
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
@@ -4979,6 +5082,7 @@ async fn up18_stream_reopen_verifies_only_the_bound_revision_and_never_issues_a_
 
 #[tokio::test]
 async fn up07_identical_file_under_another_id_never_confirms_or_replaces_a_missing_assignment() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
     f.pass().await;
@@ -5019,6 +5123,7 @@ async fn up07_identical_file_under_another_id_never_confirms_or_replaces_a_missi
 
 #[tokio::test]
 async fn up17_restore_accepts_only_the_attempted_provider_revision() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     for competing in [false, true] {
         let f = Fixture::new();
@@ -5089,6 +5194,7 @@ async fn up17_restore_accepts_only_the_attempted_provider_revision() {
 
 #[tokio::test]
 async fn up17_competing_edit_or_rename_back_cannot_recover_the_patch() {
+    private_volume!();
     for rename in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -5126,6 +5232,7 @@ async fn up17_competing_edit_or_rename_back_cannot_recover_the_patch() {
 
 #[tokio::test]
 async fn up18_durable_confirmation_before_stage_cleanup_is_read_only_on_restart() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
         IndexedDrive, StreamConfig, StreamState, StreamingDrive,
@@ -5205,6 +5312,7 @@ async fn up18_durable_confirmation_before_stage_cleanup_is_read_only_on_restart(
 
 #[tokio::test]
 async fn up15_separate_docx_keeps_the_native_shortcut_and_bound_id_after_loss() {
+    private_volume!();
     let mut f = Fixture::new();
     f.drive = f.drive.with_item(
         "docs",
@@ -5255,6 +5363,7 @@ async fn up15_separate_docx_keeps_the_native_shortcut_and_bound_id_after_loss() 
 
 #[tokio::test]
 async fn up14_folder_rechecks_source_before_post_and_keeps_a_throttled_receipt_uncertain() {
+    private_volume!();
     for late in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -5303,6 +5412,7 @@ async fn up14_folder_rechecks_source_before_post_and_keeps_a_throttled_receipt_u
 
 #[tokio::test]
 async fn up14_stream_retry_reuses_a_preflight_assignment_without_disturbing_a_live_claim() {
+    private_volume!();
     use ports::Journal;
     use revolution_drive_application::streaming::{
         IndexedDrive, StreamConfig, StreamState, StreamingDrive,
@@ -5373,6 +5483,7 @@ async fn up14_stream_retry_reuses_a_preflight_assignment_without_disturbing_a_li
 
 #[tokio::test]
 async fn up18_older_database_confirms_only_an_intact_account_stage_after_approval() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_adapter_localfs::DiskStaging;
     use revolution_drive_adapter_sqlite::{Profile, recovery};
@@ -5548,6 +5659,7 @@ async fn up18_older_database_confirms_only_an_intact_account_stage_after_approva
 
 #[tokio::test]
 async fn up05_same_id_retry_needs_proof_after_conflict() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     async fn attempt(f: &Fixture) -> SyncReport {
         SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
@@ -5609,6 +5721,7 @@ async fn up05_same_id_retry_needs_proof_after_conflict() {
 
 #[tokio::test]
 async fn up14_stream_older_folder_receipt_and_failed_feed_publication_never_duplicate() {
+    private_volume!();
     use ports::DriveIndex;
     use revolution_drive_adapter_sqlite::{Profile, recovery};
     use revolution_drive_application::streaming::IndexedDrive;
@@ -5710,6 +5823,7 @@ async fn up14_stream_older_folder_receipt_and_failed_feed_publication_never_dupl
 
 #[tokio::test]
 async fn up16_mirror_rejects_ids_observed_before_filtering_and_selection() {
+    private_volume!();
     use ports::Journal;
     for kind in ["unselected", "skipped", "filtered"] {
         for folder in [true, false] {
@@ -5763,6 +5877,7 @@ async fn up16_mirror_rejects_ids_observed_before_filtering_and_selection() {
 
 #[tokio::test]
 async fn up16_unusable_id_uses_one_shared_failure_budget_across_restarts() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     f.drive
@@ -5799,6 +5914,7 @@ async fn up16_unusable_id_uses_one_shared_failure_budget_across_restarts() {
 
 #[tokio::test]
 async fn up12_folder_manual_retry_rejects_replacement_then_reuses_the_original_id() {
+    private_volume!();
     use ports::AccountRepository;
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_composition::{LocalServices, problems::Request};
@@ -5874,6 +5990,7 @@ async fn up12_folder_manual_retry_rejects_replacement_then_reuses_the_original_i
 
 #[tokio::test]
 async fn q01_stream_batch_counts_only_available_writable_parents() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
         IndexedDrive, StreamConfig, StreamState, StreamingDrive,
@@ -5940,6 +6057,7 @@ async fn q01_stream_batch_counts_only_available_writable_parents() {
 
 #[tokio::test]
 async fn up02_stream_mkdir_reopens_unbound_and_bound_queues_under_the_same_lease() {
+    private_volume!();
     use ports::{Intent, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::{
@@ -5996,6 +6114,7 @@ async fn up02_stream_mkdir_reopens_unbound_and_bound_queues_under_the_same_lease
 
 #[tokio::test]
 async fn up08_mirror_move_during_allocation_and_add_child_denial_stop_before_claim() {
+    private_volume!();
     use ports::Journal;
     for folder in [true, false] {
         for denied in [true, false] {
@@ -6041,6 +6160,7 @@ async fn up08_mirror_move_during_allocation_and_add_child_denial_stop_before_cla
 
 #[tokio::test]
 async fn up14_due_mirror_folder_runs_after_quiet_poll_without_a_new_event() {
+    private_volume!();
     use revolution_drive_application::background::{BackgroundSync, TickOptions};
     let f = Fixture::new();
     let state = f.state();
@@ -6086,6 +6206,7 @@ async fn up14_due_mirror_folder_runs_after_quiet_poll_without_a_new_event() {
 
 #[tokio::test]
 async fn up08_mirror_patch_stops_when_its_parent_leaves_the_selection() {
+    private_volume!();
     let f = Fixture::new();
     f.pass().await;
     let path = f.root.join("Sub/inner");
@@ -6106,6 +6227,7 @@ async fn up08_mirror_patch_stops_when_its_parent_leaves_the_selection() {
 
 #[tokio::test]
 async fn up11_parent_denial_groups_siblings_across_workers_without_charging_writes() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::problems::Request;
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
@@ -6144,6 +6266,7 @@ async fn up11_parent_denial_groups_siblings_across_workers_without_charging_writ
 
 #[tokio::test]
 async fn up17_rejected_opening_cannot_rebase_a_retry_after_restart() {
+    private_volume!();
     use std::sync::atomic::Ordering::Relaxed;
     for version in [7, 8] {
         let f = Fixture::new();
@@ -6196,6 +6319,7 @@ async fn up17_rejected_opening_cannot_rebase_a_retry_after_restart() {
 
 #[tokio::test]
 async fn q01_stream_refill_counts_a_hundred_creates_around_an_update() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
         IndexedDrive, StreamConfig, StreamState, StreamingDrive,
@@ -6290,18 +6414,22 @@ async fn q01_stream_refill_counts_a_hundred_creates_around_an_update() {
 
 #[tokio::test]
 async fn up16_stream_rejects_a_generated_root_before_binding_a_file_or_folder() {
+    private_volume!();
     check_stream_collision(StreamCollision::Root).await;
 }
 #[tokio::test]
 async fn up16_stream_sibling_veto_survives_the_listing_and_the_next_queue_entry() {
+    private_volume!();
     check_stream_collision(StreamCollision::Sibling).await;
 }
 #[tokio::test]
 async fn up16_stream_rejects_a_generated_ancestor_absent_from_the_projection() {
+    private_volume!();
     check_stream_collision(StreamCollision::Ancestor).await;
 }
 #[tokio::test]
 async fn up16_stream_feed_collision_after_binding_refuses_a_request() {
+    private_volume!();
     check_stream_collision(StreamCollision::Feed).await;
 }
 
@@ -6491,6 +6619,7 @@ async fn check_stream_collision(case: StreamCollision) {
 
 #[tokio::test]
 async fn up16_stream_readiness_vetoes_another_destination_before_binding() {
+    private_volume!();
     use ports::Journal;
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
@@ -6582,6 +6711,7 @@ async fn up16_stream_readiness_vetoes_another_destination_before_binding() {
 
 #[tokio::test]
 async fn q03_stream_a_hundred_confirmed_creates_use_one_root_inventory() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{
         IndexedDrive, StreamConfig, StreamState, StreamingDrive,
@@ -6653,6 +6783,7 @@ async fn q03_stream_a_hundred_confirmed_creates_use_one_root_inventory() {
 
 #[tokio::test]
 async fn up18_stream_rejects_in_place_stage_damage_during_allocation_or_after_a_chunk() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_adapter_localfs::DiskStaging;
     use revolution_drive_adapter_sqlite::Profile;
@@ -6753,6 +6884,7 @@ async fn up18_stream_rejects_in_place_stage_damage_during_allocation_or_after_a_
 
 #[tokio::test]
 async fn up08_mirror_move_during_the_final_response_never_confirms_an_old_selection() {
+    private_volume!();
     for mode in ["mkdir", "create", "update"] {
         let f = Fixture::new();
         f.pass().await;
@@ -6792,6 +6924,7 @@ async fn up08_mirror_move_during_the_final_response_never_confirms_an_old_select
 
 #[tokio::test]
 async fn q02_failed_update_get_charges_one_round_despite_a_new_shared_deadline() {
+    private_volume!();
     use ports::Journal;
     use std::sync::atomic::Ordering;
     for project in [false, true] {
@@ -6852,6 +6985,7 @@ async fn q02_failed_update_get_charges_one_round_despite_a_new_shared_deadline()
 
 #[tokio::test]
 async fn rp01_first_sync_publishes_before_the_next_session_then_finishes_once() {
+    private_volume!();
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -6914,6 +7048,7 @@ async fn rp01_first_sync_publishes_before_the_next_session_then_finishes_once() 
 
 #[tokio::test]
 async fn up01_durable_binding_in_both_stores_precedes_session_opening() {
+    private_volume!();
     use std::sync::{Arc, Mutex};
     let f = Fixture::new();
     f.pass().await;
@@ -6984,6 +7119,7 @@ async fn up01_durable_binding_in_both_stores_precedes_session_opening() {
 }
 #[tokio::test]
 async fn up08_late_receipt_requires_unchanged_source_route_access_and_content() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     for change in [
         "content",
@@ -7086,6 +7222,7 @@ async fn up08_late_receipt_requires_unchanged_source_route_access_and_content() 
 
 #[tokio::test]
 async fn up09_gap_before_the_lost_receipt_requires_a_newer_verified_source() {
+    private_volume!();
     use revolution_drive_adapter_sqlite::{
         Profile,
         recovery::{self, Incident},
@@ -7205,6 +7342,7 @@ async fn up09_gap_before_the_lost_receipt_requires_a_newer_verified_source() {
 
 #[tokio::test]
 async fn up12_offline_pause_and_two_retries_cannot_change_the_next_round() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
     f.pass().await;
@@ -7262,6 +7400,7 @@ async fn up12_offline_pause_and_two_retries_cannot_change_the_next_round() {
 
 #[tokio::test]
 async fn q01_cancelling_inflight_generation_releases_one_lease_without_consuming_any_write() {
+    private_volume!();
     use ports::Journal;
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
@@ -7320,6 +7459,7 @@ async fn q01_cancelling_inflight_generation_releases_one_lease_without_consuming
 }
 #[tokio::test]
 async fn up16_missing_or_timed_out_allocator_keeps_the_whole_batch_local() {
+    private_volume!();
     for reason in ["drive.unsupported", "drive.timeout"] {
         let f = Fixture::new();
         f.pass().await;
@@ -7353,6 +7493,7 @@ async fn up16_missing_or_timed_out_allocator_keeps_the_whole_batch_local() {
 
 #[tokio::test]
 async fn up13_identical_shared_drive_paths_do_not_exchange_ids_grants_or_receipts() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
     let mut settings = f.settings.load().unwrap();
@@ -7462,6 +7603,7 @@ async fn up13_identical_shared_drive_paths_do_not_exchange_ids_grants_or_receipt
 // preserve the identities of the document and its independent binary.
 #[tokio::test]
 async fn up15_three_office_formats_update_only_the_original_binary() {
+    private_volume!();
     let mut f = Fixture::new();
     for (name, extension) in [("Text", "docx"), ("Sheet", "xlsx"), ("Deck", "pptx")] {
         f.drive = f
@@ -7510,6 +7652,7 @@ async fn up15_three_office_formats_update_only_the_original_binary() {
 
 #[tokio::test]
 async fn up15_unsupported_native_edits_never_create_or_replace_a_resource() {
+    private_volume!();
     use revolution_drive_domain::{Capabilities, ItemKind};
     for variant in ["unsupported", "denied", "missing", "changed"] {
         let mut f = Fixture::new();
@@ -7605,6 +7748,7 @@ async fn denied_parent_blocks_confirmation<F>(
 
 #[tokio::test]
 async fn q02_stream_parent_refusal_survives_ticks_and_restart_without_repeated_gets() {
+    private_volume!();
     use ports::{Intent, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::{
@@ -7684,6 +7828,7 @@ async fn q02_stream_parent_refusal_survives_ticks_and_restart_without_repeated_g
 
 #[tokio::test]
 async fn q02_stream_defers_stage_hashing_and_notifications_until_eligible() {
+    private_volume!();
     use ports::{Intent, Journal, StagedFile, StagedTarget, StagingArea};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::{
@@ -7787,6 +7932,7 @@ async fn q02_stream_defers_stage_hashing_and_notifications_until_eligible() {
 
 #[tokio::test]
 async fn q02_stream_update_parent_read_is_charged_once_and_then_deferred() {
+    private_volume!();
     use ports::{StagedFile, StagedTarget, StagingArea};
     use revolution_drive_application::streaming::{IndexedDrive, StreamState, StreamingDrive};
     use std::{sync::atomic::Ordering, time::SystemTime};
@@ -7863,6 +8009,7 @@ async fn q02_stream_update_parent_read_is_charged_once_and_then_deferred() {
 
 #[tokio::test]
 async fn up08_mirror_rechecks_the_source_after_the_last_receipt_request() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     for mode in ["mkdir", "create", "update", "same-metadata"] {
         let f = Fixture::new();
@@ -7927,6 +8074,7 @@ async fn up08_mirror_rechecks_the_source_after_the_last_receipt_request() {
 
 #[tokio::test]
 async fn up08_direct_success_rechecks_content_after_the_final_parent_get() {
+    private_volume!();
     for update in [false, true] {
         let f = Fixture::new();
         f.pass().await;
@@ -7969,6 +8117,7 @@ async fn up08_direct_success_rechecks_content_after_the_final_parent_get() {
 
 #[tokio::test]
 async fn rp01_stream_folder_success_finishes_a_large_batch() {
+    private_volume!();
     use ports::{Intent, Journal};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::{
@@ -8035,6 +8184,7 @@ async fn rp01_stream_folder_success_finishes_a_large_batch() {
 
 #[tokio::test]
 async fn q01_stream_reopened_folders_and_files_share_one_eligible_batch() {
+    private_volume!();
     use ports::{Intent, Journal, StagedFile, StagedTarget, StagingArea};
     use revolution_drive_adapter_sqlite::Profile;
     use revolution_drive_application::streaming::{
@@ -8129,6 +8279,7 @@ async fn q01_stream_reopened_folders_and_files_share_one_eligible_batch() {
 
 #[tokio::test]
 async fn q03_mirror_checks_each_receipt_without_enumerating_roots_per_file() {
+    private_volume!();
     use std::sync::atomic::Ordering;
     for lost in [false, true] {
         let f = Fixture::new();
