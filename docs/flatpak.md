@@ -32,7 +32,7 @@ Allocate the next positive number per base version and channel only when a new p
 
 For manual runs use **Actions → Flatpak Preview → Run workflow**, select `dev`, choose `dev`, `beta` or `rc` and provide the full expected commit SHA. Wait for the tests and both verified artifacts. If the branch moves, do not silently build a different commit. Verify that the checked-out SHA matches the request. The workflow must exist on the default branch before manual dispatch.
 
-The coordinator can use an authenticated GitHub CLI. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
+A human owner or operator can use an authenticated GitHub CLI. AI agents follow [GitHub authority rules](github.md#who-can-talk-to-github) instead: among AI agents, only the owner-authorized primary Codex coordinator may dispatch authorized previews through its installed GitHub plugin, and Antigravity is strictly read-only on GitHub. Check the existing runs first. An automatic preview belongs to its calling `tests.yml` run.
 
 ```bash
 gh run list --workflow tests.yml --branch dev --limit 10 \

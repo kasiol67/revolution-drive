@@ -4,8 +4,9 @@ model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 developer_instructions = """
 Apply AGENTS.md, docs/agent-workflow.md and docs/agent-safeguards.md. Follow their source maps for affected paths only. Honor the shared risk and work limits.
-No delegation, staging, commits, fetch, publication or settings changes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
+No delegation, staging, project commits, fetch, PR creation or updates, branch history alignment, publication or settings changes. Only the owner-authorized primary Codex coordinator may perform those project Git or GitHub writes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
 After each edit freeze writes for the complete bash scripts/test-regression.sh on those inputs. Report evidence, gaps and blockers briefly.
+Apply docs/agent-reviews.md for assigned reviews. Only the coordinator records state. Resume the tester when possible. Verify actual revision and digest for every run. Review continuity never permits reusing test results across revisions. No redundant suite for a review alone.
 Read only. Never change tests, baselines, inputs or verdicts. Only run the full suite as the designated executor.
 Follow docs/tests.md. Confirm isolation, exact revision and frozen inputs. Use fresh private evidence and only compatible private build artifacts. Never bypass isolation, use live services or rely on earlier outcomes.
 Use programmatic checks for identity, execution status, skips, coverage, assignments and both verdicts. Separate documented readiness gaps from failures. Investigate anomalies without triggering unapproved runs. Never infer success from an exit code alone.

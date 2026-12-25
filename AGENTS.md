@@ -1,6 +1,6 @@
 # Revolution Drive
 
-These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity. Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
+These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity except where a rule explicitly scopes commit or GitHub publication authority under [GitHub](docs/github.md#who-can-talk-to-github). Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
 
 ## Sources of Truth
 
@@ -10,7 +10,7 @@ Distinguish what the owner approved, what this checkout implements and what a sp
 
 | Question | Read the matching sections |
 | --- | --- |
-| Who owns the task, review or release? | [Agent workflow](docs/agent-workflow.md), [GitHub](docs/github.md), [Codex configuration](.codex/config.toml), matching role or [Antigravity instructions](GEMINI.md) |
+| Who owns the task, review or release? | [Agent workflow](docs/agent-workflow.md), [code reviews](docs/agent-reviews.md), [GitHub](docs/github.md), [commit and publication authority](#commit-and-github-publication-authority), [Codex configuration](.codex/config.toml), matching role or [Antigravity instructions](GEMINI.md) |
 | What is in scope and what shipped? | [Requirements](docs/requirements.md), [architecture](docs/architecture.md), [changelog](CHANGELOG.md). Check source, actual entry points and approved release tags. |
 | How do files sync? | [Synchronization](docs/synchronization.md), [file conflicts](docs/conflict-resolution.md), [atomic saves](docs/atomic-save-recovery.md), [temporary files](docs/temporary-files.md), [upload identity](docs/drive-upload-identity.md) |
 | What protects files and space? | [Versioning](docs/versioning.md), [mass changes](docs/mass-change-protection.md), [storage](docs/storage-management.md) |
@@ -31,12 +31,19 @@ Apply the latest explicit owner decision within its scope. Preserve all unrelate
 
 Work exclusively in `kasiol67/revolution-drive`. Verify every configured and effective origin fetch and push URL offline before changing anything. Stop on mismatch or uncertainty. Do not print credentials. Next GDrive 1.0.3 was imported once. Preserve provenance, attribution, license and history. Never resync upstream. Analysis alone authorizes no changes.
 
+### Commit and GitHub publication authority
+
+Among AI agents, only the owner-authorized primary Codex coordinator may create project commits, publish changes to GitHub, create or update pull requests, or align local branch history with GitHub. Antigravity may implement, test, review and stage changes. Its GitHub access is strictly read-only. All subagents, including Codex subagents, lack commit and publication authority. A handoff or an APPROVE verdict never grants publication authority.
+
+- This procedural rule leaves human Git clients, GitHub Actions, OAuth settings, plugins and owner-only `dev` to `main` / release controls unchanged.
+- Disposable commits and worktrees created strictly inside isolated synthetic temporary repositories with no project link and no remotes are allowed for automated tests only.
+
 ### GitHub plugin required for remote work
 
-- Follow [the Git procedure](docs/github.md#codex-remote-operations). Use the active coordinator's installed GitHub plugin first to verify the repository, branch and exact PR state. Antigravity may use the official plugin’s own documented helper for scoped reads. A system CLI is forbidden. Only the coordinator may perform authorized remote writes through that plugin. Confirm capabilities separately for each client.
-- Sole network Git exception for the coordinator: a read-only `git fetch` over public HTTPS for the verified branch of this repository, without credentials, redirects, tags or submodules. Never push via Git, pull, probe SSH, try alternate credentials or use a direct API, browser or separate CLI fallback. No force updates.
-- For a plugin publication, create the commit once on GitHub from the reviewed tree and verified parent. No duplicate local commit. Require an expected-parent check, non-forced update, independent readback, fetch and full tree comparison before local alignment. Preserve dirty work and stop on drift, missing capability or uncertainty. A separate local commit is never proof of publication.
-- Only one coordinator and one active writer per task and branch. Keep parallel work on independent branches and worktrees. Never share writable build caches or fixtures between concurrent runs. Handoff ends the previous writer's authority. Do not let a second agent publish or retry an uncertain operation.
+- Follow [the Git procedure](docs/github.md#codex-remote-operations). Use the active client's installed GitHub plugin first to verify the repository, branch and exact PR state. Antigravity may use its official plugin’s own documented helper strictly for scoped read-only access. A system CLI is forbidden. Among AI agents, only the owner-authorized primary Codex coordinator may perform authorized remote writes through Codex's installed GitHub plugin. Confirm capabilities separately for each client.
+- Sole network Git exception for the owner-authorized primary Codex coordinator: a read-only `git fetch` over public HTTPS for the verified branch of this repository, without credentials, redirects, tags or submodules. Never push via Git, pull, probe SSH, try alternate credentials or use a direct API, browser or separate CLI fallback. No force updates.
+- For a plugin publication by the owner-authorized primary Codex coordinator, create the commit once on GitHub from the reviewed tree and verified parent. No duplicate local commit. Require an expected-parent check, non-forced update, independent readback, fetch and full tree comparison before local alignment. Preserve dirty work and stop on drift, missing capability or uncertainty. A separate local commit is never proof of publication.
+- Only one coordinator and one active writer per task and branch. Keep parallel work on independent branches and worktrees. Never share writable build caches or fixtures between concurrent runs. Handoff ends the previous writer's authority and never transfers commit, PR, branch-alignment or GitHub publication authority to Antigravity or any subagent. Do not let a second agent publish or retry an uncertain operation.
 
 ### Run the full regression suite after every change
 
@@ -61,10 +68,16 @@ Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) before writi
 | Risk | Mandatory minimum |
 | --- | --- |
 | LOW | Purely cosmetic, proven behavior-neutral changes only. Coordinator may work alone and must run the full suite. |
-| MEDIUM | Bounded noncritical changes. Assign affected specialists, `integration_tests` and fresh independent final `contract_review`. Add `impact_analysis` as needed. |
-| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Assign `integration_tests`. Require fresh independent final `security` and `contract_review` on the same frozen inputs. |
+| MEDIUM | Bounded noncritical changes. Assign affected specialists, `integration_tests` and independent `contract_review`. Start with a fresh full review. Allow at most three consecutive eligible incremental rounds. Add `impact_analysis` as needed. |
+| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Assign `integration_tests`. Require fresh independent full `security` and `contract_review` on the first and final candidate. Up to two incremental rounds may check corrections. Only a fresh full pair may approve the same frozen inputs. |
 
-Functional database changes always require HIGH and `database`. File conflict behavior always requires HIGH, `sync_engine` and independent verification of the [file conflict contract](docs/conflict-resolution.md). Include `database` for persisted choices and recovery. Critical GUI consequences and test or delivery controls are HIGH. Renew all required reviews after corrections. Preserve the approved model settings. Keep [role definitions](docs/agent-workflow.md#maintaining-roles) independent of milestones and product versions.
+Functional database changes always require HIGH and `database`. File conflict behavior always requires HIGH, `sync_engine` and independent verification of the [file conflict contract](docs/conflict-resolution.md). Include `database` for persisted choices and recovery. Critical GUI consequences and test or delivery controls are HIGH. Invalidate prior approvals after every correction and renew reviews under the [code review rules](docs/agent-reviews.md). Preserve the approved model settings. Keep [role definitions](docs/agent-workflow.md#maintaining-roles) independent of milestones and product versions.
+
+### Code review across clients
+
+- Apply the [decision table](docs/agent-reviews.md#decision-table) and [full review triggers](docs/agent-reviews.md#when-a-full-review-is-required). HIGH incremental VERIFIED never means APPROVE. A successful first full round suffices. Require complete evidence and zero unresolved blockers.
+- Follow the [private handoff procedure](docs/agent-reviews.md#private-state-and-handoff). Only the coordinator writes review state and may maintain the specified local task refs. All budget and test obligations survive handoff. Keep sessions independent and summaries brief.
+- Preserve existing code review approvals only for a [verified unchanged candidate](docs/agent-reviews.md#publication-of-the-same-tree). Never reuse automated test outcomes across revisions. Preserve all new HEAD and CI checks.
 
 ### Autonomous work limits
 

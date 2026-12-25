@@ -16,15 +16,15 @@ The original repository has no role in ongoing development. Do not configure a s
 
 ## Codex remote operations
 
-This procedure covers Codex and Antigravity. It leaves human Git clients and GitHub Actions unchanged. An instruction to inspect a branch grants no permission to edit it.
+This procedure covers Codex and Antigravity. Among AI agents, only the owner-authorized primary Codex coordinator may create project commits, publish changes to GitHub, create or update pull requests, or align local branch history with GitHub. Antigravity is strictly read-only on GitHub. All subagents, including Codex subagents, lack commit and publication authority. A handoff or an APPROVE verdict never grants publication authority. This leaves human Git clients and GitHub Actions unchanged. An instruction to inspect a branch grants no permission to edit it.
 
 ### Who can talk to GitHub
 
 | Client | Allowed interface | Limits |
 | --- | --- | --- |
-| Codex | Installed GitHub plugin from the first request | Authorized reads. The coordinator alone may publish a reviewed revision within the assigned scope. |
-| Antigravity | Its connected GitHub plugin, including its own bundled `skills/github/scripts/gh` entry point when that is the interface declared by the installed plugin | Resolve the exact entry point from that plugin. Default to read-only repository and PR metadata. A separate owner grant and the publication checks below are required for writes. |
-| Subagents | Their assigned client's verified plugin for the authorized read scope only | No fetch, staging, commits, publication, retries of writes or delegation. Return evidence to the coordinator. |
+| Codex | Installed GitHub plugin from the first request | Authorized reads. Among AI agents, only the owner-authorized primary Codex coordinator may create project commits, publish a reviewed revision to GitHub, create or update PRs, or align local branch history with GitHub within the assigned scope. Never promote `dev` to `main` or authorize releases. |
+| Antigravity | Its connected GitHub plugin, including its own bundled `skills/github/scripts/gh` entry point when that is the interface declared by the installed plugin | Resolve the exact entry point from that plugin. Strictly read-only on GitHub for scoped repository and PR metadata. May implement, test, review, resolve file conflicts, stage changes, compute trees and maintain private local review refs, and hand off evidence. No project commits, fetch, pull, push, merge, rebase, branch/tag/history changes, PR creation or updates, publication or any remote write, including via intermediaries. Disposable synthetic temporary repositories with no project link and no remotes are allowed for tests only. |
+| Subagents | Their assigned client's verified plugin for the authorized read scope only | No fetch, staging, commits, PR creation or updates, branch history alignment, publication, retries of writes or delegation. Return evidence to the coordinator. |
 
 An MCP operation name is not required for an installed plugin. A matching program name alone is insufficient. Never search PATH for the plugin's helper, use a system `gh`, invoke a generic API subcommand, copy OAuth data, change accounts or fall back to another client. Do not print account details or authentication output. If the interface is unknown, unsupported or unavailable, stop that operation. Do not register another integration. Confirm capabilities separately for each client. The ability to view a PR says nothing about atomic publication.
 
@@ -32,10 +32,12 @@ An MCP operation name is not required for an installed plugin. A matching progra
 
 1. Verify the repository root and every raw and resolved fetch and push URL for origin offline. Accept only the canonical GitHub owner and repository, with no embedded credentials, rewritten destination or extra remote target. SSH syntax may identify a repository locally. Never contact an SSH Git endpoint. SSH from an editor to the owner's LXD host is separate.
 2. Check local branch, HEAD, index, untracked work, operations in progress and any other active writer. Confirm the repository, public visibility, PR, source repository, head branch, full SHA, base and draft state with the installed plugin. For an existing PR use its source branch, never the temporary merge or the default branch. The tracking ref alone proves nothing about the live tip.
-3. For public `kasiol67/revolution-drive` only, the coordinator may run one anonymous HTTPS Git fetch per needed observation of an exact plugin-verified branch. Use the fixed URL `https://github.com/kasiol67/revolution-drive.git`, explicit branch refspec, no credentials or prompts, no URL rewriting, redirects, pruning, tags or submodule recursion. Verify the fetched SHA against the plugin and require continuity. A mismatch stops the operation. No other network Git operations, push, pull, dry runs, probes, raw HTTP, separate CLI or browser fallback are allowed.
-4. For a clean branch already based on published history, fast-forward only after verification. Preserve uncommitted changes. A different local history needs an explicit reconciliation plan. Never overwrite concurrent work or silently replay prior patches.
+3. For public `kasiol67/revolution-drive` only, the owner-authorized primary Codex coordinator may run one anonymous HTTPS Git fetch per needed observation of an exact plugin-verified branch. Use the fixed URL `https://github.com/kasiol67/revolution-drive.git`, explicit branch refspec, no credentials or prompts, no URL rewriting, redirects, pruning, tags or submodule recursion. Verify the fetched SHA against the plugin and require continuity. A mismatch stops the operation. No other network Git operations, push, pull, dry runs, probes, raw HTTP, separate CLI or browser fallback are allowed.
+4. For a clean branch already based on published history, only the owner-authorized primary Codex coordinator may fast-forward or align local branch history with GitHub after verification. Preserve uncommitted changes. A different local history needs an explicit reconciliation plan. Never overwrite concurrent work or silently replay prior patches.
 
 ### Publish a reviewed change once
+
+Only the owner-authorized primary Codex coordinator executes this publication procedure. Apply the [unchanged candidate checks](agent-reviews.md#publication-of-the-same-tree). When the exact reviewed staged tree is published once on the verified parent, retain independent code review decisions only after full equivalence verification. Never substitute a tree comparison for a check of the actual base, origin, branch, authorized scope, message, metadata effects, evidence and remote readback. Repeat local regression for the published HEAD and inspect the real CI attempt. Preserve the earlier evidence separately.
 
 1. Use one coordinator, one writer and one named task branch. Assemble a single coherent patch outside the checkout. Check it with `git apply --check --index` and apply it once with `git apply --index` on clean inputs where possible. This updates files and the index together. Immediately freeze writes and run [full regression](tests.md#run-after-every-change). Include new files, deletions and executable modes. No blanket staging. Never defer tests across edits.
 2. Keep the approved base, working tree, index tree ID, paths, evidence and reviews together. Check for additional unstaged, untracked or omitted inputs. Require verified regression with no lost coverage and all required reviews. Record documented release gaps. A publication to an authorized draft does not permit a merge, delivery or release.
@@ -47,16 +49,16 @@ An MCP operation name is not required for an installed plugin. A matching progra
 
 ### Existing duplicate histories
 
-For an owner-approved one-time alignment, first verify an idle clean checkout and the plugin's exact source tip. Preserve the old local branch tip, including all its ancestors, under a new private local reference. Check both pairs of parent trees, complete tips, messages and the common base against the accepted report. Require a checked update of local references with their old values. Leave files and the index unchanged. Stop if anything differs. Do not merge the duplicate histories, reset files, reapply patches, change remote settings, delete backups or force an update. A Git-only history correction never supplies a passing regression result.
+For an owner-approved one-time alignment executed by the owner-authorized primary Codex coordinator, first verify an idle clean checkout and the plugin's exact source tip. Preserve the old local branch tip, including all its ancestors, under a new private local reference. Check both pairs of parent trees, complete tips, messages and the common base against the accepted report. Require a checked update of local references with their old values. Leave files and the index unchanged. Stop if anything differs. Do not merge the duplicate histories, reset files, reapply patches, change remote settings, delete backups or force an update. A Git-only history correction never supplies a passing regression result.
 
 ## Daily development
 
 | Stage | Responsibility | Required outcome |
 | --- | --- | --- |
-| Task branch | Codex or a contributor | Start from the current `origin/dev` of Revolution Drive. Open a PR targeting `dev`. |
-| Review and integration | Codex | Resolve Git conflicts against `dev`. Check behavior, regression tests and documentation. Merge only after required checks pass. For a read-only contributor branch, use an integration branch and preserve attribution. |
+| Task branch | Primary Codex coordinator or a contributor | Start from the current `origin/dev` of Revolution Drive. Open a PR targeting `dev`. |
+| Review and integration | Primary Codex coordinator | Resolve Git conflicts against `dev`. Check behavior, regression tests and documentation. Merge only after required checks pass. For a read-only contributor branch, use an integration branch and preserve attribution. |
 | Updated `dev` | GitHub Actions | Run the complete regression suite on the exact integrated SHA. Evaluate packaging separately under [Workflow selection](#workflow-selection). |
-| Test delivery | Coordinator or owner | When a feature is ready for user testing or a preview is requested, select the tested `dev` SHA. Return verified download links and results. |
+| Test delivery | Primary Codex coordinator or owner | When a feature is ready for user testing or a preview is requested, select the tested `dev` SHA. Return verified download links and results. |
 | Promotion | Owner only | Choose a tested revision and promote it from `dev` to `main`. If the candidate changes, test the new revision. |
 | Public release | Owner only | Approve the exact `main` SHA and version. Authorize the protected release job to sign and publish. PRs and `dev` cannot publish releases. |
 
@@ -114,7 +116,7 @@ Implement all three workflows under `.github/workflows/` in the [first developme
 | PR opened, reopened or updated, including Draft | `tests.yml` on each revision | Checks only, including packaging inputs. No distributable artifact. |
 | Ordinary push or merge into `dev` | `tests.yml` on every push | No preview by default. Several changes can share one later build. |
 | Packaging inputs change on `dev` | `tests.yml` on the integrated commit | Automatically call `flatpak-preview.yml` once after a pass, channel `dev`. |
-| Feature ready for user testing or explicit request | Full suite on the selected `dev` SHA | Coordinator or owner dispatches `flatpak-preview.yml` on demand. |
+| Feature ready for user testing or explicit request | Full suite on the selected `dev` SHA | Primary Codex coordinator or owner dispatches `flatpak-preview.yml` on demand. |
 | Beta or release candidate | Full suite on the selected `dev` SHA | Dispatch the same preview workflow with `beta` or `rc`. Artifacts only. |
 | Promotion to `main` by the owner | Test any changed revision before approval | A push, merge or tag alone never publishes anything. |
 | Public release authorized by the owner | Full suite on the exact approved `main` SHA | `flatpak-release.yml` builds, verifies, signs and publishes through a protected job. |
@@ -124,7 +126,7 @@ Implement all three workflows under `.github/workflows/` in the [first developme
 1. Run `tests.yml` for `pull_request` and every `push` to `dev`. Preserve the three checks above. Run formatting, Clippy, workspace tests, all [automated cases](tests.md), translations, metadata, documentation and workflow checks. Do not filter the test trigger or test steps by path, package decision or PR label. Keep PR runs unprivileged with read-only access. Never execute contributed code with release secrets or elevated permissions.
 2. On trusted `dev` pushes, compare the complete range from the event's previous SHA to its new SHA, including additions, removals and renames across all commits. Evaluate packaging separately from the required tests. Include `flatpak/**`, Cargo manifests and lockfiles, Rust toolchain files, runtime, SDK, bundled dependencies, FUSE helper, packaged desktop files, icons, AppStream metadata, production catalogs (`crates/i18n/locales/**`), catalog embedding and metadata generation tools, shared build scripts and packaging workflows. Documentation examples under `docs/examples/locales/` are excluded from the build. An edit confined to those examples still requires every test and does not by itself request a preview. Keep this list aligned with the actual manifest. Application source or prose changes alone need no automatic bundle. If the base is unavailable or the impact is uncertain, request a preview after tests and report why.
 3. Only for a qualifying `dev` push with successful **Full regression**, call `./.github/workflows/flatpak-preview.yml` using `workflow_call` with the exact tested SHA, receipt and `channel=dev`. The reusable workflow verifies the calling workflow path and reads the same report before the preview ledger can be used. Keep this condition on the packaging job alone. A packaging failure must remain visible and block delivery. Reuse an already verified artifact for the same SHA, channel and inputs instead of issuing a duplicate for the same request.
-4. For a test-ready feature, the coordinator must arrange a preview even if only application code changed. Check for an existing matching automatic run, otherwise dispatch the preview on `dev`. A request for a beta or RC selects its own channel. Return the run URL, SHA, version, architecture-specific download links and verification status. Report missing results accurately.
+4. For a test-ready feature, the primary Codex coordinator must arrange a preview even if only application code changed. Check for an existing matching automatic run, otherwise dispatch the preview on `dev`. A request for a beta or RC selects its own channel. Return the run URL, SHA, version, architecture-specific download links and verification status. Report missing results accurately.
 
 ### Manual previews and production
 
@@ -146,7 +148,7 @@ Manual dispatch depends on the workflow existing on the default branch. The firs
 
 ## Repository protection
 
-**Read-only for Codex.** The owner configured and verified the branch rules and `production`. Neither the coordinator nor any subagent may modify the settings, add exceptions, bypass a control, trigger a release or approve a deployment. If a control appears absent, report the exact discrepancy to the owner. Never test protection with a push, deletion, deployment or release.
+**Read-only for Codex, Antigravity and all subagents.** The owner configured and verified the branch rules and `production`. No AI agent may modify the settings, add exceptions, bypass a control, trigger a release or approve a deployment. If a control appears absent, report the exact discrepancy to the owner. Never test protection with a push, deletion, deployment or release.
 
 ### Expected controls and evidence
 

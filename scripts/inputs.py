@@ -337,7 +337,73 @@ TASK_REFERENCE = re.compile(
 )
 
 
-def check_role_contract(rules, roles, workflow):
+def _check_publication_authority(rules, roles, workflow, gemini=None, review_guide=None, github_guide=None):
+    """Validate Variant A: only the primary Codex coordinator may commit/publish among AI agents."""
+    mandatory = rules.split("\n## Mandatory Rules\n")[1]
+    sources = rules.split("\n## Sources of Truth\n")[1].split("\n## Mandatory Rules\n")[0]
+    if "](docs/github.md#commit-and-github-publication-authority)" not in sources and "#commit-and-github-publication-authority)" not in sources:
+        raise ValueError("AGENTS.md Sources of Truth must link commit-and-github-publication-authority")
+    required_phrase = (
+        "Among AI agents, only the owner-authorized primary Codex coordinator may create project commits, "
+        "publish changes to GitHub, create or update pull requests, or align local branch history with GitHub."
+    )
+    if required_phrase not in mandatory:
+        raise ValueError("AGENTS.md Mandatory Rules missing primary Codex publication authority rule")
+    if "Only the coordinator may perform authorized remote writes" in rules:
+        raise ValueError("AGENTS.md retains obsolete coordinator write clause")
+    if "primary Codex coordinator" not in workflow or "strictly read-only on GitHub" not in workflow:
+        raise ValueError("docs/agent-workflow.md must enforce Codex-only publication and read-only Antigravity")
+    if gemini is not None:
+        if "strictly read-only on GitHub" not in gemini or "primary Codex coordinator" not in gemini:
+            raise ValueError("GEMINI.md must enforce read-only GitHub and handoff to primary Codex coordinator")
+        if "docs/github.md#who-can-talk-to-github" not in gemini:
+            raise ValueError("GEMINI.md must link docs/github.md#who-can-talk-to-github")
+        if re.search(r"separate\s+owner\s+grant|required\s+for\s+writes|default\s+to\s+read-only", gemini, re.I):
+            raise ValueError("GEMINI.md retains obsolete write grant wording")
+    if review_guide is not None:
+        if "primary Codex coordinator" not in review_guide or "strictly read-only on GitHub" not in review_guide:
+            raise ValueError("docs/agent-reviews.md must enforce Codex-only publication and read-only Antigravity")
+    if github_guide is not None:
+        if not github_guide.strip():
+            raise ValueError("missing docs/github.md")
+        if re.search(r"separate\s+owner\s+grant.{0,80}writes?|required\s+for\s+writes|default\s+to\s+read-only", github_guide, re.I):
+            raise ValueError("docs/github.md retains obsolete Antigravity write wording")
+        rows = {}
+        for line in github_guide.splitlines():
+            for client in ("Codex", "Antigravity", "Subagents"):
+                if line.startswith(f"| {client} |"):
+                    if client in rows:
+                        raise ValueError(f"duplicate {client} row in docs/github.md")
+                    rows[client] = line
+        if set(rows) != {"Codex", "Antigravity", "Subagents"}:
+            raise ValueError("docs/github.md must define Codex, Antigravity and Subagents rows")
+        for needle in ("primary Codex coordinator", "project commits", "publish", "PR", "align"):
+            if needle.lower() not in rows["Codex"].lower():
+                raise ValueError(f"docs/github.md Codex row missing {needle}")
+        for needle in ("strictly read-only", "project commits", "PR", "publication", "history"):
+            if needle.lower() not in rows["Antigravity"].lower():
+                raise ValueError(f"docs/github.md Antigravity row missing {needle}")
+        for needle in ("fetch", "staging", "commits", "PR", "alignment", "publication"):
+            if needle.lower() not in rows["Subagents"].lower():
+                raise ValueError(f"docs/github.md Subagents row missing {needle}")
+    for role, definition in roles.items():
+        ins = definition["developer_instructions"]
+        for needle in (
+            "No delegation",
+            "staging",
+            "project commits",
+            "fetch",
+            "PR creation or updates",
+            "branch history alignment",
+            "publication",
+            "primary Codex coordinator",
+            "authorized reads",
+        ):
+            if needle not in ins:
+                raise ValueError(f"{role} missing publication authority clause: {needle}")
+
+
+def check_role_contract(rules, roles, workflow, gemini=None, review_guide=None, github_guide=None):
     """Check every role's route to the shared requirements without copying them into each TOML."""
     if set(roles) != ROLE_NAMES:
         raise ValueError(f"unexpected role differences: {sorted(set(roles) ^ ROLE_NAMES)}")
@@ -348,6 +414,18 @@ def check_role_contract(rules, roles, workflow):
         path = f"docs/{guide}.md"
         if not Path(path).is_file() or not all(f"]({path})" in section for section in (sources, mandatory)):
             raise ValueError(f"missing protected guide or policy reference: {path}")
+    review_path = "docs/agent-reviews.md"
+    if not Path(review_path).is_file() or (review_guide is not None and not review_guide.strip()):
+        raise ValueError(f"missing review guide: {review_path}")
+    if not all(re.search(r"\]\(docs/agent-reviews\.md(?:#[a-z0-9-]+)?\)", section) for section in (sources, mandatory)):
+        raise ValueError(f"missing review guide reference in AGENTS.md: {review_path}")
+    if gemini is not None:
+        if not re.search(r"\]\(docs/agent-reviews\.md(?:#[a-z0-9-]+)?\)", gemini):
+            raise ValueError(f"missing review guide reference in GEMINI.md: {review_path}")
+        if "scripts/review_state.py" not in gemini:
+            raise ValueError("GEMINI.md must reference scripts/review_state.py")
+    if not re.search(r"\]\(agent-reviews\.md(?:#[a-z0-9-]+)?\)", workflow):
+        raise ValueError("docs/agent-workflow.md must reference agent-reviews.md")
     for role, definition in roles.items():
         fields = ("description", "model", "model_reasoning_effort", "developer_instructions")
         if definition.get("name") != role or any(
@@ -357,11 +435,12 @@ def check_role_contract(rules, roles, workflow):
         if f"| `{role}` |" not in workflow:
             raise ValueError(f"missing role in workflow: {role}")
         instructions = definition["developer_instructions"]
-        for path in ("AGENTS.md", "docs/agent-workflow.md", "docs/agent-safeguards.md"):
+        for path in ("AGENTS.md", "docs/agent-workflow.md", "docs/agent-safeguards.md", review_path):
             if not Path(path).is_file() or path not in instructions:
                 raise ValueError(f"{role} must reference {path}")
         if TASK_REFERENCE.search(definition["description"] + "\n" + instructions):
             raise ValueError(f"move task-specific context out of role: {role}")
+    _check_publication_authority(rules, roles, workflow, gemini=gemini, review_guide=review_guide, github_guide=github_guide)
 
 
 def protection_sources():
@@ -371,21 +450,44 @@ def protection_sources():
     assert agents.stat().st_size <= config["project_doc_max_bytes"]
     roles = {p.stem: tomllib.loads(p.read_text()) for p in Path(".codex/agents").glob("*.toml")}
     workflow = Path("docs/agent-workflow.md").read_text()
-    check_role_contract(rules, roles, workflow)
+    gemini = Path("GEMINI.md").read_text()
+    review_guide = Path("docs/agent-reviews.md").read_text()
+    github_guide = Path("docs/github.md").read_text()
+    check_role_contract(rules, roles, workflow, gemini=gemini, review_guide=review_guide, github_guide=github_guide)
 
     # Exercise failures in memory, without changing a checked-out file.
     sync = roles["sync_engine"]
     instructions = sync["developer_instructions"]
-    for bad_rules, bad_roles in (
-        (rules, {k: v for k, v in roles.items() if k != "database"}),
-        (rules, {**roles, "extra_role": sync}),
-        (rules, {**roles, "sync_engine": {**sync, "name": "other"}}),
-        (rules.replace("](docs/sqlite-recovery.md)", "](missing)", 1), roles),
-        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("AGENTS.md", "")}}),
-        (rules, {**roles, "sync_engine": {**sync, "description": "Review phase 5.2"}}),
+    sources_part, mandatory_part = rules.split("\n## Mandatory Rules\n")
+    for bad_rules, bad_roles, bad_workflow, bad_gemini, bad_review, bad_github in (
+        (rules, {k: v for k, v in roles.items() if k != "database"}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "extra_role": sync}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "name": "other"}}, workflow, gemini, review_guide, github_guide),
+        (rules.replace("](docs/sqlite-recovery.md)", "](missing)", 1), roles, workflow, gemini, review_guide, github_guide),
+        (sources_part.replace("docs/agent-reviews.md", "missing") + "\n## Mandatory Rules\n" + mandatory_part, roles, workflow, gemini, review_guide, github_guide),
+        (sources_part + "\n## Mandatory Rules\n" + mandatory_part.replace("docs/agent-reviews.md", "missing"), roles, workflow, gemini, review_guide, github_guide),
+        (rules, roles, workflow.replace("agent-reviews.md", "missing"), gemini, review_guide, github_guide),
+        (rules, roles, workflow, gemini.replace("docs/agent-reviews.md", "missing"), review_guide, github_guide),
+        (rules, roles, workflow, gemini.replace("scripts/review_state.py", ""), review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("AGENTS.md", "")}}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("docs/agent-reviews.md", "")}}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "description": "Review phase 5.2"}}, workflow, gemini, review_guide, github_guide),
+        # Variant A negative cases (Codex-only commit and GitHub publication authority)
+        (sources_part.replace("#commit-and-github-publication-authority", "#missing") + "\n## Mandatory Rules\n" + mandatory_part, roles, workflow, gemini, review_guide, github_guide),
+        (sources_part + "\n## Mandatory Rules\n" + mandatory_part.replace("primary Codex coordinator", "coordinator"), roles, workflow, gemini, review_guide, github_guide),
+        (rules.replace("only the owner-authorized primary Codex coordinator may perform authorized remote writes", "Only the coordinator may perform authorized remote writes"), roles, workflow, gemini, review_guide, github_guide),
+        (rules, roles, workflow.replace("primary Codex coordinator", "coordinator"), gemini, review_guide, github_guide),
+        (rules, roles, workflow, gemini.replace("strictly read-only on GitHub", "read-only"), review_guide, github_guide),
+        (rules, roles, workflow, gemini + "\nA separate owner grant is required for writes.\n", review_guide, github_guide),
+        (rules, roles, workflow, gemini, review_guide.replace("primary Codex coordinator", "coordinator"), github_guide),
+        (rules, roles, workflow, gemini, review_guide, github_guide.replace("Strictly read-only on GitHub", "A separate owner grant and the publication checks below are required for writes.")),
+        (rules, roles, workflow, gemini, review_guide, github_guide.replace("PR creation or updates, branch history alignment, ", "")),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("PR creation or updates, ", "")}}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("branch history alignment, ", "")}}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "sync_engine": {**sync, "developer_instructions": instructions.replace("project commits, ", "")}}, workflow, gemini, review_guide, github_guide),
     ):
         try:
-            check_role_contract(bad_rules, bad_roles, workflow)
+            check_role_contract(bad_rules, bad_roles, bad_workflow, gemini=bad_gemini, review_guide=bad_review, github_guide=bad_github)
         except ValueError:
             continue
         raise AssertionError("invalid agent policy accepted")
@@ -408,8 +510,12 @@ def docs():
         raise AssertionError("invalid test instruction accepted")
     for name in ("tests", "flatpak-preview", "flatpak-release"):
         assert (WORKFLOWS / f"{name}.yml").is_file()
-    for path in ("CHANGELOG.md", "docs/architecture.md", "docs/database.md", "scripts/test-regression.sh"):
+    for path in ("CHANGELOG.md", "docs/architecture.md", "docs/database.md", "docs/agent-reviews.md",
+                 "scripts/test-regression.sh", "scripts/review_state.py"):
         assert Path(path).stat().st_size
+    # Keep test module import local so standalone packaging checks stay decoupled.
+    import review_state_tests
+    review_state_tests.run_checks()
 
 
 if __name__ == "__main__":

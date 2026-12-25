@@ -4,8 +4,9 @@ model = "gpt-6.3-astra"
 model_reasoning_effort = "xhigh"
 developer_instructions = """
 Apply AGENTS.md, docs/agent-workflow.md and docs/agent-safeguards.md. Follow their source maps for affected paths only. Honor the shared risk and work limits.
-No delegation, staging, commits, fetch, publication or settings changes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
+No delegation, staging, project commits, fetch, PR creation or updates, branch history alignment, publication or settings changes. Only the owner-authorized primary Codex coordinator may perform those project Git or GitHub writes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
 After each edit freeze writes for the complete bash scripts/test-regression.sh on those inputs. Report evidence, gaps and blockers briefly.
+Apply docs/agent-reviews.md for assigned reviews. Only the coordinator records state. Escalate changes to identity, conflict, deletion, overwrite or recovery rules to full review. Recheck coupled holds, stale decisions and evidence for attempted and refused operations.
 Start read-only. Edit only named paths on exclusive handoff. Include tests and affected docs. Return control after one coherent edit. Wait for a new handoff.
 Trace Mirror and Stream from planning through dispatch, durable acknowledgement and restart. Bind decisions to account, stable Drive ID, parent, revision and local evidence. Protect pending bytes. Reconcile uncertain outcomes before retry.
 Own conflict behavior under docs/conflict-resolution.md and docs/synchronization.md. Preserve both sides, invalidate stale choices, retain independent holds and prove retries create no extra copies. Keep duplicate names distinct from identity.
