@@ -93,12 +93,15 @@ def losses(current, previous):
     return issues
 
 
-def baseline(git):
-    current = inventory(Path(CASES).read_bytes(), Path(RUST).read_text())
+def baseline(git, *, tree=None, history_head="HEAD"):
+    if tree is None:
+        current = inventory(Path(CASES).read_bytes(), Path(RUST).read_text())
+    else:
+        current = inventory(git("show", tree + ":" + CASES), git("show", tree + ":" + RUST).decode())
     # Require the whole history, including both parents of a PR merge and earlier
     # improvements on the same development branch. A squash starts its own floor.
     require(git("rev-parse", "--is-shallow-repository").strip() == b"false", "fetch full history")
-    commits = git("rev-list", "--full-history", "HEAD", "--", CASES, RUST).decode().splitlines()
+    commits = git("rev-list", "--full-history", history_head, "--", CASES, RUST).decode().splitlines()
     issues = set()
     for commit in commits:
         if commit != STAGE_TWO and not git("ls-tree", commit, "--", "scripts/evidence.py"):
@@ -108,24 +111,26 @@ def baseline(git):
     return current, sorted(issues)
 
 
-def commands():
+def commands(*, scripts=None):
     app = "io.github.kasiol67.RevolutionDrive"
-    return {
-        *("bash -n " + str(p) for d in ("scripts", "packaging") for p in Path(d).glob("*.sh")),
+    if scripts is None:
+        scripts = (p for d in ("scripts", "packaging") for p in Path(d).glob("*.sh"))
+    common = {
+        *("bash -n " + str(p) for p in scripts),
         "sh -n flatpak/fusermount3-host",
         f"desktop-file-validate data/{app}.desktop",
         f"appstreamcli validate --no-net data/{app}.metainfo.xml",
         "glib-compile-resources --sourcedir=data --generate-dependencies data/resources.gresource.xml",
         "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
-        "cargo test --workspace --locked --offline --no-fail-fast",
         "cargo test --locked --offline -p revolution-drive-adapter-dbus -- --ignored client_controls_the_served_host",
         "cargo build --workspace --locked --offline",
         "cargo build --workspace --locked --offline --features revolution-drive-composition/isolated-fixtures",
     }
+    return common | {"cargo test --workspace --locked --offline --no-fail-fast"}
 
 
-def classify(observed, expected, regressions):
+def classify(observed, expected, regressions, *, frozen=None):
     cases, rust = expected
     require(isinstance(observed, dict) and set(observed) ==
             {"passed", "failed", "ignored", "commands", "errors", "blocked"}, "incomplete execution record")
@@ -145,9 +150,10 @@ def classify(observed, expected, regressions):
         problems.append("mapped Rust test absent from retained inventory")
     if ignored != IGNORES:
         problems.append("unexpected ignore inventory")
-    if ok | errors != commands():
+    scripts, manual = frozen if frozen is not None else (None, Path("docs/tests.md").read_text())
+    if ok | errors != commands(scripts=scripts):
         problems.append("incomplete or unexpected command inventory")
-    ids = re.findall(r"^\| ([A-Z]{2}\d{2}) \|", Path("docs/tests.md").read_text(), re.M)
+    ids = re.findall(r"^\| ([A-Z]{2}\d{2}) \|", manual, re.M)
     if sorted(ids) != sorted(cases):
         problems.append("documented cases differ")
     rows = {}
@@ -168,14 +174,14 @@ def classify(observed, expected, regressions):
                 problems=problems, regressions=regressions)
 
 
-def report(identity, observed, floor):
-    return dict(schema=1, identity=identity, observed=observed, verdict=classify(observed, *floor))
+def report(identity, observed, floor, *, frozen=None):
+    return dict(schema=1, identity=identity, observed=observed, verdict=classify(observed, *floor, frozen=frozen))
 
 
-def verify(data, identity, floor, code):
+def verify(data, identity, floor, code, *, frozen=None):
     received = parse(data)
     require(isinstance(received, dict), "invalid report")
-    rebuilt = report(identity, received.get("observed"), floor)
+    rebuilt = report(identity, received.get("observed"), floor, frozen=frozen)
     require(json.dumps(received, sort_keys=True) == json.dumps(rebuilt, sort_keys=True),
             "stale or inconsistent report")
     require(code == rebuilt["verdict"]["code"], "process status mismatch")

@@ -108,6 +108,14 @@ def manifest_environment(value):
         raise ValueError("unapproved manifest runtime variable")
 
 
+REGRESSION_ACTION = ".github/actions/regression/action.yml"
+CACHE_SETTINGS = dict(RD_DEPENDENCY_POLICY="locked-crates-v1", RD_CACHE_PIN="55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+                      RUSTUP_TOOLCHAIN="1.93.1")
+CACHE_FETCH = dict(CACHE_SETTINGS, RD_PLANNED_KEY="${{ steps.dependencies.outputs.key }}",
+                   RD_EXACT_HIT="${{ steps.restore.outputs.cache-hit }}",
+                   RD_MATCHED_KEY="${{ steps.restore.outputs.cache-matched-key }}")
+
+
 def workflow_environment(document, source):
     """Allow only reviewed variables and scope signing material to publication."""
     approved={
@@ -124,8 +132,14 @@ def workflow_environment(document, source):
                     if not isinstance(child,dict):
                         raise ValueError("invalid environment")
                     allowed=approved.copy()
-                    if source=="action.yml" and path==("runs","steps") and value.get("id")=="result":
-                        allowed["GATE"]={"inputs.gate"}
+                    if source == REGRESSION_ACTION and path == ("runs", "steps"):
+                        step = value.get("id")
+                        if step in ("dependencies", "fetch"):
+                            if child != (CACHE_SETTINGS if step == "dependencies" else CACHE_FETCH):
+                                raise ValueError("unapproved cache settings")
+                            continue
+                        if step == "result":
+                            allowed["GATE"]={"inputs.gate"}
                     if source=="tests.yml" and path==("jobs","readiness","steps"):
                         allowed["RECEIPT"]={"needs.tests.outputs.receipt"}
                     if source=="tests.yml" and path==("jobs","regression","steps"):
@@ -166,13 +180,23 @@ def check_workflow_files(root):
     # outside it. A directory name like "target" cannot exempt tracked inputs.
     actions = {p for p in root.rglob("*") if p.name.lower() in {"action.yml", "action.yaml"}}
     for path in sorted(definitions | actions):
-        workflow_environment(yaml.load(path.read_text(), Loader=yaml.BaseLoader), path.name)
+        workflow_environment(yaml.load(path.read_text(), Loader=yaml.BaseLoader),
+                             path.relative_to(root).as_posix() if path in actions else path.name)
     if {p.name for p in definitions} != {"tests.yml", "flatpak-preview.yml", "flatpak-release.yml"}:
         raise ValueError("unexpected workflow inventory")
 
 
 def workflows():
     check_workflow_files(Path("."))
+    settings = CACHE_SETTINGS
+    for step, env in (("result", settings), ("dependencies", settings | {"RD_CACHE_PIN": "enabled"}),
+                      ("fetch", settings), ("fetch", CACHE_FETCH | {"RD_MATCHED_KEY": "other"}),
+                      ("dependencies", settings | {"RD_DEPENDENCY_POLICY": "unknown"})):
+        try:
+            workflow_environment({"runs": {"steps": [{"id": step, "env": env}]}}, REGRESSION_ACTION)
+        except ValueError:
+            continue
+        raise AssertionError("unapproved dependency settings accepted")
     injected={"env":{"GOOGLE_CLIENT_"+"SECRET":"${{ secrets.BUILD_VALUE }}"}}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -403,6 +427,70 @@ def _check_publication_authority(rules, roles, workflow, gemini=None, review_gui
                 raise ValueError(f"{role} missing publication authority clause: {needle}")
 
 
+def _check_budget_policy(sources):
+    import task_ops
+    rules = sources["AGENTS.md"]
+    heading = "### Owner decisions on budget extensions"
+    if rules.splitlines().count(heading) != 1:
+        raise ValueError("missing owner policy")
+    body = rules.split(heading, 1)[1].split("\n##", 1)[0]
+    positions = [body.find(f"{i}. **“{label}”**") for i, label in enumerate(task_ops.OWNER_CHOICES, 1)]
+    if min(positions) < 0 or sorted(positions) != positions or "currently unavailable" in body.lower():
+        raise ValueError("invalid owner options")
+    for term in ("Praca została wstrzymana", "Verify the checkpoint before asking", "plain Polish",
+                 "Preparing an audit archive never replaces the funding choices",
+                 "Wybierz sposób kontynuowania pracy", "interactive buttons", "custom amount", "remaining duration",
+                 "exact additions and resulting limits", "50%", "SIZE_LIMITS", "warn before selection",
+                 "Silence", "no second confirmation", "Resume automatically", "cannot expand functionality"):
+        if term not in body:
+            raise ValueError(f"missing owner requirement {term}")
+    for path in ("GEMINI.md", "docs/agent-workflow.md", "docs/test-operations.md"):
+        if "AGENTS.md#owner-decisions-on-budget-extensions" not in sources[path]:
+            raise ValueError(f"missing budget policy link in {path}")
+    for path in ("AGENTS.md", "GEMINI.md", "docs/localization.md", "docs/agent-safeguards.md"):
+        if not all(term in sources[path] for term in ("Polish", "English")):
+            raise ValueError(f"missing language guidance in {path}")
+    ops = sources["docs/test-operations.md"]
+    if "distributes starts only" in ops or not all(t in ops for t in
+            ("offer_sha256", "assign-grant", "active_seconds", "local_test_seconds", "PAUSE_ONLY", "minimum_deltas")):
+        raise ValueError("incomplete budget lifecycle")
+    table = ops.partition("### Fixed default extension\n")[2].split("\n##", 1)[0]
+    for size, base in task_ops.SIZE_LIMITS.items():
+        delta = task_ops.default_extension(size)
+        standard = [size, base["max_units"], int(base["active_minutes"]), int(base["local_test_minutes"]),
+                    base["local_starts"], base["full_starts"]]
+        values = [size, int(delta["active_seconds"]/60), int(delta["local_test_seconds"]/60),
+                  delta["local_starts"], delta["full_starts"]]
+        for source, row in ((ops.split("### Fixed default extension")[0], standard), (table, values)):
+            if [s for s in source.splitlines() if s.startswith(f"| {size} |")] != ["| " + " | ".join(map(str, row)) + " |"]:
+                raise ValueError(f"wrong documented budget for {size}")
+
+
+def _check_repair_policy(sources):
+    """Catch missing routes and known obsolete tester assignments in DC01."""
+    for name in ("AGENTS.md", "GEMINI.md", "docs/agent-workflow.md", "docs/tests.md"):
+        prefix = "" if name.startswith("docs/") else "docs/"
+        if f"]({prefix}test-selection.md#repair-iterations)" not in sources[name]:
+            raise ValueError(f"{name} must link to the shared repair policy")
+    selection = sources["docs/test-selection.md"]
+    if selection.splitlines().count("## Repair iterations") != 1:
+        raise ValueError("missing or duplicate repair policy")
+    section = selection.split("## Repair iterations\n", 1)[-1].split("\n## ", 1)[0]
+    for term in ("TARGETED", "FULL", "failed IDs", "affected targets", "safety guards"):
+        if term not in section:
+            raise ValueError(f"repair policy missing {term}")
+    obsolete = re.compile(
+        r"\b(?:assign|use|require) `?integration_tests`?(?: after every edit| for MEDIUM|[.])"
+        r"|\brequire a separate tester\b|\buse the independent test role\b"
+        r"|\brun the complete planned level once per assignment\b"
+        r"|\baffected specialists, `?integration_tests`? and independent",
+        re.I,
+    )
+    for name, body in sources.items():
+        if obsolete.search(" ".join(body.split())):
+            raise ValueError(f"{name} retains a mandatory test agent")
+
+
 def check_role_contract(rules, roles, workflow, gemini=None, review_guide=None, github_guide=None):
     """Check every role's route to the shared requirements without copying them into each TOML."""
     if set(roles) != ROLE_NAMES:
@@ -426,12 +514,23 @@ def check_role_contract(rules, roles, workflow, gemini=None, review_guide=None, 
             raise ValueError("GEMINI.md must reference scripts/review_state.py")
     if not re.search(r"\]\(agent-reviews\.md(?:#[a-z0-9-]+)?\)", workflow):
         raise ValueError("docs/agent-workflow.md must reference agent-reviews.md")
+    for text in (rules, workflow, gemini or rules):
+        if "scripts/test_cycle.py" not in text or "diagnostic-only" not in text or re.search(
+                r"require a separate tester|(?:use|assign) .?integration_tests.? (?:for|after)", text, re.I):
+            raise ValueError("routine verification must be scripted")
+    if "diagnostic-only" not in roles["integration_tests"]["developer_instructions"]:
+        raise ValueError("integration_tests must remain optional")
     for role, definition in roles.items():
         fields = ("description", "model", "model_reasoning_effort", "developer_instructions")
         if definition.get("name") != role or any(
             not isinstance(definition.get(k), str) or not definition[k].strip() for k in fields
         ):
             raise ValueError(f"invalid role: {role}")
+        model = "gpt-6.2-sol" if role in {"impact_analysis", "integration_tests", "build_release"} else "gpt-6.3-astra"
+        effort = ("medium" if role == "integration_tests" else
+                  "xhigh" if role in {"security", "contract_review", "sync_engine"} else "high")
+        if (definition["model"], definition["model_reasoning_effort"]) != (model, effort):
+            raise ValueError(f"unapproved model or reasoning effort for {role}")
         if f"| `{role}` |" not in workflow:
             raise ValueError(f"missing role in workflow: {role}")
         instructions = definition["developer_instructions"]
@@ -455,12 +554,60 @@ def protection_sources():
     github_guide = Path("docs/github.md").read_text()
     check_role_contract(rules, roles, workflow, gemini=gemini, review_guide=review_guide, github_guide=github_guide)
 
+    policy = {
+        "AGENTS.md": rules,
+        "GEMINI.md": gemini,
+        "docs/agent-workflow.md": workflow,
+        "docs/tests.md": Path("docs/tests.md").read_text(),
+        "docs/test-selection.md": Path("docs/test-selection.md").read_text(),
+        "docs/phase-3.2.3-tests.md": Path("docs/phase-3.2.3-tests.md").read_text(),
+        "integration_tests": roles["integration_tests"]["developer_instructions"],
+    }
+    for path in ("docs/test-operations.md", "docs/localization.md", "docs/agent-safeguards.md"):
+        policy[path] = Path(path).read_text()
+    _check_budget_policy(policy)
+    ops = policy["docs/test-operations.md"]
+    for path, altered in (
+        ("AGENTS.md", rules.replace("1. **“Dodaj", "3. **“Dodaj")),
+        ("AGENTS.md", rules.replace("interactive buttons", "no buttons")),
+        ("AGENTS.md", rules.replace("never replaces the funding choices", "replaces the funding choices")),
+        ("AGENTS.md", rules.replace("50%", "currently unavailable")),
+        ("GEMINI.md", gemini.replace("#owner-decisions-on-budget-extensions", "")),
+        ("docs/test-operations.md", ops.replace("| SMALL | 30 |", "| SMALL | 99 |")),
+        ("docs/test-operations.md", ops.replace("offer_sha256", "old_amount")),
+        ("docs/test-operations.md", ops + "distributes starts only"),
+    ):
+        try:
+            _check_budget_policy({**policy, path: altered})
+        except ValueError:
+            continue
+        raise AssertionError(f"DC01 accepted broken budget policy in {path}")
+    _check_repair_policy(policy)
+    for name, bad in (
+        ("AGENTS.md", rules.replace("#repair-iterations", "#removed")),
+        ("GEMINI.md", gemini + "\nMEDIUM and HIGH require a separate tester."),
+        ("docs/agent-workflow.md", workflow + "\nUse `integration_tests` after every edit."),
+        ("docs/test-selection.md", policy["docs/test-selection.md"].replace("## Repair iterations", "")),
+        ("docs/test-selection.md", policy["docs/test-selection.md"].replace("failed IDs", "")),
+        ("integration_tests", "Run the complete planned level once per assignment."),
+    ):
+        try:
+            _check_repair_policy({**policy, name: bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"invalid repair policy accepted in {name}")
+
     # Exercise failures in memory, without changing a checked-out file.
     sync = roles["sync_engine"]
     instructions = sync["developer_instructions"]
     sources_part, mandatory_part = rules.split("\n## Mandatory Rules\n")
     for bad_rules, bad_roles, bad_workflow, bad_gemini, bad_review, bad_github in (
+        (rules, {**roles, "security": dict(roles["security"], model_reasoning_effort="low")}, workflow, gemini, review_guide, github_guide),
+        (rules, {**roles, "gui": dict(roles["gui"], model="other")}, workflow, gemini, review_guide, github_guide),
         (rules, {k: v for k, v in roles.items() if k != "database"}, workflow, gemini, review_guide, github_guide),
+        (rules + " require a separate tester", roles, workflow, gemini, review_guide, github_guide),
+        (rules, roles, workflow.replace("scripts/test_cycle.py", "missing"), gemini, review_guide, github_guide),
+        (rules, roles, workflow, gemini.replace("diagnostic-only", "mandatory"), review_guide, github_guide),
         (rules, {**roles, "extra_role": sync}, workflow, gemini, review_guide, github_guide),
         (rules, {**roles, "sync_engine": {**sync, "name": "other"}}, workflow, gemini, review_guide, github_guide),
         (rules.replace("](docs/sqlite-recovery.md)", "](missing)", 1), roles, workflow, gemini, review_guide, github_guide),
@@ -493,13 +640,17 @@ def protection_sources():
         raise AssertionError("invalid agent policy accepted")
 
 
-def docs():
-    protection_sources()
+def documentation_links():
     for path in [*Path(".").glob("*.md"), *Path("docs").rglob("*.md")]:
         for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
             target = link.split("#")[0]
             if target and "://" not in target and not (path.parent / target).is_file():
                 raise ValueError(f"{path}: broken link")
+
+
+def docs():
+    protection_sources()
+    documentation_links()
     manual=Path("docs/tests.md").read_text()
     test_instructions(manual)
     for command in ("cargo fmt --all -- --check","cargo fetch --locked","bash scripts/test-regression.sh"):
@@ -511,11 +662,69 @@ def docs():
     for name in ("tests", "flatpak-preview", "flatpak-release"):
         assert (WORKFLOWS / f"{name}.yml").is_file()
     for path in ("CHANGELOG.md", "docs/architecture.md", "docs/database.md", "docs/agent-reviews.md",
-                 "scripts/test-regression.sh", "scripts/review_state.py"):
+                 "docs/test-performance.md", "docs/test-selection.md", "docs/test-operations.md", "docs/test-publication.md",
+                 "scripts/test-regression.sh", "scripts/review_state.py", "scripts/runtime_env.py",
+                 "scripts/test_plan.py",
+                 "scripts/test-impact.json", "scripts/task_ops.py", "scripts/test_cycle.py", "scripts/ci_wait.py", "scripts/dependency_cache.py"):
         assert Path(path).stat().st_size
     # Keep test module import local so standalone packaging checks stay decoupled.
+    import test_plan
+    test_plan.load_impact_rules(Path("."))
+    dc01_policy_check(
+        Path("AGENTS.md").read_text(encoding="utf-8"),
+        Path("GEMINI.md").read_text(encoding="utf-8"),
+        Path("docs/agent-reviews.md").read_text(encoding="utf-8"),
+        sorted(Path(".codex/agents").glob("*.toml")),
+    )
+    # Negative DC01 checks: duplicate headings, task ID/private path leaks, stale authority wording.
+    for bad_agents in (
+        Path("AGENTS.md").read_text(encoding="utf-8") + "\n## Mandatory Rules\n",
+        Path("AGENTS.md").read_text(encoding="utf-8") + "\nrd-t3\n",
+        Path("AGENTS.md").read_text(encoding="utf-8") + "\n/root/.local/state/\n",
+    ):
+        try:
+            dc01_policy_check(
+                bad_agents,
+                Path("GEMINI.md").read_text(encoding="utf-8"),
+                Path("docs/agent-reviews.md").read_text(encoding="utf-8"),
+                sorted(Path(".codex/agents").glob("*.toml")),
+            )
+        except ValueError:
+            continue
+        raise AssertionError("DC01 accepted invalid policy document")
+    try:
+        dc01_policy_check(
+            Path("AGENTS.md").read_text(encoding="utf-8"),
+            Path("GEMINI.md").read_text(encoding="utf-8"),
+            "Keep the existing POSTEP-PL.md as the authority for time and attempts.",
+            sorted(Path(".codex/agents").glob("*.toml")),
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("DC01 accepted stale POSTEP-PL authority wording")
     import review_state_tests
     review_state_tests.run_checks()
+
+
+def dc01_policy_check(agents_text, gemini_text, reviews_text, role_tomls):
+    if len(re.findall(r"^## Mandatory Rules$", agents_text, re.M)) != 1:
+        raise ValueError("DC01: AGENTS.md must have exactly one Mandatory Rules heading")
+    if len(re.findall(r"^## Sources of Truth$", agents_text, re.M)) != 1:
+        raise ValueError("DC01: AGENTS.md must have exactly one Sources of Truth heading")
+    if len(role_tomls) != 10:
+        raise ValueError("DC01: expected exactly 10 role TOML files")
+    for label, text in (("AGENTS.md", agents_text), ("GEMINI.md", gemini_text)):
+        for forbidden in ("/root/.local/state", "/home/administrator", "rd-t3"):
+            if forbidden in text:
+                raise ValueError(f"DC01: private/task reference leaked in {label}")
+    if "POSTEP-PL.md as the authority" in reviews_text or "task-ledger.json" not in reviews_text:
+        raise ValueError("DC01: docs/agent-reviews.md authority wording mismatch")
+    for toml_path in role_tomls:
+        raw = toml_path.read_text(encoding="utf-8")
+        for forbidden in ("/root/.local/state", "/home/administrator", "rd-t3"):
+            if forbidden in raw:
+                raise ValueError(f"DC01: private/task reference leaked in {toml_path}")
 
 
 if __name__ == "__main__":

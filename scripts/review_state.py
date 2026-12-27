@@ -47,11 +47,14 @@ UNRESOLVED_STATUSES = frozenset({"NEW", "OPEN", "REOPENED"})
 PURPOSES = ("review", "pre_edit_consultation")
 REF_PREFIX = "refs/revolution-drive/reviews"
 STATE_FILE = "review-state.json"
+PAIR_FILE = "budget-pair.json"
 PROGRESS_FILE = "POSTEP-PL.md"
 LOCK_FILE = ".review-state.lock"
 EVIDENCE_DIR = "evidence"
 
 MAX_JSON_BYTES = 1024 * 1024
+# A private transition contains two complete documents, nested indentation and ref metadata.
+MAX_HANDOFF_BYTES = 4 * MAX_JSON_BYTES
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_DIFF_BYTES = 2 * 1024 * 1024
 DEFAULT_LOCAL_RUN_LIMIT = 5
@@ -574,8 +577,9 @@ def open_task_context(state_root: Path, task_id: str, write: bool = False, creat
 
 def detect_temp_artifacts(task_fd: int) -> list[str]:
     found = []
+    prefixes = (f".{STATE_FILE}.", ".task-ledger.json.", f".{PROGRESS_FILE}.")
     for entry in os.listdir(task_fd):
-        if entry.startswith(f".{STATE_FILE}.") and entry.endswith(".tmp"):
+        if entry.startswith(prefixes) and entry.endswith(".tmp"):
             found.append(entry)
     return sorted(found)
 
@@ -635,16 +639,50 @@ def verify_evidence_file(task_fd: int, rel_path: str, expected_sha: str, max_byt
     return data
 
 
+def _check_budget_continuity(fd):
+    """Distinguish a legacy review from a paired task whose ledger disappeared."""
+    names = set(os.listdir(fd))
+    if "task-ledger.json" in names:
+        return
+    require(not names.intersection({PAIR_FILE, HANDOFF_TX, "runs"}), "missing paired budget ledger")
+    if PROGRESS_FILE in names:
+        summary = _read_private_file_dirfd(fd, PROGRESS_FILE)
+        require(not (summary.startswith("# POSTEP-PL · ".encode()) and b"- FULL starts:" in summary
+                     and b"- Generation / Seq:" in summary), "missing budget behind progress record")
+    if EVIDENCE_DIR in names:
+        evidence_fd = _open_sub_dir_nofollow(fd, EVIDENCE_DIR)
+        try:
+            require(not any(name.endswith(("-verified.json", "-plan.json", "-before.json", "-frozen.json"))
+                            for name in os.listdir(evidence_fd)), "missing budget behind validation evidence")
+        finally:
+            os.close(evidence_fd)
+
+
 def read_state_file(task_fd: int) -> dict:
+    _check_budget_continuity(task_fd)
     raw = _read_private_file_dirfd(task_fd, STATE_FILE, max_bytes=MAX_JSON_BYTES)
     doc = strict_json_loads(raw, max_bytes=MAX_JSON_BYTES)
     validate_state_schema(doc)
     return doc
 
 
+def _compact_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                       allow_nan=False) + "\n").encode("utf-8")
+
+
+def bounded_state_bytes(doc: dict, *, ledger=False) -> bytes:
+    """Keep earlier images byte-identical. Bound even the compact ledger before installation."""
+    raw = canonical_json_bytes(doc)
+    if ledger and len(raw) > MAX_JSON_BYTES:
+        raw = _compact_bytes(doc)
+    require(len(raw) <= MAX_JSON_BYTES, "state image exceeds size limit")
+    return raw
+
+
 def write_state_file(task_fd: int, state: dict) -> None:
     validate_state_schema(state)
-    _atomic_write_dirfd(task_fd, STATE_FILE, canonical_json_bytes(state), allow_replace=True)
+    _atomic_write_dirfd(task_fd, STATE_FILE, bounded_state_bytes(state), allow_replace=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1152,7 +1190,7 @@ def _temp_cwd(path: Path):
         os.chdir(prev)
 
 
-def verify_regression_report(repo: Path, report_bytes: bytes, expected_head: str, expected_digest: str, exit_code: int) -> dict:
+def verify_regression_report(repo: Path, report_bytes: bytes, expected_head: str, expected_digest: str, exit_code: int, *, frozen_tree=None) -> dict:
     scripts_dir = Path(__file__).resolve().parent
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
@@ -1163,9 +1201,21 @@ def verify_regression_report(repo: Path, report_bytes: bytes, expected_head: str
             return git_bytes(repo, *args)
 
         try:
-            floor = evidence.baseline(_git)
+            frozen = None
+            if frozen_tree is not None:
+                # Read only data from the earlier immutable tree, never its Python.
+                fmt = git_line(repo, "rev-parse", "--show-object-format")
+                validate_oid(frozen_tree, fmt, "receipt tree")
+                validate_oid(expected_head, fmt, "receipt base")
+                require(git_line(repo, "cat-file", "-t", frozen_tree) == "tree", "missing receipt tree")
+                names = _git("ls-tree", "-r", "--name-only", "-z", frozen_tree, "--", "scripts", "packaging")
+                scripts = [p for p in names.decode().split("\0") if re.fullmatch(r"(?:scripts|packaging)/[^/]*\.sh", p)]
+                frozen = scripts, _git("show", frozen_tree + ":docs/tests.md").decode()
+                floor = evidence.baseline(_git, tree=frozen_tree, history_head=expected_head)
+            else:
+                floor = evidence.baseline(_git)
             source = dict(sha=expected_head, head=expected_head, digest=expected_digest, seed=SEED)
-            verified = evidence.verify(report_bytes, source, floor, exit_code)
+            verified = evidence.verify(report_bytes, source, floor, exit_code, frozen=frozen)
         except (ValueError, KeyError, TypeError, OSError, sp.SubprocessError) as exc:
             raise ReviewError(f"evidence verification failed: {exc}") from None
     v = verified["verdict"]
@@ -1582,7 +1632,8 @@ def _verify_receipt_files(task_fd: int, state: dict) -> list[str]:
     return errors
 
 
-def _evaluate_acceptance(task_fd: int, repo: Path, state: dict, live_repo: dict | None = None) -> dict:
+def _evaluate_acceptance(task_fd: int, repo: Path, state: dict, live_repo: dict | None = None,
+                         *, published_commit=None) -> dict:
     drift = verify_refs_match_state(repo, state)
     temp_files = detect_temp_artifacts(task_fd)
     unresolved = open_finding_ids(state)
@@ -1624,7 +1675,10 @@ def _evaluate_acceptance(task_fd: int, repo: Path, state: dict, live_repo: dict 
         else:
             try:
                 raw_report = verify_evidence_file(task_fd, ev["report_rel"], ev["report_sha256"])
-                res = verify_regression_report(repo, raw_report, cand["head"], cand["digest"], ev["exit_code"])
+                res = verify_regression_report(repo, raw_report, cand["head"], cand["digest"], ev["exit_code"],
+                                               frozen_tree=cand["tree"] if published_commit else None)
+                if ev["verified"] and res["regression_passed"]:
+                    _require_settled(task_fd, state, cand, res, published_commit=published_commit)
                 ev_info = {
                     "regression_verdict": res["regression_verdict"],
                     "release_readiness": res["release_readiness"],
@@ -1717,6 +1771,8 @@ def cmd_init(args) -> dict:
             pass
         else:
             raise ReviewError(f"task already initialized: {task_id}")
+        require(PAIR_FILE not in os.listdir(task_fd), "paired review record missing")
+        _check_budget_continuity(task_fd)
         # Preserve existing POSTEP-PL.md if present (never overwrite).
         prog_sha = check_existing_progress_log(task_fd)
         existing_refs = list_task_refs(Path(repo_info["checkout_path"]), task_id, repo_info["object_format"])
@@ -1871,6 +1927,10 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
         allow_blocked = validate_bool(payload.get("record_blocked_evidence", False), "record_blocked_evidence")
         try:
             ver = verify_regression_report(repo, report_bytes, repo_info["head"], digest, exit_code)
+            if ver["regression_passed"]:
+                _require_settled(task_fd, state, dict(head=repo_info["head"], tree=tree, digest=digest,
+                                 policy_id=new_policy, evidence=dict(report_sha256=sha256_bytes(report_bytes),
+                                                                   exit_code=exit_code)), ver)
             ev_name = f"report-g{state['generation'] + 1}-{sha256_bytes(report_bytes)[:12]}.json"
             rel, rsha = store_evidence_file(task_fd, ev_name, report_bytes)
             ev_record = {
@@ -1898,6 +1958,10 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
             }
     elif prev_cand is not None and not correction and not policy_changed and not risk_escalated:
         ev_record = prev_cand["evidence"]
+        if ev_record and ev_record["verified"]:
+            raw = verify_evidence_file(task_fd, ev_record["report_rel"], ev_record["report_sha256"])
+            _require_settled(task_fd, state, prev_cand, verify_regression_report(
+                repo, raw, repo_info["head"], digest, ev_record["exit_code"]))
     now = utc_now()
     if risk_escalated:
         state["highest_risk"] = new_risk
@@ -2107,12 +2171,16 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
             ev_verified = False
     if verdict in ("APPROVE", "VERIFIED"):
         require(ev_verified, f"{verdict} requires verified PASS regression evidence on exact candidate")
+        _require_settled(task_fd, state, cand, ver)
     unresolved = open_finding_ids(state)
     if verdict == "VERIFIED":
         require(findings_counts["NEW"] == 0 and findings_counts["OPEN"] == 0 and findings_counts["REOPENED"] == 0,
                 "VERIFIED cannot open or reopen blockers; use CHANGES_REQUIRED")
     if verdict == "APPROVE":
-        require(not unresolved, "cannot APPROVE with unresolved findings: " + ", ".join(unresolved))
+        # A fresh HIGH reviewer resolves its own blockers. Acceptance still checks both roles.
+        blockers = ([fid for fid in unresolved if state["findings"][fid]["role"] == role]
+                    if risk == "HIGH" and scope == "FULL" and session_mode == "FRESH" else unresolved)
+        require(not blockers, "cannot APPROVE with unresolved findings: " + ", ".join(blockers))
     if verdict == "CHANGES_REQUIRED":
         require(bool(unresolved), "CHANGES_REQUIRED must leave at least one open finding")
 
@@ -2245,6 +2313,7 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
     state["generation"] += 1
     state["updated_at"] = now
 
+    bounded_state_bytes(state)
     # 1. Update Git refs atomically BEFORE replacing review-state.json (fail-closed ordering)
     update_refs_transaction(repo, ref_updates, [], state["object_format"])
     # 2. Atomically replace review-state.json
@@ -2280,7 +2349,9 @@ def cmd_checkpoint(args) -> dict:
     require(args.client in CLIENTS, "invalid --client")
     expected_gen = validate_int(args.expected_generation, "expected_generation", minimum=1)
     with open_task_context(state_root, task_id, write=True) as (task_fd, _task_path):
+        require(HANDOFF_TX not in os.listdir(task_fd), "finish interrupted handoff")
         state = read_state_file(task_fd)
+        _linked(task_fd, state)
         _check_writer(state, actor_id, args.client, expected_gen)
         repo_info = inspect_repo(args.repo or state["checkout_path"])
         if args.mode == "candidate":
@@ -2325,39 +2396,225 @@ def cmd_diff(args) -> dict:
         return result
 
 
+def _require_settled(task_fd, state, cand, verified, *, published_commit=None):
+    if _ops().LEDGER_FILE not in os.listdir(task_fd):
+        return
+    try:
+        _source_process(task_fd, dict(state, candidate=cand, policy_id=cand["policy_id"]), None,
+                        verified=verified, published_commit=published_commit)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise ReviewError(f"unverified test cycle: {exc}") from None
+
+
+def check_cycle_plan(ledger, run, launch, plan):
+    """Match the selected FULL to the pre-spawn debit, including a replacement's original edit."""
+    entry = ledger["reservations"][run]
+    execution = launch.get("execution") or {}
+    edit = entry.get("for_edit", run)
+    require(all("pilot" not in item for item in (entry, execution, plan or {})),
+            "archived measurements cannot verify an active cycle")
+    frozen = ledger["candidates"].get(edit)
+    require(frozen and edit in ledger["write_intents"] and launch["reservation_id"] == launch["launch_id"] == run
+            and frozen["reservation_id"] == edit and frozen["candidate_digest"] == launch["candidate_digest"]
+            and plan and execution.get("report"), "missing frozen cycle or report")
+    core = {k: v for k, v in plan.items() if k != "plan_id"}
+    flags = plan.get("flags", {})
+    require(plan.get("task_id") == ledger["task_id"] and plan.get("base_commit") == ledger["base_commit"]
+            and plan.get("chosen_level") == entry["level"] == launch["level"] == "FULL"
+            and plan.get("blocked") is False and plan.get("policy_id")
+            and flags.get("purpose") == entry["purpose"] and flags.get("reservation") == run
+            and execution.get("plan_id") == plan.get("plan_id")
+            == sha256_bytes(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()),
+            "FULL plan differs from launch")
+
+
+def _cycle_summary(task_fd, cycle):
+    """Use the exact ledger ID, including ':' on retries, never a caller path."""
+    run = validate_id(cycle["launch"], "cycle launch")
+    folder = _open_sub_dir_nofollow(task_fd, EVIDENCE_DIR)
+    try:
+        raw = _read_private_file_dirfd(folder, run + "-verified.json", max_bytes=MAX_REPORT_BYTES)
+    finally:
+        os.close(folder)
+    require(sha256_bytes(raw) == cycle["summary_sha256"], "cycle summary digest mismatch")
+    return strict_json_loads(raw)
+
+
+def _source_process(task_fd, state, tools, *, verified=None, published_commit=None, closing_ledger=None):
+    """Legacy review-only records can model a comparison but never prove an actual worker."""
+    ops = _ops()
+    if ops.LEDGER_FILE not in os.listdir(task_fd):
+        return {"source": "review-only", "process_verified": False}
+    ledger = closing_ledger if closing_ledger is not None else _linked(task_fd, state, published_commit=published_commit)
+    cand = state["candidate"]
+    ev = cand["evidence"]
+    require(not ops.outstanding(ledger) and not ops.terminal_full_pending(ledger), "unsettled test obligations")
+    cycle = next((e["detail"] for e in reversed(ledger["events"]) if e["op"] == "verified_cycle"), None)
+    require(cycle is not None and cycle["regression"] == "PASS"
+            and cycle["report_sha256"] == ev["report_sha256"], "missing current verified FULL")
+    run = cycle["launch"]
+    launch = ledger["launches"][run]
+    original = ledger["reservations"][launch["reservation_id"]].get("for_edit") or run
+    frozen = ledger["candidates"][original]
+    require(frozen["tree_oid"] == cand["tree"] and frozen["candidate_digest"] == cand["digest"]
+            and cand["head"] == ledger["base_commit"], "wrong frozen input")
+    summary = _cycle_summary(task_fd, cycle)
+    evidence_fd = _open_sub_dir_nofollow(task_fd, EVIDENCE_DIR)
+    try:
+        plan = strict_json_loads(_read_private_file_dirfd(evidence_fd, run + "-plan.json"))
+    finally:
+        os.close(evidence_fd)
+    check_cycle_plan(ledger, run, launch, plan)
+    plan_id = plan.pop("plan_id")
+    require(plan_id == summary["plan_id"] == cycle["plan_id"]
+            == sha256_bytes(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+            and plan["chosen_level"] == "FULL" and not plan["blocked"]
+            and plan["base_commit"] == ledger["base_commit"] and plan["policy_id"] == state["policy_id"]
+            and summary["task"] == plan["task_id"] == state["task_id"] and summary["launch"] == run
+            and summary["tree"] == cand["tree"] and summary["digest"] == cand["digest"]
+            and summary["level"] == "FULL" and summary["report_sha256"] == ev["report_sha256"]
+            and summary["receipt_sha256"] == cycle["receipt_sha256"] and not summary["lost_checks"]
+            and summary["verified"] == verified and verified["regression_passed"], "invalid verified FULL evidence")
+    fd = _open_sub_dir_nofollow(task_fd, ops.RUNS_DIR)
+    try:
+        raw = _read_private_file_dirfd(fd, run + ".receipt.json")
+        receipt = strict_json_loads(raw)
+        require(sha256_bytes(raw) == cycle["receipt_sha256"] and launch["status"] == "completed"
+                and launch["level"] == "FULL" and receipt["outcome"] == launch["outcome"]
+                and receipt["outcome"] in ("PASS", "COVERAGE_GAP") and receipt["timed_out"] is False
+                and receipt["report_sha256"] == launch["report_sha256"] == ev["report_sha256"]
+                and receipt["returncode"] == ev["exit_code"] and receipt["candidate_digest"] == cand["digest"]
+                and receipt.get("worker_clock") == launch.get("worker_clock")
+                and receipt["execution"]["head"] == state["base_commit"]
+                and receipt["execution"]["argv"] == ["bash", "scripts/test-regression.sh"]
+                and all(receipt[k] == launch[k] for k in ("execution", "launch_id", "pid", "boot_id", "starttime",
+                                                          "candidate_digest", "reservation_id")), "wrong worker")
+        for suffix, key in (("err", "stderr"), ("out", "stdout")):
+            stream, truncated = ops._read_bounded_dirfd(fd, run + "." + suffix)
+            require(not truncated and not receipt[key + "_truncated"]
+                    and receipt[key + "_sha256"] == sha256_bytes(stream), "unverified worker log")
+        rows = [strict_json_loads(line[18:]) for line in stream.splitlines() if line.startswith(b"RD_RESOURCES_JSON ")]
+        require(len(rows) == 1 and rows[0]["engine"] == "classic" and rows[0]["workload_kind"] == "FULL"
+                and rows[0]["profile"] == "local" and rows[0]["policy_id"] == state["policy_id"]
+                and (tools is None or tools["rustc"].split()[1] == rows[0]["toolchain"]), "wrong original toolchain or policy")
+        return dict(source=run, process_verified=True, receipt=cycle["receipt_sha256"], environment=rows[0])
+    finally:
+        os.close(fd)
+
+
+def _publication_context(task_fd, repo, state, *, published_commit=None):
+    """Compare both checkouts with immutable local FULL and review evidence."""
+    import platform
+    cand = state["candidate"]
+    ev = cand["evidence"]
+    raw = verify_evidence_file(task_fd, ev["report_rel"], ev["report_sha256"])
+    verified = verify_regression_report(repo, raw, state["base_commit"], cand["digest"], ev["exit_code"],
+                                        frozen_tree=cand["tree"] if published_commit else None)
+    require(verified["regression_passed"], "invalid original regression")
+    doc = strict_json_loads(raw, max_bytes=MAX_REPORT_BYTES)
+    tools = {}
+    for tool in ("rustc", "cargo", "git"):
+        # No script, build or dependency resolution in the checkout.
+        tools[tool] = sp.check_output([tool, "--version"], cwd="/", timeout=10, text=True).strip()
+    identity = {key: state[key] for key in ("task_id", "generation", "repository", "branch", "object_format",
+                                            "base_commit", "base_tree", "scope_description", "policy_id", "highest_risk")}
+    build_inputs = {}
+    for name in git_bytes(repo, "ls-files", "-z").decode().split("\0"):
+        if name and (name.endswith(("build.rs", "Cargo.toml")) or name in
+                     {"Cargo.lock", "scripts/regression.py", "scripts/suite.py", "scripts/inputs.py",
+                      "scripts/evidence.py", "scripts/rust-baseline.txt", "scripts/cases.json", "AGENTS.md"}):
+            build_inputs[name] = sha256_bytes((repo / name).read_bytes())
+    return dict(schema=1, **identity, digest=cand["digest"], tree=cand["tree"], report_sha256=ev["report_sha256"],
+                receipts_sha256=sha256_bytes(canonical_json_bytes(state["receipts"])), tools=tools,
+                system=list(platform.uname()[:1]) + [platform.release(), platform.machine(), platform.python_version()],
+                build_inputs=build_inputs, original=verified, profile="classic", level="FULL",
+                worker=_source_process(task_fd, state, tools, verified=verified, published_commit=published_commit),
+                observed_sha256=sha256_bytes(canonical_json_bytes(doc["observed"])),
+                coverage_sha256=sha256_bytes(canonical_json_bytes(doc["verdict"])))
+
+
+def _publication_comparison(task_fd, repo, state, args, commit):
+    """The readback is a coordinator observation, never independent publication permission."""
+    cand = state["candidate"]
+    info = inspect_repo(str(repo))
+    require(info["branch"] == state["branch"] and info["head"] == commit and info["head_tree"] == cand["tree"],
+            "local published identity differs")
+    require(info["git_dir"] == state["git_dir"] and info["object_format"] == state["object_format"],
+            "different checkout or object format")
+    require(verify_index_matches_worktree(repo, Path(info["git_dir"]), info["object_format"]) == cand["digest"]
+            and current_index_tree_matches(repo, cand["tree"], info["object_format"]), "different publication inputs")
+    branch = state["branch"]
+    repo_id = state["repository"]
+    origin = "https://github.com/" + repo_id + ".git"
+    require(git_line(repo, "remote", "get-url", "--all", "origin") == origin
+            and git_line(repo, "remote", "get-url", "--push", "--all", "origin") == origin,
+            "remote repository differs")
+    tracking = "refs/remotes/origin/" + branch
+    require(git_line(repo, "rev-parse", "--verify", tracking) == commit, "tracking reference differs")
+    require(args.publication_proof is not None, "missing coordinator readback and original comparison")
+    proof = strict_json_loads(read_private_input(args.publication_proof))
+    require(isinstance(proof, dict) and set(proof) == {"before", "readback"}, "invalid comparison schema")
+    rd = proof["readback"]
+    require(isinstance(rd, dict) and type(rd.get("pr")) is int and rd["pr"] > 0, "missing PR identity")
+    now = _publication_context(task_fd, repo, state, published_commit=commit)
+    require(canonical_json_bytes(proof["before"]) == canonical_json_bytes(now),
+            "policy, scope, toolchain, environment, receipts or coverage changed")
+    expected = dict(source="github-plugin", repository=repo_id, branch=branch, head=commit, tree=cand["tree"],
+                    parent=state["base_commit"], tracking=tracking, pr=args.expected_pr, target="dev",
+                    pr_head=commit, task=state["task_id"], generation=state["generation"],
+                    comparison_sha256=sha256_bytes(canonical_json_bytes(now)), metadata_effect="none")
+    require(canonical_json_bytes(rd) == canonical_json_bytes(expected), "plugin or metadata proof differs")
+    for path in now["build_inputs"]:
+        if path.endswith("build.rs") and re.search(rb"(?i)\bgit\b|GITHUB_SHA|VERGEN|SOURCE_DATE_EPOCH|git_version",
+                                                  (repo / path).read_bytes()):
+            raise ReviewError("commit-dependent build input")
+    import evidence
+    with _temp_cwd(repo):
+        _, losses = evidence.baseline(lambda *a: git_bytes(repo, *a))
+    require(not losses, "history floor changed")
+    return dict(before=now, readback=expected, observed_at=utc_now(), proof_sha256=sha256_bytes(canonical_json_bytes(proof)))
+
+
 def _check_publication_equivalence(task_fd: int, repo: Path, state: dict, args) -> dict:
     pub_commit = validate_oid(args.published_commit, state["object_format"], "published commit")
-    base_eval = _evaluate_acceptance(task_fd, repo, state, live_repo=None)
+    base_eval = _evaluate_acceptance(task_fd, repo, state, live_repo=None, published_commit=pub_commit)
     reasons = list(base_eval["issues"])
-    if state["candidate"] is None:
-        return {
-            **base_eval,
-            "command": "verify",
-            "publication_check": True,
-            "published_commit": pub_commit,
-            "publication_equivalent": False,
-            "review_receipts_retained": False,
-            "new_head_local_regression_required": True,
-            "new_head_ci_required": True,
-            "report_relabeled": False,
-            "reasons": reasons,
-        }
+    # Preserve the accepted pre-publication record separately. The command
+    # itself fails closed until all independent comparisons have succeeded.
+    result = {
+        **base_eval,
+        "command": "verify",
+        "publication_check": True,
+        "published_commit": pub_commit,
+        "candidate_accepted": base_eval["accepted"],
+        "accepted": False,
+        "review_status": "blocked" if base_eval["accepted"] else base_eval["review_status"],
+        "structural_equivalent": False,
+        "publication_equivalent": False,
+        "review_equivalence_eligible": False,
+        "review_receipts_retained": False,
+        "test_reuse_eligible": False,
+        "worker_verified": False,
+        "comparison": None,
+        "rollout_observation_only": True,
+        "reconciliation_required": True,
+        "publication_authorized": False,
+        "new_head_local_regression_required": True,
+        "new_head_ci_required": True,
+        "report_relabeled": False,
+        "reasons": reasons,
+        "issues": reasons,
+        "reuse_reasons": reasons,
+    }
     if not base_eval["accepted"]:
         reasons.append("candidate state is not accepted for review reuse")
+    if state["candidate"] is None:
+        reasons.append("missing candidate")
+        return result
     ctype = git_run(repo, ["cat-file", "-t", pub_commit], check=False)
     if ctype.returncode != 0 or ctype.stdout.decode().strip() != "commit":
         reasons.append("published object is not a local commit")
-        return {
-            **base_eval,
-            "command": "verify",
-            "publication_check": True,
-            "publication_equivalent": False,
-            "review_receipts_retained": False,
-            "new_head_local_regression_required": True,
-            "new_head_ci_required": True,
-            "report_relabeled": False,
-            "reasons": reasons,
-        }
+        return result
     headers = git_bytes(repo, "cat-file", "-p", pub_commit).split(b"\n\n", 1)[0].decode("utf-8", errors="replace").splitlines()
     trees = [h.split(" ", 1)[1] for h in headers if h.startswith("tree ")]
     parents = [h.split(" ", 1)[1] for h in headers if h.startswith("parent ")]
@@ -2367,6 +2624,8 @@ def _check_publication_equivalence(task_fd: int, repo: Path, state: dict, args) 
         reasons.append(f"published commit must have exactly one parent (got {len(parents)})")
     elif parents[0] != state["base_commit"]:
         reasons.append("published commit parent does not match approved base_commit")
+    result.update(published_tree=trees[0] if len(trees) == 1 else None,
+                  published_parents=parents, structural_equivalent=not reasons)
     if not args.plugin_readback_verified:
         reasons.append("missing coordinator plugin_readback_verified attestation")
     if not args.metadata_impact_none:
@@ -2375,21 +2634,63 @@ def _check_publication_equivalence(task_fd: int, repo: Path, state: dict, args) 
         reasons.append("scope change not excluded")
     if not args.branch_verified:
         reasons.append("branch identity not confirmed")
-    equivalent = not reasons
-    return {
-        **base_eval,
-        "command": "verify",
-        "publication_check": True,
-        "published_commit": pub_commit,
-        "published_tree": trees[0] if len(trees) == 1 else None,
-        "published_parents": parents,
-        "publication_equivalent": equivalent,
-        "review_receipts_retained": equivalent,
-        "new_head_local_regression_required": True,
-        "new_head_ci_required": True,
-        "report_relabeled": False,
-        "reasons": reasons,
-    }
+    if not all((args.allow_test_reuse, args.clean_worktree_verified, args.history_floor_verified,
+                args.environment_unchanged)):
+        reasons.append("missing explicit simulation request or comparison attestations")
+    if reasons:
+        return result
+    try:
+        comparison = _publication_comparison(task_fd, repo, state, args, pub_commit)
+    except (ReviewError, KeyError, TypeError, ValueError, OSError, sp.SubprocessError) as exc:
+        reasons.append(str(exc))
+        return result
+    # A legacy, review-only simulation can predict the test comparison.
+    # It cannot transfer approvals to a new revision.
+    result.update(comparison=comparison, test_reuse_eligible=True, reuse_reasons=[])
+    if not comparison["before"]["worker"]["process_verified"]:
+        reasons.append("missing supervised pre-publication FULL")
+        return result
+    result.update(accepted=True, review_status=base_eval["review_status"], worker_verified=True,
+                  publication_equivalent=True, review_equivalence_eligible=True,
+                  review_receipts_retained=True, reconciliation_required=False)
+    return result
+
+
+def publication_control(task_dir, repo, ledger, run, published_commit, publication_proof, expected_pr):
+    """Bind the required control to the reviewed inputs and separate coordinator readback."""
+    require(type(expected_pr) is int and expected_pr > 0 and publication_proof
+            and Path(publication_proof).is_absolute(), "missing private publication proof")
+    with open_task_context(task_dir.parents[2], task_dir.name) as (fd, location):
+        state = read_state_file(fd)
+        commit = validate_oid(published_commit, state["object_format"], "published commit")
+        require(location == task_dir and str(repo) == state["checkout_path"]
+                and state["writer"]["client"] == "codex" and state["writer"]["active"]
+                and _linked(fd, state, published_commit=commit) == ledger, "wrong control checkout or owner")
+        res = ledger["reservations"][run]
+        require(res["purpose"] == "post_publication" and res["level"] == "FULL"
+                and res["status"] in ("reserved", "launched", "completed")
+                and ledger["protected_reserve"]["full_starts"] >= 1 and not ledger["paused"]
+                and all(other == run or item["status"] not in ("reserved", "launched")
+                        for other, item in ledger["reservations"].items()), "control reservation unavailable")
+        require(_evaluate_acceptance(fd, repo, state, published_commit=commit)["accepted"], "missing original approvals")
+        headers = git_bytes(repo, "cat-file", "-p", commit).split(b"\n\n", 1)[0].splitlines()
+        require([h for h in headers if h.startswith(b"parent ")] == [b"parent " + state["base_commit"].encode()]
+                and [h for h in headers if h.startswith(b"tree ")] == [b"tree " + state["candidate"]["tree"].encode()],
+                "wrong control parent or tree")
+        comparison = _publication_comparison(fd, repo, state, argparse.Namespace(
+            expected_pr=expected_pr, publication_proof=publication_proof), commit)
+        before = comparison["before"]
+        require(before["worker"]["process_verified"], "missing supervised pre-publication FULL")
+        binding = dict(head=commit, parent=state["base_commit"], tree=before["tree"], digest=before["digest"],
+                    task=state["task_id"], generation=state["generation"], policy_id=state["policy_id"],
+                    proof_sha256=comparison["proof_sha256"], report_sha256=before["report_sha256"],
+                    original=before["original"], coverage_sha256=before["coverage_sha256"],
+                    observed_sha256=before["observed_sha256"], original_run=before["worker"]["source"],
+                    pr=expected_pr, ci_required=True, publication_authorized=False)
+        if "for_control" in res:
+            previous = ledger["launches"][res["for_control"]]
+            require(binding == previous["execution"]["publication"], "different publication for control retry")
+        return binding
 
 
 def cmd_verify(args) -> dict:
@@ -2412,7 +2713,221 @@ def cmd_verify(args) -> dict:
             raise IntegrityVerifyError(result)
         if not result["accepted"]:
             raise NotAcceptedError(result)
+        if args.publication_context:
+            result["before"] = _publication_context(task_fd, repo, state)
         return result
+
+
+HANDOFF_TX = "handoff-pending.json"
+
+
+def _ops():
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import task_ops
+    return task_ops
+
+
+def _closing_head(fd, state, ledger):
+    """Derive the only alternate close identity from a settled, verified control."""
+    control = next((e["detail"] for e in reversed(ledger["events"]) if e["op"] == "publication_control"), None)
+    if control is None:
+        return None
+    require(control["regression"] == "PASS", "unsuccessful control")
+    run = control["launch"]
+    commit, original = _control_revision(fd, state, ledger, run)
+    _check_control_evidence(fd, ledger, control, commit, original)
+    return commit
+
+
+def _control_revision(fd, state, ledger, run):
+    """Check a recorded publication identity independently of its control outcome."""
+    child = ledger["launches"][run]
+    binding = child["execution"]["publication"]
+    commit = validate_oid(binding["head"], state["object_format"], "controlled HEAD")
+    cand = state["candidate"]
+    require(cand and binding["generation"] == state["generation"] - int(state["closed"])
+            and child["level"] == "FULL" and child["reservation_id"] == run
+            and ledger["reservations"][run]["purpose"] == "post_publication"
+            and child["candidate_digest"] == cand["digest"] and child["execution"]["head"] == commit
+            and binding["parent"] == state["base_commit"] and binding["task"] == state["task_id"]
+            and binding["ci_required"] is True and binding["publication_authorized"] is False
+            and binding["tree"] == cand["tree"] and binding["digest"] == cand["digest"]
+            and binding["policy_id"] == state["policy_id"] and binding["report_sha256"] == cand["evidence"]["report_sha256"]
+            and child["execution"]["cwd"] == state["checkout_path"], "wrong published candidate")
+    repo = Path(state["checkout_path"])
+    check_local_git_config(repo)
+    origin = "https://github.com/" + state["repository"] + ".git"
+    require(git_line(repo, "remote", "get-url", "--all", "origin") == origin
+            and git_line(repo, "remote", "get-url", "--push", "--all", "origin") == origin
+            and git_line(repo, "rev-parse", "--verify", "refs/remotes/origin/" + state["branch"]) == commit,
+            "publication tracking drift")
+    headers = git_bytes(repo, "cat-file", "-p", commit).split(b"\n\n", 1)[0].splitlines()
+    require([h for h in headers if h.startswith(b"parent ")] == [b"parent " + state["base_commit"].encode()]
+            and [h for h in headers if h.startswith(b"tree ")] == [b"tree " + cand["tree"].encode()]
+            and current_index_tree_matches(repo, cand["tree"], state["object_format"]), "different publication history")
+    ev = cand["evidence"]
+    raw = verify_evidence_file(fd, ev["report_rel"], ev["report_sha256"])
+    original = verify_regression_report(repo, raw, state["base_commit"], cand["digest"], ev["exit_code"],
+                                        frozen_tree=cand["tree"])
+    source = _source_process(fd, state, None, verified=original, closing_ledger=ledger)
+    require(source["source"] == binding["original_run"] and binding["original"] == original, "source FULL drift")
+    return commit, original
+
+
+def _check_control_evidence(fd, ledger, control, commit, original):
+    ops = _ops()
+    run = control["launch"]
+    child = ledger["launches"][run]
+    binding = child["execution"]["publication"]
+    summary = _cycle_summary(fd, control)
+    require(summary["publication"] == binding and summary["comparison_matched"] and not summary["lost_checks"]
+            and summary["verified"] == original and summary["launch"] == run
+            and summary["report_sha256"] == control["report_sha256"]
+            and summary["receipt_sha256"] == control["receipt_sha256"], "control comparison drift")
+    evidence_fd = _open_sub_dir_nofollow(fd, EVIDENCE_DIR)
+    try:
+        plan = strict_json_loads(_read_private_file_dirfd(evidence_fd, run + "-plan.json"))
+        plan_id = plan.pop("plan_id")
+        require(plan_id == child["execution"]["plan_id"] == summary["plan_id"] == control["plan_id"]
+                == sha256_bytes(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+                and plan["publication"] == binding and plan["reservation"] == run and plan["base_commit"] == commit
+                and plan["chosen_level"] == "FULL" and not plan["blocked"], "control plan drift")
+    finally:
+        os.close(evidence_fd)
+    runs_fd = _open_sub_dir_nofollow(fd, ops.RUNS_DIR)
+    try:
+        raw = _read_private_file_dirfd(runs_fd, run + ".receipt.json")
+        receipt = strict_json_loads(raw)
+        require(sha256_bytes(raw) == control["receipt_sha256"]
+                and receipt["report_sha256"] == child["report_sha256"]
+                and ops._verified_process_outcome(child, receipt, runs_fd) == receipt["outcome"]
+                == child["outcome"] in ("PASS", "COVERAGE_GAP"), "control process evidence drift")
+    finally:
+        os.close(runs_fd)
+
+
+def _linked(fd, state, *, published_commit=None, closing=False):
+    if "task-ledger.json" not in os.listdir(fd):
+        return None
+    ops = _ops()
+    ledger = strict_json_loads(_read_private_file_dirfd(fd, ops.LEDGER_FILE))
+    ops._validate_ledger(ledger)
+    ops._matching_review(fd, ledger)
+    _check_checkout(state, ledger, _closing_head(fd, state, ledger) if closing else published_commit)
+    return ledger
+
+
+def _check_checkout(state, ledger, published_commit=None):
+    """Check immutable identity even while the two durable writers differ."""
+    require(all(state[k] == ledger[k] for k in ("task_id", "base_commit", "base_tree")), "task base drift")
+    info = inspect_repo(state["checkout_path"])
+    for k in ("checkout_path", "git_dir", "git_common_dir", "branch", "object_format"):
+        require(state[k] == info[k], "checkout drift during ownership transition")
+    at_base = info["head"] == ledger["base_commit"] and info["head_tree"] == ledger["base_tree"]
+    if published_commit is None:
+        require(at_base, "base drift")
+    else:
+        require(info["head"] == published_commit and info["head_tree"] == state["candidate"]["tree"],
+                "published HEAD drift")
+
+
+def _handoff_key(args):
+    return [args.task, args.phase, args.client, args.writer, args.to_client,
+            args.expected_generation, args.ledger_generation]
+
+
+def _finish_handoff(fd, args):
+    ops = _ops()
+    raw = _read_private_file_dirfd(fd, HANDOFF_TX, max_bytes=MAX_HANDOFF_BYTES)
+    tx = strict_json_loads(raw, max_bytes=MAX_HANDOFF_BYTES)
+    require(tx["request"] == _handoff_key(args), "retry the original interrupted handoff")
+    state, ledger = tx["review"], tx["ledger"]
+    validate_state_schema(state)
+    ops._validate_ledger(ledger)
+    require(state["task_id"] == ledger["task_id"] == args.task and state["generation"] == args.expected_generation+1
+            and ledger["generation"] > args.ledger_generation, "handoff generation conflict")
+    require(all(ledger["writer"][k] == v for k, v in state["writer"].items()), "handoff coordinator conflict")
+    repo = Path(state["checkout_path"])
+    check_local_git_config(repo)
+    closing = args.phase == "close"
+    prior = read_state_file(fd)
+    for field in ("task_id", "repository", "checkout_path", "git_dir", "git_common_dir",
+                  "branch", "object_format", "base_commit", "base_tree", "candidate", "roles", "policy_id"):
+        require(prior[field] == state[field], "checkout or review changed during transition")
+    _check_checkout(state, ledger, _closing_head(fd, state, ledger) if closing else None)
+    require(not _verify_receipt_files(fd, state), "receipt drift")
+    cand = state["candidate"]
+    if cand and cand["evidence"]:
+        ev = cand["evidence"]
+        raw = verify_evidence_file(fd, ev["report_rel"], ev["report_sha256"])
+        if ev["verified"]:
+            verify_regression_report(repo, raw, cand["head"], cand["digest"], ev["exit_code"],
+                                     frozen_tree=cand["tree"])
+    if closing:
+        current = list_task_refs(repo, args.task, state["object_format"])
+        expected = {ref_name(args.task, role, slot): record[key]
+                    for role, record in state["roles"].items()
+                    for slot, key in (("full", "last_full_tree"), ("latest", "last_reviewed_tree"))
+                    if record[key] is not None}
+        require(state["closed"] and ledger["closed"] and tx["refs"] == expected
+                and (not current or current == expected), "close drift")
+    else:
+        require(not verify_refs_match_state(repo, state), "drift during handoff")
+    require(verify_index_matches_worktree(repo, Path(state["git_dir"]), state["object_format"]) == tx["digest"],
+            "checkout changed during handoff")
+    # Validate both sides before changing either. Each file may already be durable.
+    changes = []
+    for name, value in ((ops.LEDGER_FILE, ledger), (STATE_FILE, state)):
+        before = _read_private_file_dirfd(fd, name)
+        after = bounded_state_bytes(value, ledger=name == ops.LEDGER_FILE)
+        if before != after:
+            require(sha256_bytes(before) == tx["original"][name], "third state during handoff")
+            changes.append((name, after))
+    if closing and current:
+        update_refs_transaction(repo, [], sorted(current.items()), state["object_format"])
+    for name, data in changes:
+        _atomic_write_dirfd(fd, name, data)
+    _atomic_write_dirfd(fd, PROGRESS_FILE, ops.render_progress_md(ledger).encode())
+    require(_linked(fd, read_state_file(fd), closing=closing) == ledger, "handoff readback failed")
+    os.unlink(HANDOFF_TX, dir_fd=fd)
+    os.fsync(fd)
+    if closing:
+        return dict(ok=True, command="close", task_id=args.task, already_closed=False,
+                    removed_refs=sorted(tx["refs"]), evidence_preserved=True,
+                    generation=state["generation"], ledger_generation=ledger["generation"])
+    return dict(ok=True, command="handoff", phase=args.phase, task_id=args.task, generation=state["generation"],
+                ledger_generation=ledger["generation"], writer=state["writer"], publication_authority=False)
+
+
+def _commit_handoff(fd, args, state, ledger):
+    if ledger is None:
+        write_state_file(fd, state)
+        return
+    ops = _ops()
+    require(ledger["generation"] == args.ledger_generation, "expected current --ledger-generation")
+    common = dict(event_id=ops._auto_event(ledger, "handoff-" + str(state["generation"])), expected_generation=args.ledger_generation)
+    if args.phase == "close":
+        ops.close_task(ledger, **common)
+    elif args.phase == "release":
+        require(not any(l["status"] == "running" for l in ledger["launches"].values()), "worker still active")
+        ops.release_writer(ledger, to_client=args.to_client, **common)
+    else:
+        ops.claim_writer(ledger, client=args.client, writer_id=args.writer, **common)
+    ops._account_time(ledger)
+    digest = verify_index_matches_worktree(Path(state["checkout_path"]), Path(state["git_dir"]), state["object_format"])
+    original = {name: sha256_bytes(_read_private_file_dirfd(fd, name)) for name in (STATE_FILE, ops.LEDGER_FILE)}
+    tx = dict(request=_handoff_key(args), original=original, ledger=ledger, review=state, digest=digest,
+              refs=read_state_file(fd)["refs"])
+    bounded_state_bytes(ledger, ledger=True)
+    bounded_state_bytes(state)
+    payload = canonical_json_bytes(tx)
+    if len(payload) > MAX_HANDOFF_BYTES:
+        payload = _compact_bytes(tx)
+    require(len(payload) <= MAX_HANDOFF_BYTES, "handoff journal too large")
+    _atomic_write_dirfd(fd, HANDOFF_TX, payload, allow_replace=False)
+    return _finish_handoff(fd, args)
 
 
 def cmd_handoff(args) -> dict:
@@ -2423,7 +2938,10 @@ def cmd_handoff(args) -> dict:
     actor_id = validate_id(args.writer, "writer")
     now = utc_now()
     with open_task_context(state_root, task_id, write=True) as (task_fd, _task_path):
+        if HANDOFF_TX in os.listdir(task_fd):
+            return _finish_handoff(task_fd, args)
         state = read_state_file(task_fd)
+        ledger = _linked(task_fd, state)
         require(not state["closed"], "task is closed")
         repo = Path(state["checkout_path"])
         check_local_git_config(repo)
@@ -2450,13 +2968,13 @@ def cmd_handoff(args) -> dict:
             }
             state["generation"] += 1
             state["updated_at"] = now
-            write_state_file(task_fd, state)
+            _commit_handoff(task_fd, args, state, ledger)
             return {
                 "ok": True,
                 "command": "handoff",
                 "phase": "release",
                 "task_id": task_id,
-                "generation": state["generation"],
+                "generation": state["generation"], "ledger_generation": ledger and ledger["generation"],
                 "to_client": args.to_client,
                 "publication_authority": False,
             }
@@ -2479,13 +2997,13 @@ def cmd_handoff(args) -> dict:
         state["pending_handoff"] = None
         state["generation"] += 1
         state["updated_at"] = now
-        write_state_file(task_fd, state)
+        _commit_handoff(task_fd, args, state, ledger)
         return {
             "ok": True,
             "command": "handoff",
             "phase": "claim",
             "task_id": task_id,
-            "generation": state["generation"],
+            "generation": state["generation"], "ledger_generation": ledger and ledger["generation"],
             "writer": state["writer"],
             "highest_risk": state["highest_risk"],
             "task_incremental_streak": state["task_incremental_streak"],
@@ -2502,7 +3020,10 @@ def cmd_close(args) -> dict:
     actor_id = validate_id(args.writer, "writer")
     require(args.client in CLIENTS, "invalid --client")
     with open_task_context(state_root, task_id, write=True) as (task_fd, _task_path):
+        if HANDOFF_TX in os.listdir(task_fd):
+            return _finish_handoff(task_fd, args)
         state = read_state_file(task_fd)
+        ledger = _linked(task_fd, state, closing=True)
         repo = Path(state["checkout_path"])
         check_local_git_config(repo)
         if state["closed"]:
@@ -2523,12 +3044,18 @@ def cmd_close(args) -> dict:
         unresolved = open_finding_ids(state)
         require(not unresolved, "cannot close task with open findings: " + ", ".join(unresolved))
         deletes = sorted(state["refs"].items())
-        update_refs_transaction(repo, [], deletes, state["object_format"])
+        if ledger is not None:
+            require(not _verify_receipt_files(task_fd, state), "cannot close with corrupt receipts")
+            state["writer"]["active"] = False
         state["refs"] = {}
         state["closed"] = True
         state["closed_at"] = utc_now()
         state["generation"] += 1
         state["updated_at"] = state["closed_at"]
+        if ledger is not None:
+            return _commit_handoff(task_fd, args, state, ledger)
+        bounded_state_bytes(state)
+        update_refs_transaction(repo, [], deletes, state["object_format"])
         write_state_file(task_fd, state)
         return {
             "ok": True,
@@ -2594,6 +3121,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_ver.add_argument("--metadata-impact-none", action="store_true")
     s_ver.add_argument("--scope-unchanged", action="store_true")
     s_ver.add_argument("--branch-verified", action="store_true")
+    s_ver.add_argument("--clean-worktree-verified", action="store_true")
+    s_ver.add_argument("--history-floor-verified", action="store_true")
+    s_ver.add_argument("--environment-unchanged", action="store_true")
+    s_ver.add_argument("--allow-test-reuse", action="store_true", help="Predict only. Never waive a rollout FULL.")
+    s_ver.add_argument("--publication-proof")
+    s_ver.add_argument("--expected-pr", type=int)
+    s_ver.add_argument("--publication-context", action="store_true")
 
     s_ho = sub.add_parser("handoff", help="Release or claim exclusive writer ownership across clients.")
     common(s_ho)
@@ -2601,6 +3135,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ho.add_argument("--client", required=True, choices=CLIENTS)
     s_ho.add_argument("--writer", required=True)
     s_ho.add_argument("--expected-generation", required=True, type=int)
+    s_ho.add_argument("--ledger-generation", type=int)
     s_ho.add_argument("--to-client", default=None, choices=CLIENTS)
 
     s_cl = sub.add_parser("close", help="Remove only verified task-owned review refs on explicit task completion.")
@@ -2609,6 +3144,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_cl.add_argument("--client", required=True, choices=CLIENTS)
     s_cl.add_argument("--writer", required=True)
     s_cl.add_argument("--expected-generation", required=True, type=int)
+    s_cl.add_argument("--ledger-generation", type=int)
+    s_cl.set_defaults(phase="close", to_client=None)
 
     return p
 
@@ -2639,7 +3176,7 @@ def main(argv: list[str] | None = None) -> int:
     except NotAcceptedError as exc:
         print(json.dumps(exc.payload, sort_keys=True))
         return EXIT_NOT_ACCEPTED
-    except ReviewError as exc:
+    except (ReviewError, ValueError, OSError, KeyError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
         return EXIT_ERROR
 

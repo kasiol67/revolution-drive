@@ -159,8 +159,10 @@ def regression_gate(job,condition=None):
 
 
 def regression_action(action):
-    steps=action["runs"]["steps"]
-    if len(steps)!=3 or any("if" in step or "continue-on-error" in step for step in steps[:2]):
+    all_steps = action["runs"]["steps"]
+    validate_cache_policy(all_steps)
+    steps = [all_steps[0], *all_steps[-2:]]
+    if any("if" in step or "continue-on-error" in step for step in steps[:2]):
         raise ValueError("skipped regression")
     commands=steps[1]["run"].strip().splitlines()
     if steps[1].get("id")!="result" or steps[1].get("shell")!="bash" or commands!=[
@@ -219,8 +221,150 @@ def simulate_gates():
         simulate(aggregate, RELEASE_RECEIPT=receipt.replace("a", "b"))
 
 
+def validate_cache_policy(steps):
+    """Check actual dependency transport, including the complete publication conditions."""
+    import dependency_cache as cache
+    from inputs import CACHE_FETCH, CACHE_SETTINGS
+    pin = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    if (len(steps) != 7 or cache.APPROVED_SHA != pin or CACHE_SETTINGS["RD_CACHE_PIN"] != pin
+            or CACHE_SETTINGS["RD_DEPENDENCY_POLICY"] != cache.POLICY):
+        raise ValueError("unapproved cache revision")
+    prepare, restore, fetch, save_dev, save_pr = steps[:5]
+    if (set(prepare) != {"id", "shell", "env", "run"} or prepare["id"] != "dependencies"
+            or prepare["shell"] != "bash" or prepare["env"] != CACHE_SETTINGS
+            or prepare["run"].strip().splitlines()[-1] != "python3 -IB scripts/dependency_cache.py plan"
+            or fetch != dict(id="fetch", shell="bash", env=CACHE_FETCH, run=(
+                "set -euo pipefail\npython3 -IB scripts/dependency_cache.py restore\n"
+                "RUSTUP_TOOLCHAIN=1.93.1 cargo fetch --locked\npython3 -IB scripts/dependency_cache.py stage\n"))):
+        raise ValueError("unsafe dependency preparation")
+    dev_only = ("github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && "
+                "github.ref == 'refs/heads/dev' && ")
+    for step, name, output in ((restore, "restore", "dependencies.outputs.key"),
+                               (save_dev, "save_dev", "fetch.outputs.dev"),
+                               (save_pr, "save_pr", "fetch.outputs.pull_request")):
+        write = name != "restore"
+        key = "${{ steps." + output + " }}"
+        expected = {"id": name, "if": (dev_only if write else "") + "steps." + output + " != ''",
+                    "uses": "actions/cache/" + ("save" if write else "restore") + "@" + pin,
+                    "with": {"key": key, "path": "${{ runner.temp }}/locked-crates-v1/" + key}}
+        if step != expected:
+            raise ValueError("unapproved cache transport")
+
+
+def cache_fixture(action):
+    import dependency_cache as cache
+    steps = action["runs"]["steps"]
+    env = steps[0]["env"]
+    for index, override in ((1, {"uses": "actions/cache/restore@v6"}),
+                            (1, {"with": steps[1]["with"] | {"restore-keys": "locked-"}}),
+                            (2, {"if": "false"}), (3, {"if": "true"}), (4, {"if": "true"}),
+                            (4, {"with": steps[3]["with"]}),
+                            (3, {"with": steps[3]["with"] | {"path": "~/.cargo/registry"}})):
+        deny(validate_cache_policy, steps[:index] + [steps[index] | override] + steps[index+1:])
+    deny(cache.hosted, "restore", env | {"RD_CACHE_PIN": "unreviewed"})
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        store = root / "store"
+        store.mkdir()
+        registry = root / "registry"
+        source = registry / cache.INDEX
+        source.mkdir(parents=True)
+        name = "fixture-0.1.0.crate"
+        data = b"private disposable package"
+        (source / name).write_bytes(data)
+        (source / "unlisted").write_bytes(b"exclude")
+        lock = (f'[[package]]\nname="fixture"\nversion="0.1.0"\nsource="{cache.ORIGIN}"\n'
+                f'checksum="{hashlib.sha256(data).hexdigest()}"\n').encode()
+        context = dict(system="Linux", arch="X64", toolchain=env["RUSTUP_TOOLCHAIN"],
+                       domain="dev", policy=env["RD_DEPENDENCY_POLICY"])
+        dev = dict(store=store, context=context, event="push", ref=DEV)
+        pr = dict(store=store, context=context | {"domain": "pull_request"}, event="pull_request", ref="refs/pull/1/merge")
+        def restore(spec, raw=lock):
+            return cache.exchange("restore", raw, registry=registry, **spec)
+        assert restore(dev) == "miss"
+        assert cache.exchange("stage", lock, registry=registry, **dev) == "staged"
+        saved = store / cache.key(lock, **context)
+        assert os.listdir(saved) == [name]
+        shutil.rmtree(source)
+        assert restore(dev, lock + b"\n") == restore(pr) == "miss"
+        deny(lambda: cache.exchange("stage", lock, registry=registry, **pr))
+        deny(lambda: restore(dev | {"context": context | {"toolchain": "unknown"}}))
+        assert restore(dev) == "hit" and (source / name).read_bytes() == data
+        shutil.rmtree(source)
+        (saved / name).write_bytes(b"damaged")
+        assert restore(dev) == "cold" and not source.exists()
+        (saved / name).unlink()
+        (saved / name).symlink_to(root / "missing")
+        assert restore(dev) == "cold" and not source.exists()
+        assert cache.archives(Path("Cargo.lock").read_bytes())
+
+        locked = root / "Cargo.lock"
+        locked.write_bytes(lock)
+        runner = root / "runner"
+        cargo = root / "cargo"
+        registry = cargo / "registry/cache" / cache.INDEX
+        transport = runner / cache.POLICY
+        settings = env | dict(GITHUB_REPOSITORY="kasiol67/revolution-drive", RUNNER_OS="Linux", RUNNER_ARCH="X64",
+                              RUNNER_TEMP=str(runner), CARGO_HOME=str(cargo))
+        push = settings | dict(GITHUB_EVENT_NAME="push", GITHUB_REF=DEV)
+        pull = settings | dict(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge", GITHUB_BASE_REF="dev")
+
+        def hosted(mode, values):
+            return cache.hosted(mode, values, locked)
+
+        for other in (push | {"GITHUB_REF": MAIN}, pull | {"GITHUB_BASE_REF": "main"},
+                      push | {"GITHUB_REPOSITORY": "other/repo"}, push | {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+            assert not hosted("plan", other) and not hosted("stage", other)
+        primary = hosted("plan", push)["key"]
+        public = hosted("plan", pull)["key"]
+        assert primary != public and primary == cache.key(lock, **context)
+        assert public == cache.key(lock, **pr["context"])
+        locked.write_bytes(lock + b"\n")
+        assert hosted("plan", pull)["key"] != public
+        assert not hosted("stage", push | {"RD_PLANNED_KEY": primary})
+        locked.write_bytes(lock)
+        for setting in ({"RUNNER_OS": "other"}, {"RUNNER_ARCH": "other"}):
+            assert hosted("plan", pull | setting)["key"] != public
+        deny(hosted, "plan", pull | {"RUSTUP_TOOLCHAIN": "other"})
+        push["RD_PLANNED_KEY"], pull["RD_PLANNED_KEY"] = primary, public
+        assert not hosted("restore", pull)
+        registry.mkdir()
+        (registry / name).write_bytes(data)
+        (registry / "unlisted").write_bytes(data)
+        assert not hosted("stage", pull)
+        assert hosted("stage", push) == {"dev": primary, "pull_request": public}
+        assert all(os.listdir(transport / lane) == [name] for lane in (primary, public))
+        shutil.rmtree(registry)
+        for values, expected in ((push, primary), (pull, public)):
+            values.update(RD_EXACT_HIT="true", RD_MATCHED_KEY=expected)
+            assert not hosted("restore", values | {"RD_EXACT_HIT": "false"})
+            assert not hosted("restore", values | {"RD_MATCHED_KEY": expected + "-other"})
+            assert not hosted("restore", pull | {"RD_PLANNED_KEY": primary, "RD_MATCHED_KEY": primary})
+            assert not registry.exists()
+            assert hosted("restore", values) == {"imported": "hit"}
+            assert (registry / name).read_bytes() == data
+            if expected == primary:
+                shutil.rmtree(transport / public)
+                assert hosted("stage", push) == {"pull_request": public}
+            shutil.rmtree(registry)
+        (transport / public / name).write_bytes(b"corrupt")
+        assert hosted("restore", pull) == {"imported": "cold"} and not registry.exists()
+        assert not hosted("stage", pull)
+        (transport / public / name).write_bytes(data)
+        with patch.object(cache.os, "rename", side_effect=OSError):
+            assert hosted("restore", pull) == {"imported": "cold"} and not registry.exists()
+        assert hosted("restore", pull) == {"imported": "hit"}
+        assert not hosted("stage", push)
+
+
 def ci05():
     simulate_gates()
+    # Keep policy calls isolated and prohibit the combined auto-save action.
+    for wf_name in ("flatpak-preview", "flatpak-release", "tests"):
+        wf_text = (WORKFLOWS / f"{wf_name}.yml").read_text()
+        assert "python3 scripts/policy.py" not in wf_text, f"unisolated policy.py call in {wf_name}.yml"
+    action_text = Path(".github/actions/regression/action.yml").read_text()
+    assert "actions/cache@" not in action_text, "combined cache would permit an implicit save"
     artifact = "regression-${{ github.run_id }}-${{ github.run_attempt }}"
     for workflow,job,condition in (("tests","tests",None),("flatpak-release","gate",None),
                                     ("flatpak-preview","gate","github.event_name == 'workflow_dispatch'")):
@@ -236,7 +380,9 @@ def ci05():
             deny(regression_gate,gate|{"steps":renamed},condition)
     action=yaml.load(Path(".github/actions/regression/action.yml").read_text(),Loader=yaml.BaseLoader)
     regression_action(action)
-    steps=action["runs"]["steps"]
+    cache_fixture(action)
+    prefix = action["runs"]["steps"][:-3]
+    steps = action["runs"]["steps"][-3:]
     assert steps[2]["with"]["name"] == artifact and steps[2]["with"]["path"] == "${{ runner.temp }}/regression.json"
     assert steps[2]["uses"].startswith("actions/upload-artifact@") and "continue-on-error" not in steps[2]
     for workflow, job in (("tests", "readiness"), ("flatpak-preview", "gate")):
@@ -245,7 +391,7 @@ def ci05():
         assert download["with"] == {"name": artifact, "path": "${{ runner.temp }}"}
     for override in ({"if":"false"},{"continue-on-error":"true"},{"run":steps[1]["run"].replace("pipefail","errexit")},
                      {"run":steps[1]["run"].replace("code=$?", "code=0")}):
-        deny(regression_action,action|{"runs":{"steps":[steps[0],steps[1]|override,steps[2]]}})
+        deny(regression_action,action|{"runs":{"steps":[*prefix,steps[0],steps[1]|override,steps[2]]}})
     passed("success",SHA,SHA)
     for result in ("","skipped","failure","cancelled",None):
         deny(passed,result,SHA,SHA)

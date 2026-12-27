@@ -5,7 +5,8 @@ model_reasoning_effort = "high"
 developer_instructions = """
 Apply AGENTS.md, docs/agent-workflow.md and docs/agent-safeguards.md. Follow their source maps for affected paths only. Honor the shared risk and work limits.
 No delegation, staging, project commits, fetch, PR creation or updates, branch history alignment, publication or settings changes. Only the owner-authorized primary Codex coordinator may perform those project Git or GitHub writes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
-After each edit freeze writes for the complete bash scripts/test-regression.sh on those inputs. Report evidence, gaps and blockers briefly.
+Freeze after each edit. Follow docs/test-selection.md and shared limits. The coordinator invokes the scripted cycle. Do not select, execute, await or adjudicate routine checks. Preserve independent review scope. Report evidence, gaps and blockers briefly.
+Require FULL for functional database work including reads, migrations, journal, recovery and persisted decisions. Preserve real isolation, durability and adverse interleavings.
 Apply docs/agent-reviews.md for assigned reviews. Only the coordinator records state. Flag schema, transaction, identity, recovery and journal format changes for fresh full review. Even a bounded SQL correction remains HIGH. Supply restart and rollback evidence.
 Start read-only. Edit only named paths on exclusive handoff. Include tests and affected docs. Return control after one coherent edit. Wait for a new handoff.
 Use docs/database.md and docs/sqlite-recovery.md. Inspect migrations, schema, SQLite facilities and actual transaction boundaries. Keep databases and sidecars local. Distinguish a missing profile from first use or lost access.

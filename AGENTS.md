@@ -1,6 +1,6 @@
 # Revolution Drive
 
-These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. They apply equally to Codex and Antigravity except where a rule explicitly scopes commit or GitHub publication authority under [GitHub](docs/github.md#who-can-talk-to-github). Chat in the user's language. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
+These rules cover every path, agent and tool working on Revolution Drive, an independent Linux client for Google Drive. This file is the common authority for Codex, Gemini, Antigravity and all other AI agents. Preserve client-specific [GitHub authority](docs/github.md#who-can-talk-to-github). Communicate with the project owner in Polish. Use other users' languages in their chats. Write code, documentation, tests, commits and PRs in English. Keep user-facing translations in Fluent.
 
 ## Sources of Truth
 
@@ -16,6 +16,7 @@ Distinguish what the owner approved, what this checkout implements and what a sp
 | What protects files and space? | [Versioning](docs/versioning.md), [mass changes](docs/mass-change-protection.md), [storage](docs/storage-management.md) |
 | What protects durable state? | [Database](docs/database.md), [SQLite recovery](docs/sqlite-recovery.md), [journal](docs/operation-journal.md), [format 2](docs/journal-v2.md), [recovery points](docs/recovery-points.md) |
 | What do users see? | [Interface](docs/interface.md), [diagnostics](docs/diagnostics.md), [localization](docs/localization.md) and the affected Fluent resources |
+| How do we choose, run and verify checks? | [Selection](docs/test-selection.md), [limits and resume](docs/test-operations.md), [performance](docs/test-performance.md), [publication and CI](docs/test-publication.md) |
 | How do we prove behavior? | [Tests](docs/tests.md), [recovery cases](docs/recovery-tests.md), [3.2.2](docs/phase-3.2.2-tests.md), [3.2.3](docs/phase-3.2.3-tests.md), actual runner, case map and fresh verified evidence |
 | How do we build and deliver? | [Flatpak](docs/flatpak.md), [workflow selection](docs/github.md#workflow-selection), actual workflows, commit and artifacts |
 
@@ -45,11 +46,11 @@ Among AI agents, only the owner-authorized primary Codex coordinator may create 
 - For a plugin publication by the owner-authorized primary Codex coordinator, create the commit once on GitHub from the reviewed tree and verified parent. No duplicate local commit. Require an expected-parent check, non-forced update, independent readback, fetch and full tree comparison before local alignment. Preserve dirty work and stop on drift, missing capability or uncertainty. A separate local commit is never proof of publication.
 - Only one coordinator and one active writer per task and branch. Keep parallel work on independent branches and worktrees. Never share writable build caches or fixtures between concurrent runs. Handoff ends the previous writer's authority and never transfers commit, PR, branch-alignment or GitHub publication authority to Antigravity or any subagent. Do not let a second agent publish or retry an uncertain operation.
 
-### Run the full regression suite after every change
+### Verify every change
 
-**After every edit, immediately freeze all writes and run the complete automated suite on those exact inputs from the repository root with `bash scripts/test-regression.sh`.** Include documentation, agent instructions, TOML, tests, CI, packaging, translations, fixes and conflict resolution. Wait for verification before the next change. No batching independent edits, sampling, path filters, cached outcomes or replacement by CI. Keep all required index and revision checks.
+**After every edit, including corrections and input-changing index operations, freeze writes and run the [required local checks](docs/test-selection.md) once on those exact inputs.** Reserve capacity first. Use the Python planner, only raise its minimum, verify the result before the next edit and preserve evidence. Use FULL on uncertain impact. Block on unsafe execution or unverifiable inputs. Never combine unrelated edits, skip required tests, or use CI as a substitute.
 
-- The coordinator runs the complete suite for LOW. Assign the frozen tree to `integration_tests` for MEDIUM and HIGH. Apply [first setup](docs/tests.md#first-setup), [reporting](docs/tests.md#local-regression-reporting) and the [coordinator fallback](docs/agent-workflow.md#subagent-workflow-for-revolution-drive). Record revision, actual input digest, command, status, counts, skips, coverage, both verdicts and evidence path. Missing or stale evidence, unsafe isolation, lost coverage, unexpected skips or failures block completion. Fix defects and rerun everything after each correction.
+- At every risk level the coordinator invokes `scripts/test_cycle.py` once per frozen obligation. Follow [repair iterations](docs/test-selection.md#repair-iterations). Use TARGETED for eligible fixes after activation. Do not add discretionary FULL runs to the repair loop. Scripts select, run, wait, detect regressions, verify and report without a language model. The `integration_tests` role is optional and diagnostic-only. Keep [setup and reporting](docs/tests.md) and the [execution rules](docs/agent-workflow.md#execution-and-review). QUICK and TARGETED report only their actual scope. Every handoff for acceptance or publication needs a verified FULL via `bash scripts/test-regression.sh`. HIGH also requires FULL first, after protected changes and on the final candidate. No partial result grants approval.
 - Keep all case IDs, assignments, Rust baselines, packaging inputs and protection checks. Exit 2 alone proves nothing. Only verified documented gaps may allow Regression Tests PASS with Release Readiness BLOCKED. Require both successes in Full regression for the same checkout, verified report, run and attempt before merging. CI must evaluate every PR revision including drafts and every push to dev. Never cancel previous runs.
 - Use disposable profiles, a simulated Drive, fake OAuth, synthetic files, capacity, clocks and mounts. Never use real accounts, existing sessions, live sync data, a real NAS or a filled host disk. Only the developer tests Google sign-in manually. Report installed Flatpak, FUSE, desktop keyring and CIFS evidence separately.
 
@@ -59,17 +60,17 @@ Read applicable instructions, then only the headings and code ranges matching th
 
 ### Plan and verify one change at a time
 
-Plan a single behavior or policy change, including its related tests, documentation, catalogs and inventories. Validate the patch before applying it. Each application triggers full regression. Keep evidence for separate revisions distinct. Do not repeat valid runs merely for summaries. Avoid unrelated improvements. Follow the [planning rules](docs/agent-workflow.md#plan-and-verify-one-change-at-a-time).
+Plan a single behavior or policy change, including its related tests, documentation, catalogs and inventories. Validate the patch before applying it. Each application triggers immediate verification at the required level. Keep evidence for separate revisions distinct. Do not repeat valid runs merely for summaries. Avoid unrelated improvements. Follow the [planning rules](docs/agent-workflow.md#plan-and-verify-one-change-at-a-time).
 
 ### Subagent workflow for Revolution Drive
 
-Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) before writing and whenever scope changes. Report the highest applicable risk, why, required roles and test executor briefly. Use HIGH for uncertainty. One writer, coordinator-only delegation, at most three active subagent threads. Reviewers never edit. Required roles and evidence must be available. Follow the [execution and fallback rules](docs/agent-workflow.md#execution-and-review).
+Apply [risk and staffing](docs/agent-workflow.md#risk-and-staffing) before writing and whenever scope changes. Report the highest applicable risk, why, required roles and scripted checks briefly. Use HIGH for uncertainty. One writer, coordinator-only delegation, at most three active subagent threads. Reviewers never edit. Required roles and evidence must be available. Follow the [execution and fallback rules](docs/agent-workflow.md#execution-and-review).
 
 | Risk | Mandatory minimum |
 | --- | --- |
-| LOW | Purely cosmetic, proven behavior-neutral changes only. Coordinator may work alone and must run the full suite. |
-| MEDIUM | Bounded noncritical changes. Assign affected specialists, `integration_tests` and independent `contract_review`. Start with a fresh full review. Allow at most three consecutive eligible incremental rounds. Add `impact_analysis` as needed. |
-| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Assign `integration_tests`. Require fresh independent full `security` and `contract_review` on the first and final candidate. Up to two incremental rounds may check corrections. Only a fresh full pair may approve the same frozen inputs. |
+| LOW | Purely cosmetic, proven behavior-neutral changes only. Coordinator may work alone and must invoke the scripted cycle and read its verified result. |
+| MEDIUM | Bounded noncritical changes. Assign affected specialists and independent `contract_review`. Start with a fresh full review. Allow at most three consecutive eligible incremental rounds. Add `impact_analysis` as needed. |
+| HIGH | Require `impact_analysis`, affected specialists and pre-edit `security`. Require fresh independent full `security` and `contract_review` on the first and final candidate. Up to two incremental rounds may check corrections. Only a fresh full pair may approve the same frozen inputs. |
 
 Functional database changes always require HIGH and `database`. File conflict behavior always requires HIGH, `sync_engine` and independent verification of the [file conflict contract](docs/conflict-resolution.md). Include `database` for persisted choices and recovery. Critical GUI consequences and test or delivery controls are HIGH. Invalidate prior approvals after every correction and renew reviews under the [code review rules](docs/agent-reviews.md). Preserve the approved model settings. Keep [role definitions](docs/agent-workflow.md#maintaining-roles) independent of milestones and product versions.
 
@@ -77,11 +78,32 @@ Functional database changes always require HIGH and `database`. File conflict be
 
 - Apply the [decision table](docs/agent-reviews.md#decision-table) and [full review triggers](docs/agent-reviews.md#when-a-full-review-is-required). HIGH incremental VERIFIED never means APPROVE. A successful first full round suffices. Require complete evidence and zero unresolved blockers.
 - Follow the [private handoff procedure](docs/agent-reviews.md#private-state-and-handoff). Only the coordinator writes review state and may maintain the specified local task refs. All budget and test obligations survive handoff. Keep sessions independent and summaries brief.
-- Preserve existing code review approvals only for a [verified unchanged candidate](docs/agent-reviews.md#publication-of-the-same-tree). Never reuse automated test outcomes across revisions. Preserve all new HEAD and CI checks.
+- Preserve approvals only under the [same candidate rule](docs/agent-reviews.md#publication-of-the-same-tree). Verify every new HEAD. Only the owner-authorized primary Codex coordinator may record [publication equivalence](docs/test-publication.md) instead of repeating an identical local FULL. Keep original receipts unchanged. Always run independent FULL in CI.
 
 ### Autonomous work limits
 
-Apply [work limits](docs/agent-workflow.md#work-limits) across clients. Stop at 3 consecutive unsuccessful attempts on one issue, 5 local full suite starts per task or 60 minutes of autonomous work, whichever comes first. Reserve capacity before edits. Complete every owed full run, preserve progress, report and require explicit owner direction before further work. Never reset counters on handoff, skip checks or cancel CI to meet a limit.
+Use the [shared budget and recovery rules](docs/test-operations.md) and [work limits](docs/agent-workflow.md#work-limits). Default to SMALL. Reserve checks and final capacity before edits. Stop new work on the third unsuccessful fix for the same cause or any exhausted ceiling. Finish safe owed validation, preserve evidence and follow [owner decisions on budget extensions](#owner-decisions-on-budget-extensions) whenever more capacity is needed. No reset on retries, restart, task split or handoff. No cancelling CI.
+
+### Owner decisions on budget extensions
+
+This procedure binds every agent in every current and future session, regardless of client, model, task, milestone or release. The owner chooses how to proceed. The coordinator handles calculations, records and resumption. Never ask the owner to supply internal identifiers, parameters, a special prompt or restart instructions.
+
+**Stop and save first.** Apply this procedure whenever an extendable resource needs an owner decision, including active time, test time, local starts, FULL starts, insufficient capacity for the next edit or a threat to protected reserves. Keep the [75% and 90% warnings](docs/test-operations.md#ceilings). Finish safe owed checks, reconcile workers and save the exact work, history, results, counters, reservations, holds and next step. Follow [durable progress](docs/test-operations.md#durable-progress) and [record the pause and request](docs/test-operations.md#shared-cli-and-owner-extensions). Preparing an audit archive never replaces the funding choices. If a known shortfall remains, present the current saved offer even after archiving and wait for an explicit decision. Verify the checkpoint before asking. If it cannot be verified, report the problem and keep work stopped.
+
+**Ask briefly in plain Polish.** Lead with “Praca została wstrzymana”. State what is done, why work stopped, whether progress was saved and what remains. Give a realistic remaining duration or range separately from any extra time requiring approval. Explicitly say when no extra time is needed. Show use against each relevant current limit, what is held or protected, the shortfall and a short reason for recommending option 2. Use existing records and reports. Keep IDs, generations, hashes, paths and internal names private. Omit repeated history and never convert time or starts into model quota percentages. When existing evidence suffices, run no extra agents, regressions or audits to prepare this message.
+
+**Offer these choices in order** under “Wybierz sposób kontynuowania pracy”. Use interactive buttons when supported, otherwise a numbered list of ready replies. Also accept a custom amount in plain language. For every available choice show exact additions and resulting limits, grouping unchanged resources together. Count test time within active time and FULL within local starts. Account for work already funded and protect each remaining gate once.
+
+1. **“Dodaj domyślny budżet”** — Use the scripted [fixed default extension](docs/test-operations.md#fixed-default-extension) of 50% of the original `SIZE_LIMITS` for this size. Round start counts up. Never compound previous grants. If this option cannot cover the full remaining scope, warn before selection and specify whether work would remain paused. Each increase requires an explicit choice.
+2. **“Zatwierdź zalecany budżet LLM (rekomendowane)”** — Estimate the outstanding need from actual progress, remaining scope, measured timings, expected edits, required tests, independent reviews, closing work and reserves. Include a justified margin for further fixes. Leave sufficient limits unchanged.
+3. **“Zatwierdź minimalny budżet LLM”** — Calculate the smallest increases covering all currently known remaining work, required checks, independent reviews and closure with all safeguards and protected reserves intact. Exclude optional contingency. Warn that new problems may require another extension.
+4. **“Pozostaw zadanie w pauzie”** — Add zero, keep all limits unchanged and retain the complete checkpoint for later resumption. Do no work requiring the extension.
+
+**Act on one explicit decision.** Save the exact options and amounts privately against the current request before presenting them. An explicit selection of an available option 1–3 authorizes precisely its displayed increases and continuation of the current task. Require no second confirmation or restart prompt. Honor an unambiguous custom decision on the same terms. Silence, a preselection, a timeout or an unavailable choice grants nothing.
+
+The coordinator must identify the single active request, confirm it and the saved offer are current, match the reply to the exact terms and [apply the decision once](docs/test-operations.md#shared-cli-and-owner-extensions). For stale, missing or ambiguous information, make no grant, refresh the status and ask for a new choice. Preserve all prior charges, counters, attempt history and protected reserves. Verify [safe resumption](docs/test-operations.md#resume-decision), available capacity and outstanding obligations. Resume automatically at the saved step when safe, without duplicating work. If an increase falls short or a separate hold remains, keep work stopped and explain what still blocks it.
+
+A budget decision changes only the approved resources. Preserve earlier permissions and restrictions within their original scope. It cannot expand functionality, authorize commits, publication, PR creation or merge, change permissions, waive tests or independent reviews, or weaken security.
 
 ### Prefer native and established mechanisms
 

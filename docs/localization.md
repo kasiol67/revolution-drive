@@ -4,7 +4,7 @@
 
 ## Repository language
 
-Write source code, identifiers, comments, test descriptions, build scripts, configuration, documentation, commit messages and PRs in English. Use the user's language in chat. The language of a conversation does not determine repository wording or the application's locale.
+Write source code, identifiers, comments, test descriptions, build scripts, configuration, documentation, commit messages and PRs in English. Use Polish with the project owner and the user's language in other chats, as required by [AGENTS.md](../AGENTS.md). The language of a conversation does not determine repository wording or the application's locale.
 
 Keep translated strings in Fluent resources. Use English comments in every catalog to explain context and variables. Generate localized desktop and AppStream values from the same translation inputs. Preserve proper names, filenames, original notices and multilingual test data. Screenshots may show a translated UI. Keep surrounding documentation in English and refer to message IDs when discussing a specific translation.
 
@@ -87,7 +87,7 @@ For [notifications](interface.md#notifications-and-system-tray-behavior), transl
 
 ## Verification
 
-Codex must run the entire [automated suite](tests.md#run-after-every-change) after every change. The [localization cases LC01 through LC08](tests.md#localization-tests) are mandatory parts of that suite. CI independently repeats it for every PR revision and every push to `dev`. A change to a shipped catalog counts as a [packaging input](github.md#workflow-selection). Apply the [installed package checks](flatpak.md#language-checks-for-installed-bundles) to each actual bundle.
+Apply [selection](test-selection.md) to each edit and run the [complete suite](tests.md#run-after-every-change) for acceptance. The [localization cases LC01 through LC08](tests.md#localization-tests) are mandatory parts of that suite. CI independently repeats it for every PR revision and every push to `dev`. A change to a shipped catalog counts as a [packaging input](github.md#workflow-selection). Apply the [installed package checks](flatpak.md#language-checks-for-installed-bundles) to each actual bundle.
 
 ## Phase 3.2 diagnostics and review
 

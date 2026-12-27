@@ -130,7 +130,7 @@ Use a controllable clock, disposable files, local SQLite fixtures, a simulated D
 - Link this document from **Sources of Truth** in `AGENTS.md`. Under the existing **Mandatory Rules** heading, require an automatic all-account pause before notification, durable review before resumption and preservation of the independent Trash safeguards.
 - Update the affected requirements, interface, synchronization, database, versioning and test guides, catalogs and changelog in English with translations in Fluent. Coordinate the pending archive queue with `docs/versioning.md` when integrating both specifications.
 - Follow the existing subagent workflow. Register coverage in the case map and Rust inventory as applicable. Preserve existing tests, assignments and the separate Regression Tests and Release Readiness checks.
-- **After every edit**, including documentation, settings, translations, tests and fixes, freeze the exact working tree and run `bash scripts/test-regression.sh` through the mandatory [test procedure](tests.md) before the next edit. Retain independent CI on every PR revision and every push to `dev`.
+- Verify [each frozen edit](test-selection.md) before the next change. All changes to mass protection, including thresholds and decision text, require FULL. Retain independent CI on every PR revision and every push to `dev`.
 - Report tested revisions, results, unexpected requests, unresolved risks and any behavior only simulated. Never claim that a passed test proves protection against every incident.
 
 ## Acceptance tracking

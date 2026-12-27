@@ -9,8 +9,12 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+import ci_wait
 import evidence as ev
 import regression
+import runtime_env
+import task_ops
+import test_plan
 from workflow_tests import deny
 
 
@@ -78,8 +82,136 @@ def inventory_history(rows, rust):
         deny(ev.inventory, json.dumps(missing), inventory)
 
 
+def isolated_worker_failure():
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import tempfile
+    from pathlib import Path
+    barrier = threading.Barrier(2)
+    roots = []
+
+    def worker(status):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roots.append(root)
+            (root / "fixture").write_text(status)
+            barrier.wait(timeout=10)
+            assert (root / "fixture").read_text() == status
+            if status == "failure":
+                raise RuntimeError("expected worker error")
+            return status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        broken = pool.submit(worker, "failure")
+        other = pool.submit(worker, "ok")
+        assert other.result() == "ok"
+        try:
+            broken.result()
+        except RuntimeError as err:
+            assert str(err) == "expected worker error"
+        else:
+            raise AssertionError("worker failure was lost")
+    assert len(set(roots)) == 2 and not any(p.exists() for p in roots)
+
+
+def interrupted_children():
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    import subprocess
+    import locale_tests
+    import suite
+
+    def interrupted(call):
+        try:
+            call()
+        except runtime_env.ChildInterrupted as exc:
+            assert str(exc) == "child terminated by signal 15"
+        else:
+            raise AssertionError("signal accepted as a completed check")
+
+    with patch.object(locale_tests, "sp") as child, patch.object(runtime_env, "heavy_group", nullcontext):
+        child.run.return_value.returncode = -15
+        for valid in (True, False):
+            interrupted(lambda: locale_tests.build(".", valid))
+        child.run.return_value.returncode = 101
+        locale_tests.build(".", False)
+        assert not suite.run_check("compile", lambda: locale_tests.build("."), False)
+        child.run.return_value.returncode = 0
+        assert not suite.run_check("negative", lambda: locale_tests.build(".", False), False)
+    import errno
+    import select
+    from unittest.mock import Mock
+    for phrase in (b"Type REVIEW", b"Type APPROVE", b"client ID", b"client secret"):
+        child = Mock()
+        def prompt():
+            return suite.run_check("review", lambda: locale_tests._wait_prompt(child, 123, phrase, b"private"), False)
+        child.poll.return_value = -15
+        interrupted(prompt)
+        child.poll.return_value = 0
+        assert not prompt()
+        child.poll.return_value = None
+        with patch.object(select, "select", return_value=([123], [], [])), patch.object(locale_tests.os, "read") as read:
+            for failure in (b"", OSError(errno.EIO, "closed")):
+                read.side_effect = [failure, failure]
+                child.wait.return_value = -15
+                interrupted(prompt)
+                child.wait.return_value = 1
+                assert not prompt()
+            read.side_effect = [phrase[:3], phrase[3:]]
+            assert prompt()
+    # The isolated GUI session reports an external GUI or D-Bus client
+    # signal across the Python wrapper. Normal exits stay ordinary failures.
+    for gui_code, call_code in ((-15, 1), (None, -15), (None, 1)):
+        gui = Mock()
+        gui.poll.return_value = gui_code
+        with patch.object(locale_tests.sp, "Popen", return_value=gui), patch.object(
+                locale_tests, "_run", side_effect=subprocess.CalledProcessError(call_code, ["gdbus"])):
+            try:
+                locale_tests._paused_entry()
+            except SystemExit as exc:
+                assert exc.code == 143 and -15 in (gui_code, call_code)
+                status = exc.code
+            except subprocess.CalledProcessError:
+                assert gui_code is None and call_code == 1
+                status = 1
+            else:
+                raise AssertionError("D-Bus failure ignored")
+        assert gui.terminate.called == (gui_code is None)
+        with patch.object(locale_tests, "_run", return_value=subprocess.CompletedProcess(["dbus"], status)):
+            def session():
+                return suite.run_check("recovery", lambda: locale_tests._paused_session({}), False)
+            if status == 143:
+                interrupted(session)
+            else:
+                assert not session()
+    future = Future()
+    future.set_exception(runtime_env.ChildInterrupted("child terminated by signal 15"))
+    interrupted(lambda: suite.run_check("lc05", lambda: locale_tests.lc05(future), False))
+    def killed():
+        raise subprocess.CalledProcessError(-15, ["cargo", "fmt"])
+    interrupted(lambda: suite.run_check("checked", killed, False))
+    # Exercise the suite boundary with no external commands or nested test runs.
+    for partial in ("", "TARGETED"):
+        with patch.dict(os.environ, RD_PARTIAL=partial, RD_REPAIR="", RD_LOCAL_TIMINGS="0"), \
+             patch.object(suite, "inputs") as inputs, patch.object(suite, "sp") as child, \
+             patch.object(runtime_env, "heavy_group", nullcontext):
+            child.run.return_value = subprocess.CompletedProcess(["fixture"], -15, stdout="")
+            observed = suite.execute()
+            assert observed["blocked"] == ["child terminated by signal 15"]
+            assert not observed["errors"] and not observed["failed"] and child.run.call_count == 1
+            assert sorted(observed["passed"]) == ["inputs.docs", "inputs.package"]
+
+
 def verdicts(run_check):
+    interrupted_children()
+    isolated_worker_failure()
     check_transport()
+    runtime_env.self_test()
+    test_plan.self_test()
+    task_ops.self_test()
+    import test_cycle
+    test_cycle.self_test()
+    ci_wait.self_test()
     local = dict(RD_LOCAL_INCREMENTAL="1", RD_TARGET="/tmp/test", RD_REPORT="/tmp/report")
     assert regression.local_options(local) == (True, True)
     assert regression.local_options({}) == (False, False)
@@ -115,6 +247,24 @@ def verdicts(run_check):
         assert data == json.dumps(document)
         return data
 
+    from suite import unexpected_filter
+    workspace = "cargo test --workspace --locked --offline --no-fail-fast"
+    # A report cannot replace the workspace command or omit the private bus check.
+    for missing in (workspace, next(c for c in ev.commands() if "--ignored" in c)):
+        other = sorted(ev.commands() - {missing} | {"cargo test --lib"})
+        verify(observed | dict(commands=other), floor, "BLOCKED", "BLOCKED", 2, "incomplete")
+        forged = ev.report(source, observed, floor)
+        forged["observed"] = observed | dict(commands=other)
+        deny(ev.verify, json.dumps(forged), source, floor, 2)
+    assert not unexpected_filter("0 filtered out", workspace)
+    for count in (1, 12, 150):
+        line = f"test result: ok. 1 passed. {count} filtered out"
+        assert unexpected_filter(line, workspace)
+        assert unexpected_filter(line, workspace + " -- --exact something", True)
+        assert not unexpected_filter(line, "cargo test --lib -- --exact something", True)
+        assert not unexpected_filter(line, next(c for c in ev.commands() if "--ignored" in c))
+    verify(observed | dict(blocked=["child terminated by signal 15"]), floor, "BLOCKED", "BLOCKED", 2, "incomplete")
+    verify(observed | dict(blocked=["filtered workspace tests"]), floor, "BLOCKED", "BLOCKED", 2, "incomplete")
     data = verify(observed, floor, "PASS", "BLOCKED", 2, "coverage")
     for field in source:
         deny(ev.verify, data, source | {field: "different"}, floor, 2)
@@ -225,7 +375,9 @@ def check_actions(gaps, floor, failed, complete, full):
                 else:
                     raise AssertionError("cleanup error ignored")
                 workspace.return_value.__exit__.side_effect = None
+                regression._LAST_RUN_META.update(profile="hosted", timing_enabled=True)
                 assert regression.collect() == 2
+                assert regression._LAST_RUN_META == {"engine": "classic"}
                 assert ev.parse(report.read_bytes())["verdict"]["reason"] == "coverage"
             report.write_text("{")
             deny(check, "regression", 2)

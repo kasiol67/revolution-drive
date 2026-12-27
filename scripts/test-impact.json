@@ -1,0 +1,282 @@
+{
+  "schema": 1,
+  "default_minimum": "FULL",
+  "feature_sets": [
+    [],
+    ["revolution-drive-composition/isolated-fixtures"],
+    ["revolution-drive-adapter-sqlite/legacy-fixtures"],
+    ["revolution-drive-composition/isolated-fixtures", "revolution-drive-adapter-sqlite/legacy-fixtures"]
+  ],
+  "data_safety_invariants": [
+    {
+      "id": "trash_only",
+      "case": "TR01",
+      "tests": [
+        "file_operations/tr01_trash_then_restore",
+        "revolution_drive_adapter_google/drive::transport::trash_http_contract"
+      ],
+      "assertion": "Confirmed removal requests Trash only; permanent deletion and emptying Trash are absent."
+    },
+    {
+      "id": "conflict_preservation",
+      "case": "CF01",
+      "tests": [
+        "revolution_drive_application/use_cases::sync::tests::changed_on_both_sides_keeps_both_versions",
+        "file_operations/cf01_reselection_never_overwrites_or_uploads_divergent_edits"
+      ],
+      "assertion": "Both original versions survive before a verified decision, including across restart."
+    },
+    {
+      "id": "recovery_consent",
+      "case": "DB01",
+      "tests": [
+        "revolution_drive_adapter_sqlite/checks::existing_profile_never_reinitializes_missing_state",
+        "revolution_drive_adapter_sqlite/checks::u3_status_and_restarts_never_grant_consent",
+        "revolution_drive_adapter_sqlite/checks::approval_refuses_an_unreviewed_candidate_sidecar",
+        "locale_tests.startup"
+      ],
+      "assertion": "Unresolved differences or missing confirmation prevent recovery resume."
+    },
+    {
+      "id": "atomic_persistence",
+      "case": "DB02",
+      "tests": [
+        "revolution_drive_adapter_sqlite/checks::live_wal_backup_and_fallback_keep_originals",
+        "revolution_drive_adapter_sqlite/checks::interrupted_activation_restores_the_original_set_and_invalidates_consent"
+      ],
+      "assertion": "Injected transaction or backup failure leaves a consistent previous state."
+    },
+    {
+      "id": "mass_change_hold",
+      "case": "MC01",
+      "tests": [
+        "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account"
+      ],
+      "assertion": "No protected mutation dispatches before user decision, including after restart."
+    },
+    {
+      "id": "lost_acknowledgement",
+      "case": "RC01",
+      "tests": [
+        "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash"
+      ],
+      "assertion": "Retry resolves the same identity without duplicate create or trash."
+    },
+    {
+      "id": "profile_isolation",
+      "case": "AU01",
+      "tests": [
+        "file_operations/up13_identical_shared_drive_paths_do_not_exchange_ids_grants_or_receipts",
+        "file_operations/au05_disconnect_cannot_retarget_pending_edit",
+        "revolution_drive_adapter_keyring/tests::queued_sessions_follow_only_the_original_binding",
+        "revolution_drive_adapter_sqlite/checks::r6_two_account_mixed_gap_keeps_all_claims",
+        "revolution_drive_application/use_cases::get_account_status::tests::cannot_update_another_account_or_restore_a_disconnected_one",
+        "revolution_drive_adapter_keyring/tests::protected_profiles_reopen_lock_and_reject_tampering"
+      ],
+      "assertion": "No cross-account data, queue action, or authorization reuse."
+    },
+    {
+      "id": "exclusion",
+      "case": "EX01",
+      "tests": [
+        "file_operations/ex01_protect_edits_across_reopen",
+        "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only"
+      ],
+      "assertion": "Pending local work is preserved and exclusion causes zero remote deletions."
+    },
+    {
+      "id": "restart",
+      "case": "DB06",
+      "tests": [
+        "revolution_drive_adapter_sqlite/checks::replaced_file_stops_dispatch_and_interrupted_upgrade_resumes"
+      ],
+      "assertion": "Replay is idempotent and preserves outstanding holds across restart."
+    },
+    {
+      "id": "persistence_failure",
+      "case": "DS07",
+      "tests": [
+        "revolution_drive_adapter_sqlite/segments::tests::j5_short_write_or_lost_flush_never_authorizes_dispatch",
+        "revolution_drive_adapter_sqlite/segments::tests::up16_failed_binding_never_opens_a_transport_or_substitutes_an_id",
+        "revolution_drive_application/streaming::tests::failed_prefix_or_resize_cannot_upload_or_replay",
+        "file_operations/queued_edit::b06_occupied_preview_and_private_failure_preserve_both",
+        "file_operations/stream_rejects_an_unverified_digest_without_replaying",
+        "revolution_drive_adapter_localfs/staging::tests::unfinished_edits_keep_their_bytes_and_block_replay"
+      ],
+      "assertion": "Failed durable write prevents unsafe dispatch or false success."
+    }
+  ],
+  "rules": [
+    {
+      "name": "self_governance_and_gates",
+      "domain": "governance",
+      "patterns": [
+        "AGENTS.md",
+        "GEMINI.md",
+        ".codex/**",
+        ".github/**",
+        ".config/**",
+        "scripts/**",
+        "flatpak/**",
+        "packaging/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "crates/*/Cargo.toml",
+        "crates/*/build.rs"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "full_suite"],
+      "explicit_edges": ["scripts/inputs.py", "scripts/evidence.py", "scripts/workflow_tests.py"]
+    },
+    {
+      "name": "protected_database_and_storage",
+      "domain": "database",
+      "patterns": [
+        "crates/adapter-sqlite/**",
+        "crates/adapter-localfs/**",
+        "crates/application/src/ports/**",
+        "docs/database.md",
+        "docs/sqlite-recovery.md",
+        "docs/operation-journal.md",
+        "docs/journal-v2.md",
+        "docs/recovery-points.md",
+        "docs/storage-management.md",
+        "docs/recovery-tests.md",
+        "docs/phase-3.2.2-tests.md",
+        "docs/phase-3.2.3-tests.md"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "full_suite", "data_safety"],
+      "explicit_edges": ["revolution_drive_adapter_sqlite", "file_operations"]
+    },
+    {
+      "name": "protected_sync_conflicts_auth_and_mounts",
+      "domain": "sync_security",
+      "patterns": [
+        "crates/adapter-google/**",
+        "crates/adapter-keyring/**",
+        "crates/adapter-fuse/**",
+        "crates/adapter-cache/**",
+        "crates/adapter-config/**",
+        "crates/adapter-dbus/**",
+        "crates/application/src/use_cases/sync/**",
+        "crates/application/src/streaming/**",
+        "crates/application/src/tokens.rs",
+        "crates/application/src/use_cases/trash.rs",
+        "crates/application/src/use_cases/change_selection.rs",
+        "crates/application/src/use_cases/local_copies.rs",
+        "crates/application/src/use_cases/offline.rs",
+        "crates/application/src/use_cases/remove_account.rs",
+        "crates/application/src/use_cases/add_account.rs",
+        "crates/application/src/use_cases/sync_mode.rs",
+        "crates/composition/**",
+        "crates/domain/**",
+        "crates/cli/**"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "full_suite", "data_safety"],
+      "explicit_edges": ["file_operations", "revolution_drive"]
+    },
+    {
+      "name": "normative_docs",
+      "domain": "contracts",
+      "patterns": [
+        "docs/requirements.md",
+        "docs/synchronization.md",
+        "docs/conflict-resolution.md",
+        "docs/atomic-save-recovery.md",
+        "docs/temporary-files.md",
+        "docs/drive-upload-identity.md",
+        "docs/mass-change-protection.md",
+        "docs/versioning.md",
+        "docs/diagnostics.md",
+        "docs/interface.md",
+        "docs/localization.md",
+        "docs/architecture.md",
+        "docs/agent-safeguards.md",
+        "docs/agent-workflow.md",
+        "docs/agent-reviews.md",
+        "docs/github.md",
+        "docs/flatpak.md",
+        "docs/tests.md",
+        "docs/test-*.md"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "docs", "full_suite"],
+      "explicit_edges": ["inputs.docs"]
+    },
+    {
+      "name": "i18n_catalogs_and_code",
+      "domain": "localization",
+      "patterns": [
+        "crates/i18n/**"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "locales", "full_suite"],
+      "explicit_edges": ["catalogs", "locale_tests.lc02", "locale_tests.lc05"]
+    },
+    {
+      "name": "gui_protected_decisions",
+      "domain": "gui_protected",
+      "patterns": [
+        "crates/gui/src/*conflict*",
+        "crates/gui/src/*recovery*",
+        "crates/gui/src/*restore*",
+        "crates/gui/src/*auth*",
+        "crates/gui/src/*account*",
+        "crates/gui/src/*trash*",
+        "crates/gui/src/*problem*",
+        "crates/gui/src/*diagnostic*",
+        "crates/gui/src/*protection*",
+        "crates/gui/src/*folder*",
+        "crates/gui/src/*preferences*",
+        "crates/gui/src/*filter*",
+        "crates/gui/src/*temp*",
+        "crates/gui/src/*setting*",
+        "crates/gui/src/*select*",
+        "crates/gui/src/*sync*",
+        "crates/gui/src/*page*",
+        "crates/gui/src/*dialog*",
+        "crates/gui/src/*main.rs"
+      ],
+      "minimum": "FULL",
+      "groups": ["common_guards", "gui_smoke", "full_suite", "data_safety"],
+      "explicit_edges": ["revolution_drive_gui", "locale_tests.startup", "locale_tests.recovery"]
+    },
+    {
+      "name": "gui_compiled_layout",
+      "domain": "gui_layout",
+      "patterns": [
+        "crates/gui/src/**"
+      ],
+      "minimum": "TARGETED",
+      "groups": ["common_guards", "gui_smoke", "rust_targeted"],
+      "explicit_edges": ["revolution_drive_gui", "locale_tests.startup"]
+    },
+    {
+      "name": "desktop_assets",
+      "domain": "assets",
+      "patterns": [
+        "data/**"
+      ],
+      "minimum": "TARGETED",
+      "groups": ["common_guards", "packaging_inputs", "gui_smoke"],
+      "explicit_edges": ["inputs.package", "locale_tests.startup"]
+    },
+    {
+      "name": "non_normative_prose",
+      "domain": "prose",
+      "patterns": [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/examples/**",
+        "docs/notes/**"
+      ],
+      "minimum": "QUICK",
+      "groups": ["common_guards", "docs"],
+      "explicit_edges": ["inputs.docs"]
+    }
+  ]
+}

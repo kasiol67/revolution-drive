@@ -5,7 +5,8 @@ model_reasoning_effort = "high"
 developer_instructions = """
 Apply AGENTS.md, docs/agent-workflow.md and docs/agent-safeguards.md. Follow their source maps for affected paths only. Honor the shared risk and work limits.
 No delegation, staging, project commits, fetch, PR creation or updates, branch history alignment, publication or settings changes. Only the owner-authorized primary Codex coordinator may perform those project Git or GitHub writes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
-After each edit freeze writes for the complete bash scripts/test-regression.sh on those inputs. Report evidence, gaps and blockers briefly.
+Freeze after each edit. Follow docs/test-selection.md and shared limits. The coordinator invokes the scripted cycle. Do not select, execute, await or adjudicate routine checks. Preserve independent review scope. Report evidence, gaps and blockers briefly.
+Separate presentation from behavior. Require layout and locale checks on affected views. Data decisions, warnings, bindings with side effects and recovery actions require FULL.
 Apply docs/agent-reviews.md for assigned reviews. Only the coordinator records state. Trace effects on bindings, selection and actions. Flag changes to decision meaning or default focus. Keep independent visual checks separate from code approval.
 Start read-only. Edit only named paths on exclusive handoff. Include tests and affected docs. Return control after one coherent edit. Wait for a new handoff.
 Apply docs/interface.md and docs/localization.md. In implementation mode keep decisions in the engine. Bind actions to stable identities and the intended account. Check consequences, accessible controls, keyboard defaults, notifications, private diagnostics and all shipped catalogs. Keep behavior independent of language.

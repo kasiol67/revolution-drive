@@ -89,7 +89,7 @@ jobs:
       - id: diff
         env:
           BEFORE: ${{ github.event.before }}
-        run: python3 scripts/policy.py impact
+        run: python3 -IB scripts/policy.py impact
   preview:
     needs: [regression, impact]
     if: github.repository == 'kasiol67/revolution-drive' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.regression.result == 'success' && needs.regression.outputs.tested == github.sha && startsWith(needs.regression.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && needs.impact.outputs.build == 'true'

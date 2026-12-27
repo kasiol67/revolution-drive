@@ -1015,10 +1015,64 @@ pub(crate) fn recheck(root: &Path, pending: u64) -> Result<()> {
     admit(root, pending, 1 << 20).map(drop)
 }
 
+/// Compare independent initialization with two copies of a closed test image.
+/// The image is never a runtime profile and never leaves this disposable case.
+#[cfg(test)]
+fn compare_fixture() {
+    use crate::schema::{self, Kind};
+    use crate::test_volume::{home, measured};
+    use rusqlite::Connection;
+    use std::{fs, time::Instant};
+    let root = home();
+    let file = |name: &str| root.path().join(name);
+    let owner = "0123456789abcdef0123456789abcdef";
+    let started = Instant::now();
+    let mut db = Connection::open(file("template")).unwrap();
+    schema::initialize(&mut db, Kind::State, owner).unwrap();
+    drop(db);
+    measured("sqlite_init", started.elapsed());
+    let original = fs::read(file("template")).unwrap();
+    let started = Instant::now();
+    for name in ["one", "two"] {
+        fs::copy(file("template"), file(name)).unwrap();
+        let db = Connection::open(file(name)).unwrap();
+        schema::validate(&db, Kind::State, owner).unwrap();
+    }
+    measured("sqlite_copy_pair", started.elapsed());
+    let mut one = Connection::open(file("one")).unwrap();
+    one.execute_batch(
+        "CREATE TABLE fixture_writes(v INTEGER); INSERT INTO fixture_writes VALUES(1)",
+    )
+    .unwrap();
+    {
+        let pending = one.transaction().unwrap();
+        pending
+            .execute("INSERT INTO fixture_writes VALUES(2)", [])
+            .unwrap();
+    }
+    drop(one);
+    let reopened = Connection::open(file("one")).unwrap();
+    let count: i64 = reopened
+        .query_row("SELECT count(*) FROM fixture_writes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    let two = Connection::open(file("two")).unwrap();
+    schema::validate(&two, Kind::State, owner).unwrap();
+    assert_eq!(fs::read(file("two")).unwrap(), original);
+    assert_eq!(fs::read(file("template")).unwrap(), original);
+    let started = Instant::now();
+    for name in ["fresh-a", "fresh-b"] {
+        let mut db = Connection::open(file(name)).unwrap();
+        schema::initialize(&mut db, Kind::State, owner).unwrap();
+    }
+    measured("sqlite_fresh_pair", started.elapsed());
+}
+
 #[test]
 fn rp05_disposable_cases_isolate_claims_and_keep_shared_volume_holds() {
     use crate::test_volume::{GROUP, home, run};
     let Some(group) = std::env::var_os(GROUP) else {
+        compare_fixture();
         let shared = home();
         let other = home();
         // A synthetic root that skips profile initialization must already

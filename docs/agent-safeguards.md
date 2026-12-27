@@ -6,9 +6,9 @@ These requirements remain mandatory for the corresponding work under [AGENTS.md]
 
 ### Repository language and localization
 
-- **Write all code and documentation in English, regardless of the chat language.** Reply to the user in their language. Use English for identifiers, comments, tests, scripts, configuration, agent instructions, commits and PRs. Keep translated text in localization resources. Preserve proper names, original data and multilingual test fixtures.
+- **Write all code and documentation in English, regardless of the chat language.** Follow [AGENTS.md](../AGENTS.md) for chat language, including Polish with the project owner. Use English for identifiers, comments, tests, scripts, configuration, agent instructions, commits and PRs. Keep translated text in localization resources. Preserve proper names, original data and multilingual test fixtures.
 - **Use Fluent for all user-facing text** in the GUI, CLI, notifications, errors and accessibility labels. Follow [localization](localization.md). Keep all shipped catalogs complete, including `en-US`, `pl`, `es` and `pt-BR`, discover languages automatically and default to the system language with a persistent user override and English fallback.
-- Update affected catalogs in the same PR. Keep action IDs, stored state and sync decisions independent of wording. Include [LC01 through LC08](tests.md#localization-tests) in the full suite after every change, including a one-line translation.
+- Update affected catalogs in the same PR. Keep action IDs, stored state and sync decisions independent of wording. Include [LC01 through LC08](tests.md#localization-tests) in every FULL. Apply the locale-specific selection rules after each translation edit.
 
 ### GUI access and diagnostic privacy
 
@@ -21,14 +21,14 @@ These requirements remain mandatory for the corresponding work under [AGENTS.md]
 - **Use a local, independent, versioned, segmented binary [operation journal](operation-journal.md) in addition to SQLite WAL, the durable queue and verified backups.** Track technical and sync generations separately. Journal attempts before effects and retain outcomes, identities, decision evidence, retry budgets and all ranges required by retained snapshots. Stop affected effects on unverified persistence. No credentials, sessions or file contents in records.
 - An older verified snapshot is a recovery source. Account for the interval, preserve existing accounts and roots, compare in isolation and support a new search even with a candidate selected. A gap alone never permits a reset. Never infer a harmless poll from a counter or matching files, replay a request blindly, or reconstruct from a journal alone after total loss.
 - **No recovery release without a complete, explicitly reviewed, current report, zero unresolved blockers and a separate deliberate approval.** Require inspection and durable decisions on every flagged file, including exact reviewed groups. Deferred, skipped, hidden or unsaved outstanding items still block. Zero differences still require review and approval. Revalidate before activation and dispatch. Enforce this in the service across GUI, tray, CLI, D-Bus, notifications, jobs, retries, restarts and headless operation. No automatic acknowledgment or waiver. Never clear another hold.
-- Apply the [phase 3.2 checks](recovery-tests.md) through the existing case map. Preserve every earlier case, assignment and Rust check. Run the entire regression suite after every change, including these instructions and subagent definitions.
+- Apply the [phase 3.2 checks](recovery-tests.md) through the existing case map. Preserve every earlier case, assignment and Rust check. Require FULL for these instructions, subagent definitions and all protected behavior.
 
 ### Phase 3.2.3 data protection and upload identity
 
 - **MANDATORY.** Apply [journal v2](journal-v2.md) to new writes. Read legacy v1 safely. Append multiple independently durable transactions per file. Keep WAL FULL and current authority checks, including independent proof before each effect. Only verified, covered archive bytes may have delayed detection. Check all active dependencies before protected actions. Complete archive checks at exclusive startup and every 15 minutes. Hold on damage, uncertainty or overdue verification.
 - **Automate database protection.** Use [verified recovery points](recovery-points.md). Separate rotation, active coverage and retirement. Never expose manual database backup creation, deletion, scheduling or retention controls. Protect existing manual copies. Keep accessible diagnosis, per-file decisions and explicit recovery approval even at zero differences. No quota or cleanup threshold releases protected evidence.
 - **Bind every supported create before sending.** Use [Drive creation identity](drive-upload-identity.md) in Mirror and Stream. Generate IDs dynamically in account-scoped groups of at most 100. Persist the original binding in SQLite and the independent journal before a create. Never substitute a second ID, fall back to an ID-less supported create or replay an uncertain effect. Preserve the shared three-round budget and quota deadlines across workers, restart and restore.
-- **Run every test after every change.** Add the [phase 3.2.3 checks](phase-3.2.3-tests.md) without losing earlier coverage. After each edit, including instructions, TOML, tests, documentation and fixes, freeze all writes and run `bash scripts/test-regression.sh` on those exact inputs. Wait for the complete result before the next edit. No smaller check or performance experiment substitutes.
+- **Verify every edit.** Keep all [phase 3.2.3 checks](phase-3.2.3-tests.md) in FULL. Apply [selection](test-selection.md) to frozen inputs and verify before the next edit. All changes to protected behavior require FULL. A performance experiment never satisfies this condition.
 
 ### Atomic saves and temporary files
 
@@ -114,7 +114,7 @@ Use an isolated fake Drive service and temporary directories. Inspect outbound o
 | Original document changed or conversion unsupported | Preserve the edit and the remote version. No automatic overwrite. |
 | Local deletion competes with a remote edit | Preserve the remote change and surface the conflict for review. |
 
-Codex must implement these cases and run them after every change as part of [the mandatory suite](tests.md). Assert request history, file contents and saved mappings. Test recovery wherever interruption is possible.
+Implement and run these cases in every FULL as part of [the mandatory suite](tests.md). Assert request history, file contents and saved mappings. Test recovery wherever interruption is possible.
 
 ## References
 

@@ -1,6 +1,6 @@
 # Revolution Drive · Flatpak build guide
 
-**GitHub Actions builds every distributable Flatpak.** Run the full automated suite after every edit and independently in CI on every PR revision and every push to `dev`. Ordinary changes can accumulate before the next preview. The [workflow selection table](github.md#workflow-selection) defines when to package.
+**GitHub Actions builds every distributable Flatpak.** Apply [selection](test-selection.md) after every local edit and run FULL independently in CI on every PR revision and every push to `dev`. Ordinary changes can accumulate before the next preview. The [workflow selection table](github.md#workflow-selection) defines when to package.
 
 Build from a single Revolution Drive commit. Use its source tree, manifest, `Cargo.lock`, FUSE helper and packaging scripts. External downloads are limited to declared dependencies, build tools and runtimes. Never fetch another application's sources or apply patches over a new upstream download.
 
@@ -8,7 +8,7 @@ Build from a single Revolution Drive commit. Use its source tree, manifest, `Car
 
 | Need | Action |
 | --- | --- |
-| Test a routine edit or PR | Run [the complete regression suite](tests.md). Packaging inputs are checked every time. |
+| Test a routine edit or PR | Verify the required local level and run [FULL](tests.md) for every PR revision. Check packaging inputs every time. |
 | Check a packaging or relevant dependency change | After integration into `dev`, inspect the preview job called by `tests.yml` for that SHA. |
 | Hand a completed feature to the owner or fulfill a request | Reuse a matching verified preview or dispatch `flatpak-preview.yml` on `dev` with channel `dev`. |
 | Test a beta or release candidate | Request channel `beta` or `rc` for the specific `dev` commit. All three channels produce Actions artifacts only. |

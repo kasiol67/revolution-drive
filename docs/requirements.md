@@ -35,11 +35,11 @@ The first public release includes the full agreed functionality. Internal builds
 
 ## When to deliver a test build
 
-Use the [workflow selection table](github.md#workflow-selection). Every change receives the full regression suite. A routine merge into `dev` requires tests. Require both regression and release readiness to pass on the exact revision before any build. Build a preview automatically when packaging inputs change, or request one for a test-ready feature, an explicit request, a beta or an RC. Several ordinary changes can share one preview. Only the owner approves the stable release. The [build numbers](flatpak.md#versioning) advance once per new preview build in each channel, regardless of commit count.
+Use the [workflow selection table](github.md#workflow-selection). Verify every local change under [test selection](test-selection.md). Require FULL for completed candidates, all PR revisions and dev pushes. A routine merge into `dev` requires tests. Require both regression and release readiness to pass on the exact revision before any build. Build a preview automatically when packaging inputs change, or request one for a test-ready feature, an explicit request, a beta or an RC. Several ordinary changes can share one preview. Only the owner approves the stable release. The [build numbers](flatpak.md#versioning) advance once per new preview build in each channel, regardless of commit count.
 
 ## Regression coverage
 
-[docs/tests.md](tests.md) is mandatory after every change. Codex implements and runs all automated cases. Simulate file operations on temporary data with a fake Drive and a fake authorization service. Verify both visible results and attempted requests. A test account on Google is still a real account and cannot be used by automation.
+[docs/tests.md](tests.md) is mandatory after every change. Keep all automated cases in FULL. Simulate file operations on temporary data with a fake Drive and a fake authorization service. Verify both visible results and attempted requests. A test account on Google is still a real account and cannot be used by automation.
 
 The developer checks [actual sign-in](tests.md#developer-only-manual-google-sign-in) separately. Record that result against the tested build. Test and release bundles must both pass the [credential checks](flatpak.md#credential-checks-before-distribution).
 

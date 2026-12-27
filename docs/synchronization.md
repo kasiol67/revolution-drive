@@ -2,7 +2,7 @@
 
 ## Automated verification
 
-Codex must exercise these rules after every change using the [automated file scenarios](tests.md#automated-file-operation-tests). Operate on real temporary files and a disposable database with a simulated Drive. Inspect attempted requests, including those the service would have rejected. Never use an existing sync directory or a real Google account.
+Apply [selection](test-selection.md) after each edit. Exercise these rules in every FULL using the [automated file scenarios](tests.md#automated-file-operation-tests). Operate on real temporary files and a disposable database with a simulated Drive. Inspect attempted requests, including those the service would have rejected. Never use an existing sync directory or a real Google account.
 
 Keep private application data, credential files, keyring material and test profiles outside synchronization. Reject or safely exclude any selection that overlaps protected storage, including via a symlink. Verify that neither the file contents nor their metadata are queued for upload. A locked credential store or expired authorization is an access problem. Pause the affected account without inferring any file removal.
 

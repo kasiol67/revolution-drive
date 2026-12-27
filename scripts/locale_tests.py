@@ -1,8 +1,11 @@
 import os
+import json
+import time
 import re
 from pathlib import Path
 import shutil
 import subprocess as sp
+import runtime_env
 import tempfile
 from inputs import LOCALES
 from metadata import effective
@@ -33,10 +36,21 @@ def lc01_report():
         assert diagnostic(line) is None
 
 
+def _run(*args, **kwargs):
+    result = sp.run(*args, **kwargs)
+    runtime_env.child_status(result.returncode)
+    return result
+
+
 def build(cwd, valid=True):
-    result = sp.run(["cargo","build","--offline","--locked","-p","revolution-drive-i18n","--example","catalog_probe"],
-                    cwd=cwd,capture_output=True,env={**os.environ,'CARGO_TARGET_DIR':str(Path(cwd)/'target') if cwd!='.' else '/target'})
-    if (result.returncode == 0) != valid:
+    env = dict(os.environ, CARGO_TARGET_DIR="/target")
+    if cwd != ".":
+        env.update(HOME=str(cwd), CARGO_TARGET_DIR=str(Path(cwd) / "target"), XDG_CACHE_HOME=str(Path(cwd) / "cache"))
+    with runtime_env.heavy_group(env) as admitted:
+        result = _run(["cargo","build","--offline","--locked","-p","revolution-drive-i18n","--example","catalog_probe"],
+                        cwd=cwd, capture_output=True, env=admitted, timeout=600)
+    # Invalid language tags must reach a Cargo build error.
+    if result.returncode != (0 if valid else 101):
         raise AssertionError("unexpected loader build status")
 
 
@@ -51,7 +65,14 @@ def lc02():
         assert probe(lang)[1] == effective(lang,expected), lang
 
 
-def lc05():
+def lc05_fixture():
+    intervals = []
+
+    def step(name, cwd, valid=True):
+        start = time.monotonic()
+        build(cwd, valid)
+        intervals.append([name, valid, round(time.monotonic() - start, 6)])
+
     tags=sorted(p.name for p in LOCALES.iterdir())
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
@@ -62,41 +83,59 @@ def lc05():
         directory=base/LOCALES/tag
         shutil.copytree(LOCALES/"pl",directory)
         fixture=base/"target/debug/examples/catalog_probe"
-        build(base)
+        step("cold", base)
         assert probe(tag,fixture)[:2] == [",".join(sorted(tags+[tag])),tag]
         resource=directory/"main.ftl"
         resource.write_text(resource.read_text().replace("desktop-comment = ","desktop-comment = fixture "))
-        build(base)
+        step("mutation", base)
         assert probe(tag,fixture)[2].startswith("fixture ")
         shutil.rmtree(directory)
-        build(base)
+        step("removal", base)
         assert probe(tag,fixture)[:2]==[",".join(tags),"pl"]
         for invalid in ("PL","bad tag!"):
             directory=base/LOCALES/invalid
             shutil.copytree(LOCALES/"pl",directory)
-            build(base,False)
+            step("reject-" + invalid, base, False)
             shutil.rmtree(directory)
+    assert not base.exists()
+    assert [row[0] for row in intervals] == ["cold", "mutation", "removal", "reject-PL", "reject-bad tag!"]
+    return intervals
+
+
+def lc05(worker=None):
+    intervals = lc05_fixture() if worker is None else worker.result()
+    start = time.monotonic()
     build(".")
+    intervals.append(["final-main", True, round(time.monotonic() - start, 6)])
+    if os.environ.get("RD_LOCAL_TIMINGS") == "1":
+        print("RD_LC05_JSON " + json.dumps(intervals), flush=True)
 
 
 def reject_volatile():
     """The ordinary binary must refuse a new installation on volatile storage."""
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config", LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
-        result = sp.run(["/target/debug/revolution-drive", "initialize"], env=env, timeout=15, capture_output=True)
+        result = _run(["/target/debug/revolution-drive", "initialize"], env=env, timeout=15, capture_output=True)
         expected = re.search(r"^recovery-blocked = (.+)$", (LOCALES/"en-US"/"main.ftl").read_text(), re.M)[1]
         assert result.returncode == 1 and expected.encode() in result.stderr
         assert not list(Path(tmp).rglob("*.sqlite3"))
 
 
+def _finish_gui(gui, timeout):
+    # Observe any external signal before sending our own cleanup signal.
+    if runtime_env.child_status(gui.poll()) is None:
+        gui.terminate()
+        gui.wait(timeout=timeout)
+
+
 def startup():
     cli = "/target/debug/revolution-drive"
-    probe = sp.run([cli,"account","list"],timeout=15,capture_output=True)
+    probe = _run([cli,"account","list"],timeout=15,capture_output=True)
     assert probe.returncode == 1 and not list(Path.home().rglob("*.sqlite3"))
-    sp.run([cli,"initialize"],check=True,timeout=15,capture_output=True)
-    assert sp.run([cli,"initialize"],timeout=15,capture_output=True).returncode == 1
+    _run([cli,"initialize"],check=True,timeout=15,capture_output=True)
+    assert _run([cli,"initialize"],timeout=15,capture_output=True).returncode == 1
     import json
-    assert sp.run([cli,"backup"],timeout=15,capture_output=True).returncode == 2
+    assert _run([cli,"backup"],timeout=15,capture_output=True).returncode == 2
     assert not list(Path.home().rglob("backups/manual/*"))
     report = json.loads(sp.check_output([cli,"diagnostics"],timeout=15))
     assert report["state_verified"] and report["backups_verified"] >= 1
@@ -112,28 +151,27 @@ def startup():
         assert "Exec=/app/bin/revolution-drive-gui --gapplication-service" in service
         gui=sp.Popen(["/target/debug/revolution-drive-gui"]+(["--gapplication-service"] if default=="pl" else []),env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         try:
-            sp.run(["gdbus","wait","--session","--timeout","15","io.github.kasiol67.RevolutionDrive"],
+            _run(["gdbus","wait","--session","--timeout","15","io.github.kasiol67.RevolutionDrive"],
                    check=True,timeout=20,capture_output=True)
             result=sp.check_output(["gdbus","call","--session","--dest","io.github.kasiol67.RevolutionDrive",
                                     "--object-path","/io/github/kasiol67/RevolutionDrive",
                                     "--method","org.freedesktop.DBus.Peer.Ping"],timeout=10)
-            assert result.strip()==b"()" and gui.poll() is None
+            assert result.strip()==b"()" and runtime_env.child_status(gui.poll()) is None
             client=["gdbus","call","--session","--dest","io.github.kasiol67.RevolutionDrive",
                     "--object-path","/io/github/kasiol67/RevolutionDrive","--method"]
             actions=sp.check_output(client+["org.gtk.Actions.List"],timeout=10)
             assert b"open-problem" in actions and b"protection" in actions and b"backup" not in actions
             for _ in range(2):
                 result=sp.check_output(client+["org.gtk.Actions.Activate","open-problem","[<'invalid'>]","{}"],timeout=10)
-                assert result.strip()==b"()" and gui.poll() is None
+                assert result.strip()==b"()" and runtime_env.child_status(gui.poll()) is None
             if default=="pl":
-                assert sp.run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
+                assert _run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
                                "--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.NameHasOwner",
                                "io.github.kasiol67.RevolutionDrive.Sync"],capture_output=True,timeout=10).stdout.strip()==b"(false,)"
             assert not any(Path.home().rglob("accounts.toml"))
             assert not any(Path.home().rglob("credentials"))
         finally:
-            gui.terminate()
-            gui.wait(timeout=10)
+            _finish_gui(gui, 10)
 
 
 def authentication():
@@ -161,7 +199,7 @@ def authentication():
                 assert all(value not in data for value in markers)
 
             def run(*args, ok=False):
-                result = sp.run([cli, *args], env=env, stdin=sp.DEVNULL,
+                result = _run([cli, *args], env=env, stdin=sp.DEVNULL,
                                 stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
                 clean(result.stdout + result.stderr)
                 assert (result.returncode == 0) == ok
@@ -186,21 +224,18 @@ def authentication():
                     try:
                         output = b""
                         for key, value in zip(("gui-oauth-client-id", "gui-oauth-client-secret"), markers):
-                            end = time.monotonic() + 10
-                            while message(key) not in output:
-                                assert select.select([child.stderr], [], [], max(0, end-time.monotonic()))[0]
-                                chunk = os.read(child.stderr.fileno(), 4096)
-                                assert chunk
-                                output += chunk
+                            output += _wait_prompt(child, child.stderr.fileno(), message(key), markers[0], timeout=10)
+                            clean(output)
                             assert not termios.tcgetattr(slave)[3] & termios.ECHO
                             os.write(master, value + b"\n")
                         out, err = child.communicate(timeout=10)
+                        runtime_env.child_status(child.returncode)
                         clean(output + out + err)
                         assert message("oauth-input-guidance") in output and b"+" not in output
                         assert message("gui-keyring-body") in err and child.returncode != 0
                         assert not select.select([master], [], [], 0)[0]
                     finally:
-                        if child.poll() is None:
+                        if runtime_env.child_status(child.poll()) is None:
                             child.kill()
             finally:
                 os.close(master)
@@ -215,12 +250,59 @@ def authentication():
                     clean(entry.read_bytes())
 
 
+def _wait_prompt(proc, master, phrase, private, timeout=15):
+    """Distinguish a terminated interactive child from missing or invalid prompts."""
+    import errno
+    import select
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    while phrase not in output:
+        status = runtime_env.child_status(proc.poll())
+        assert status is None and time.monotonic() < deadline, "review exited early or prompt timed out"
+        if not select.select([master], [], [], 0.1)[0]:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                runtime_env.child_status(proc.poll())
+                raise
+            chunk = b""
+        if not chunk:
+            # PTY closure can race with the preceding poll. Observe the actual
+            # exit before the caller performs any timeout cleanup.
+            runtime_env.child_status(proc.wait(timeout=max(0, deadline - time.monotonic())))
+            raise AssertionError("review closed its terminal before the prompt")
+        output.extend(chunk)
+    assert private not in output
+    return bytes(output)
+
+
+def _paused_entry():
+    """Only this isolated entry point uses the session wrapper signal convention."""
+    try:
+        paused_actions()
+    except runtime_env.ChildInterrupted as exc:
+        raise SystemExit(128 + exc.signum) from None
+    except sp.CalledProcessError as exc:
+        if exc.returncode < 0:
+            raise SystemExit(128 - exc.returncode) from None
+        raise
+
+
+def _paused_session(isolated):
+    import signal
+    proc = _run(["dbus-run-session", "--", "python3", "-B", "-c",
+                 "import locale_tests; locale_tests._paused_entry()"], env=isolated, timeout=40)
+    if 128 < proc.returncode < 128 + signal.NSIG:
+        runtime_env.child_status(128 - proc.returncode)
+    proc.check_returncode()
+
+
 def recovery():
     """Drive the production command parser on a private, empty account set."""
     import json
     import pty
-    import select
-    import time
     cli = "/target/debug/revolution-drive"
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
@@ -228,7 +310,7 @@ def recovery():
                    XDG_DATA_HOME=tmp + "/data", XDG_CONFIG_HOME=tmp + "/config",
                    XDG_CACHE_HOME=tmp + "/cache", DBUS_SESSION_BUS_ADDRESS="unix:path="+tmp+"/absent")
         def run(*args, expected=0, data=b""):
-            result = sp.run([cli,*args], env=env, input=data, capture_output=True, timeout=15)
+            result = _run([cli,*args], env=env, input=data, capture_output=True, timeout=15)
             assert result.returncode == expected, args[0]
             assert tmp.encode() not in result.stdout + result.stderr
             return result.stdout
@@ -249,8 +331,7 @@ def recovery():
         initial = marker.read_bytes()
         isolated = dict(env, PYTHONPATH=str(Path("scripts").resolve()), PYTHONDONTWRITEBYTECODE="1")
         isolated.pop("DBUS_SESSION_BUS_ADDRESS")
-        sp.run(["dbus-run-session","--","python3","-B","-c","import locale_tests; locale_tests.paused_actions()"],
-               env=isolated, check=True, timeout=40)
+        _paused_session(isolated)
         assert marker.read_bytes() == initial
         for _ in range(2):
             limited = json.loads(run("diagnostics"))
@@ -269,22 +350,14 @@ def recovery():
         try:
             proc = sp.Popen([cli, "review"], env=env, stdin=slave, stdout=slave, stderr=slave)
             try:
-                def wait_for(phrase):
-                    deadline = time.monotonic() + 15
-                    output = b""
-                    while phrase not in output:
-                        assert proc.poll() is None and time.monotonic() < deadline
-                        if select.select([master], [], [], 0.1)[0]:
-                            output += os.read(master, 4096)
-                    assert tmp.encode() not in output
-                wait_for(b"Type REVIEW")
+                _wait_prompt(proc, master, b"Type REVIEW", tmp.encode())
                 os.write(master, b"REVIEW\n")
-                wait_for(b"Type APPROVE")
+                _wait_prompt(proc, master, b"Type APPROVE", tmp.encode())
                 assert marker.exists() and db.read_bytes() == b"synthetic-damage"
                 os.write(master, b"APPROVE\n")
-                assert proc.wait(timeout=15) == 0
+                assert runtime_env.child_status(proc.wait(timeout=15)) == 0
             finally:
-                if proc.poll() is None:
+                if runtime_env.child_status(proc.poll()) is None:
                     proc.kill()
                     proc.wait(timeout=5)
         finally:
@@ -300,7 +373,7 @@ def paused_actions():
     gui = sp.Popen(["/target/debug/revolution-drive-gui","--gapplication-service"],
                    stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     try:
-        sp.run(["gdbus","wait","--session","--timeout","15",app],check=True,timeout=20,capture_output=True)
+        _run(["gdbus","wait","--session","--timeout","15",app],check=True,timeout=20,capture_output=True)
         client = ["gdbus","call","--session","--dest",app,"--object-path",
                   "/io/github/kasiol67/RevolutionDrive","--method"]
         names = sp.check_output(client+["org.gtk.Actions.List"],timeout=5)
@@ -308,10 +381,9 @@ def paused_actions():
         for action,args in [("diagnostics","[]"),("protection","[]"),("open-problem","[<'invalid'>]"),("problems","[]")]:
             assert action.encode() in names
             result = sp.check_output(client+["org.gtk.Actions.Activate",action,args,"{}"],timeout=5)
-            assert result.strip()==b"()" and gui.poll() is None
+            assert result.strip()==b"()" and runtime_env.child_status(gui.poll()) is None
         assert sp.check_output(["gdbus","call","--session","--dest","org.freedesktop.DBus",
                                 "--object-path","/org/freedesktop/DBus","--method",
                                 "org.freedesktop.DBus.NameHasOwner",app+".Sync"],timeout=5).strip()==b"(false,)"
     finally:
-        gui.terminate()
-        gui.wait(timeout=5)
+        _finish_gui(gui, 5)

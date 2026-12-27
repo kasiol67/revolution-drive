@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: python3 scripts/policy.py validate
+      - run: python3 -IB scripts/policy.py validate
       - id: suite
         uses: ./.github/actions/regression
       - name: Require a fresh full pass before preparing sources
@@ -80,7 +80,7 @@ jobs:
         with:
           name: RevolutionDrive-${{ env.LABEL }}-aarch64
           path: pair/aarch64
-      - run: python3 scripts/policy.py pair
+      - run: python3 -IB scripts/policy.py pair
   publish:
     needs: [gate, build, verify]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'kasiol67' && github.triggering_actor == 'kasiol67' && github.sha == inputs.expected_sha && needs.verify.result == 'success' && needs.gate.result == 'success' && needs.gate.outputs.tested == github.sha && startsWith(needs.gate.outputs.receipt, format('{0}.{1}.', github.run_id, github.run_attempt)) && endsWith(needs.gate.outputs.receipt, '.0')
@@ -101,8 +101,8 @@ jobs:
         with:
           name: RevolutionDrive-${{ env.LABEL }}-aarch64
           path: pair/aarch64
-      - run: python3 scripts/policy.py pair
-      - run: python3 scripts/policy.py validate
+      - run: python3 -IB scripts/policy.py pair
+      - run: python3 -IB scripts/policy.py validate
       - name: Confirm approval, sign, verify and publish
         env:
           GH_TOKEN: ${{ github.token }}

@@ -246,7 +246,7 @@ Use disposable local databases initialized by the application, real temporary fi
 
 1. Link `docs/sqlite-recovery.md` from **Sources of Truth** in [AGENTS.md](../AGENTS.md). Under the existing **Mandatory Rules** heading, require automatic isolated restoration, read-only comparison and explicit approval of the current report before resuming synchronization.
 2. Update [database.md](database.md) with the actual schema, backup layout and recovery markers. Align requirements, architecture, sync, interface, testing, versioning and mass-change documentation. Keep implementation status accurate. Never claim a planned journal or index exists before verification.
-3. Retain the mandatory specialist workflow, independent security and contract reviews and a single active writer. After **every edit**, including documentation, tests, configuration and fixes, freeze the exact working tree and run `bash scripts/test-regression.sh` through the [full test procedure](tests.md) before the next edit.
+3. Retain the specialist workflow, independent security and contract reviews and a single writer. Apply [selection](test-selection.md) after every edit. Recovery changes require FULL on the frozen tree before the next edit.
 4. Extend coverage for RC01–RC03, TR05, FS05–FS07 and related cases. Register new tests in the case map and Rust inventory as applicable. Preserve existing assignments and the separate Regression Tests and Release Readiness checks. Both must pass for Full regression.
 5. Report tested revisions, simulated outcomes, remaining gaps and manual checks separately. Automated tests must never use a real Google account, production data or a real NAS.
 

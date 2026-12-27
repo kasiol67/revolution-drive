@@ -83,7 +83,7 @@ Composition must establish a verified local profile and check [recovery state](s
 2. Keep policy in application services and typed domain records. Implement [the independent journal](operation-journal.md) alongside the existing SQLite queue. Bind migrations, writer exclusion, counters, snapshot cuts and retention to the same installation. Demonstrate recovery after each publication boundary.
 3. Reconcile accounts, Mirror and Stream inventories and unconfirmed results in isolation. Permit a fresh backup search with a selected candidate. Preserve exact roots and state when verified. Wire the [shared gate](diagnostics.md#shared-decision-gate) below every client and worker.
 4. Implement limited startup, the six [Diagnostics sections](diagnostics.md#six-sections), accessible review, local ZIP preview and CLI parity. Keep the redacted report model independent of private journal decoding and display.
-5. Register executable evidence for the [phase 3.2 scenarios](recovery-tests.md), report remaining gaps and update actual implementation notes and the unreleased changelog. Each preceding change also requires the full regression run.
+5. Register executable evidence for the [phase 3.2 scenarios](recovery-tests.md), report remaining gaps and update actual implementation notes and the unreleased changelog. Apply [selection](test-selection.md) to each preceding change. Recovery work requires FULL.
 
 ## Phase 3.2.2 boundaries
 

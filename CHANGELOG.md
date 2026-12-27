@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+- Retire cargo-nextest after the local comparison. Classic Cargo is the only Rust test runner locally and in CI. Preserve settled measurement records and charges as read-only history.
+
+- Enable the pinned Cargo archive cache. Trusted dev builds seed a separate read-only PR lane. Keep locked fetching and offline validation on every path.
+
+- Keep automatic cycle events distinct from caller events, verify retry summaries with the original launch ID and bind each TARGETED reservation to its own edit.
+
+- Resume a reserved FULL after Cargo metadata becomes available or unavailable before launch. Preserve the first plan, its full coverage and its binding to the worker.
+
+- Allow unused time to move between open units after a partial test, preserving start balances, protected resources and exact transfer replay.
+
+- Keep supervised launch and PID events distinct across older records. Reserve cycle report paths and reject occupied worker outputs before charging a start.
+
+- Exercise expired edit reservations at short and long simulated uptimes without relying on the age of the host.
+
+- Check live funding before recovery starts an untouched edit. Preserve partially applied changes and their validation obligations.
+- Account for elapsed work before moving unused time or admitting an edit. Restore funding for unchanged pre-edit reservations after interruption.
+- Preserve both full histories in the private handoff and close journal while retaining the limits on individual state files.
+- Preserve owner pauses and their original start time until the next coordinator has claimed ownership.
+- Allow approved time assignments after partial runs consume local starts while retaining both limits for FULL.
+- Reconnect a started TARGETED repair from its original evidence even when Cargo metadata later becomes unavailable.
+- Prevent worker names from taking another reservation and bind each repair probe to its plan and report before launch.
+- Resume older automatic budget waits after a sufficient grant on the original boot without changing their history.
+- Preserve long task histories within the existing file limits and bind owner offers to the saved bytes.
+- Count worker time inside owner waits once and continue charging active work immediately after resumption.
+- Check owner waits against the recorded monotonic clock so a supplied duration cannot hide later work.
+- Resume a reserved mandatory FULL with its original plan when only unused cost estimates have changed.
+- Bind the FULL plan to each frozen launch and reject substituted plans during recovery, settlement and review.
+- Recheck task and unit funding before optional launches and bind protected final runs to their frozen candidate and saved FULL plan.
+- Block optional test launches during owner pauses and retain the funding choices after an audit archive is prepared.
+- Keep manual pauses independent of budget decisions and allow verified interrupted checks to receive funding without returning their units.
+- Preserve the interruption status of interactive account prompts and nested GUI sessions. Restore control status and pending offers on the verified published revision.
+- Require all AI agents to present budget choices in Polish, record the owner’s decision once and resume safely within the approved limits. Calculate the default extension from the original task size and distribute approved time and starts across open units.
+- Distinguish interrupted recovery prompts from failed repairs. Retry interrupted publication checks against the same revision and verify both FULL records when closing or resuming closure.
+- Require FULL or stop for an edit to the test selection map regardless of the ordering or patterns in that map.
+- Require FULL or stop if dependency information is incomplete, including for documentation changes.
+- Run automated checks through one supervised command for selection, execution, waiting, regression detection and verified reporting. Bind every launch to the reserved level and require an external report destination. Keep the test specialist available for optional diagnosis and preserve independent reviews.
+- After project verification, rerun failed and affected checks during eligible repairs. Require FULL for uncertain or protected changes, infrastructure validation and acceptance. Check failures against unchanged case assignments and verify complete test inventories, including historical reports, and route Drive changes to the provider specialist.
+- Verify the checkout and declared files when recovering edits or resuming a handoff. Count failed builds and lost coverage against the correction limit. Exclude interrupted checks. Protect both FULL gates at opening and verify task identity, size, clock and reserve history across migrations and handoffs.
+- Isolate build targets, check host and cgroup headroom between heavy groups, limit concurrency when readings are unavailable and collect comparable timings.
+- Require supervised evidence for approval. Retain the original report, check readback before carrying approvals forward and run a separate control after authorized publication. Verify CI identities, discovery and reruns under the original deadline. Isolate Python commands in all three workflows and restrict cache saves to trusted dev pushes.
+
 - Reserve a Google Drive ID before creating a binary file or folder in Mirror or Stream. Keep the ID when an upload is interrupted. Review verified Mirror operations, Stream folders and staged files before separately approving recovery. Conflicting checksums keep the original transfer on hold.
 
 - Save automatic recovery points during long sync runs. View verified images and storage usage under Diagnostics. Existing manual copies remain available for recovery. The manual backup command and button have been retired.

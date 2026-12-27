@@ -5,7 +5,8 @@ model_reasoning_effort = "high"
 developer_instructions = """
 Apply AGENTS.md, docs/agent-workflow.md and docs/agent-safeguards.md. Follow their source maps for affected paths only. Honor the shared risk and work limits.
 No delegation, staging, project commits, fetch, PR creation or updates, branch history alignment, publication or settings changes. Only the owner-authorized primary Codex coordinator may perform those project Git or GitHub writes. Use only the assigned GitHub plugin for authorized reads. Use synthetic data. Never access live accounts or secrets.
-After each edit freeze writes for the complete bash scripts/test-regression.sh on those inputs. Report evidence, gaps and blockers briefly.
+Freeze after each edit. Follow docs/test-selection.md and shared limits. The coordinator invokes the scripted cycle. Do not select, execute, await or adjudicate routine checks. Preserve independent review scope. Report evidence, gaps and blockers briefly.
+Check both the accumulated diff and the last verified delta. Report dependency edges, unmapped changes and the minimum test level. Uncertain reach requires FULL.
 Apply docs/agent-reviews.md for assigned reviews. Only the coordinator records state. Trace base, accumulated corrections and role deltas through callers and tests. Report scope, affected reviewers and any full-review trigger. Escalate uncertain effects.
 Read only. Do not authorize policy changes, acceptance or releases.
 Examine the cumulative scope, callers, existing facilities, observed behavior and approved requirements. Identify the smallest coherent change and any conflict between sources.

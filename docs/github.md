@@ -39,13 +39,13 @@ An MCP operation name is not required for an installed plugin. A matching progra
 
 Only the owner-authorized primary Codex coordinator executes this publication procedure. Apply the [unchanged candidate checks](agent-reviews.md#publication-of-the-same-tree). When the exact reviewed staged tree is published once on the verified parent, retain independent code review decisions only after full equivalence verification. Never substitute a tree comparison for a check of the actual base, origin, branch, authorized scope, message, metadata effects, evidence and remote readback. Repeat local regression for the published HEAD and inspect the real CI attempt. Preserve the earlier evidence separately.
 
-1. Use one coordinator, one writer and one named task branch. Assemble a single coherent patch outside the checkout. Check it with `git apply --check --index` and apply it once with `git apply --index` on clean inputs where possible. This updates files and the index together. Immediately freeze writes and run [full regression](tests.md#run-after-every-change). Include new files, deletions and executable modes. No blanket staging. Never defer tests across edits.
+1. Use one coordinator, one writer and one named task branch. Assemble a single coherent patch outside the checkout. Check it with `git apply --check --index` and apply it once with `git apply --index` on clean inputs where possible. This updates files and the index together. Immediately freeze writes and run the [required test level](test-selection.md). Include new files, deletions and executable modes. No blanket staging. Never defer tests across edits.
 2. Keep the approved base, working tree, index tree ID, paths, evidence and reviews together. Check for additional unstaged, untracked or omitted inputs. Require verified regression with no lost coverage and all required reviews. Record documented release gaps. A publication to an authorized draft does not permit a merge, delivery or release.
 3. Re-read the remote tip. It must equal the approved parent. Use the plugin to prepare the complete reviewed tree on that parent, preserving unaffected paths, modes, deletions and binary data. Compare the tree ID with the local index tree before making the branch visible. If object formats differ or the plugin cannot verify the tree, leave publication pending. Never send a series of per-file commits.
 4. Create the target commit once through the plugin. Verify the message, tree and exact parent. Require an atomic non-forced branch update conditional on the expected previous SHA. Neither an unconditional update nor a pair of read and write calls implements that condition. If the installed plugin cannot perform the operation, preserve the tested candidate and hand off explicitly. Do not create a competing local commit or try alternative transports.
 5. If a response is lost, read back the PR and tip before any decision. Do not repeat a write automatically. If remote publication succeeded but local import failed, resume at verification. A fresh publication is forbidden.
 6. Re-read the published head and fetch that exact branch as above. Verify the commit, parent, message, complete tree, tracking ref and unchanged local inputs. With the reviewed files still staged and identical to the new tree, advance only the checked-out task ref using a checked Git ref transaction against the old SHA. Preserve a local backup. Never rewrite the worktree to hide differences. Recheck HEAD, tracking ref, remote tip, index and clean status. Stop on any drift. Never equate matching files with identical histories.
-7. Keep pre-publication evidence bound to its true inputs and revision. Follow every required local revision check on the new HEAD. Never re-label an old report. Inspect the PR and the actual Actions attempt through the plugin. Record PR head, tested merge, run and both verdicts. Only verified success of the required aggregate allows integration. Record missing observations separately.
+7. Keep pre-publication evidence bound to its true inputs and revision. Apply [new HEAD verification](test-publication.md) after publication. Never re-label an old report. Inspect the PR and the actual Actions attempt through the plugin. Record PR head, tested merge, run and both verdicts. Only verified success of the required aggregate allows integration. Record missing observations separately.
 
 ### Existing duplicate histories
 
@@ -71,7 +71,7 @@ For every PR, update all affected documentation in the same PR. Verify paths and
 ### Translation contributions
 
 - Use English for source code, documentation, commit messages and PR descriptions, regardless of the chat language. Translated values belong in [Fluent catalogs](localization.md#add-a-language). Accept a new language through a catalog-only PR to `dev`. Maintainers own common loader and metadata tooling.
-- Apply the same review and full regression requirements to every revision, including single-message fixes. Run [LC01 through LC08](tests.md#localization-tests) within Regression Tests. Report malformed files, missing IDs and variable mismatches with the affected locale. Review meaning, especially warnings, independently of automated checks.
+- Review and verify each edit, including single-message fixes. Require FULL before acceptance. Run [LC01 through LC08](tests.md#localization-tests) within Regression Tests. Report malformed files, missing IDs and variable mismatches with the affected locale. Review meaning, especially warnings, independently of automated checks.
 - Review changes to protected actions against [the interface requirements](interface.md). A translation may explain an operation but cannot change its effect. Preserve credentials and publishing restrictions on contributor PRs.
 
 ## Configure the development environment
@@ -83,7 +83,7 @@ For every PR, update all affected documentation in the same PR. Verify paths and
 
 ## Mandatory regression checks
 
-- **Codex runs the [complete automated procedure](tests.md) after every change**, including local changes before a commit, documentation changes and fixes after a failure. Record the exact tree tested. A targeted test or a later CI job cannot replace this run.
+- Freeze and [verify each local edit](test-selection.md) through the scripted cycle. Require verified FULL on the final staged candidate. Apply [publication verification and CI observation](test-publication.md). Never replace either obligation with the other.
 - Configure `tests.yml` to require `bash scripts/test-regression.sh` on every new or updated PR revision and every push to `dev`. No path filters, skip directives or cancellation of required runs. Verify the SHA after any conflict resolution. A failed, skipped, missing or obsolete required result blocks integration. A failed integrated check blocks delivery.
 - Isolate dependency preparation from test execution. Deny external network access to the tests. Upload redacted test summaries, never user profiles or raw authentication traces. Check the [package contents](flatpak.md#credential-checks-before-distribution) before artifact upload. No Google credentials in repository variables, GitHub Secrets, workflow inputs, caches or artifacts.
 - The [real sign-in test](tests.md#developer-only-manual-google-sign-in) belongs to a human developer outside Actions. Record its status separately for the tested build. No workflow, including a manual dispatch, authorizes a live account test.
@@ -102,7 +102,7 @@ On a PR, record the contributor head and verify the parents of the tested merge 
 
 On every revision retain the original case inventory and the [protection matrix](tests.md#data-protection-and-recovery). Check assignments against both sides of merge history. Only documented functional gaps allow Regression Tests to pass while Release Readiness stays blocked. Full regression still requires both successes. Compare local and hosted evidence on the actual inputs. Separate simulated Drive, clock, capacity and archive checks from installed, hardware and CIFS evidence.
 
-Changes to shipped Fluent catalogs and SQLite dependency features qualify for preview selection on a successful trusted dev push. Documentation or test-only edits still require full regression. Never place profile databases, incident evidence or archive files in CI artifacts.
+Changes to shipped Fluent catalogs and SQLite dependency features qualify for preview selection on a successful trusted dev push. All PR revisions and dev pushes require full regression, including documentation or tests alone. Never place profile databases, incident evidence or archive files in CI artifacts.
 
 For [phase 3.2](recovery-tests.md), keep old case identities, assignments and Rust inventory on both histories. Add executable checks to the existing cases. Do not treat external baseline probes or a checklist as newly passed coverage. Validate the new source links and role instructions as part of DC01. Never upload local journals, profile data, diagnostic reports or raw fixtures. Retain the same jobs, trigger rules and delivery gates.
 
@@ -112,7 +112,7 @@ Implement all three workflows under `.github/workflows/` in the [first developme
 
 | Event | Tests | Packaging and delivery |
 | --- | --- | --- |
-| Any local edit, including docs, CI, translations or a fix | Full local suite immediately | None required. Check packaging inputs in the suite. |
+| Any local edit, including docs, CI, translations or a fix | Immediate local selection and verification, FULL at acceptance | None required. Check packaging inputs in the suite. |
 | PR opened, reopened or updated, including Draft | `tests.yml` on each revision | Checks only, including packaging inputs. No distributable artifact. |
 | Ordinary push or merge into `dev` | `tests.yml` on every push | No preview by default. Several changes can share one later build. |
 | Packaging inputs change on `dev` | `tests.yml` on the integrated commit | Automatically call `flatpak-preview.yml` once after a pass, channel `dev`. |
@@ -166,7 +166,7 @@ The authenticated ruleset read showed no bypass on shared branch protection. The
 
 Verify protection settings read-only. Codex uses the GitHub plugin exclusively. The linked endpoints are references for owner verification. Report fields the plugin cannot read. Compare the effective policies, source of the required check, exact PR revision, reviewer, branch type and administrator bypass setting. Record unavailable fields and distinguish owner confirmation from independent evidence. Do not fetch secrets. Do not change settings to match local files.
 
-[dev.json](github/dev.json), [main.json](github/main.json) and [production.json](github/production.json) contain inert test expectations. CI01 and CI06 compare those expectations with the workflows offline. They cannot establish live enforcement. Repeat the [complete suite](tests.md) after every change. Verify real integrated and preview runs separately when those events occur.
+[dev.json](github/dev.json), [main.json](github/main.json) and [production.json](github/production.json) contain inert test expectations. CI01 and CI06 compare those expectations with the workflows offline. They cannot establish live enforcement. Verify every local edit under [selection](test-selection.md). Require FULL for policy changes. Verify real integrated and preview runs separately when those events occur.
 
 ## References
 
