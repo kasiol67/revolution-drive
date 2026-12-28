@@ -1,7 +1,7 @@
 //! State transitions use compare-and-set. Unknown outcomes never return to the retry queue.
 use super::{SqliteSyncState, profile, store_item};
 use revolution_drive_application::ports::{
-    ConflictHold, Intent, Journal, Mapping, Operation, PortError,
+    ConflictHold, Intent, Journal, Mapping, Operation, PortError, ShortcutTitles,
 };
 use revolution_drive_domain::{AccountId, DriveItemId};
 use rusqlite::{Connection, Error, OptionalExtension, Row, params};
@@ -235,6 +235,143 @@ fn lookup(db: &Connection, op: &Operation) -> rusqlite::Result<Operation> {
     verified(found.intent == op.intent && found.planned == op.planned)?;
     Ok(found)
 }
+
+/// Validate the receipt against the stored step even on an idempotent retry.
+/// A later step may already have moved the same ID elsewhere.
+fn check_move_receipt(
+    intent: &Intent,
+    result: &DriveItemId,
+    mappings: &[Mapping],
+) -> rusqlite::Result<()> {
+    verified(intent.item.as_ref() == Some(result))?;
+    if intent.action == "move-local"
+        && let Some(digest) = &intent.digest
+    {
+        verified(
+            !digest.is_empty()
+                && intent.provider_name.is_some()
+                && intent.parent.is_some()
+                && matches!(mappings, [Mapping::Save(row)]
+                    if &row.id == result && row.kind == super::SyncedKind::GoogleDoc
+                    && row.local_inode != 0 && row.remote_md5.as_ref() == Some(digest)),
+        )?;
+    }
+    let mut selection = None;
+    for mapping in mappings {
+        let Mapping::Save(item) = mapping else {
+            return Err(Error::InvalidQuery);
+        };
+        if &item.id == result {
+            // A provider move can also record refreshed metadata for this ID.
+            verified(
+                selection
+                    .is_none_or(|previous| intent.action == "move" && previous == &item.selection)
+                    && item.path.as_os_str() == intent.path.as_os_str(),
+            )?;
+            selection = Some(&item.selection);
+        } else {
+            verified(item.path != intent.path && item.path.starts_with(&intent.path))?;
+        }
+    }
+    let selection = selection.ok_or(Error::InvalidQuery)?;
+    verified(
+        mappings
+            .iter()
+            .all(|m| matches!(m, Mapping::Save(s) if &s.selection==selection)),
+    )
+}
+
+fn check_move_scope(
+    db: &Connection,
+    intent: &Intent,
+    root: &super::SyncedItem,
+    mappings: &[Mapping],
+) -> rusqlite::Result<()> {
+    // Validate the entire step before storing even the first mapping.
+    let next = mappings
+        .iter()
+        .find_map(|m| match m {
+            Mapping::Save(item) if item.id == root.id => Some(item),
+            _ => None,
+        })
+        .ok_or(Error::InvalidQuery)?;
+    if intent.action == "move-local" && root.kind == super::SyncedKind::GoogleDoc {
+        if intent.digest.is_some() {
+            // Checked replacement publishes a separate, verified inode.
+            // Retagging the moved source cannot stand in for that write.
+            verified(root.local_inode != 0 && next.local_inode != root.local_inode)?;
+        } else {
+            // A path-only step cannot establish a different shortcut baseline.
+            let mut expected = root.clone();
+            expected.path = intent.path.clone();
+            verified(&expected == next)?;
+        }
+    }
+    let parent = intent.parent.as_ref();
+    let destination = intent.path.parent().and_then(Path::to_str);
+    let known = db
+        .prepare_cached(
+            "SELECT selection_id,local_inode FROM synced_items
+        WHERE account_id=?1 AND item_id=?2 AND path=?3 AND kind='folder'",
+        )?
+        .query_row(
+            params![
+                intent.account.as_str(),
+                parent.map(DriveItemId::as_str),
+                destination
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    if next.selection != root.selection {
+        verified(
+            matches!(
+                root.kind,
+                super::SyncedKind::File | super::SyncedKind::Folder
+            ) && parent.is_some_and(|id| id != &root.id)
+                && known.as_ref().is_some_and(|(selection, inode)| {
+                    selection == next.selection.as_str() && *inode != 0
+                }),
+        )?;
+    } else if let Some((selection, _)) = known {
+        verified(selection == next.selection.as_str())?;
+    }
+    if root.kind != super::SyncedKind::Folder {
+        return verified(
+            !db.prepare_cached(
+                "SELECT 1 FROM synced_items WHERE account_id=?1 AND path=?2 AND item_id!=?3",
+            )?
+            .exists(params![
+                intent.account.as_str(),
+                intent.path.to_str(),
+                root.id.as_str()
+            ])?,
+        );
+    }
+    // Require every saved descendant. A cycle can use a destination only
+    // after the preceding step has released its mappings.
+    let mut children = std::collections::HashSet::new();
+    for mapping in mappings {
+        if let Mapping::Save(item) = mapping
+            && item.id != root.id
+        {
+            verified(children.insert(item.id.as_str()))?;
+        }
+    }
+    let mut query =
+        db.prepare("SELECT item_id,path FROM synced_items WHERE account_id=?1 AND item_id!=?2")?;
+    let mut rows = query.query(params![intent.account.as_str(), root.id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(1)?;
+        let path = Path::new(&path);
+        verified(!path.starts_with(&intent.path))?;
+        if path.starts_with(&root.path) {
+            verified(children.remove(row.get::<_, String>(0)?.as_str()))?;
+        }
+    }
+    verified(children.is_empty())
+}
+
 fn trash_members(c: &Connection, intent: &Intent) -> rusqlite::Result<Vec<DriveItemId>> {
     let mut statement = c.prepare("SELECT * FROM synced_items WHERE account_id=?1")?;
     let rows = statement
@@ -566,7 +703,7 @@ impl SqliteSyncState {
         self.retry_at(op, clock()?)
     }
     fn retry_at(&self, op: &Operation, now: i64) -> Result<(), PortError> {
-        self.publish_checked(false,false,Some((op,now)),|c|{
+        self.publish_checked(false,false,Some((op,now)),|c,_|{
             verified(lookup(c,op)?==*op && op.budgeted() && matches!(op.phase.as_str(),"retry"|"uncertain"))?;
             allow_operation(c,&op.intent)?;
             verified(c.execute("UPDATE upload_budget SET rounds=3,terminal=0,reason='manual' WHERE operation_id=?1 AND terminal=1 AND EXISTS(SELECT 1 FROM operations WHERE operation_id=?1 AND retry_at<=?2)",params![op.id,now])?==1)
@@ -1012,13 +1149,44 @@ impl Journal for SqliteSyncState {
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError> {
         self.with(|c| unresolved_rows(c, account))
     }
+    fn shortcut_titles(&self, account: &AccountId) -> Result<ShortcutTitles, PortError> {
+        self.with(|c| {
+            let mut query = c.prepare(
+                "SELECT DISTINCT o.drive_id, o.item_id, o.digest, o.provider_name
+                 FROM operations o JOIN synced_items s
+                   ON s.account_id=o.account_id AND s.item_id=o.item_id AND s.remote_md5=o.digest
+                 WHERE o.account_id=?1 AND o.phase='confirmed' AND o.intent IN ('download','move-local')
+                   AND o.result_id=o.item_id AND s.kind='google_doc' AND o.digest!=''
+                   AND o.provider_name IS NOT NULL",
+            )?;
+            let mut rows = query.query([account.as_str()])?;
+            let mut titles = ShortcutTitles::new();
+            while let Some(row) = rows.next()? {
+                let key = (
+                    row.get(0)?,
+                    DriveItemId::new(row.get::<_, String>(1)?),
+                    row.get(2)?,
+                );
+                let name: String = row.get(3)?;
+                // DISTINCT already coalesced identical receipts. Never choose
+                // between conflicting titles by insertion order.
+                titles
+                    .entry(key)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(name));
+            }
+            Ok(titles)
+        })
+    }
+
     fn observe(
         &self,
         account: &AccountId,
-        changes: &[(String, revolution_drive_application::ports::Change)],
+        changes: &[(
+            revolution_drive_application::ports::MassFile,
+            revolution_drive_application::ports::Change,
+        )],
     ) -> Result<(), PortError> {
-        use revolution_drive_application::ports::mass_limit;
-        use sha2::{Digest, Sha256};
         if changes.is_empty() {
             return self.check();
         }
@@ -1031,35 +1199,16 @@ impl Journal for SqliteSyncState {
             super::storage::read(&marker).map_err(PortError::new)?;
         let now = profile::now().map_err(PortError::new)?;
         record
-            .observations
-            .retain(|(_, _, time)| now.saturating_sub(*time) <= 60);
-        let mut observations: std::collections::BTreeMap<_, _> = record
-            .observations
-            .into_iter()
-            .map(|(key, kind, time)| ((key, kind), time))
-            .collect();
-        for (key, change) in changes {
-            let tag = format!(
-                "{:x}",
-                Sha256::digest(format!("{:?}:{key}", account.as_str()))
-            );
-            observations
-                .entry((tag, *change as u8))
-                .and_modify(|t| *t = (*t).max(now))
-                .or_insert(now);
-            if observations.len() >= 1000 {
-                break;
-            }
-        }
-        record.observations = observations
-            .into_iter()
-            .map(|((key, kind), time)| (key, kind, time))
-            .collect();
-        record.mass_paused = mass_limit(&record.observations, now);
-        if record.mass_paused {
-            record.incident = Some(profile::id().map_err(PortError::new)?)
-        }
-        super::storage::json(&marker, &record, true).map_err(PortError::new)?;
+            .observe(account, changes, now)
+            .inspect_err(|_| {
+                if record.mass_held() {
+                    self.lease.hold_failed_storage()
+                }
+            })
+            .map_err(PortError::new)?;
+        super::storage::json(&marker, &record, true)
+            .inspect_err(|_| self.lease.hold_failed_storage())
+            .map_err(PortError::new)?;
         self.dispatch_locked()
     }
     fn check(&self) -> Result<(), PortError> {
@@ -1248,16 +1397,21 @@ impl Journal for SqliteSyncState {
         })
     }
 
-    fn confirm(
+    fn confirm_observed(
         &self,
         op: &Operation,
         result: &DriveItemId,
         mappings: &[Mapping],
+        local: Option<&revolution_drive_application::ports::LocalMetadata>,
     ) -> Result<(), PortError> {
-        self.change(|c|{
+        self.publish_checked(false,false,None,|c,addition|{
             let actual=lookup(c,op)?;
             let account=&op.intent.account;
             verified(!result.as_str().is_empty() && op.intent.item.as_ref().or(op.planned.as_ref()).is_none_or(|id|id==result))?;
+            let moving=matches!(actual.intent.action.as_str(),"move"|"move-local");
+            if moving {
+                check_move_receipt(&actual.intent,result,mappings)?;
+            }
             if actual.phase=="confirmed"{
                 return verified(c.prepare("SELECT 1 FROM operations WHERE operation_id=?1 AND result_id=?2")?.exists(params![op.id,result.as_str()])?)
             }
@@ -1276,9 +1430,9 @@ impl Journal for SqliteSyncState {
                       AND (item_id=?2 OR replacement_id=?2 OR result_id=?2 OR parent_id=?2 OR drive_id=?2)")?
                     .exists(params![account.as_str(),result.as_str(),op.id])?)?;
             }
-            let mut original_path=None;
+            let mut original=None;
             if !mappings.is_empty(){
-                let original=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),result.as_str()],super::row_to_item).optional()?;
+                original=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),result.as_str()],super::row_to_item).optional()?;
                 if op.intent.action=="create" && let Some(inode)=op.intent.local_source(){
                 verified(original.is_none() && matches!(mappings,[Mapping::Save(item)] if item.local_inode==inode && item.path==op.intent.path && item.remote_md5==op.intent.digest))?;
             }else if op.intent.action=="mkdir" && op.planned.is_some(){
@@ -1290,7 +1444,9 @@ impl Journal for SqliteSyncState {
                 if op.intent.action=="mkdir-local"{
                     verified(original.as_ref().is_none_or(|previous|previous.kind==super::SyncedKind::Folder))?;
                 }
-                original_path=original.map(|previous|previous.path);
+            }
+            if moving {
+                check_move_scope(c,&actual.intent,original.as_ref().ok_or(Error::InvalidQuery)?,mappings)?;
             }
             if op.intent.action=="mkdir-local" {
                 verified(matches!(mappings,[Mapping::Save(row)] if row.id==*result && row.path==op.intent.path
@@ -1307,13 +1463,23 @@ impl Journal for SqliteSyncState {
             for mapping in mappings{
                 match mapping {
                     Mapping::Save(item)=>{
-                        verified(&item.id==result || (matches!(op.intent.action.as_str(),"move"|"move-local") &&
-                          item.path.starts_with(&op.intent.path) && c.prepare("SELECT 1 FROM synced_items WHERE account_id=?1 AND item_id=?2 AND selection_id=?3")?
-                            .exists(params![account.as_str(),item.id.as_str(),item.selection.as_str()])?))?;
-                        if matches!(op.intent.action.as_str(),"move"|"move-local") {
+                        verified(&item.id==result || moving)?;
+                        if moving {
                             let prior=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),item.id.as_str()],super::row_to_item)?;
-                            verified(prior.kind==item.kind && (&item.id==result || prior.selection==item.selection))?;
-                            if prior.path!=item.path {
+                            verified(prior.kind==item.kind)?;
+                            if &item.id!=result {
+                                let root=original.as_ref().ok_or(Error::InvalidQuery)?;
+                                let suffix=prior.path.strip_prefix(&root.path).map_err(|_|Error::InvalidQuery)?;
+                                verified(root.kind==super::SyncedKind::Folder && !suffix.as_os_str().is_empty()
+                                    && actual.intent.path.join(suffix).as_os_str()==item.path.as_os_str())?;
+                                // Moving the parent grants no new evidence about a child.
+                                let mut expected=prior.clone();
+                                verified(prior.selection==root.selection)?;
+                                expected.path=item.path.clone();
+                                expected.selection=item.selection.clone();
+                                verified(expected==*item)?;
+                            }
+                            if prior!=*item {
                                 // A move changes the prompt's coordinate, never its decision.
                                 c.execute("UPDATE conflicts SET path=?5,revision=?6 WHERE account_id=?1 AND item_id=?2 AND path=?3
                                     AND revision=?4 AND decision IS NULL AND reason IN ('deletion-unconfirmed','cannot-delete')",
@@ -1337,7 +1503,7 @@ impl Journal for SqliteSyncState {
             }
             // The previous revision names the prompt. The saved row must
             // match the intended destination, which can have moved in Drive.
-            if let Some(prior)=original_path && mappings.iter().any(|entry|{
+            if let Some(prior)=original.map(|row| row.path) && mappings.iter().any(|entry|{
                 let Mapping::Save(row)=entry else{return false};
                 row.id==*result && row.path==op.intent.path && row.local_inode!=0 &&
                     match op.intent.action.as_str(){
@@ -1359,7 +1525,9 @@ impl Journal for SqliteSyncState {
             if actual.budgeted() {
                 verified(c.execute("UPDATE upload_budget SET terminal=1,reason='confirmed' WHERE operation_id=?1",[&op.id])?==1)?;
             }
-            verified(c.execute("UPDATE operations SET phase='confirmed',result_id=?2 WHERE operation_id=?1",params![op.id,result.as_str()])?==1)
+            verified(c.execute("UPDATE operations SET phase='confirmed',result_id=?2 WHERE operation_id=?1",params![op.id,result.as_str()])?==1)?;
+            *addition=revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(&actual.intent,result,local).map_err(|_|Error::InvalidQuery)?;
+            Ok(())
         })
     }
     fn conflict(

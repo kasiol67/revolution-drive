@@ -328,7 +328,7 @@ fn run_checkpoint(
     end: bool,
     rearm: bool,
 ) -> Result<()> {
-    if p.mass_paused || p.incident.is_some() || storage::inspect(&root.join("recovery.json"))? {
+    if p.mass_held() || storage::inspect(&root.join("recovery.json"))? {
         return Err("journal.held".into());
     }
     let audited = ensure_audit(root, p, now);

@@ -13,6 +13,7 @@ pub enum Category {
     Unconfirmed,
     Download,
     Conflict,
+    Deletions,
     SignIn,
     Storage,
     Mount,
@@ -291,9 +292,9 @@ impl super::Profile {
     pub fn mass_status(
         root: &std::path::Path,
         target: Option<&str>,
-    ) -> Option<(usize, [usize; 5])> {
+    ) -> Option<revolution_drive_application::mass_changes::MassStatus> {
         let record: profile::Installation = storage::read(&root.join("installation.json")).ok()?;
-        if !record.initialized || !(record.mass_paused || record.incident.is_some()) {
+        if !record.initialized || !record.mass_held() {
             return None;
         }
         if let Some(token) = target {
@@ -309,15 +310,7 @@ impl super::Profile {
                 return None;
             }
         }
-        let mut total = BTreeSet::new();
-        let mut types: [BTreeSet<&str>; 5] = Default::default();
-        for (key, kind, _) in &record.observations {
-            total.insert(key);
-            if let Some(group) = types.get_mut(*kind as usize) {
-                group.insert(key);
-            }
-        }
-        Some((total.len(), types.map(|s| s.len())))
+        Some(record.mass_status())
     }
 }
 impl SqliteSyncState {
@@ -482,9 +475,11 @@ impl SqliteSyncState {
             }
             ledger.signals.retain(|owner,_|active(owner));
             for (owner,kind) in &ledger.signals{
+                // Older hosts used Mass for an account's deletion-ratio prompt.
+                let kind=if *kind==Category::Mass && !owner.is_empty(){&Category::Deletions}else{kind};
                 issues.push(Issue{account:owner.clone(),category:*kind,path:String::new(),proof:hash(&format!("signal{kind:?}")),upload:None});
             }
-            if record.mass_paused || record.incident.is_some(){
+            if record.mass_held(){
                 issues.push(Issue{account:String::new(),category:Category::Mass,path:String::new(),proof:hash(&format!("{:?}",record.incident)),upload:None});
             }
             let (critical,low)=storage::pressure(&self.lease.root)?;
@@ -510,6 +505,24 @@ mod tests {
             path: format!("private/{n}"),
             upload: None,
             proof: hash(&n.to_string()),
+        }
+    }
+
+    #[test]
+    fn account_deletion_prompt_does_not_claim_a_global_hold() {
+        private_volume!();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Profile::initialize(dir.path()).unwrap().0;
+        for category in [Category::Mass, Category::Deletions] {
+            state.signal("one", Some(category)).unwrap();
+            let view = state
+                .problems(&[AccountId::new("one")], "generation", Request::Inspect)
+                .unwrap();
+            assert_eq!(view.issues.len(), 1);
+            assert_eq!(view.issues[0].category, Category::Deletions);
+            assert_eq!(view.issues[0].account, "one");
+            assert!(crate::Profile::mass_status(dir.path(), None).is_none());
+            state.check_dispatch().unwrap();
         }
     }
 

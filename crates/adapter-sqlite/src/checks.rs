@@ -350,6 +350,7 @@ fn replaced_file_stops_dispatch_and_interrupted_upgrade_resumes() {
         had_index: false,
         mass_paused: false,
         observations: Vec::new(),
+        mass_summary: None,
         incident: None,
         manual_paused: false,
         storage_paused: false,
@@ -434,6 +435,174 @@ fn interrupted_activation_restores_the_original_set_and_invalidates_consent() {
     }
 }
 
+fn observed_file(drive: &str, id: usize) -> revolution_drive_application::ports::MassFile {
+    revolution_drive_application::ports::MassFile::item(drive, &DriveItemId::new(id.to_string()))
+        .unwrap()
+}
+
+#[test]
+fn historical_counts_survive_expiry_but_incomplete_evidence_stays_unknown() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::{Change, Counts, MassStatus, evaluate};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    drop(Profile::initialize(root).unwrap());
+    let path = root.join("installation.json");
+    let mut record: profile::Installation = storage::read(&path).unwrap();
+    let owner = AccountId::new("one");
+    record
+        .observe(&owner, &[(observed_file("drive", 1), Change::Deletion)], 1)
+        .unwrap();
+    let mut batch: Vec<_> = (0..99)
+        .map(|i| (observed_file("drive", i), Change::Rename))
+        .collect();
+    batch.push((observed_file("drive", 99), Change::Extension));
+    record.observe(&owner, &batch, 32).unwrap();
+    let expected = Counts {
+        categories: [0, 0, 1, 100, 1, 0],
+        by_rule: [100, 0, 0, 100, 1],
+    };
+    assert_eq!(evaluate(&record.observations, 32).unwrap(), expected);
+    assert_eq!(evaluate(&record.observations, 93).unwrap().total(), 0);
+    storage::json(&path, &record, true).unwrap();
+    assert!(Profile::open(root).is_err());
+    assert_eq!(
+        Profile::mass_status(root, None),
+        Some(MassStatus::Alarm(expected))
+    );
+    assert!(Profile::mass_status(root, Some("stale")).is_none());
+    let saved = serde_json::to_value(&record).unwrap();
+    for variant in [
+        "missing",
+        "changed",
+        "unknown",
+        "incident-only",
+        "summary-only",
+        "truncated",
+    ] {
+        let mut data = saved.clone();
+        match variant {
+            "missing" => {
+                data.as_object_mut().unwrap().remove("mass_summary");
+            }
+            "changed" => data["mass_summary"]["at"] = 123.into(),
+            "unknown" => data["mass_summary"]["version"] = 2.into(),
+            "incident-only" => {
+                data["mass_paused"] = false.into();
+                data["mass_summary"] = serde_json::Value::Null;
+            }
+            "summary-only" => {
+                data["mass_paused"] = false.into();
+                data["incident"] = serde_json::Value::Null;
+            }
+            _ => {
+                data["observations"].as_array_mut().unwrap().pop();
+            }
+        }
+        storage::json(&path, &data, true).unwrap();
+        assert_eq!(
+            Profile::mass_status(root, None),
+            Some(MassStatus::Unavailable)
+        );
+        assert!(Profile::paused(root).unwrap());
+        assert!(Profile::open(root).is_err());
+    }
+}
+
+#[test]
+fn invalid_clock_or_kind_holds_without_a_fictitious_limit() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::{Change, MassStatus};
+    use revolution_drive_application::ports::Journal;
+    for (kind, time) in [(0, u64::MAX), (200, 1)] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let state = Profile::initialize(root).unwrap().0;
+        let path = root.join("installation.json");
+        let mut record: profile::Installation = storage::read(&path).unwrap();
+        record.observations = vec![("a".repeat(64), kind, time)];
+        storage::json(&path, &record, true).unwrap();
+        assert!(
+            state
+                .observe(
+                    &AccountId::new("one"),
+                    &[(observed_file("d", 0), Change::Move)]
+                )
+                .is_err()
+        );
+        assert!(state.check().is_err());
+        drop(state);
+        assert_eq!(
+            Profile::mass_status(root, None),
+            Some(MassStatus::Unavailable)
+        );
+        assert!(Profile::open(root).is_err());
+    }
+}
+
+#[test]
+fn additions_and_moves_share_a_single_cross_account_limit() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::{Change, Counts, MassStatus};
+    use revolution_drive_application::ports::Journal;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let batch: Vec<_> = ["personal", "shared"]
+        .into_iter()
+        .flat_map(|drive| {
+            (0..50).map(move |i| {
+                (
+                    observed_file(drive, i),
+                    if i % 2 == 0 {
+                        Change::Addition
+                    } else {
+                        Change::Move
+                    },
+                )
+            })
+        })
+        .collect();
+    for _ in 0..2 {
+        state.observe(&AccountId::new("one"), &batch).unwrap();
+    }
+    drop(state);
+    let state = Profile::open(root).unwrap().0;
+    state.observe(&AccountId::new("two"), &batch[..99]).unwrap();
+    assert!(Profile::mass_status(root, None).is_none());
+    assert!(state.observe(&AccountId::new("two"), &batch).is_err());
+    assert_eq!(
+        Profile::mass_status(root, None),
+        Some(MassStatus::Alarm(Counts {
+            categories: [100, 0, 0, 0, 0, 100],
+            by_rule: [200, 0, 0, 0, 0]
+        }))
+    );
+    assert!(state.set_cursor(&AccountId::new("one"), "blocked").is_err());
+}
+
+#[test]
+fn complete_batch_counts_precede_bounded_detail_storage() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::{Change, MassStatus};
+    use revolution_drive_application::ports::Journal;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let state = Profile::initialize(root).unwrap().0;
+    let mut batch: Vec<_> = (0..1001)
+        .map(|i| (observed_file("d", i), Change::Addition))
+        .collect();
+    batch.extend((0..30).map(|i| (observed_file("d", i), Change::Extension)));
+    assert!(state.observe(&AccountId::new("one"), &batch).is_err());
+    drop(state);
+    let Some(MassStatus::Alarm(counts)) = Profile::mass_status(root, None) else {
+        panic!()
+    };
+    assert_eq!(counts.by_rule, [1001, 0, 0, 30, 30]);
+    assert_eq!(counts.categories, [1001, 0, 0, 30, 30, 0]);
+    assert!(Profile::open(root).is_err());
+}
+
 #[test]
 fn observed_thresholds_survive_restart_and_stop_every_account() {
     private_volume!();
@@ -457,7 +626,7 @@ fn observed_thresholds_survive_restart_and_stop_every_account() {
     let dir = tempdir().unwrap();
     let state = Profile::initialize(dir.path()).unwrap().0;
     let burst: Vec<_> = (0..49)
-        .map(|id| (id.to_string(), Change::Deletion))
+        .map(|id| (observed_file("drive", id), Change::Deletion))
         .collect();
     state.observe(&AccountId::new("one"), &burst).unwrap();
     state.observe(&AccountId::new("one"), &burst).unwrap();
@@ -850,7 +1019,7 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
     let state = Profile::initialize(root).unwrap().0;
     state.create_backup().unwrap();
     let burst: Vec<_> = (0..50)
-        .map(|id| (id.to_string(), Change::Deletion))
+        .map(|id| (observed_file("drive", id), Change::Deletion))
         .collect();
     assert!(state.observe(&AccountId::new("one"), &burst).is_err());
     drop(state);
@@ -859,7 +1028,14 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
     assert!(previous.mass_paused && previous.incident.is_some());
     assert_eq!(
         Profile::mass_status(root, None),
-        Some((50, [0, 0, 50, 0, 0]))
+        Some(
+            revolution_drive_application::mass_changes::MassStatus::Alarm(
+                revolution_drive_application::mass_changes::Counts {
+                    categories: [0, 0, 50, 0, 0, 0],
+                    by_rule: [50, 0, 50, 0, 0]
+                }
+            )
+        )
     );
     assert!(Profile::mass_status(root, Some("unknown")).is_none());
     fs::remove_file(root.join("state.sqlite3")).unwrap();
@@ -876,7 +1052,14 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
     assert_eq!(current.incident, previous.incident);
     assert_eq!(
         Profile::mass_status(root, None),
-        Some((50, [0, 0, 50, 0, 0]))
+        Some(
+            revolution_drive_application::mass_changes::MassStatus::Alarm(
+                revolution_drive_application::mass_changes::Counts {
+                    categories: [0, 0, 50, 0, 0, 0],
+                    by_rule: [50, 0, 50, 0, 0]
+                }
+            )
+        )
     );
     assert_eq!(current.observations, previous.observations);
 }

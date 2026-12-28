@@ -160,6 +160,9 @@ async fn fs01_real_bytes_and_mappings() {
         let edited = [data, b" more"].concat();
         fs::write(path, &edited).unwrap();
         assert_eq!(f.pass().await.uploaded, 1);
+        let counts = observed_counts(&f);
+        assert_eq!(counts.total(), 1);
+        assert_eq!(counts.categories, [1, 1, 0, 0, 0, 0]);
         f.check(id.as_str(), name, &edited);
         assert_eq!(
             f.drive.requests(),
@@ -206,6 +209,3603 @@ async fn fs03_nested_moves() {
     f.idle().await;
 }
 
+fn assert_move_only(report: &SyncReport, moves: usize) {
+    assert_eq!(report.moved, moves);
+    assert_eq!(
+        (report.moved_in_drive, report.uploaded, report.downloaded),
+        (0, 0, 0)
+    );
+    assert_eq!((report.removed, report.trashed), (0, 0));
+    assert!(report.conflicts.is_empty() && report.conflict_copies.is_empty());
+    assert!(report.file_failures.is_empty() && report.skipped.is_empty());
+}
+
+fn assert_move_receipt(f: &Fixture, id: &str, name: &str) {
+    let db = rusqlite::Connection::open_with_flags(
+        f.tmp.path().join("profile/state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let expected = format!("My Drive/Docs/{name}");
+    let (total, matching, open): (i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(o.account_id='A' AND o.drive_id='root' AND o.parent_id='docs'
+            AND o.item_id=?1 AND o.result_id=o.item_id AND o.provider_name=?2
+            AND o.phase='confirmed' AND o.attempts=1 AND o.path=?3 AND s.path=o.path),
+            (SELECT count(*) FROM conflicts WHERE decision IS NULL)
+         FROM operations o LEFT JOIN synced_items s USING(account_id,item_id)
+         WHERE o.intent='move-local'",
+            rusqlite::params![id, name, expected],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((total, matching, open), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn fs03_plain_html_local_move_and_drive_rename_preserve_identity() {
+    private_volume!();
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+    for (old, new, data, counts) in [
+        ("d.txt.html", "d.enc.html", "page", [1, 0, 0, 1, 0]),
+        ("packet.bin", "packet.dat", "a\0b", [1, 0, 0, 1, 1]),
+    ] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", "web", old, data);
+        assert!(f.pass().await.conflicts.is_empty());
+        f.check("web", old, data.as_bytes());
+        let prior = f.evidence("web").1;
+        let downloads = f.drive.download_calls.load(Ordering::SeqCst);
+        fs::rename(f.root.join(old), f.root.join("Sub").join(old)).unwrap();
+        f.drive.rename("web", new);
+        for moves in [1, 0] {
+            assert_move_only(&f.pass().await, moves);
+            f.check("web", new, data.as_bytes());
+            assert_move_receipt(&f, "web", new);
+            let mut expected = prior.clone();
+            expected.path = PathBuf::from("My Drive/Docs").join(new);
+            assert_eq!(f.evidence("web").1, expected);
+            let meta = fs::metadata(f.root.join(new)).unwrap();
+            assert_eq!((meta.ino(), meta.nlink()), (prior.local_inode, 1));
+            assert!(!f.root.join(old).exists());
+            assert!(!f.root.join("Sub").join(old).exists());
+            assert_eq!(fs::read_dir(&f.root).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(f.root.join("Sub")).unwrap().count(), 1);
+            let token = f.tokens().access_token(&f.owner).await.unwrap();
+            let drives = f.drive.drives(&token).await.unwrap();
+            let items = f.drive.items_in(&token, &drives[0]).await.unwrap();
+            assert_eq!(items.len(), 5);
+            let file = f.drive.find("docs", new).unwrap();
+            assert_eq!(file.id, prior.id);
+            assert_eq!(file.parents, [DriveItemId::new("docs")]);
+            assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), downloads);
+            assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+            assert_eq!(observed_counts(&f).by_rule, counts);
+        }
+    }
+}
+
+const SHORTCUT_URL: &str = "https://example.invalid/doc/native";
+
+fn native_kind() -> revolution_drive_domain::ItemKind {
+    revolution_drive_domain::ItemKind::GoogleDoc {
+        url: SHORTCUT_URL.into(),
+    }
+}
+
+fn shortcut_bytes(title: &str) -> Vec<u8> {
+    revolution_drive_domain::local_name::google_doc_shortcut(title, SHORTCUT_URL).into_bytes()
+}
+
+fn shortcut_md5(title: &str) -> String {
+    fakes::md5_hex(&shortcut_bytes(title))
+}
+
+async fn displaced_shortcut(
+    old: &str,
+    others: usize,
+    collision: bool,
+) -> (Fixture, ports::SyncedItem) {
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("docs", "native", old, native_kind());
+    if collision {
+        f.drive = f.drive.with_item(
+            "docs",
+            "other",
+            "same.txt",
+            revolution_drive_domain::ItemKind::GoogleDoc {
+                url: "https://example.invalid/doc/other".into(),
+            },
+        );
+    }
+    for i in 0..others {
+        f.drive = f
+            .drive
+            .with_content("docs", &format!("r{i}"), &format!("r{i}.txt"), "data");
+    }
+    assert!(f.pass().await.conflicts.is_empty());
+    let saved = f.evidence("native").1;
+    let path = f.mapped("native");
+    assert_eq!(fs::read(&path).unwrap(), shortcut_bytes(old));
+    assert_eq!(saved.remote_md5, Some(shortcut_md5(old)));
+    fs::rename(&path, f.root.join("Sub").join(path.file_name().unwrap())).unwrap();
+    (f, saved)
+}
+
+fn check_refreshed(f: &Fixture, prior: &ports::SyncedItem, title: &str, filename: &str) {
+    use ports::Journal;
+    use std::os::unix::fs::MetadataExt;
+    let target = f.root.join(filename);
+    let bytes = shortcut_bytes(title);
+    let digest = shortcut_md5(title);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(fs::read_dir(f.root.join("Sub")).unwrap().count(), 1);
+    let saved = f.evidence("native").1;
+    assert_eq!(saved.id, prior.id);
+    assert_eq!(saved.kind, ports::SyncedKind::GoogleDoc);
+    assert_eq!(saved.selection, prior.selection);
+    assert_eq!(saved.path, PathBuf::from("My Drive/Docs").join(filename));
+    assert_eq!(saved.remote_md5.as_ref(), Some(&digest));
+    assert_eq!(saved.local_inode, meta.ino());
+    assert_eq!(saved.local_size, bytes.len() as u64);
+    assert_eq!(saved.local_modified, meta.modified().unwrap());
+    assert_eq!(saved.remote_modified, saved.local_modified);
+    let state = f.state();
+    assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+    let titles = state.shortcut_titles(&f.owner.id).unwrap();
+    assert_eq!(
+        titles.get(&("root".into(), saved.id.clone(), digest.clone())),
+        Some(&Some(title.to_owned()))
+    );
+    // A second publication would produce another download or move receipt.
+    let db = rusqlite::Connection::open_with_flags(
+        f.tmp.path().join("profile/state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let receipts: (i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(intent='move-local' AND drive_id='root' AND parent_id='docs'
+           AND result_id=item_id AND provider_name=?1 AND path=?2 AND digest=?3
+           AND revision=?4 AND phase='confirmed' AND attempts=1)
+         FROM operations WHERE account_id='A' AND item_id='native'",
+            rusqlite::params![title, saved.path.to_str(), digest, prior.revision()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(receipts, (2, 1));
+    assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+}
+
+// Shift only the discovery time in this disposable, unpaused profile. Expire
+// even the combined window so the earlier literal extension cannot mask a miss.
+fn expire_first_title(f: &Fixture) {
+    use revolution_drive_application::mass_changes::{Observation, TOTAL_WINDOW};
+    let marker = f.tmp.path().join("profile/installation.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(record["mass_paused"], false);
+    assert!(record.get("mass_summary").is_none());
+    let mut events: Vec<Observation> =
+        serde_json::from_value(record["observations"].clone()).unwrap();
+    assert_eq!(events.len(), 1);
+    events[0].2 -= TOTAL_WINDOW + 1;
+    record["observations"] = serde_json::to_value(events).unwrap();
+    fs::write(marker, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+fn rename_peers(f: &Fixture) {
+    for i in 0..29 {
+        f.drive.rename(&format!("r{i}"), &format!("r{i}.enc"));
+    }
+}
+
+async fn shortcut_alarm(old: &str, middle: &str, last: &str, literal: bool) {
+    use ports::{Change, MassFile};
+    use revolution_drive_application::mass_changes::{Observation, merge};
+    let (f, prior) = displaced_shortcut(old, 29, false).await;
+    f.drive.rename("native", middle);
+    let provider = f.drive.find("docs", middle).unwrap();
+    assert_eq!(provider.id, prior.id);
+    assert_eq!(provider.kind, native_kind());
+    assert_eq!(provider.modified, prior.remote_modified);
+    assert_move_only(&f.pass().await, 1);
+    let filename = format!("{middle}.html");
+    check_refreshed(&f, &prior, middle, &filename);
+    assert!(!f.root.join(format!("{old}.html")).exists());
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 32);
+    let first = observed_counts(&f);
+    assert_eq!(first.by_rule, [1, 0, 0, 1, usize::from(literal)]);
+    assert!(!first.triggered());
+    if literal {
+        expire_first_title(&f);
+    }
+    f.drive.rename("native", last);
+    rename_peers(&f);
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule, [30, 0, 0, 30, 30]);
+    assert_eq!(counts.categories, [0, 0, 0, 30, 30, 0]);
+    assert_eq!(
+        counts.rules().map(|r| r.reached()),
+        [false, false, false, false, true]
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join("profile/installation.json")).unwrap())
+            .unwrap();
+    let events: Vec<Observation> = serde_json::from_value(record["observations"].clone()).unwrap();
+    let at = record["mass_summary"]["at"].as_u64().unwrap();
+    let batch: Vec<_> = std::iter::once(prior.id.clone())
+        .chain((0..29).map(|i| DriveItemId::new(format!("r{i}"))))
+        .map(|id| (MassFile::item("root", &id).unwrap(), Change::Extension))
+        .collect();
+    for row in merge(&[], &f.owner.id, &batch, at).unwrap() {
+        assert!(events.contains(&row));
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.1 == Change::Extension as u8)
+            .count(),
+        30
+    );
+    assert!(!f.root.join(format!("{last}.html")).exists());
+    assert_eq!(
+        fs::read(f.root.join(filename)).unwrap(),
+        shortcut_bytes(middle)
+    );
+    for i in 0..29 {
+        assert_eq!(fs::read(f.root.join(format!("r{i}.txt"))).unwrap(), b"data");
+        assert!(!f.root.join(format!("r{i}.enc")).exists());
+    }
+}
+
+#[tokio::test]
+async fn fs03_shortcut_title_survives_move_before_extension_alarm() {
+    private_volume!();
+    shortcut_alarm("a.txt", "b.txt", "b.enc", false).await;
+}
+
+#[tokio::test]
+async fn fs03_literal_shortcut_number_survives_expiry_before_extension_alarm() {
+    private_volume!();
+    shortcut_alarm("d.txt", "d.txt (2)", "z.txt", true).await;
+}
+
+#[tokio::test]
+async fn fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit() {
+    private_volume!();
+    let (f, prior) = displaced_shortcut("d.txt", 29, true).await;
+    f.drive.rename("native", "same.txt");
+    assert_move_only(&f.pass().await, 1);
+    check_refreshed(&f, &prior, "same.txt", "same.txt (2).html");
+    let other = fs::read(f.root.join("same.txt.html")).unwrap();
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 0]);
+    expire_first_title(&f);
+    f.drive.rename("native", "z.txt");
+    rename_peers(&f);
+    let report = f.pass().await;
+    assert!(report.conflicts.is_empty());
+    let counts = observed_counts(&f);
+    assert_eq!(counts.by_rule, [30, 0, 0, 30, 29]);
+    assert!(!counts.triggered());
+    assert_eq!(
+        fs::read(f.mapped("native")).unwrap(),
+        shortcut_bytes("z.txt")
+    );
+    assert_eq!(fs::read(f.mapped("other")).unwrap(), other);
+    for i in 0..29 {
+        f.check(&format!("r{i}"), &format!("r{i}.enc"), b"data");
+    }
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles() {
+    private_volume!();
+    for (old, title, filename, changed) in [
+        ("a.txt", "b.txt", "b.txt.html", false),
+        ("a.txt", "b.q/x", "b.q／x.html", false),
+        ("b.q／x", "b.q/x", "b.q／x.html", false),
+        ("a.txt", "b.txt", "b.txt.html", true),
+    ] {
+        let (mut f, prior) = displaced_shortcut(old, 0, false).await;
+        if changed {
+            f.drive = f.drive.with_item("docs", "native", title, native_kind());
+        } else {
+            f.drive.rename("native", title);
+        }
+        let provider = f.drive.find("docs", title).unwrap();
+        assert_eq!(provider.modified != prior.remote_modified, changed);
+        assert_move_only(&f.pass().await, 1);
+        let saved = f.evidence("native").1;
+        assert_eq!(saved.remote_modified, provider.modified);
+        check_refreshed(&f, &prior, title, filename);
+        let counts = observed_counts(&f);
+        assert_eq!(
+            counts.by_rule,
+            [
+                1,
+                usize::from(changed),
+                0,
+                1,
+                usize::from(title.ends_with("/x"))
+            ]
+        );
+        assert_move_only(&f.pass().await, 0);
+        check_refreshed(&f, &prior, title, filename);
+        assert_eq!(f.evidence("native").1, saved);
+        assert_eq!(observed_counts(&f), counts);
+        if title.ends_with("/x") {
+            f.drive.rename("native", "z.q/x");
+            assert!(f.pass().await.conflicts.is_empty());
+            assert_eq!(
+                fs::read(f.mapped("native")).unwrap(),
+                shortcut_bytes("z.q/x")
+            );
+            assert_eq!(observed_counts(&f), counts);
+        }
+    }
+}
+
+fn edit_shortcut_in_place(path: &std::path::Path) -> Vec<u8> {
+    let before = fs::metadata(path).unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] = b'!';
+    fs::write(path, &bytes).unwrap();
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn fs03_edited_displaced_shortcut_stays_local_across_restart() {
+    private_volume!();
+    use ports::Journal;
+    let (f, prior) = displaced_shortcut("a.txt", 0, false).await;
+    f.drive.rename("native", "b.txt");
+    let source = f.root.join("Sub/a.txt.html");
+    let edited = edit_shortcut_in_place(&source);
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(report.conflicts.iter().any(|c| c.path == source));
+        assert_eq!(
+            (report.moved, report.downloaded, report.uploaded),
+            (0, 0, 0)
+        );
+        assert_eq!(fs::read(&source).unwrap(), edited);
+        assert!(!f.root.join("b.txt.html").exists());
+        assert_eq!(f.evidence("native").1, prior);
+        let state = f.state();
+        assert!(state.pending(&f.owner.id).unwrap().is_empty());
+        assert!(
+            state
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|c| c.item.as_ref() == Some(&prior.id)
+                    && c.reason == "local-version"
+                    && c.path.ends_with("Sub/a.txt.html"))
+        );
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes() {
+    private_volume!();
+    use ports::{Journal, Mapping};
+    use std::{sync::Arc, time::Duration};
+    for (old, title, edit) in [
+        ("a.txt", "b.txt", false),
+        ("d.txt", "d.txt (2)", false),
+        ("a.txt", "b.txt", true),
+    ] {
+        let (mut f, prior) = displaced_shortcut(old, 0, false).await;
+        f.drive.rename("native", title);
+        let target = f.root.join(format!("{title}.html"));
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        f.drive.metadata_barrier = Some(gate.clone());
+        let mut bytes = shortcut_bytes(old);
+        {
+            let state = f.state();
+            let tokens = f.tokens();
+            let sync = SyncAccount::new(&tokens, &f.drive, &Filesystem, &f.settings, &state);
+            let options = SyncOptions::default();
+            let pass = sync.execute(&f.owner, &options, &|_| {});
+            tokio::pin!(pass);
+            // Pass through the listing. Stop at the live provider read
+            // after the actual rename and before local publication.
+            let after_rename = async {
+                loop {
+                    gate.wait().await;
+                    if target.exists() {
+                        break;
+                    }
+                    gate.wait().await;
+                }
+            };
+            tokio::select! {
+                _ = after_rename => {},
+                _ = &mut pass => panic!("missing shortcut refresh"),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("missing provider check"),
+            }
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            assert_ne!(bytes, shortcut_bytes(title));
+            assert!(!f.root.join("Sub").join(format!("{old}.html")).exists());
+            if edit {
+                bytes = edit_shortcut_in_place(&target);
+                gate.wait().await;
+                let report = tokio::time::timeout(Duration::from_secs(30), &mut pass)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (report.moved, report.downloaded, report.failures.len()),
+                    (0, 0, 1)
+                );
+                assert!(report.conflicts.iter().any(|c| c.path == target));
+            }
+            // Otherwise drop the in-flight worker exactly at the barrier.
+        }
+        f.drive.metadata_barrier = None;
+        let pending = f.state().pending(&f.owner.id).unwrap();
+        assert_eq!(pending.len(), 1);
+        let op = &pending[0];
+        assert_eq!(op.phase, "uncertain");
+        assert_eq!(op.attempts, 1);
+        assert_eq!(op.intent.action, "move-local");
+        assert_eq!(op.intent.item.as_ref(), Some(&prior.id));
+        assert_eq!(op.intent.provider_name.as_deref(), Some(title));
+        assert_eq!(op.intent.digest, Some(shortcut_md5(title)));
+        assert_eq!(op.intent.revision, prior.revision());
+        assert_eq!(
+            op.intent.path,
+            PathBuf::from("My Drive/Docs").join(format!("{title}.html"))
+        );
+        // The old path-only save is a concrete negative control: correct
+        // destination, but the bytes and recorded fingerprint still name old.
+        let mut stale = prior.clone();
+        stale.path = op.intent.path.clone();
+        assert_ne!(stale.remote_md5, op.intent.digest);
+        let state = f.state();
+        assert!(
+            state
+                .confirm(op, &prior.id, &[Mapping::Save(stale.clone())])
+                .is_err()
+        );
+        stale.remote_md5 = op.intent.digest.clone();
+        assert!(
+            state
+                .confirm(op, &prior.id, &[Mapping::Save(stale.clone())])
+                .is_err()
+        );
+        assert!(
+            state
+                .confirm(
+                    op,
+                    &prior.id,
+                    &[Mapping::Save(stale.clone()), Mapping::Save(stale)]
+                )
+                .is_err()
+        );
+        drop(state);
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|c| c.path == target));
+            assert_eq!(
+                (report.moved, report.downloaded, report.uploaded),
+                (0, 0, 0)
+            );
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            assert_eq!(f.evidence("native").1, prior);
+            assert_eq!(f.state().pending(&f.owner.id).unwrap(), pending);
+            assert!(f.drive.requests().is_empty());
+            let db = rusqlite::Connection::open_with_flags(
+                f.tmp.path().join("profile/state.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let reason = if edit {
+                "local-version"
+            } else {
+                "unknown-outcome"
+            };
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM conflicts WHERE account_id='A' AND item_id='native'
+                AND path=?1 AND reason=?2 AND decision IS NULL"
+                )
+                .unwrap()
+                .exists(rusqlite::params![op.intent.path.to_str(), reason])
+                .unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_folder_swap_preserves_children_and_new_upload_parent() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "other", "Other")
+        .with_content("other", "second", "sibling", "two");
+    f.pass().await;
+    fs::write(f.root.join("Sub/new"), b"new").unwrap();
+    f.drive.rename("sub", "Other");
+    f.drive.rename("other", "Sub");
+    let report = f.pass().await;
+    assert_eq!(
+        (report.moved, report.uploaded, report.downloaded),
+        (2, 1, 0)
+    );
+    assert!(report.conflicts.is_empty());
+    let new = f.drive.find("sub", "new").unwrap();
+    assert_move_only(&f.pass().await, 0);
+    // The local key of the file that travelled with Sub must no
+    // longer contribute separately after the create receipt.
+    let counts = observed_counts(&f);
+    assert_eq!(counts.categories, [1, 0, 0, 0, 0, 3]);
+    assert_eq!(counts.by_rule, [3, 0, 0, 0, 0]);
+    assert_creation_tags(&f, &new.id);
+    f.check("child", "Other/inner", b"nested");
+    f.check("second", "Sub/sibling", b"two");
+    f.check(new.id.as_str(), "Other/new", b"new");
+    assert_eq!(f.drive.requests(), [("A".into(), "create", "sub".into())]);
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 3);
+    let db = rusqlite::Connection::open_with_flags(
+        f.tmp.path().join("profile/state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let steps: (i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(path LIKE 'My Drive/Docs/.revolution-drive-move-%')
+         FROM operations WHERE intent='move-local' AND phase='confirmed' AND item_id=result_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(steps, (3, 1));
+}
+
+#[tokio::test]
+async fn fs03_restart_after_local_rename_reconciles_one_attempt() {
+    private_volume!();
+    use ports::{Intent, Journal, Mapping};
+    let f = Fixture::new();
+    f.pass().await;
+    let (owner, saved) = f.evidence("sample");
+    f.drive.rename("sample", "final.txt");
+    let mut intent = Intent::provider(
+        &owner,
+        "move-local",
+        Some(&saved.id),
+        Some(&saved.selection),
+        "final.txt",
+    );
+    intent.drive = "root".into();
+    intent.path = "My Drive/Docs/final.txt".into();
+    intent.revision = saved.revision();
+    let state = f.state();
+    let op = state.enqueue(intent).unwrap();
+    state.dispatch(&op).unwrap();
+    fs::rename(f.root.join("résumé.txt"), f.root.join("final.txt")).unwrap();
+    assert!(
+        state
+            .confirm(&op, &saved.id, &[Mapping::Save(saved.clone())])
+            .is_err()
+    );
+    assert_eq!(state.pending(&owner).unwrap()[0].phase, "sending");
+    drop(state);
+
+    let state = f.state();
+    let pending = state.pending(&owner).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].phase, "uncertain");
+    assert_eq!(pending[0].id, op.id);
+    assert!(
+        state
+            .confirm(&pending[0], &saved.id, &[Mapping::Save(saved.clone())])
+            .is_err()
+    );
+    assert_eq!(state.pending(&owner).unwrap(), pending);
+    drop(state);
+    assert_eq!(f.evidence("sample").1, saved);
+    for _ in 0..2 {
+        assert_move_only(&f.pass().await, 0);
+        f.check("sample", "final.txt", b"first");
+        assert_move_receipt(&f, "sample", "final.txt");
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_move_receipts_reject_missing_and_contradictory_mappings() {
+    private_volume!();
+    use ports::{Intent, Journal, Mapping::Save};
+    for action in ["move-local", "move"] {
+        let f = Fixture::new();
+        f.pass().await;
+        let (owner, root) = f.evidence("sub");
+        let mut child = f.evidence("child").1;
+        let mut outside = f.evidence("sample").1;
+        let mut moved = root.clone();
+        moved.path = "My Drive/Docs/Next".into();
+        child.path = moved.path.join("inner");
+        outside.path = moved.path.join("foreign");
+        let mut intent = Intent::provider(
+            &owner,
+            action,
+            Some(&root.id),
+            Some(&root.selection),
+            "Next",
+        );
+        intent.drive = "root".into();
+        intent.path = moved.path.clone();
+        intent.revision = root.revision();
+        let state = f.state();
+        let before = state.items(&owner).unwrap();
+        let op = state.enqueue(intent).unwrap();
+        state.dispatch(&op).unwrap();
+        let sending = state.pending(&owner).unwrap();
+        let mut wrong_selection = moved.clone();
+        wrong_selection.selection = DriveItemId::new("elsewhere");
+        let mut wrong_child = child.clone();
+        wrong_child.path = moved.path.join("other");
+        for bad in [
+            vec![],
+            vec![Save(child.clone())],
+            vec![Save(root.clone()), Save(child.clone())],
+            vec![Save(wrong_selection), Save(child.clone())],
+            vec![Save(moved.clone())],
+            vec![Save(moved.clone()), Save(child.clone()), Save(root.clone())],
+            vec![Save(root.clone()), Save(child.clone()), Save(moved.clone())],
+            vec![Save(moved.clone()), Save(wrong_child)],
+            vec![Save(moved.clone()), Save(child.clone()), Save(outside)],
+        ] {
+            assert!(state.confirm(&op, &root.id, &bad).is_err());
+        }
+        let mut good = vec![Save(moved.clone()), Save(child.clone())];
+        if action == "move" {
+            // The provider receipt can refresh the main record after repath.
+            moved.remote_modified += std::time::Duration::from_secs(1);
+            good.push(Save(moved.clone()));
+        }
+        assert!(state.confirm(&op, &child.id, &good).is_err());
+        assert_eq!(state.pending(&owner).unwrap(), sending);
+        assert_eq!(state.items(&owner).unwrap(), before);
+        // A matching receipt can still commit, and replay cannot change it.
+        state.confirm(&op, &root.id, &good).unwrap();
+        let committed = state.items(&owner).unwrap();
+        assert!(committed.contains(&child) && committed.contains(&moved));
+        state.confirm(&op, &root.id, &good).unwrap();
+        assert!(state.confirm(&op, &root.id, &[Save(root.clone())]).is_err());
+        assert_eq!(state.items(&owner).unwrap(), committed);
+        assert!(state.pending(&owner).unwrap().is_empty());
+
+        // The root's new path still belongs to it, even for a file receipt.
+        let mut file = f.evidence("sample").1;
+        let mut collision = Intent::provider(
+            &owner,
+            action,
+            Some(&file.id),
+            Some(&file.selection),
+            "Next",
+        );
+        collision.drive = "root".into();
+        collision.path = moved.path.clone();
+        collision.revision = file.revision();
+        file.path = moved.path.clone();
+        let other = state.enqueue(collision).unwrap();
+        state.dispatch(&other).unwrap();
+        assert!(
+            state
+                .confirm(&other, &file.id, &[Save(file.clone())])
+                .is_err()
+        );
+        assert_eq!(state.items(&owner).unwrap(), committed);
+        assert_eq!(state.pending(&owner).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn fs03_displaced_file_requires_evidence_beyond_matching_metadata() {
+    private_volume!();
+    for incoming in ["none", "file", "folder"] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let saved = f.evidence("sample");
+        let actual = f.root.join("Sub/local");
+        fs::rename(f.mapped("sample"), &actual).unwrap();
+        fs::write(&actual, b"other").unwrap();
+        fs::File::open(&actual)
+            .unwrap()
+            .set_modified(saved.1.local_modified)
+            .unwrap();
+        f.drive.rename("sample", "final");
+        f.drive = match incoming {
+            "file" => f
+                .drive
+                .with_content("docs", "incoming", "résumé.txt", "new"),
+            "folder" => f
+                .drive
+                .with_folder("docs", "incoming", "résumé.txt")
+                .with_content("incoming", "inside", "nested", "new"),
+            _ => f.drive,
+        };
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert!(report.conflicts.iter().any(|issue| issue.path == actual));
+            assert!(!f.root.join("résumé.txt").exists());
+            assert!(
+                !f.state()
+                    .items(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|s| matches!(s.id.as_str(), "incoming" | "inside"))
+            );
+            assert_eq!(
+                (report.moved, report.uploaded, report.downloaded),
+                (0, 0, 0)
+            );
+            assert_eq!(f.evidence("sample"), saved);
+            assert_eq!(fs::read(&actual).unwrap(), b"other");
+            assert!(!f.root.join("final").exists());
+            assert_eq!(f.drive.raw("sample"), b"first");
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+fn writable_share(f: &Fixture, id: &str) {
+    f.drive.set_capabilities(
+        id,
+        revolution_drive_domain::Capabilities {
+            edit: true,
+            trash: false,
+            remove_from_my_drive: true,
+        },
+    );
+}
+
+async fn two_selections() -> Fixture {
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_folder("root", "other", "Other");
+    ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .select(&f.owner, &DriveItemId::new("other"))
+        .await
+        .unwrap();
+    f
+}
+
+async fn disputed_child(left: &str, right: &str, old: &str, new: &str, file: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "p", left)
+        .with_folder("docs", "q", right)
+        .with_folder("p", "c", old);
+    writable_share(&f, "c");
+    f.pass().await;
+    let child = f.evidence("c");
+    let path = f.mapped("p").join(new);
+    let nested = path.join(if file { "subfolder" } else { "private" });
+    fs::create_dir_all(&nested).unwrap();
+    if file {
+        fs::write(nested.join("private"), b"local only").unwrap();
+        fs::write(path.join("direct"), b"local only").unwrap();
+    }
+    f.drive.rename("p", right);
+    f.drive.rename("q", left);
+    f.drive.rename("c", new);
+    // Both entry points call this one-shot hook before checking their source.
+    let attempted = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = attempted.clone();
+    *f.drive.before_session.lock().unwrap() =
+        Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(
+            !attempted.load(Ordering::SeqCst),
+            "unexpected request: {:?}",
+            f.drive.requests()
+        );
+        assert!(f.drive.requests().is_empty() && f.drive.id_batches.lock().unwrap().is_empty());
+        assert_eq!((report.uploaded, report.trashed, report.removed), (0, 0, 0));
+        assert!(!report.conflicts.is_empty());
+        assert_eq!(f.evidence("c"), child);
+        assert!(nested.is_dir() && f.drive.find("c", "private").is_none());
+        if file {
+            assert_eq!(fs::read(nested.join("private")).unwrap(), b"local only");
+            assert_eq!(fs::read(path.join("direct")).unwrap(), b"local only");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_swapped_parents_block_disputed_mkdir() {
+    private_volume!();
+    disputed_child("Left", "Right", "A", "B", false).await;
+}
+
+#[tokio::test]
+async fn fs03_swapped_parents_block_disputed_nested_upload() {
+    private_volume!();
+    disputed_child("P", "Q", "Left", "Right", true).await;
+}
+
+#[tokio::test]
+async fn fs03_writable_shared_parent_follows_verified_swap() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "p", "P")
+        .with_folder("docs", "q", "Q")
+        .with_folder("p", "c", "Left");
+    writable_share(&f, "c");
+    f.pass().await;
+    fs::create_dir(f.mapped("c").join("New")).unwrap();
+    fs::write(f.mapped("c").join("New/data"), b"intended").unwrap();
+    f.drive.rename("p", "Q");
+    f.drive.rename("q", "P");
+    f.drive.rename("c", "Right");
+    let report = f.pass().await;
+    assert!(report.conflicts.is_empty());
+    assert_eq!(f.mapped("c"), f.root.join("Q/Right"));
+    let parent = f.drive.find("c", "New").unwrap().id;
+    let id = f.drive.find(parent.as_str(), "data").unwrap().id;
+    assert_eq!(
+        f.drive.requests(),
+        [
+            ("A".into(), "mkdir", "c".into()),
+            ("A".into(), "create", parent.to_string())
+        ]
+    );
+    f.check(id.as_str(), "Q/Right/New/data", b"intended");
+    assert_move_only(&f.pass().await, 0);
+}
+
+#[tokio::test]
+async fn fs03_interrupted_swap_preserves_selected_temporary_file() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = two_selections().await;
+    f.drive = f
+        .drive
+        .with_content("docs", "a", "a", "alpha")
+        .with_content("other", "z", "z", "first");
+    f.pass().await;
+    let other = f.mapped("other");
+    let a = f.evidence("a").1;
+    let z = f.evidence("z").1;
+    fs::rename(f.mapped("a"), other.join("local")).unwrap();
+    let edit = other.join("edited");
+    fs::rename(f.mapped("z"), &edit).unwrap();
+    fs::write(&edit, b"other").unwrap();
+    fs::File::open(&edit)
+        .unwrap()
+        .set_modified(z.local_modified)
+        .unwrap();
+    f.drive.move_to("a", "other");
+    f.drive.rename("a", "z");
+    f.drive.move_to("z", "docs");
+    f.drive.rename("z", "a");
+    let report = f.pass().await;
+    assert!(report.conflicts.iter().any(|c| c.path == edit));
+    let step = f.evidence("a").1;
+    let temp = other.join(".revolution-drive-move-a");
+    assert_eq!(f.mapped("a"), temp);
+    assert_eq!(step.local_inode, a.local_inode);
+    assert_eq!(f.evidence("z").1, z);
+    assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    let result = ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .deselect(&f.owner, &DriveItemId::new("docs"), LocalCopies::Remove)
+        .unwrap();
+    assert!(result.failures.is_empty());
+    assert!(temp.is_file(), "removal crossed the selection boundary");
+    assert_eq!(step.selection.as_str(), "other");
+    assert_eq!(f.evidence("a").1, step);
+    let db = rusqlite::Connection::open_with_flags(
+        f.tmp.path().join("profile/state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let confirmed:i64=db.query_row("SELECT count(*) FROM operations WHERE account_id='A' AND drive_id='root' AND item_id='a' AND result_id='a' AND parent_id='other' AND intent='move-local' AND phase='confirmed' AND attempts=1 AND path=?1",[step.path.to_str().unwrap()],|r|r.get(0)).unwrap();
+    assert_eq!(confirmed, 1);
+    drop(db);
+    let settings = f.settings.load().unwrap();
+    assert!(!settings.is_selected(&f.owner.id, &DriveItemId::new("docs")));
+    assert!(settings.is_selected(&f.owner.id, &step.selection));
+    assert!(!f.pass().await.conflicts.is_empty());
+    assert_eq!(fs::read(f.mapped("a")).unwrap(), b"alpha");
+    assert_eq!(f.evidence("a").1.selection.as_str(), "other");
+    assert_eq!(fs::read(edit).unwrap(), b"other");
+    assert_eq!(f.drive.raw("a"), b"alpha");
+    assert_eq!(f.drive.raw("z"), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+async fn cross_folder(outgoing: bool, interrupted: bool) {
+    use ports::{Intent, Journal, Mapping};
+    let mut f = two_selections().await;
+    f.drive = f
+        .drive
+        .with_folder("sub", "deep", "Deep")
+        .with_content("deep", "leaf", "leaf", "bytes");
+    writable_share(&f, "other");
+    f.pass().await;
+    let original = f.evidence("sub").1;
+    let leaf = f.evidence("leaf").1;
+    for parent in ["other", "docs"] {
+        let dest = f.mapped(parent).join("Sub");
+        let (owner, saved) = f.evidence("sub");
+        let current = f.mapped("sub");
+        let target = DriveItemId::new(parent);
+        let before = f.drive.requests().len();
+        let state = f.state();
+        let mut op = None;
+        if interrupted {
+            let mut intent = Intent::provider(
+                &owner,
+                if outgoing { "move" } else { "move-local" },
+                Some(&saved.id),
+                Some(&target),
+                "Sub",
+            );
+            intent.drive = "root".into();
+            intent.path = f.evidence(parent).1.path.join("Sub");
+            intent.revision = saved.revision();
+            let pending = state.enqueue(intent).unwrap();
+            state.dispatch(&pending).unwrap();
+            op = Some(pending);
+        }
+        if outgoing || interrupted {
+            fs::rename(&current, &dest).unwrap();
+        }
+        if !outgoing || interrupted {
+            f.drive.move_to("sub", parent);
+        }
+        if let Some(op) = op {
+            let prior = state.items(&owner).unwrap();
+            let bad = prior
+                .iter()
+                .filter(|row| row.path.starts_with(&saved.path))
+                .map(|row| {
+                    let mut next = row.clone();
+                    next.path = op
+                        .intent
+                        .path
+                        .join(row.path.strip_prefix(&saved.path).unwrap());
+                    if row.id == saved.id {
+                        next.path = op.intent.path.clone();
+                    }
+                    if row.id.as_str() != "leaf" {
+                        next.selection = target.clone();
+                    }
+                    Mapping::Save(next)
+                })
+                .collect::<Vec<_>>();
+            assert!(state.confirm(&op, &saved.id, &bad).is_err());
+            assert_eq!(state.items(&owner).unwrap(), prior);
+            assert_eq!(state.pending(&owner).unwrap()[0].phase, "sending");
+        }
+        drop(state);
+        if interrupted {
+            f.drive
+                .observed_coordinates("leaf", "leaf", &["deep", "outside"]);
+            let ambiguous = f.pass().await;
+            assert!(ambiguous.conflicts.iter().any(|c| c.path == dest));
+            let pending = f.state().pending(&owner).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].phase, "uncertain");
+            assert_eq!(pending[0].attempts, 1);
+            assert_eq!(f.evidence("sub").1, saved);
+            assert_eq!(f.drive.requests().len(), before);
+            f.drive.observed_coordinates("leaf", "leaf", &["deep"]);
+        }
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(
+            (report.moved, report.moved_in_drive),
+            (
+                usize::from(!outgoing && !interrupted),
+                usize::from(outgoing && !interrupted)
+            )
+        );
+        assert_eq!(
+            (
+                report.downloaded,
+                report.uploaded,
+                report.removed,
+                report.trashed
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            f.drive.requests().len() - before,
+            usize::from(outgoing && !interrupted)
+        );
+        assert_eq!(f.drive.find(parent, "Sub").unwrap().id, original.id);
+        assert_eq!(f.drive.find("sub", "inner").unwrap().id.as_str(), "child");
+        assert_eq!(f.drive.find("deep", "leaf").unwrap().id, leaf.id);
+        assert!(!current.exists());
+        for (id, suffix) in [
+            ("sub", ""),
+            ("child", "inner"),
+            ("deep", "Deep"),
+            ("leaf", "Deep/leaf"),
+        ] {
+            assert_eq!(f.mapped(id), dest.join(suffix));
+            assert_eq!(f.evidence(id).1.selection, target);
+        }
+        assert_eq!(f.evidence("sub").1.local_inode, original.local_inode);
+        assert_eq!(f.evidence("leaf").1.local_inode, leaf.local_inode);
+        assert_eq!(fs::read(dest.join("inner")).unwrap(), b"nested");
+        assert_eq!(fs::read(dest.join("Deep/leaf")).unwrap(), b"bytes");
+        assert!(f.state().pending(&owner).unwrap().is_empty());
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_local_directory_crosses_selected_roots() {
+    private_volume!();
+    cross_folder(true, false).await;
+}
+
+#[tokio::test]
+async fn fs03_remote_directory_crosses_selected_roots() {
+    private_volume!();
+    cross_folder(false, false).await;
+}
+
+#[tokio::test]
+async fn fs03_reopen_after_cross_root_directory_move() {
+    private_volume!();
+    for outgoing in [false, true] {
+        cross_folder(outgoing, true).await;
+    }
+}
+
+#[tokio::test]
+async fn fs03_cleanup_retains_a_historical_misplaced_mapping() {
+    private_volume!();
+    let f = two_selections().await;
+    f.pass().await;
+    let (owner, mut stale) = f.evidence("sample");
+    let path = f.mapped("other").join(".revolution-drive-move-sample");
+    fs::rename(f.mapped("sample"), &path).unwrap();
+    stale.path = "My Drive/Other/.revolution-drive-move-sample".into();
+    f.state().upsert(&owner, &stale).unwrap();
+    let report = ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+        .deselect(&f.owner, &DriveItemId::new("docs"), LocalCopies::Remove)
+        .unwrap();
+    use ports::Journal;
+    assert!(report.kept.contains(&path));
+    let independent = f.mapped("other").join("independent");
+    fs::write(&independent, b"ok").unwrap();
+    for _ in 0..2 {
+        let next = f.pass().await;
+        assert!(next.conflicts.iter().any(|c| c.path == path));
+        assert!(
+            f.state()
+                .unresolved(&owner)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&stale.id) && h.path == stale.path)
+        );
+        assert_eq!(f.evidence("sample").1, stale);
+        assert!(f.drive.find("other", "independent").is_some());
+    }
+    assert_eq!(fs::read(path).unwrap(), b"first");
+    assert_eq!(f.drive.requests(), [("A".into(), "create", "other".into())]);
+}
+
+#[tokio::test]
+async fn fs03_replaced_ancestor_prevents_create_with_unchanged_parent() {
+    private_volume!();
+    let f = Fixture::new();
+    f.pass().await;
+    let root = f.root.clone();
+    let retained = f.tmp.path().join("retained");
+    fs::write(root.join("Sub/new"), b"private").unwrap();
+    *f.drive.before_session.lock().unwrap() = Some(Box::new(move || {
+        fs::rename(&root, &retained).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::rename(retained.join("Sub"), root.join("Sub")).unwrap();
+    }));
+    let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert!(!report.failures.is_empty() || !report.conflicts.is_empty());
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(fs::read(f.root.join("Sub/new")).unwrap(), b"private");
+    assert!(f.drive.find("sub", "new").is_none());
+}
+
+#[tokio::test]
+async fn fs03_missing_source_blocks_its_own_new_parent() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    f.pass().await;
+    let saved = f.evidence("sample").1;
+    let path = f.mapped("sample");
+    fs::remove_file(&path).unwrap();
+    f.drive = f.drive.with_folder("docs", "container", "résumé.txt");
+    f.drive.move_to("sample", "container");
+    f.drive.rename("sample", "k");
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(report.conflicts.iter().any(|c| c.path == path));
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&saved.id) && h.path == saved.path)
+        );
+        assert!(!path.exists());
+        assert_eq!(f.evidence("sample").1, saved);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_folder_move_into_a_new_parent() {
+    private_volume!();
+    for outgoing in [false, true] {
+        let mut f = two_selections().await;
+        f.pass().await;
+        let new = f.mapped("other").join("New");
+        if outgoing {
+            fs::create_dir(&new).unwrap();
+            fs::rename(f.mapped("sub"), new.join("Sub")).unwrap();
+        } else {
+            f.drive = f.drive.with_folder("other", "dest", "New");
+            f.drive.move_to("sub", "dest");
+        }
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty());
+        let target = f.drive.find("other", "New").unwrap().id;
+        assert_eq!(
+            f.drive.find(target.as_str(), "Sub").unwrap().id.as_str(),
+            "sub"
+        );
+        assert_eq!(f.mapped("child"), new.join("Sub/inner"));
+        assert_eq!(f.evidence("child").1.selection.as_str(), "other");
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_cross_root_move_rechecks_destination() {
+    private_volume!();
+    let mut f = two_selections().await;
+    f.drive = f
+        .drive
+        .with_folder("other", "dest", "Dest")
+        .with_folder("root", "outside", "Outside");
+    f.pass().await;
+    let saved = f.evidence("sub").1;
+    let path = f.mapped("dest").join("Sub");
+    fs::rename(f.mapped("sub"), &path).unwrap();
+    let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.move_to("dest", "outside")
+        })
+        .await
+        .unwrap();
+    assert!(!report.failures.is_empty() || !report.conflicts.is_empty());
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(f.drive.find("docs", "Sub").unwrap().id, saved.id);
+    assert_eq!(f.evidence("sub").1, saved);
+    assert_eq!(fs::read(path.join("inner")).unwrap(), b"nested");
+}
+
+#[tokio::test]
+async fn fs03_cross_root_move_preserves_late_local_edit() {
+    private_volume!();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = two_selections().await;
+    f.pass().await;
+    let path = f.mapped("child");
+    let before = f.evidence("child").1;
+    f.drive.move_to("sub", "other");
+    let edited = AtomicBool::new(false);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            if !edited.swap(true, Ordering::SeqCst) {
+                fs::write(&path, b"later local bytes").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert!(result.failures.is_empty() && result.conflicts.is_empty());
+    assert_eq!(f.evidence("child").1.local_size, before.local_size);
+    assert_eq!(fs::read(f.mapped("child")).unwrap(), b"later local bytes");
+    assert_eq!(f.pass().await.uploaded, 1);
+    assert_eq!(f.drive.raw("child"), b"later local bytes");
+    assert_move_only(&f.pass().await, 0);
+}
+
+#[tokio::test]
+async fn fs03_move_waits_for_parent_move_and_file_release() {
+    private_volume!();
+    for parent in ["aa", "zz"] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("other", parent, "Old");
+        f.pass().await;
+        f.drive.rename(parent, "New");
+        f.drive.move_to("sub", parent);
+        assert_move_only(&f.pass().await, 2);
+        assert_eq!(f.mapped("child"), f.mapped("other").join("New/Sub/inner"));
+        assert_eq!(f.evidence("child").1.selection.as_str(), "other");
+        assert_move_only(&f.pass().await, 0);
+    }
+    let mut f = Fixture::new();
+    f.pass().await;
+    f.drive.rename("sample", "final");
+    f.drive = f.drive.with_folder("docs", "container", "résumé.txt");
+    f.drive.move_to("sub", "container");
+    assert_move_only(&f.pass().await, 2);
+    f.check("child", "résumé.txt/Sub/inner", b"nested");
+    f.check("sample", "final", b"first");
+    assert_move_only(&f.pass().await, 0);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fs03_same_parent_rename_uses_live_route_without_adding_children() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for moved in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("root", "outside", "Outside");
+        f.drive.set_capabilities(
+            "sub",
+            revolution_drive_domain::Capabilities {
+                edit: false,
+                trash: false,
+                remove_from_my_drive: true,
+            },
+        );
+        f.drive.deny_children.store(true, Ordering::SeqCst);
+        f.pass().await;
+        let old = f.evidence("child").1;
+        fs::rename(f.mapped("child"), f.mapped("sub").join("new")).unwrap();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if moved {
+                    f.drive.move_to("sub", "outside");
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.drive.child_permissions.load(Ordering::SeqCst), 0);
+        if moved {
+            assert!(!r.failures.is_empty() || !r.conflicts.is_empty());
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.evidence("child").1, old);
+        } else {
+            assert!(r.failures.is_empty() && r.conflicts.is_empty());
+            assert_eq!(f.drive.requests(), [("A".into(), "move", "child".into())]);
+            f.check("child", "Sub/new", b"nested");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_move_preserves_prior_directory_identity_in_both_directions() {
+    private_volume!();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for outgoing in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_folder("sub", "deep", "Deep")
+            .with_folder("deep", "parent", "Parent");
+        writable_share(&f, "parent");
+        f.pass().await;
+        let saved = f.evidence("deep").1;
+        let current = if outgoing {
+            let dest = f.mapped("other").join("Sub");
+            fs::rename(f.mapped("sub"), &dest).unwrap();
+            dest
+        } else {
+            f.drive.move_to("sub", "other");
+            f.mapped("sub")
+        };
+        let deep = current.join("Deep");
+        fs::write(deep.join("Parent/private"), b"local").unwrap();
+        let old = f.tmp.path().join("old");
+        let done = AtomicBool::new(false);
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if !done.swap(true, Ordering::SeqCst) {
+                    fs::rename(&deep, &old).unwrap();
+                    fs::create_dir(&deep).unwrap();
+                    fs::rename(old.join("Parent"), deep.join("Parent")).unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!report.conflicts.is_empty());
+        assert_eq!(f.evidence("deep").1, saved);
+        assert!(!f.pass().await.conflicts.is_empty());
+        assert_eq!(f.evidence("deep").1, saved);
+        assert_eq!(fs::read(deep.join("Parent/private")).unwrap(), b"local");
+        assert!(f.drive.requests().is_empty());
+        assert!(f.drive.find("parent", "private").is_none());
+    }
+}
+
+#[tokio::test]
+async fn fs03_two_missing_names_block_directory_dependencies() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_content("docs", "one", "x", "first")
+        .with_content("docs", "two", "z", "second");
+    f.pass().await;
+    let items = [f.evidence("one").1, f.evidence("two").1];
+    for (id, folder, name) in [("one", "x-dir", "z"), ("two", "z-dir", "x")] {
+        fs::remove_file(f.mapped(id)).unwrap();
+        f.drive = f.drive.with_folder("docs", folder, name);
+        f.drive.move_to(id, folder);
+        f.drive.rename(id, "k");
+    }
+    for _ in 0..2 {
+        let r = f.pass().await;
+        let holds = f.state().unresolved(&f.owner.id).unwrap();
+        for row in &items {
+            assert!(
+                r.conflicts
+                    .iter()
+                    .any(|c| c.path == f.mapped(row.id.as_str()))
+            );
+            assert!(
+                holds
+                    .iter()
+                    .any(|h| h.path == row.path && h.item.as_ref() == Some(&row.id))
+            );
+            assert_eq!(&f.evidence(row.id.as_str()).1, row);
+        }
+        assert_eq!(r.downloaded, 0);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_nested_outgoing_moves_follow_actual_parent_ids() {
+    private_volume!();
+    for parent in ["aa", "zz"] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_folder("docs", parent, "P")
+            .with_content(parent, "p-leaf", "file", "old");
+        f.pass().await;
+        let dest = f.mapped("other").join("P");
+        fs::rename(f.mapped(parent), &dest).unwrap();
+        fs::rename(f.mapped("sub"), dest.join("Sub")).unwrap();
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved_in_drive,
+                r.moved,
+                r.uploaded,
+                r.downloaded,
+                r.removed,
+                r.trashed
+            ),
+            (2, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            f.drive.requests(),
+            [
+                ("A".into(), "move", parent.into()),
+                ("A".into(), "move", "sub".into())
+            ]
+        );
+        assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        assert_eq!(f.drive.find(parent, "Sub").unwrap().id.as_str(), "sub");
+        for (id, suffix) in [
+            (parent, ""),
+            ("p-leaf", "file"),
+            ("sub", "Sub"),
+            ("child", "Sub/inner"),
+        ] {
+            assert_eq!(f.mapped(id), dest.join(suffix));
+            assert_eq!(f.evidence(id).1.selection.as_str(), "other");
+        }
+        assert_eq!(fs::read(dest.join("Sub/inner")).unwrap(), b"nested");
+        assert_eq!(fs::read(dest.join("file")).unwrap(), b"old");
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_cross_root_move_rechecks_source() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = two_selections().await;
+    f.drive = f
+        .drive
+        .with_folder("root", "outside", "Outside")
+        .with_folder("sub", "deep", "Deep")
+        .with_content("deep", "leaf", "leaf", "value");
+    f.pass().await;
+    let (owner, saved) = f.evidence("deep");
+    let dest = f.mapped("other").join("Deep");
+    fs::rename(f.mapped("deep"), &dest).unwrap();
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.move_to("sub", "outside")
+        })
+        .await
+        .unwrap();
+    assert!(!result.failures.is_empty() || !result.conflicts.is_empty());
+    assert_eq!(f.evidence("deep").1, saved);
+    assert_eq!(f.drive.find("sub", "Deep").unwrap().id, saved.id);
+    assert_eq!(fs::read(dest.join("leaf")).unwrap(), b"value");
+    assert!(f.drive.requests().is_empty());
+    assert!(f.state().pending(&owner).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fs03_removed_child_waits_for_confirmed_parent_move() {
+    private_volume!();
+    use ports::Journal;
+    for outgoing in [false, true] {
+        for edited in [false, true] {
+            let f = two_selections().await;
+            f.pass().await;
+            let (owner, child) = f.evidence("child");
+            if edited {
+                let path = f.mapped("child");
+                fs::write(&path, b"edited").unwrap();
+                fs::File::open(&path)
+                    .unwrap()
+                    .set_modified(child.local_modified)
+                    .unwrap();
+            }
+            let dest = f.mapped("other").join("Sub");
+            if outgoing {
+                fs::rename(f.mapped("sub"), &dest).unwrap();
+            } else {
+                f.drive.move_to("sub", "other");
+            }
+            f.drive.remove("child");
+            for scan in 0..2 {
+                let r = f.pass().await;
+                assert_eq!((r.uploaded, r.downloaded, r.trashed), (0, 0, 0));
+                assert_eq!(r.removed, usize::from(!edited && scan == 0));
+                assert_eq!(f.mapped("sub"), dest);
+                assert!(f.drive.find("sub", "inner").is_none());
+                assert_eq!(f.drive.requests().len(), usize::from(outgoing));
+                assert!(f.state().pending(&owner).unwrap().is_empty());
+                let path = dest.join("inner");
+                if edited {
+                    assert!(r.conflicts.iter().any(|c|c.path==path && c.reason==revolution_drive_application::use_cases::ConflictReason::RemoteDeletion));
+                    assert_eq!(fs::read(&path).unwrap(), b"edited");
+                    assert_eq!(f.mapped("child"), path);
+                    let row = f.evidence("child").1;
+                    assert_eq!(row.selection.as_str(), "other");
+                    assert_eq!(row.local_inode, child.local_inode);
+                    assert!(
+                        f.state()
+                            .unresolved(&owner)
+                            .unwrap()
+                            .iter()
+                            .any(|h| h.item.as_ref() == Some(&child.id)
+                                && h.path == row.path
+                                && h.reason == "remote-deletion")
+                    );
+                } else {
+                    assert!(r.conflicts.is_empty());
+                    assert!(!path.exists());
+                    assert!(
+                        !f.state()
+                            .items(&owner)
+                            .unwrap()
+                            .iter()
+                            .any(|s| s.id == child.id)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_missing_directory_cycles_hold_their_owners() {
+    private_volume!();
+    use ports::Journal;
+    for folders in [false, true] {
+        let mut f = Fixture::new();
+        let (other, name) = if folders {
+            f.drive = f
+                .drive
+                .with_folder("docs", "sibling", "Sibling")
+                .with_content("sibling", "leaf", "leaf", "other");
+            ("sibling", "Sibling")
+        } else {
+            ("sample", "résumé.txt")
+        };
+        f.pass().await;
+        let owners = [f.evidence("sub").1, f.evidence(other).1];
+        fs::remove_dir_all(f.mapped("sub")).unwrap();
+        if folders {
+            fs::remove_dir_all(f.mapped(other)).unwrap();
+        } else {
+            fs::remove_file(f.mapped(other)).unwrap();
+        }
+        f.drive.rename("sub", name);
+        f.drive.rename(other, "Sub");
+        for _ in 0..2 {
+            let r = f.pass().await;
+            let holds = f.state().unresolved(&f.owner.id).unwrap();
+            for row in &owners {
+                assert!(
+                    r.conflicts
+                        .iter()
+                        .any(|c| c.path == f.mapped(row.id.as_str()))
+                );
+                assert!(
+                    holds
+                        .iter()
+                        .any(|h| h.path == row.path && h.item.as_ref() == Some(&row.id))
+                );
+                assert_eq!(f.evidence(row.id.as_str()).1, *row);
+                assert!(!f.mapped(row.id.as_str()).exists());
+            }
+            assert_eq!(
+                (r.uploaded, r.downloaded, r.trashed, r.removed),
+                (0, 0, 0, 0)
+            );
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_missing_directory_chain_releases_names_in_one_scan() {
+    private_volume!();
+    let f = Fixture::new();
+    f.pass().await;
+    fs::remove_dir_all(f.mapped("sub")).unwrap();
+    fs::remove_file(f.mapped("sample")).unwrap();
+    f.drive.rename("sub", "résumé.txt");
+    f.drive.rename("sample", "Free");
+    let r = f.pass().await;
+    assert!(r.conflicts.is_empty());
+    assert_eq!(
+        (r.uploaded, r.downloaded, r.removed, r.trashed),
+        (0, 2, 0, 0)
+    );
+    f.check("sample", "Free", b"first");
+    f.check("child", "résumé.txt/inner", b"nested");
+    assert_move_only(&f.pass().await, 0);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fs03_adoption_cannot_claim_another_empty_folder() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = two_selections().await;
+    f.drive = f.drive.with_folder("docs", "existing", "A");
+    f.pass().await;
+    let (owner, saved) = f.evidence("existing");
+    let dest = f.mapped("other").join("B");
+    fs::rename(f.mapped("existing"), &dest).unwrap();
+    fs::create_dir(dest.join("nested")).unwrap();
+    fs::write(dest.join("private"), b"local only").unwrap();
+    fs::write(dest.join("nested/private"), b"nested only").unwrap();
+    f.drive = f.drive.with_folder("other", "arriving", "B");
+    writable_share(&f, "arriving");
+    let attempted = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = attempted.clone();
+    *f.drive.before_session.lock().unwrap() =
+        Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+    for _ in 0..2 {
+        let r = f.pass().await;
+        assert!(r.conflicts.iter().any(|c| c.path == dest));
+        assert_eq!(
+            (r.uploaded, r.removed, r.trashed, r.moved_in_drive),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(f.evidence("existing").1, saved);
+        assert!(
+            f.state()
+                .items(&owner)
+                .unwrap()
+                .iter()
+                .all(|s| s.id.as_str() != "arriving")
+        );
+        assert!(!attempted.load(Ordering::SeqCst));
+        assert!(f.drive.id_batches.lock().unwrap().is_empty() && f.drive.requests().is_empty());
+        assert_eq!(f.drive.find("docs", "A").unwrap().id, saved.id);
+        assert_eq!(f.drive.find("other", "B").unwrap().id.as_str(), "arriving");
+        assert_eq!(fs::read(dest.join("private")).unwrap(), b"local only");
+        assert_eq!(
+            fs::read(dest.join("nested/private")).unwrap(),
+            b"nested only"
+        );
+        assert!(f.state().pending(&owner).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_incoming_move_uses_locally_moved_parent_without_counting_a_deletion() {
+    private_volume!();
+    use ports::Journal;
+    for (parent, count) in [("aa", 1), ("zz", 50)] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("docs", parent, "P");
+        for n in 1..count {
+            let name = format!("file-{n}");
+            f.drive = f.drive.with_content("sub", &name, &name, "data");
+        }
+        f.pass().await;
+        let dest = f.mapped("other").join("P");
+        fs::rename(f.mapped(parent), &dest).unwrap();
+        f.drive.move_to("sub", parent);
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved,
+                r.moved_in_drive,
+                r.trashed,
+                r.removed,
+                r.downloaded,
+                r.uploaded
+            ),
+            (1, 1, 0, 0, 0, 0)
+        );
+        assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, count]);
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        let db = rusqlite::Connection::open_with_flags(
+            f.tmp.path().join("profile/state.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let confirmed:i64=db.query_row("SELECT count(*) FROM operations o JOIN synced_items s USING(account_id,item_id)
+         WHERE o.account_id='A' AND o.drive_id='root' AND o.result_id=o.item_id AND o.phase='confirmed' AND o.attempts=1
+         AND o.path=s.path AND ((o.intent='move' AND o.item_id=?1 AND o.parent_id='other')
+         OR (o.intent='move-local' AND o.item_id='sub' AND o.parent_id=?1))",[parent],|r|r.get(0)).unwrap();
+        assert_eq!(confirmed, 2);
+        drop(db);
+        assert_eq!(f.drive.requests(), [("A".into(), "move", parent.into())]);
+        assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        assert_eq!(f.drive.find(parent, "Sub").unwrap().id.as_str(), "sub");
+        assert_eq!(f.mapped("child"), dest.join("Sub/inner"));
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+        for id in [parent, "sub", "child"] {
+            assert_eq!(f.evidence(id).1.selection.as_str(), "other");
+        }
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_outgoing_move_follows_incoming_parent() {
+    private_volume!();
+    inherited_parent(false).await;
+}
+
+#[tokio::test]
+async fn fs03_child_download_follows_both_parent_moves() {
+    private_volume!();
+    inherited_parent(true).await;
+}
+
+async fn inherited_parent(edit: bool) {
+    for parent in ["aa", "zz"] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("docs", parent, "P");
+        f.pass().await;
+        fs::rename(f.mapped("sub"), f.mapped(parent).join("Sub")).unwrap();
+        f.drive.move_to(parent, "other");
+        if edit {
+            f.drive.set_content("child", "remote edit");
+        }
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved,
+                r.moved_in_drive,
+                r.trashed,
+                r.removed,
+                r.uploaded,
+                r.downloaded
+            ),
+            (1, 1, 0, 0, 0, usize::from(edit))
+        );
+        assert_eq!(f.drive.requests(), [("A".into(), "move", "sub".into())]);
+        assert_eq!(f.drive.find(parent, "Sub").unwrap().id.as_str(), "sub");
+        assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        assert_eq!(f.mapped("child"), f.mapped("other").join("P/Sub/inner"));
+        assert_eq!(
+            fs::read(f.mapped("child")).unwrap(),
+            if edit { "remote edit" } else { "nested" }.as_bytes()
+        );
+        for id in [parent, "sub", "child"] {
+            assert_eq!(f.evidence(id).1.selection.as_str(), "other");
+        }
+        let counts = observed_counts(&f);
+        assert_eq!(counts.categories, [0, usize::from(edit), 0, 0, 0, 1]);
+        assert_eq!(counts.by_rule, [1, usize::from(edit), 0, 0, 0]);
+        assert_eq!(counts.total(), 1);
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_departure_before_ancestor_rename_preserves_incoming_subtree() {
+    private_volume!();
+    use ports::Journal;
+    for (ancestor, parent, count) in [("aa", "zz", 50), ("zz", "aa", 1)] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_folder("docs", ancestor, "Q")
+            .with_folder(ancestor, parent, "P");
+        for n in 1..count {
+            let name = format!("file-{n}");
+            f.drive = f.drive.with_content("sub", &name, &name, "data");
+        }
+        f.pass().await;
+        let dest = f.mapped("other").join("P");
+        fs::rename(f.mapped(parent), &dest).unwrap();
+        f.drive.rename(ancestor, "New");
+        f.drive.move_to("sub", parent);
+        let r = f.pass().await;
+        assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, count]);
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved,
+                r.moved_in_drive,
+                r.trashed,
+                r.removed,
+                r.uploaded,
+                r.downloaded
+            ),
+            (2, 1, 0, 0, 0, 0)
+        );
+        assert_eq!(f.drive.requests(), [("A".into(), "move", parent.into())]);
+        assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        assert_eq!(f.drive.find(parent, "Sub").unwrap().id.as_str(), "sub");
+        assert_eq!(f.mapped(ancestor), f.root.join("New"));
+        assert_eq!(f.mapped("child"), dest.join("Sub/inner"));
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+        assert_eq!(f.evidence("child").1.selection.as_str(), "other");
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_extracted_file_never_travels_with_shared_folder() {
+    private_volume!();
+    use ports::Journal;
+    for edit in [false, true] {
+        let f = two_selections().await;
+        writable_share(&f, "other");
+        f.drive.set_capabilities(
+            "child",
+            revolution_drive_domain::Capabilities {
+                edit,
+                trash: false,
+                remove_from_my_drive: true,
+            },
+        );
+        f.pass().await;
+        let (owner, saved) = f.evidence("sub");
+        let child = f.evidence("child").1;
+        let dest = f.mapped("other").join("Sub");
+        let private = f.root.join("private");
+        fs::rename(f.mapped("child"), &private).unwrap();
+        fs::rename(f.mapped("sub"), &dest).unwrap();
+        for _ in 0..2 {
+            let r = f.pass().await;
+            assert!(r.conflicts.iter().any(|c| c.path == dest));
+            assert_eq!(
+                (
+                    r.moved_in_drive,
+                    r.uploaded,
+                    r.downloaded,
+                    r.removed,
+                    r.trashed
+                ),
+                (0, 0, 0, 0, 0)
+            );
+            assert!(f.drive.requests().is_empty());
+            assert!(f.drive.find("other", "Sub").is_none());
+            assert_eq!(f.drive.find("docs", "Sub").unwrap().id, saved.id);
+            assert_eq!(f.drive.find("sub", "inner").unwrap().id, child.id);
+            assert_eq!(f.drive.raw("child"), b"nested");
+            assert_eq!(fs::read(&private).unwrap(), b"nested");
+            assert!(dest.is_dir() && !dest.join("inner").exists());
+            assert_eq!(f.evidence("child").1, child);
+            assert_eq!(f.evidence("sub").1, saved);
+            assert!(f.state().pending(&owner).unwrap().is_empty());
+            assert!(
+                f.state()
+                    .unresolved(&owner)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.item.as_ref() == Some(&saved.id))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_mkdir_cannot_reassign_a_mapped_directory() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for late in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("docs", "existing", "A");
+        writable_share(&f, "other");
+        f.pass().await;
+        let (owner, saved) = f.evidence("existing");
+        let old = f.mapped("existing");
+        let dest = f.mapped("other").join("B");
+        fs::create_dir(&dest).unwrap();
+        let substitute = || {
+            fs::rename(&dest, f.tmp.path().join("unmapped")).unwrap();
+            fs::rename(&old, &dest).unwrap();
+            fs::create_dir(&old).unwrap();
+            fs::write(dest.join("private"), b"local only").unwrap();
+        };
+        if !late {
+            substitute();
+        }
+        let done = AtomicBool::new(false);
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if late && !done.swap(true, Ordering::SeqCst) {
+                    substitute();
+                }
+            })
+            .await
+            .unwrap();
+        for report in [r, f.pass().await] {
+            assert!(report.failures.is_empty() && report.conflicts.iter().any(|c| c.path == dest));
+            assert_eq!(
+                (
+                    report.moved_in_drive,
+                    report.uploaded,
+                    report.trashed,
+                    report.removed
+                ),
+                (0, 0, 0, 0)
+            );
+        }
+        assert_eq!(f.evidence("existing").1, saved);
+        assert!(f.drive.id_batches.lock().unwrap().is_empty() && f.drive.requests().is_empty());
+        assert_eq!(f.drive.find("docs", "A").unwrap().id, saved.id);
+        assert!(f.drive.find("other", "B").is_none());
+        assert_eq!(fs::read(dest.join("private")).unwrap(), b"local only");
+        assert!(f.state().pending(&owner).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_departing_folder_carries_its_own_subtree() {
+    private_volume!();
+    for (ancestor, parent) in [("aa", "zz"), ("zz", "aa")] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_folder("docs", ancestor, "Q")
+            .with_folder(ancestor, parent, "P")
+            .with_folder(parent, "inside", "B")
+            .with_content("inside", "leaf", "leaf", "bytes");
+        f.pass().await;
+        let dest = f.mapped("other").join("P");
+        fs::rename(f.mapped(parent), &dest).unwrap();
+        f.drive.rename(ancestor, "New");
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved,
+                r.moved_in_drive,
+                r.trashed,
+                r.removed,
+                r.uploaded,
+                r.downloaded
+            ),
+            (1, 1, 0, 0, 0, 0)
+        );
+        assert_eq!(f.drive.requests(), [("A".into(), "move", parent.into())]);
+        assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        assert_eq!(f.drive.find(parent, "B").unwrap().id.as_str(), "inside");
+        assert_eq!(f.mapped(ancestor), f.root.join("New"));
+        assert_eq!(f.mapped("leaf"), dest.join("B/leaf"));
+        assert_eq!(fs::read(f.mapped("leaf")).unwrap(), b"bytes");
+        for id in [parent, "inside", "leaf"] {
+            assert_eq!(f.evidence(id).1.selection.as_str(), "other");
+        }
+        assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, 1]);
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_restore_waits_for_verified_folder_cleanup() {
+    private_volume!();
+    use ports::Journal;
+    for occupied in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("docs", "empty", "Empty");
+        f.pass().await;
+        let folder = f.mapped("empty");
+        let file = f.evidence("sample").1;
+        fs::remove_file(f.mapped("sample")).unwrap();
+        f.drive.remove("empty");
+        f.drive.rename("sample", "Empty");
+        let first = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if occupied && folder.is_dir() {
+                    fs::write(folder.join("private"), b"private").unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        assert!(first.failures.is_empty());
+        assert_eq!(first.downloaded, 0);
+        if occupied {
+            assert!(first.conflicts.iter().any(|c| c.path == folder));
+            assert!(!f.pass().await.conflicts.is_empty());
+            assert_eq!(fs::read(folder.join("private")).unwrap(), b"private");
+            assert_eq!(f.evidence("sample").1, file);
+            assert!(
+                f.state()
+                    .unresolved(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.item == Some(DriveItemId::new("empty")))
+            );
+        } else {
+            assert!(!folder.exists() && first.conflicts.is_empty());
+            assert_eq!(f.pass().await.downloaded, 1);
+            f.check("sample", "Empty", b"first");
+            assert_move_only(&f.pass().await, 0);
+        }
+        assert!(f.drive.requests().is_empty());
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_switched_source_blocks_move_and_update() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for late in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        let sub = f.mapped("sub");
+        let saved = f.evidence("child").1;
+        let old = f.tmp.path().join("old");
+        let replace = || {
+            fs::rename(&sub, &old).unwrap();
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("inner"), b"new private version").unwrap();
+        };
+        // Plan an update in the late case too.
+        if late {
+            fs::write(sub.join("inner"), b"edited here").unwrap();
+        } else {
+            replace();
+        }
+        f.drive.move_to("child", "docs");
+        let attempted = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = attempted.clone();
+        *f.drive.before_session.lock().unwrap() =
+            Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        let done = AtomicBool::new(false);
+        let first = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if late && !done.swap(true, Ordering::SeqCst) {
+                    replace();
+                }
+            })
+            .await
+            .unwrap();
+        for r in [first, f.pass().await] {
+            assert!(r.failures.is_empty());
+            assert!(r.conflicts.iter().any(|c| c.path == sub.join("inner")));
+            assert_eq!(
+                (r.moved, r.uploaded, r.downloaded, r.removed, r.trashed),
+                (0, 0, 0, 0, 0)
+            );
+        }
+        assert!(!attempted.load(Ordering::SeqCst));
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.evidence("child").1, saved);
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&saved.id) && h.path == saved.path)
+        );
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert_eq!(fs::read(sub.join("inner")).unwrap(), b"new private version");
+        assert_eq!(
+            fs::read(old.join("inner")).unwrap(),
+            if late {
+                b"edited here".as_slice()
+            } else {
+                b"nested".as_slice()
+            }
+        );
+        assert!(!f.root.join("inner").exists());
+    }
+    let f = Fixture::new();
+    f.pass().await;
+    let edit = f.tmp.path().join("edit");
+    fs::write(&edit, b"atomic edit").unwrap();
+    fs::rename(edit, f.mapped("child")).unwrap();
+    f.drive.move_to("child", "docs");
+    let r = f.pass().await;
+    assert!(r.conflicts.is_empty());
+    assert_eq!((r.moved, r.uploaded), (1, 1));
+    f.check("child", "inner", b"atomic edit");
+    assert_move_only(&f.pass().await, 0);
+}
+
+#[tokio::test]
+async fn fs03_conflicted_drive_child_holds_outgoing_parent() {
+    private_volume!();
+    use ports::Journal;
+    use std::os::unix::fs::MetadataExt;
+    for incoming in [false, true] {
+        for same_metadata in [false, true] {
+            let mut f = two_selections().await;
+            f.drive = f.drive.with_folder("docs", "p", "P");
+            writable_share(&f, "other");
+            f.pass().await;
+            let (parent, id) = if incoming {
+                ("p", "sample")
+            } else {
+                ("sub", "child")
+            };
+            let saved = f.evidence(id).1;
+            let prior = f.evidence(parent).1;
+            let dest = f.mapped("other").join(if incoming { "P" } else { "Sub" });
+            let initial = f.mapped(id);
+            let local = if !same_metadata {
+                "private changes"
+            } else if incoming {
+                "other"
+            } else {
+                "edited"
+            };
+            fs::write(&initial, local).unwrap();
+            if same_metadata {
+                fs::File::open(&initial)
+                    .unwrap()
+                    .set_modified(saved.local_modified)
+                    .unwrap();
+            }
+            fs::rename(f.mapped(parent), &dest).unwrap();
+            let physical = if incoming {
+                f.drive.move_to(id, parent);
+                initial
+            } else {
+                dest.join("inner")
+            };
+            let relative = if incoming {
+                saved.path.clone()
+            } else {
+                f.evidence("other").1.path.join("Sub/inner")
+            };
+            f.drive.set_content(id, "remote edit");
+            f.drive = f.drive.with_content("docs", "free", "free", "independent");
+            for scan in 0..2 {
+                let r = f.pass().await;
+                assert!(r.conflicts.iter().any(|c| c.path == physical));
+                assert_eq!(
+                    (
+                        r.moved,
+                        r.moved_in_drive,
+                        r.trashed,
+                        r.removed,
+                        r.uploaded,
+                        r.downloaded
+                    ),
+                    (0, 0, 0, 0, 0, usize::from(scan == 0))
+                );
+                assert!(f.drive.requests().is_empty());
+                assert_eq!(f.drive.raw(id), b"remote edit");
+                assert_eq!(fs::read(&physical).unwrap(), local.as_bytes());
+                assert_eq!(fs::read(f.mapped("free")).unwrap(), b"independent");
+                assert_eq!(f.evidence(id).1, saved);
+                assert_eq!(f.evidence(parent).1, prior);
+                assert!(
+                    f.drive
+                        .find("other", dest.file_name().unwrap().to_str().unwrap())
+                        .is_none()
+                );
+                let holds = f.state().unresolved(&f.owner.id).unwrap();
+                assert!(holds.iter().any(|h| h.item.as_ref() == Some(&saved.id)
+                    && h.path == relative
+                    && h.reason == "local-version"
+                    && h.inode == fs::metadata(&physical).unwrap().ino()
+                    && h.digest.is_some()));
+                assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_late_file_exchange_cannot_rebind_the_moving_id() {
+    private_volume!();
+    late_exchange(false).await;
+}
+
+#[tokio::test]
+async fn fs03_inherited_move_cannot_rebind_a_child_update() {
+    private_volume!();
+    late_exchange(true).await;
+}
+
+async fn late_exchange(folder: bool) {
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for swap in [false, true] {
+        let f = if folder {
+            two_selections().await
+        } else {
+            Fixture::new()
+        };
+        f.pass().await;
+        let child = f.evidence("child").1;
+        let sample = f.evidence("sample").1;
+        let from = f.mapped("child");
+        let other = f.mapped("sample");
+        let aside = f.tmp.path().join("aside");
+        fs::write(&from, b"edited child").unwrap();
+        let parent = f.evidence("sub").1;
+        if folder {
+            f.drive.move_to("sub", "other");
+        } else {
+            f.drive.move_to("child", "docs");
+        }
+        let attempted = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = attempted.clone();
+        *f.drive.before_session.lock().unwrap() =
+            Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        let done = AtomicBool::new(false);
+        let first = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if !done.swap(true, Ordering::SeqCst) {
+                    fs::rename(&from, &aside).unwrap();
+                    fs::rename(&other, &from).unwrap();
+                    if swap {
+                        fs::rename(&aside, &other).unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        for r in [first, f.pass().await] {
+            assert!(r.failures.is_empty() && r.conflicts.iter().any(|c| c.path == from));
+            assert_eq!(
+                (r.moved, r.uploaded, r.downloaded, r.removed, r.trashed),
+                (0, 0, 0, 0, 0)
+            );
+        }
+        assert!(f.drive.requests().is_empty() && !attempted.load(Ordering::SeqCst));
+        assert_eq!(f.evidence("child").1, child);
+        assert_eq!(f.evidence("sub").1, parent);
+        if folder {
+            assert!(!f.mapped("other").join("Sub").exists());
+            assert!(
+                f.state()
+                    .unresolved(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.path == child.path
+                        && h.item.as_ref() == Some(&child.id)
+                        && h.reason == "local-version")
+            );
+        }
+        assert_eq!(f.evidence("sample").1, sample);
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert_eq!(fs::read(from).unwrap(), b"first");
+        assert_eq!(
+            fs::read(if swap { other } else { aside }).unwrap(),
+            b"edited child"
+        );
+        assert!(!f.root.join("inner").exists());
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_renamed_conflicting_member_holds_its_drive_parent() {
+    private_volume!();
+    use ports::Journal;
+    use std::os::unix::fs::MetadataExt;
+    for incoming in [true, false] {
+        for same in [false, true] {
+            let mut f = two_selections().await;
+            f.drive = f.drive.with_folder("docs", "p", "P");
+            writable_share(&f, "other");
+            f.pass().await;
+            let (parent, id) = if incoming {
+                ("p", "sample")
+            } else {
+                ("sub", "child")
+            };
+            let saved = f.evidence(id).1;
+            let prior = f.evidence(parent).1;
+            let physical = f.root.join("private");
+            let local = if !same {
+                "local version"
+            } else if incoming {
+                "other"
+            } else {
+                "edited"
+            };
+            fs::rename(f.mapped(id), &physical).unwrap();
+            fs::write(&physical, local).unwrap();
+            if same {
+                fs::File::open(&physical)
+                    .unwrap()
+                    .set_modified(saved.local_modified)
+                    .unwrap();
+            }
+            let name = if incoming { "P" } else { "Sub" };
+            fs::rename(f.mapped(parent), f.mapped("other").join(name)).unwrap();
+            if incoming {
+                f.drive.move_to(id, parent);
+            }
+            f.drive.set_content(id, "remote edit");
+            let path = f.evidence("docs").1.path.join("private");
+            for _ in 0..2 {
+                let r = f.pass().await;
+                assert!(r.conflicts.iter().any(|c| c.path == physical));
+                assert_eq!(
+                    (
+                        r.moved,
+                        r.moved_in_drive,
+                        r.trashed,
+                        r.removed,
+                        r.uploaded,
+                        r.downloaded
+                    ),
+                    (0, 0, 0, 0, 0, 0)
+                );
+                assert!(f.drive.requests().is_empty() && f.drive.find("other", name).is_none());
+                assert_eq!(f.evidence(parent).1, prior);
+                assert_eq!(f.evidence(id).1, saved);
+                assert_eq!(f.drive.raw(id), b"remote edit");
+                assert_eq!(fs::read(&physical).unwrap(), local.as_bytes());
+                let holds = f.state().unresolved(&f.owner.id).unwrap();
+                assert!(holds.iter().any(|h| h.item.as_ref() == Some(&saved.id)
+                    && h.path == path
+                    && h.reason == "local-version"
+                    && h.inode == fs::metadata(&physical).unwrap().ino()
+                    && h.digest.is_some()));
+                assert!(
+                    holds
+                        .iter()
+                        .all(|h| h.path != path || h.item.as_ref() == Some(&saved.id))
+                );
+                assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_outgoing_folder_rechecks_current_members() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for case in ["file", "parent", "late", "ambiguous"] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_folder("sub", "deep", "Deep")
+            .with_content("deep", "leaf", "leaf", "old");
+        writable_share(&f, "other");
+        f.pass().await;
+        let saved = f.evidence("leaf").1;
+        let prior = f.evidence("sub").1;
+        let dest = f.mapped("other").join("Sub");
+        fs::rename(f.mapped("sub"), &dest).unwrap();
+        let physical = dest.join("Deep/leaf");
+        fs::write(&physical, b"local edit").unwrap();
+        if case == "file" || case == "parent" {
+            f.drive.set_content("leaf", "remote edit");
+            if case == "file" {
+                f.drive
+                    .observed_coordinates("leaf", "leaf", &["deep", "outside"]);
+            } else {
+                f.drive
+                    .observed_coordinates("deep", "Deep", &["sub", "outside"]);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let first = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if !done.swap(true, Ordering::SeqCst) {
+                    if case == "late" {
+                        f.drive.set_content("leaf", "remote edit");
+                    }
+                    if case == "ambiguous" {
+                        f.drive
+                            .observed_coordinates("deep", "Deep", &["sub", "outside"]);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        for r in [first, f.pass().await] {
+            assert!(r.failures.is_empty() && !r.conflicts.is_empty());
+            assert_eq!(
+                (
+                    r.moved_in_drive,
+                    r.trashed,
+                    r.removed,
+                    r.uploaded,
+                    r.downloaded
+                ),
+                (0, 0, 0, 0, 0)
+            );
+        }
+        assert_eq!(f.evidence("leaf").1, saved);
+        assert_eq!(f.evidence("sub").1, prior);
+        assert!(f.drive.requests().is_empty() && f.drive.find("other", "Sub").is_none());
+        assert_eq!(fs::read(&physical).unwrap(), b"local edit");
+        let holds = f.state().unresolved(&f.owner.id).unwrap();
+        if case != "ambiguous" {
+            assert_eq!(f.drive.raw("leaf"), b"remote edit");
+            assert!(holds.iter().any(|h| h.item.as_ref() == Some(&saved.id)
+                && h.path == f.evidence("other").1.path.join("Sub/Deep/leaf")
+                && h.digest.is_some()));
+        } else {
+            assert_eq!(f.drive.raw("leaf"), b"old");
+            assert!(!holds.is_empty());
+        }
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_displaced_member_is_verified_before_sharing() {
+    private_volume!();
+    use ports::Journal;
+    for edited in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("docs", "p", "P");
+        writable_share(&f, "other");
+        f.pass().await;
+        let saved = f.evidence("sample").1;
+        let physical = f.root.join("private");
+        fs::rename(f.mapped("sample"), &physical).unwrap();
+        if edited {
+            fs::write(&physical, b"other").unwrap();
+            fs::File::open(&physical)
+                .unwrap()
+                .set_modified(saved.local_modified)
+                .unwrap();
+        }
+        let dest = f.mapped("other").join("P");
+        fs::rename(f.mapped("p"), &dest).unwrap();
+        f.drive.move_to("sample", "p");
+        let r = f.pass().await;
+        assert_eq!(
+            (r.uploaded, r.downloaded, r.removed, r.trashed),
+            (0, 0, 0, 0)
+        );
+        if edited {
+            for pass in [r, f.pass().await] {
+                assert!(pass.conflicts.iter().any(|c| c.path == physical));
+                assert_eq!((pass.moved, pass.moved_in_drive), (0, 0));
+            }
+            assert!(f.drive.requests().is_empty() && f.drive.find("other", "P").is_none());
+            assert_eq!(f.evidence("sample").1, saved);
+            assert_eq!(fs::read(&physical).unwrap(), b"other");
+            assert!(
+                f.state()
+                    .unresolved(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.item.as_ref() == Some(&saved.id)
+                        && h.path.ends_with("Docs/private")
+                        && h.digest.is_some())
+            );
+        } else {
+            assert!(r.conflicts.is_empty());
+            assert_eq!((r.moved, r.moved_in_drive), (1, 1));
+            assert_eq!(f.mapped("sample"), dest.join("résumé.txt"));
+            assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+            assert_move_only(&f.pass().await, 0);
+        }
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_new_members_checked_before_sharing() {
+    private_volume!();
+    use ports::Journal;
+    for local in ["none", "provider", "local", "folder"] {
+        let mut f = two_selections().await;
+        writable_share(&f, "other");
+        f.pass().await;
+        let saved = f.evidence("sub").1;
+        let dest = f.mapped("other").join("Sub");
+        fs::rename(f.mapped("sub"), &dest).unwrap();
+        let physical = dest.join("private");
+        f.drive = f
+            .drive
+            .with_content("sub", "incoming", "private", "provider");
+        match local {
+            "none" => (),
+            "folder" => fs::create_dir(&physical).unwrap(),
+            bytes => fs::write(&physical, bytes).unwrap(),
+        }
+        let r = f.pass().await;
+        assert_eq!((r.uploaded, r.trashed, r.removed, r.moved), (0, 0, 0, 0));
+        if matches!(local, "local" | "folder") {
+            for pass in [r, f.pass().await] {
+                assert!(pass.conflicts.iter().any(|c| c.path == physical));
+                assert_eq!((pass.moved_in_drive, pass.downloaded), (0, 0));
+            }
+            assert!(f.drive.requests().is_empty() && f.drive.find("other", "Sub").is_none());
+            assert_eq!(f.evidence("sub").1, saved);
+            let key = if local == "folder" {
+                assert!(physical.is_dir());
+                "type-clash"
+            } else {
+                assert_eq!(fs::read(&physical).unwrap(), b"local");
+                "local-version"
+            };
+            assert!(f.state().unresolved(&f.owner.id).unwrap().iter().any(|h| {
+                h.item.as_ref().is_some_and(|id| id.as_str() == "incoming")
+                    && h.path.ends_with("Other/Sub/private")
+                    && h.reason == key
+            }));
+        } else {
+            assert!(r.conflicts.is_empty());
+            assert_eq!(
+                (r.moved_in_drive, r.downloaded),
+                (1, usize::from(local == "none"))
+            );
+            assert_eq!(f.mapped("incoming"), physical);
+            assert_eq!(f.evidence("incoming").1.selection.as_str(), "other");
+            assert_eq!(fs::read(&physical).unwrap(), b"provider");
+            assert_move_only(&f.pass().await, 0);
+        }
+        assert_eq!(f.drive.raw("incoming"), b"provider");
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_folder_waits_for_a_free_member_destination() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for outgoing in [false, true] {
+        for directory in [false, true] {
+            let mut f = two_selections().await;
+            writable_share(&f, "other");
+            f.pass().await;
+            let parent = f.evidence("sub").1;
+            let saved = f.evidence("child").1;
+            let old = f.mapped("sub");
+            let dest = f.mapped("other").join("Sub");
+            let local = if outgoing {
+                fs::rename(&old, &dest).unwrap();
+                &dest
+            } else {
+                f.drive.move_to("sub", "other");
+                &old
+            };
+            f.drive.rename("child", "private");
+            let disputed = local.join("private");
+            if directory {
+                fs::create_dir(&disputed).unwrap();
+            }
+            let done = AtomicBool::new(false);
+            let first =
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .execute(&f.owner, &SyncOptions::default(), &|_| {
+                        if !directory && !done.swap(true, Ordering::SeqCst) {
+                            fs::write(&disputed, b"local").unwrap();
+                        }
+                    })
+                    .await
+                    .unwrap();
+            assert!(
+                first.failures.is_empty() && first.conflicts.iter().any(|c| c.path == disputed)
+            );
+            assert_eq!(
+                (
+                    first.moved,
+                    first.moved_in_drive,
+                    first.downloaded,
+                    first.uploaded
+                ),
+                (0, 0, 0, 0)
+            );
+            assert!(
+                f.state()
+                    .unresolved(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.item.as_ref() == Some(&saved.id)
+                        && h.path.ends_with("Sub/private")
+                        && h.reason
+                            == if directory {
+                                "type-clash"
+                            } else {
+                                "local-version"
+                            })
+            );
+            f.drive = f.drive.with_content("docs", "free", "free", "independent");
+            let second = f.pass().await;
+            assert_eq!(
+                (
+                    second.moved,
+                    second.moved_in_drive,
+                    second.downloaded,
+                    second.uploaded
+                ),
+                (0, 0, 1, 0)
+            );
+            assert!(!second.conflicts.is_empty());
+            assert_eq!(fs::read(f.mapped("free")).unwrap(), b"independent");
+            assert!(
+                f.drive.requests().is_empty() && f.state().pending(&f.owner.id).unwrap().is_empty()
+            );
+            assert_eq!(f.evidence("sub").1, parent);
+            assert_eq!(f.evidence("child").1, saved);
+            assert_eq!(fs::read(local.join("inner")).unwrap(), b"nested");
+            if directory {
+                assert!(disputed.is_dir());
+            } else {
+                assert_eq!(fs::read(&disputed).unwrap(), b"local");
+            }
+            assert_eq!(f.drive.raw("child"), b"nested");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_incoming_file_requires_its_original_source_route() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for late in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_folder("docs", "p", "P");
+        writable_share(&f, "other");
+        f.pass().await;
+        let saved = f.evidence("child").1;
+        let parent = f.evidence("p").1;
+        let sub = f.mapped("sub");
+        let from = f.mapped("child");
+        let aside = f.tmp.path().join("old-parent");
+        let exchange = || {
+            fs::rename(&sub, &aside).unwrap();
+            fs::create_dir(&sub).unwrap();
+            fs::rename(aside.join("inner"), &from).unwrap();
+        };
+        fs::rename(f.mapped("p"), f.mapped("other").join("P")).unwrap();
+        f.drive.move_to("child", "p");
+        if !late {
+            exchange();
+        }
+        let done = AtomicBool::new(false);
+        let first = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if late && !done.swap(true, Ordering::SeqCst) {
+                    exchange();
+                }
+            })
+            .await
+            .unwrap();
+        for r in [first, f.pass().await] {
+            assert!(r.failures.is_empty() && !r.conflicts.is_empty());
+            assert_eq!(
+                (
+                    r.moved,
+                    r.moved_in_drive,
+                    r.trashed,
+                    r.removed,
+                    r.uploaded,
+                    r.downloaded
+                ),
+                (0, 0, 0, 0, 0, 0)
+            );
+        }
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.evidence("p").1, parent);
+        assert_eq!(f.evidence("child").1, saved);
+        assert_eq!(fs::read(from).unwrap(), b"nested");
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&saved.id) && h.path == saved.path)
+        );
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_shared_parent_accepts_a_verified_child_swap() {
+    private_volume!();
+    let mut f = two_selections().await;
+    f.drive = f.drive.with_content("sub", "second", "sibling", "two");
+    writable_share(&f, "other");
+    f.pass().await;
+    let dest = f.mapped("other").join("Sub");
+    fs::rename(f.mapped("sub"), &dest).unwrap();
+    f.drive.rename("child", "sibling");
+    f.drive.rename("second", "inner");
+    let r = f.pass().await;
+    assert!(r.conflicts.is_empty());
+    assert_eq!(
+        (
+            r.moved,
+            r.moved_in_drive,
+            r.uploaded,
+            r.downloaded,
+            r.removed,
+            r.trashed
+        ),
+        (2, 1, 0, 0, 0, 0)
+    );
+    assert_eq!(f.drive.requests(), [("A".into(), "move", "sub".into())]);
+    for (id, name, bytes) in [("child", "sibling", "nested"), ("second", "inner", "two")] {
+        assert_eq!(f.mapped(id), dest.join(name));
+        assert_eq!(fs::read(f.mapped(id)).unwrap(), bytes.as_bytes());
+        assert_eq!(f.drive.find("sub", name).unwrap().id.as_str(), id);
+    }
+    assert_move_only(&f.pass().await, 0);
+}
+
+fn assert_creation_tags(f: &Fixture, id: &DriveItemId) {
+    use revolution_drive_application::mass_changes::{Change, MassFile, Observation, merge};
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join("profile/installation.json")).unwrap())
+            .unwrap();
+    let events: Vec<Observation> = serde_json::from_value(record["observations"].clone()).unwrap();
+    let file = MassFile::item("root", id).unwrap();
+    let wanted = merge(
+        &[],
+        &f.owner.id,
+        &[(file.clone(), Change::Move), (file, Change::Addition)],
+        0,
+    )
+    .unwrap();
+    for (tag, kind, _) in wanted {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(key, code, _)| *key == tag && *code == kind)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn fs03_new_members_count_once_before_the_folder_moves() {
+    private_volume!();
+    for (outgoing, create) in [(true, false), (false, false), (false, true)] {
+        for total in [199, 200] {
+            let mut f = two_selections().await;
+            f.pass().await;
+            let old = f.mapped("sub");
+            let dest = f.mapped("other").join("Sub");
+            for n in 1..total {
+                let name = format!("member-{n}");
+                if !create || n != 2 {
+                    f.drive = f.drive.with_content("sub", &name, &name, "same");
+                }
+                fs::write(old.join(&name), b"same").unwrap();
+            }
+            if outgoing {
+                fs::rename(&old, &dest).unwrap();
+            } else {
+                f.drive.move_to("sub", "other");
+            }
+            let counts = if total == 200 {
+                let counts = blocked_mirror(&f).await;
+                assert_eq!(old.exists(), !outgoing);
+                assert_eq!(dest.exists(), outgoing);
+                let db = rusqlite::Connection::open_with_flags(
+                    f.tmp.path().join("profile/state.sqlite3"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let writes: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM operations WHERE intent IN ('move','move-local','create')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(writes, 0);
+                counts
+            } else {
+                let r = f.pass().await;
+                assert!(r.conflicts.is_empty());
+                assert_eq!(
+                    (r.moved, r.moved_in_drive, r.uploaded, r.downloaded),
+                    (
+                        usize::from(!outgoing),
+                        usize::from(outgoing),
+                        usize::from(create),
+                        0
+                    )
+                );
+                assert_eq!(f.mapped("member-1"), dest.join("member-1"));
+                assert_eq!(f.evidence("member-1").1.selection.as_str(), "other");
+                assert_eq!(
+                    f.drive.find("sub", "member-1").unwrap().id.as_str(),
+                    "member-1"
+                );
+                assert_eq!(fs::read(f.mapped("member-1")).unwrap(), b"same");
+                let counts = observed_counts(&f);
+                assert_move_only(&f.pass().await, 0);
+                assert_eq!(observed_counts(&f).categories, counts.categories);
+                if create {
+                    let new = f.drive.find("sub", "member-2").unwrap();
+                    assert_eq!(f.mapped(new.id.as_str()), dest.join("member-2"));
+                    assert_eq!(f.drive.raw(new.id.as_str()), b"same");
+                    assert_creation_tags(&f, &new.id);
+                    assert_eq!(f.drive.requests(), [("A".into(), "create", "sub".into())]);
+                }
+                counts
+            };
+            assert_eq!(counts.total(), total);
+            assert_eq!(counts.by_rule, [total, 0, 0, 0, 0]);
+            assert_eq!(counts.categories, [total - 1, 0, 0, 0, 0, total]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_departing_owner_must_be_able_to_release_the_name() {
+    private_volume!();
+    use ports::Journal;
+    for obstacle in ["empty", "file", "directory"] {
+        let f = two_selections().await;
+        writable_share(&f, "other");
+        f.pass().await;
+        let child = f.evidence("child").1;
+        let sample = f.evidence("sample").1;
+        let parent = f.evidence("sub").1;
+        let dest = f.mapped("other").join("Sub");
+        let target = f.root.join("private");
+        fs::rename(f.mapped("sub"), &dest).unwrap();
+        f.drive.move_to("child", "docs");
+        f.drive.rename("child", "private");
+        f.drive.move_to("sample", "sub");
+        f.drive.rename("sample", "inner");
+        match obstacle {
+            "file" => fs::write(&target, b"local").unwrap(),
+            "directory" => fs::create_dir(&target).unwrap(),
+            _ => (),
+        }
+        let first = f.pass().await;
+        if obstacle == "empty" {
+            assert!(first.conflicts.is_empty());
+            assert_eq!(
+                (
+                    first.moved,
+                    first.moved_in_drive,
+                    first.downloaded,
+                    first.uploaded
+                ),
+                (2, 1, 0, 0)
+            );
+            assert_eq!(f.mapped("child"), target);
+            assert_eq!(f.mapped("sample"), dest.join("inner"));
+            assert_eq!(fs::read(&target).unwrap(), b"nested");
+            assert_eq!(fs::read(dest.join("inner")).unwrap(), b"first");
+            assert_eq!(f.drive.requests(), [("A".into(), "move", "sub".into())]);
+            assert_move_only(&f.pass().await, 0);
+        } else {
+            for r in [first, f.pass().await] {
+                assert!(r.conflicts.iter().any(|c| c.path == target));
+                assert_eq!(
+                    (
+                        r.moved,
+                        r.moved_in_drive,
+                        r.uploaded,
+                        r.downloaded,
+                        r.removed,
+                        r.trashed
+                    ),
+                    (0, 0, 0, 0, 0, 0)
+                );
+            }
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(f.evidence("sub").1, parent);
+            assert_eq!(f.evidence("child").1, child);
+            assert_eq!(f.evidence("sample").1, sample);
+            assert_eq!(fs::read(dest.join("inner")).unwrap(), b"nested");
+            assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+            let holds = f.state().unresolved(&f.owner.id).unwrap();
+            assert_eq!(holds.len(), 1);
+            assert_eq!(holds[0].item.as_ref(), Some(&child.id));
+            assert!(holds[0].path.ends_with("Docs/private"));
+            if obstacle == "file" {
+                assert_eq!(fs::read(&target).unwrap(), b"local");
+                assert_eq!(holds[0].reason, "local-version");
+            } else {
+                assert!(target.is_dir());
+                assert_eq!(holds[0].reason, "type-clash");
+            }
+        }
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert_eq!(f.drive.raw("sample"), b"first");
+    }
+}
+
+#[tokio::test]
+async fn fs03_download_after_release_does_not_inherit_the_previous_copy() {
+    private_volume!();
+    for outgoing in [false, true] {
+        let mut f = two_selections().await;
+        f.pass().await;
+        let dest = f.mapped("other").join("Sub");
+        if outgoing {
+            fs::rename(f.mapped("sub"), &dest).unwrap();
+        } else {
+            f.drive.move_to("sub", "other");
+        }
+        f.drive.rename("child", "final");
+        f.drive = f.drive.with_content("sub", "new", "inner", "different");
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (r.moved, r.moved_in_drive, r.downloaded, r.uploaded),
+            (1 + usize::from(!outgoing), usize::from(outgoing), 1, 0)
+        );
+        assert_eq!(f.mapped("child"), dest.join("final"));
+        assert_eq!(f.mapped("new"), dest.join("inner"));
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+        assert_eq!(fs::read(f.mapped("new")).unwrap(), b"different");
+        let counts = observed_counts(&f);
+        assert_eq!(
+            counts.categories,
+            [1, 0, 0, 1, 0, 1 + usize::from(outgoing)]
+        );
+        assert_eq!(counts.by_rule, [2, 0, 0, 1, 0]);
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_late_cleanup_cannot_release_an_earlier_destination() {
+    private_volume!();
+    use ports::Journal;
+    for outgoing in [false, true] {
+        for missing in [false, true] {
+            let mut f = two_selections().await;
+            f.drive = f.drive.with_folder("sub", "empty", "Empty");
+            writable_share(&f, "other");
+            f.pass().await;
+            let sample = f.evidence("sample").1;
+            let parent = f.evidence("sub").1;
+            if missing {
+                fs::remove_file(f.mapped("sample")).unwrap();
+            }
+            let local = if outgoing {
+                let dest = f.mapped("other").join("Sub");
+                fs::rename(f.mapped("sub"), &dest).unwrap();
+                dest
+            } else {
+                f.drive.move_to("sub", "other");
+                f.mapped("sub")
+            };
+            let folder = local.join("Empty");
+            if !missing {
+                fs::write(folder.join("private"), b"local").unwrap();
+            }
+            f.drive.remove("empty");
+            f.drive.move_to("sample", "sub");
+            f.drive.rename("sample", "Empty");
+            for _ in 0..2 {
+                let r = f.pass().await;
+                assert!(!r.conflicts.is_empty());
+                assert_eq!(
+                    (
+                        r.moved,
+                        r.moved_in_drive,
+                        r.uploaded,
+                        r.downloaded,
+                        r.removed,
+                        r.trashed
+                    ),
+                    (0, 0, 0, 0, 0, 0)
+                );
+                assert!(f.drive.requests().is_empty() && folder.is_dir());
+                assert_eq!(f.evidence("sub").1, parent);
+                assert_eq!(f.evidence("sample").1, sample);
+                assert_eq!(f.drive.raw("sample"), b"first");
+                assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+                assert!(
+                    f.state()
+                        .unresolved(&f.owner.id)
+                        .unwrap()
+                        .iter()
+                        .any(|h| h.item.as_ref() == Some(&sample.id)
+                            && h.path.ends_with("Sub/Empty"))
+                );
+            }
+            if !missing {
+                assert_eq!(fs::read(folder.join("private")).unwrap(), b"local");
+                assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_incoming_parent_retains_the_renamed_child_conflict() {
+    private_volume!();
+    use ports::Journal;
+    use std::os::unix::fs::MetadataExt;
+    for same in [false, true] {
+        let mut f = two_selections().await;
+        f.pass().await;
+        let child = f.evidence("child").1;
+        let sub = f.evidence("sub").1;
+        let source = f.mapped("sub").join("private");
+        fs::rename(f.mapped("child"), &source).unwrap();
+        let local = if same {
+            "edited"
+        } else {
+            "different local bytes"
+        };
+        fs::write(&source, local).unwrap();
+        if same {
+            fs::File::open(&source)
+                .unwrap()
+                .set_modified(child.local_modified)
+                .unwrap();
+        }
+        f.drive.move_to("sub", "other");
+        f.drive.set_content("child", "remote edit");
+        let first = f.pass().await;
+        assert!(first.conflicts.iter().any(|c| c.path == source));
+        assert_eq!((first.moved, first.uploaded, first.downloaded), (0, 0, 0));
+        let before = f.state().unresolved(&f.owner.id).unwrap();
+        assert!(before.iter().any(|h| h.item.as_ref() == Some(&child.id)
+            && h.path == sub.path.join("private")
+            && h.inode == fs::metadata(&source).unwrap().ino()
+            && h.digest.is_some()
+            && h.reason == "local-version"));
+        let aside = f.tmp.path().join("saved");
+        fs::rename(&source, &aside).unwrap();
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let second = f.pass().await;
+        assert!(!second.conflicts.is_empty());
+        assert_eq!(
+            (
+                second.moved,
+                second.uploaded,
+                second.downloaded,
+                second.removed,
+                second.trashed
+            ),
+            (0, 0, 1, 0, 0)
+        );
+        assert_eq!(fs::read(f.mapped("free")).unwrap(), b"independent");
+        assert_eq!(fs::read(aside).unwrap(), local.as_bytes());
+        assert_eq!(f.drive.raw("child"), b"remote edit");
+        assert_eq!(f.evidence("sub").1, sub);
+        assert_eq!(f.evidence("child").1, child);
+        assert!(!f.mapped("child").exists() && !f.mapped("other").join("Sub").exists());
+        assert!(
+            f.drive.requests().is_empty() && f.state().pending(&f.owner.id).unwrap().is_empty()
+        );
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&child.id) && h.path == sub.path.join("private"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn fs03_late_aside_collision_stops_the_swap_before_sharing() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = two_selections().await;
+    f.drive = f.drive.with_content("sub", "second", "sibling", "two");
+    writable_share(&f, "other");
+    f.pass().await;
+    let dest = f.mapped("other").join("Sub");
+    fs::rename(f.mapped("sub"), &dest).unwrap();
+    f.drive.rename("child", "sibling");
+    f.drive.rename("second", "inner");
+    let aside = dest.join(".revolution-drive-move-child");
+    let done = AtomicBool::new(false);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            if !done.swap(true, Ordering::SeqCst) {
+                fs::write(&aside, b"later").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert!(r.failures.is_empty() && r.conflicts.iter().any(|c| c.path == aside));
+    assert_eq!(
+        (r.moved, r.moved_in_drive, r.uploaded, r.downloaded),
+        (0, 0, 0, 0)
+    );
+    assert!(f.drive.requests().is_empty() && f.state().pending(&f.owner.id).unwrap().is_empty());
+    assert_eq!(fs::read(aside).unwrap(), b"later");
+    assert_eq!(fs::read(dest.join("inner")).unwrap(), b"nested");
+    assert_eq!(fs::read(dest.join("sibling")).unwrap(), b"two");
+}
+
+#[tokio::test]
+async fn fs03_displaced_third_owner_keeps_its_saved_slot() {
+    private_volume!();
+    use ports::Journal;
+    for blocked in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f
+            .drive
+            .with_content("docs", "third", "private", "third bytes");
+        writable_share(&f, "other");
+        f.pass().await;
+        let dest = f.mapped("other").join("Sub");
+        let mine = f.root.join("mine");
+        let target = f.root.join("blocked");
+        let saved = f.evidence("third").1;
+        fs::rename(f.mapped("sub"), &dest).unwrap();
+        fs::rename(f.mapped("third"), &mine).unwrap();
+        f.drive.rename("third", "blocked");
+        f.drive.move_to("child", "docs");
+        f.drive.rename("child", "private");
+        f.drive.move_to("sample", "sub");
+        f.drive.rename("sample", "inner");
+        if blocked {
+            fs::write(&target, b"existing").unwrap();
+        }
+        let r = f.pass().await;
+        if blocked {
+            assert!(r.conflicts.iter().any(|c| c.path == target));
+            assert_eq!(
+                (r.moved, r.moved_in_drive, r.uploaded, r.downloaded),
+                (0, 0, 0, 0)
+            );
+            assert!(!f.pass().await.conflicts.is_empty());
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(fs::read(&target).unwrap(), b"existing");
+            assert_eq!(fs::read(&mine).unwrap(), b"third bytes");
+            assert_eq!(f.evidence("third").1, saved);
+            assert!(f.state().unresolved(&f.owner.id).unwrap().iter().any(|h|h.item.as_ref()==Some(&saved.id) && h.path.ends_with("Docs/blocked")));
+        } else {
+            assert!(r.conflicts.is_empty());
+            assert_eq!((r.moved, r.moved_in_drive), (3, 1));
+            assert_eq!(f.mapped("third"), target);
+            assert_eq!(fs::read(target).unwrap(), b"third bytes");
+            assert_eq!(fs::read(f.root.join("private")).unwrap(), b"nested");
+            assert_eq!(fs::read(dest.join("inner")).unwrap(), b"first");
+            assert_move_only(&f.pass().await, 0);
+        }
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_changed_shortcut_cannot_promise_a_release() {
+    private_volume!();
+    let mut f = two_selections().await;
+    f.drive = f.drive.with_item(
+        "sub",
+        "native",
+        "Note",
+        revolution_drive_domain::ItemKind::GoogleDoc {
+            url: "https://example.invalid/document".into(),
+        },
+    );
+    writable_share(&f, "other");
+    f.pass().await;
+    let original = f.mapped("native");
+    let name = original.file_name().unwrap().to_str().unwrap();
+    let bytes = fs::read(&original).unwrap();
+    fs::File::open(&original)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let dest = f.mapped("other").join("Sub");
+    fs::rename(f.mapped("sub"), &dest).unwrap();
+    f.drive.remove("native");
+    f.drive.move_to("sample", "sub");
+    f.drive.rename("sample", name);
+    let r = f.pass().await;
+    assert!(!r.conflicts.is_empty());
+    assert_eq!(
+        (
+            r.moved,
+            r.moved_in_drive,
+            r.uploaded,
+            r.downloaded,
+            r.removed
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(fs::read(dest.join(name)).unwrap(), bytes);
+    assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+}
+
+#[tokio::test]
+async fn fs03_renamed_child_keeps_remote_deletion_after_parent_move() {
+    private_volume!();
+    use ports::Journal;
+    for outgoing in [false, true] {
+        for same in [false, true] {
+            let mut f = two_selections().await;
+            f.pass().await;
+            let (owner, child) = f.evidence("child");
+            let private = f.mapped("sub").join("private");
+            let dest = f.mapped("other").join("Sub");
+            fs::rename(f.mapped("child"), &private).unwrap();
+            let bytes = if same {
+                "edited"
+            } else {
+                "different local bytes"
+            };
+            fs::write(&private, bytes).unwrap();
+            if same {
+                fs::File::open(&private)
+                    .unwrap()
+                    .set_modified(child.local_modified)
+                    .unwrap();
+            }
+            if outgoing {
+                fs::rename(f.mapped("sub"), &dest).unwrap();
+            } else {
+                f.drive.move_to("sub", "other");
+            }
+            f.drive.remove("child");
+            let path = if outgoing {
+                dest.join("private")
+            } else {
+                private
+            };
+            let parent = f.evidence("sub").1;
+            let first = f.pass().await;
+            let row = f.evidence("child").1;
+            assert_eq!(f.evidence("sub").1, parent);
+            assert_eq!(row, child);
+            let conflict_path = if outgoing {
+                f.evidence("other").1.path.join("Sub/private")
+            } else {
+                row.path.with_file_name("private")
+            };
+            let held = |f: &Fixture| {
+                f.state()
+                    .unresolved(&owner)
+                    .unwrap()
+                    .into_iter()
+                    .find(|h| {
+                        h.item.as_ref() == Some(&child.id)
+                            && h.path == conflict_path
+                            && h.reason == "remote-deletion"
+                    })
+                    .unwrap()
+            };
+            let before = held(&f);
+            assert!(before.inode == child.local_inode && before.digest.is_some());
+            let aside = f.tmp.path().join("saved");
+            fs::rename(&path, &aside).unwrap();
+            f.drive = f.drive.with_content("docs", "free", "free", "independent");
+            for (r, downloads) in [(first, 0), (f.pass().await, 1)] {
+                assert!(r.conflicts.iter().any(|c|c.path==path && c.reason==revolution_drive_application::use_cases::ConflictReason::RemoteDeletion));
+                assert_eq!(
+                    (
+                        r.moved,
+                        r.moved_in_drive,
+                        r.uploaded,
+                        r.downloaded,
+                        r.removed,
+                        r.trashed
+                    ),
+                    (0, 0, 0, downloads, 0, 0)
+                );
+            }
+            assert_eq!(held(&f).digest, before.digest);
+            f.check("free", "free", b"independent");
+            assert_eq!(f.evidence("child").1, row);
+            assert!(!f.mapped("child").exists() && !path.exists());
+            assert_eq!(fs::read(aside).unwrap(), bytes.as_bytes());
+            assert!(
+                f.drive.find("sub", "private").is_none() && f.drive.find("sub", "inner").is_none()
+            );
+            assert!(f.drive.requests().is_empty());
+            assert!(f.state().pending(&owner).unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_incoming_folder_can_restore_a_chain_of_absent_files() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for late in [false, true] {
+        let mut f = two_selections().await;
+        f.drive = f.drive.with_content("sub", "second", "beta", "two");
+        f.pass().await;
+        let parent = f.mapped("sub");
+        let beta = f.mapped("second");
+        let old = f.evidence("second").1;
+        fs::remove_file(f.mapped("child")).unwrap();
+        fs::remove_file(&beta).unwrap();
+        f.drive.move_to("sub", "other");
+        f.drive.rename("child", "beta");
+        f.drive.rename("second", "gamma");
+        let done = AtomicBool::new(false);
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                if late && !done.swap(true, Ordering::SeqCst) {
+                    fs::write(&beta, b"late").unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        assert!(r.failures.is_empty() && f.drive.requests().is_empty());
+        assert_eq!((r.removed, r.trashed, r.uploaded), (0, 0, 0));
+        if late {
+            assert!(!r.conflicts.is_empty());
+            assert_eq!((r.moved, r.downloaded), (0, 0));
+            assert_eq!(fs::read(&beta).unwrap(), b"late");
+            assert_eq!(f.mapped("sub"), parent);
+            assert_eq!(f.evidence("second").1, old);
+            assert!(!f.pass().await.conflicts.is_empty());
+        } else {
+            let dest = f.mapped("other").join("Sub");
+            assert!(r.conflicts.is_empty());
+            assert_eq!((r.moved, r.downloaded), (1, 2));
+            assert_eq!(f.mapped("sub"), dest);
+            assert!(!parent.exists() && !dest.join("inner").exists());
+            for (id, name, content) in [("child", "beta", "nested"), ("second", "gamma", "two")] {
+                assert_eq!(f.mapped(id), dest.join(name));
+                assert_eq!(fs::read(f.mapped(id)).unwrap(), content.as_bytes());
+                assert_eq!(f.evidence(id).1.selection.as_str(), "other");
+            }
+            assert_move_only(&f.pass().await, 0);
+        }
+        assert!(
+            f.drive.requests().is_empty() && f.state().pending(&f.owner.id).unwrap().is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn fs03_parent_and_file_renames_keep_a_local_only_edit() {
+    private_volume!();
+    use ports::Journal;
+    for edited in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("child");
+        if edited {
+            let fresh = f.tmp.path().join("fresh");
+            fs::write(&fresh, b"local edit").unwrap();
+            fs::rename(fresh, &path).unwrap();
+        } else {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        f.drive.rename("sub", "Renamed");
+        f.drive.rename("child", "received");
+        let r = f.pass().await;
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            (
+                r.moved,
+                r.moved_in_drive,
+                r.uploaded,
+                r.downloaded,
+                r.removed,
+                r.trashed
+            ),
+            (2, 0, usize::from(edited), 0, 0, 0)
+        );
+        let content = if edited { "local edit" } else { "nested" };
+        f.check("child", "Renamed/received", content.as_bytes());
+        assert_eq!(f.drive.raw("child"), content.as_bytes());
+        assert!(!path.exists());
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        assert_move_only(&f.pass().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs03_missing_swap_has_durable_conflicts() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_content("docs", "one", "x", "first")
+        .with_content("docs", "two", "z", "second");
+    f.pass().await;
+    let rows = [f.evidence("one").1, f.evidence("two").1];
+    let downloads = f.drive.download_calls.load(Ordering::SeqCst);
+    fs::remove_file(f.mapped("one")).unwrap();
+    fs::remove_file(f.mapped("two")).unwrap();
+    f.drive.rename("one", "z");
+    f.drive.rename("two", "x");
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert_eq!(report.conflicts.len(), 2);
+        let holds = f.state().unresolved(&f.owner.id).unwrap();
+        assert_eq!(holds.len(), 2);
+        for row in &rows {
+            assert_eq!(f.evidence(row.id.as_str()).1, *row);
+            assert!(holds.iter().any(|h| h.item.as_ref() == Some(&row.id)
+                && h.path == row.path
+                && h.reason == "local-version"));
+            assert!(
+                report
+                    .conflicts
+                    .iter()
+                    .any(|c| c.path == f.mapped(row.id.as_str()))
+            );
+            assert!(!f.mapped(row.id.as_str()).exists());
+        }
+        assert_eq!(f.drive.raw("one"), b"first");
+        assert_eq!(f.drive.raw("two"), b"second");
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), downloads);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(
+            (
+                report.downloaded,
+                report.uploaded,
+                report.removed,
+                report.trashed
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn fs03_next_rename_uses_the_verified_destination_selection() {
+    private_volume!();
+    use ports::Journal;
+    for displaced in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("root", "other", "Other");
+        ChangeSelection::new(&f.tokens(), &f.drive, &f.settings, &Filesystem, &f.state())
+            .select(&f.owner, &DriveItemId::new("other"))
+            .await
+            .unwrap();
+        f.pass().await;
+        let other = f.mapped("other");
+        let target = other.join("first.txt");
+        if displaced {
+            fs::rename(f.mapped("sample"), f.root.join("Sub/local")).unwrap();
+        }
+        f.drive.move_to("sample", "other");
+        f.drive.rename("sample", "first.txt");
+        assert_move_only(&f.pass().await, 1);
+        assert_eq!(f.mapped("sample"), target);
+        assert_eq!(f.evidence("sample").1.selection.as_str(), "other");
+        fs::rename(target, other.join("second.txt")).unwrap();
+        let report = f.pass().await;
+        assert_eq!(report.moved_in_drive, 1);
+        assert!(report.conflicts.is_empty());
+        assert_move_only(&f.pass().await, 0);
+        assert_eq!(
+            f.drive.find("other", "second.txt").unwrap().id.as_str(),
+            "sample"
+        );
+        assert_eq!(f.mapped("sample"), other.join("second.txt"));
+        assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        assert_eq!(f.drive.requests(), [("A".into(), "move", "sample".into())]);
+    }
+}
+
+#[tokio::test]
+async fn fs03_missing_local_entry_does_not_release_a_mapped_destination() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_content("docs", "one", "x", "first")
+        .with_content("docs", "two", "z", "second");
+    f.pass().await;
+    let one = f.evidence("one");
+    let two = f.evidence("two");
+    fs::remove_file(f.mapped("one")).unwrap();
+    fs::rename(f.mapped("two"), f.root.join("t")).unwrap();
+    f.drive.rename("one", "y");
+    f.drive.rename("two", "x");
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(!report.conflicts.is_empty());
+        assert_eq!((report.moved, report.removed, report.trashed), (0, 0, 0));
+        assert!(!f.root.join("x").exists());
+        assert_eq!(fs::read(f.root.join("t")).unwrap(), b"second");
+        assert_eq!(f.evidence("one"), one);
+        assert_eq!(f.evidence("two"), two);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_simultaneous_folder_swap_holds_the_dependent_upload() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "left", "Left")
+        .with_folder("docs", "right", "Right");
+    f.pass().await;
+    let left = f.evidence("left");
+    let right = f.evidence("right");
+    fs::write(f.root.join("Left/private"), b"local").unwrap();
+    for (from, to) in [("Left", "temp"), ("Right", "Left"), ("temp", "Right")] {
+        fs::rename(f.root.join(from), f.root.join(to)).unwrap();
+    }
+    f.drive.rename("left", "Right");
+    f.drive.rename("right", "Left");
+    for _ in 0..2 {
+        let report = f.pass().await;
+        assert!(!report.conflicts.is_empty());
+        assert_eq!(
+            (report.moved, report.uploaded, report.moved_in_drive),
+            (0, 0, 0)
+        );
+        assert_eq!(fs::read(f.root.join("Right/private")).unwrap(), b"local");
+        assert_eq!(f.evidence("left"), left);
+        assert_eq!(f.evidence("right"), right);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_reuse_waits_for_the_saved_path_in_either_id_order() {
+    private_volume!();
+    for id in ["a", "z"] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", id, "next", "second");
+        f.pass().await;
+        fs::rename(f.mapped("sample"), f.root.join("Sub/local")).unwrap();
+        f.drive.rename("sample", "final");
+        f.drive.rename(id, "résumé.txt");
+        f.drive = f
+            .drive
+            .with_folder("docs", "incoming", "next")
+            .with_content("incoming", "inside", "nested", "new");
+        f.drive.move_to("child", "incoming");
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty());
+        assert_eq!(
+            (report.moved, report.downloaded, report.uploaded),
+            (3, 1, 0)
+        );
+        f.check("child", "next/inner", b"nested");
+        f.check("sample", "final", b"first");
+        f.check(id, "résumé.txt", b"second");
+        f.check("inside", "next/nested", b"new");
+        assert_eq!(f.mapped("incoming"), f.root.join("next"));
+        assert_move_only(&f.pass().await, 0);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fs03_occupied_folder_target_never_authorizes_a_child_upload() {
+    private_volume!();
+    for replaced in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("docs", "left", "Left");
+        f.pass().await;
+        let left = f.evidence("left");
+        if replaced {
+            fs::rename(f.mapped("left"), f.root.join("Third")).unwrap();
+            fs::create_dir(f.root.join("Left")).unwrap();
+        }
+        fs::create_dir_all(f.root.join("Right/subfolder")).unwrap();
+        fs::write(f.root.join("Right/private"), b"local").unwrap();
+        f.drive.rename("left", "Right");
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert!(!report.conflicts.is_empty());
+            assert_eq!(
+                (report.moved, report.uploaded, report.moved_in_drive),
+                (0, 0, 0)
+            );
+            assert_eq!(fs::read(f.root.join("Right/private")).unwrap(), b"local");
+            assert_eq!(f.evidence("left"), left);
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs03_replaced_folder_stops_the_outgoing_move_before_dispatch() {
+    private_volume!();
+    let f = Fixture::new();
+    f.pass().await;
+    let folder = f.evidence("sub");
+    let child = f.evidence("child");
+    let to = f.root.join("Renamed");
+    let kept = f.tmp.path().join("kept");
+    fs::rename(f.mapped("sub"), &to).unwrap();
+    let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[], &|_| {
+            if !kept.exists() {
+                fs::rename(&to, &kept).unwrap();
+                fs::write(&to, b"local").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty());
+    assert!(report.conflicts.iter().any(|c| c.path == to));
+    assert_eq!(report.moved_in_drive, 0);
+    assert_eq!(f.evidence("sub"), folder);
+    assert_eq!(f.evidence("child"), child);
+    assert_eq!(fs::read(&to).unwrap(), b"local");
+    assert_eq!(fs::read(kept.join("inner")).unwrap(), b"nested");
+    assert!(f.drive.requests().is_empty());
+}
+
 #[tokio::test]
 async fn fs04_atomic_save() {
     private_volume!();
@@ -229,6 +3829,9 @@ async fn fs04_atomic_save() {
         [("A".into(), "update", "sample".into())]
     );
     f.idle().await;
+    let counts = observed_counts(&f);
+    assert_eq!(counts.categories, [0, 1, 0, 0, 0, 0]);
+    assert_eq!(counts.total(), 1);
 }
 
 #[tokio::test]
@@ -345,8 +3948,18 @@ async fn fs09_duplicate_survivors_and_other_account() {
     assert_ne!(f.mapped("third"), survivor);
     assert_eq!(fs::read(survivor).unwrap(), b"second");
     assert_eq!(fs::read(f.mapped("third")).unwrap(), b"third");
-    assert_eq!(fs::read(b_path).unwrap(), b"private");
+    assert_eq!(fs::read(&b_path).unwrap(), b"private");
     assert!(drive_b.requests().is_empty());
+    fs::write(&b_path, b"changed on B").unwrap();
+    sync_b().await;
+    assert_eq!(
+        drive_b.requests(),
+        [("B".into(), "update", "sample".into())]
+    );
+    let counts = observed_counts(&f);
+    // A deleted sample and added third. B edited a different sample.
+    assert_eq!(counts.categories, [1, 1, 1, 0, 0, 0]);
+    assert_eq!(counts.total(), 3);
 }
 
 #[tokio::test]
@@ -1854,6 +5467,632 @@ async fn stale_or_incomplete_subtree_holds_every_mapping() {
     }
 }
 
+async fn blocked_mirror(f: &Fixture) -> revolution_drive_application::mass_changes::Counts {
+    use revolution_drive_application::mass_changes::MassStatus;
+    let state = f.state();
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[], &|_| {})
+        .await;
+    assert!(result.is_err());
+    assert!(f.drive.requests().is_empty());
+    let Some(MassStatus::Alarm(counts)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    counts
+}
+
+#[tokio::test]
+async fn second_dot_extension_stops_thirty_provider_renames() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        let folder = format!("folder{i}");
+        f.drive = f.drive.with_folder("docs", &folder, &folder).with_content(
+            &folder,
+            &format!("item{i}"),
+            "..txt",
+            "protected",
+        );
+    }
+    f.pass().await;
+    for i in 0..30 {
+        let folder = f.root.join(format!("folder{i}"));
+        fs::rename(folder.join("..txt"), folder.join("..enc")).unwrap();
+    }
+    assert_eq!(blocked_mirror(&f).await.by_rule, [30, 0, 0, 30, 30]);
+    for i in 0..30 {
+        assert_eq!(
+            fs::read(f.root.join(format!("folder{i}/..enc"))).unwrap(),
+            b"protected"
+        );
+        assert_eq!(f.drive.raw(&format!("item{i}")), b"protected");
+    }
+}
+
+#[tokio::test]
+async fn numbered_projection_still_renames_the_provider_item() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_content("docs", "second", "résumé.txt", "other");
+    f.pass().await;
+    let path = f.mapped("second");
+    assert_eq!(path.file_name().unwrap(), "résumé (2).txt");
+    let to = f.root.join("Sub/résumé (2).txt");
+    fs::rename(&path, &to).unwrap();
+    let prior: Vec<_> = (0..99)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(i.to_string())).unwrap(),
+                Change::Rename,
+            )
+        })
+        .collect();
+    f.state().observe(&f.owner.id, &prior).unwrap();
+    assert_eq!(blocked_mirror(&f).await.by_rule, [100, 0, 0, 100, 0]);
+    assert_eq!(fs::read(to).unwrap(), b"other");
+}
+
+#[tokio::test]
+async fn actual_move_source_trips_extension_rule_before_download() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        f.drive = f.drive.with_content(
+            "docs",
+            &format!("item{i}"),
+            &format!("file{i}.txt"),
+            "first",
+        );
+    }
+    f.pass().await;
+    for i in 0..30 {
+        fs::rename(
+            f.root.join(format!("file{i}.txt")),
+            f.root.join(format!("file{i}.enc")),
+        )
+        .unwrap();
+        f.drive.set_content(&format!("item{i}"), "other");
+    }
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule, [30, 30, 0, 30, 30]);
+    assert_eq!(counts.categories, [0, 30, 0, 30, 30, 0]);
+    for i in 0..30 {
+        assert_eq!(
+            fs::read(f.root.join(format!("file{i}.enc"))).unwrap(),
+            b"first"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
+    private_volume!();
+    for local in ["moved", "present", "missing"] {
+        let mut f = Fixture::new();
+        for i in 0..30 {
+            f.drive = f.drive.with_item(
+                "docs",
+                &format!("doc{i}"),
+                &format!("d{i}.txt"),
+                revolution_drive_domain::ItemKind::GoogleDoc {
+                    url: format!("https://example.invalid/doc/{i}"),
+                },
+            );
+        }
+        f.pass().await;
+        for i in 0..30 {
+            let from = f.root.join(format!("d{i}.txt.html"));
+            match local {
+                "moved" => fs::rename(from, f.root.join(format!("Sub/d{i}.txt.html"))).unwrap(),
+                "missing" => fs::remove_file(from).unwrap(),
+                _ => assert!(from.is_file()),
+            }
+            f.drive.rename(&format!("doc{i}"), &format!("d{i}.enc"));
+        }
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule, [30, 0, 0, 30, 30], "{local}");
+        assert_eq!(counts.categories, [0, 0, 0, 30, 30, 0], "{local}");
+        for i in 0..30 {
+            assert!(!f.root.join(format!("d{i}.enc.html")).exists());
+            let folder = if local == "moved" {
+                f.root.join("Sub")
+            } else {
+                f.root.clone()
+            };
+            let original = folder.join(format!("d{i}.txt.html"));
+            if local == "missing" {
+                assert!(!original.exists());
+            } else {
+                assert!(
+                    fs::read_to_string(original)
+                        .unwrap()
+                        .contains(&format!("https://example.invalid/doc/{i}"))
+                );
+            }
+        }
+    }
+
+    // Ordinary HTML files retain their own suffix.
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("docs", "web", "d.txt.html", "page");
+    f.pass().await;
+    f.drive.rename("web", "d.enc.html");
+    f.pass().await;
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 0]);
+    f.check("web", "d.enc.html", b"page");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn moved_html_retains_its_extension_at_the_rename_limit() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("docs", "web", "d.txt.html", "page");
+    f.pass().await;
+    let saved_path = || {
+        let connection = rusqlite::Connection::open_with_flags(
+            f.tmp.path().join("profile/state.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection
+            .query_row(
+                "SELECT path FROM synced_items WHERE account_id=?1 AND item_id=?2",
+                [f.owner.id.as_str(), "web"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let prior = saved_path();
+    assert!(prior.ends_with("/d.txt.html"));
+    fs::rename(f.root.join("d.txt.html"), f.root.join("Sub/d.txt.html")).unwrap();
+    f.drive.rename("web", "d.enc.html");
+    let other_names: Vec<_> = (0..99)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(i.to_string())).unwrap(),
+                Change::Rename,
+            )
+        })
+        .collect();
+    f.state().observe(&f.owner.id, &other_names).unwrap();
+    assert_eq!(blocked_mirror(&f).await.by_rule, [100, 0, 0, 100, 0]);
+    assert_eq!(saved_path(), prior);
+    assert_eq!(fs::read(f.root.join("Sub/d.txt.html")).unwrap(), b"page");
+    assert_eq!(f.drive.raw("web"), b"page");
+    assert!(!f.root.join("d.enc.html").exists());
+    assert!(!f.root.join("d.txt.html").exists());
+}
+
+#[tokio::test]
+async fn shortcut_extensions_compare_original_slashes_and_literal_lookalikes() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        f.drive = f.drive.with_item(
+            "docs",
+            &format!("doc{i}"),
+            &format!("d{i}.q/x"),
+            revolution_drive_domain::ItemKind::GoogleDoc {
+                url: format!("https://example.invalid/doc/{i}"),
+            },
+        );
+    }
+    f.pass().await;
+    assert_eq!(f.state().shortcut_titles(&f.owner.id).unwrap().len(), 30);
+    assert!(
+        f.state()
+            .shortcut_titles(&revolution_drive_domain::AccountId::new("other"))
+            .unwrap()
+            .is_empty()
+    );
+    for i in 0..30 {
+        f.drive.rename(&format!("doc{i}"), &format!("r{i}.q/x"));
+    }
+    assert!(f.pass().await.conflicts.is_empty());
+    assert_eq!(observed_counts(&f).by_rule, [30, 0, 0, 30, 0]);
+    assert!(f.drive.requests().is_empty());
+    for i in 0..30 {
+        let path = f.root.join(format!("r{i}.q／x.html"));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains(&format!("<title>r{i}.q/x</title>"))
+        );
+        if i < 15 {
+            fs::remove_file(path).unwrap();
+        }
+        f.drive.rename(&format!("doc{i}"), &format!("z{i}.q／x"));
+    }
+    assert_eq!(blocked_mirror(&f).await.by_rule, [30, 0, 0, 30, 30]);
+    for i in 0..30 {
+        assert!(!f.root.join(format!("z{i}.q／x.html")).exists());
+        assert_eq!(f.root.join(format!("r{i}.q／x.html")).exists(), i >= 15);
+    }
+}
+
+#[tokio::test]
+async fn changed_documents_keep_both_rules_at_an_unchanged_shortcut_path() {
+    private_volume!();
+    use revolution_drive_domain::{ItemKind, local_name::local_name};
+    let doc = |i: usize| ItemKind::GoogleDoc {
+        url: format!("https://example.invalid/doc/{i}"),
+    };
+    for truncated in [false, true] {
+        let titles: Vec<_> = (0..30)
+            .map(|i| {
+                if truncated {
+                    let stem = format!("d{i:02}{}", "a".repeat(248));
+                    (format!("{stem}.txt"), format!("{stem}.enc"))
+                } else {
+                    (format!("d{i}.q/x"), format!("d{i}.q／x"))
+                }
+            })
+            .collect();
+        let mut f = Fixture::new();
+        for (i, (old, new)) in titles.iter().enumerate() {
+            assert_ne!(old, new);
+            assert_eq!(local_name(old, &doc(i)), local_name(new, &doc(i)));
+            f.drive = f.drive.with_item("docs", &format!("doc{i}"), old, doc(i));
+        }
+        f.pass().await;
+        for (i, (old, new)) in titles.iter().enumerate() {
+            let path = f.root.join(local_name(old, &doc(i)));
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(&format!("<title>{old}</title>"))
+            );
+            if i < 15 {
+                fs::remove_file(path).unwrap();
+            }
+            // Same identity and URL, new title and provider modification time.
+            f.drive = f.drive.with_item("docs", &format!("doc{i}"), new, doc(i));
+        }
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule, [30, 30, 0, 30, 30]);
+        assert_eq!(counts.categories, [0, 30, 0, 30, 30, 0]);
+        for (i, (old, _)) in titles.iter().enumerate() {
+            let path = f.root.join(local_name(old, &doc(i)));
+            if i < 15 {
+                assert!(!path.exists());
+            } else {
+                assert!(
+                    fs::read_to_string(path)
+                        .unwrap()
+                        .contains(&format!("<title>{old}</title>"))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_path_document_refresh_does_not_invent_a_move() {
+    private_volume!();
+    let mut f = Fixture::new();
+    let doc = revolution_drive_domain::ItemKind::GoogleDoc {
+        url: "https://example.invalid/doc/stable".into(),
+    };
+    f.drive = f.drive.with_item("docs", "stable", "note.q/x", doc.clone());
+    f.pass().await;
+    f.drive = f.drive.with_item("docs", "stable", "note.q/x", doc);
+    f.pass().await;
+    let counts = observed_counts(&f);
+    assert_eq!(counts.by_rule, [1, 1, 0, 0, 0]);
+    assert_eq!(counts.categories, [0, 1, 0, 0, 0, 0]);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn truncated_shortcuts_use_the_confirmed_title_or_hold_the_plan() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    let source = format!("{}.txt", "a".repeat(251));
+    let target = format!("{}.txt", "z".repeat(251));
+    let url = "https://example.invalid/doc/native";
+    f.drive = f.drive.with_item(
+        "docs",
+        "native",
+        &source,
+        revolution_drive_domain::ItemKind::GoogleDoc { url: url.into() },
+    );
+    f.pass().await;
+    let original = f.mapped("native");
+    assert_eq!(
+        original.file_name().unwrap().to_str().unwrap(),
+        format!("{}.html", "a".repeat(250))
+    );
+    f.drive.rename("native", &target);
+    assert!(f.pass().await.conflicts.is_empty());
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 0]);
+    assert!(
+        fs::read_to_string(f.mapped("native"))
+            .unwrap()
+            .contains(&target)
+    );
+    assert!(f.drive.requests().is_empty());
+
+    // An adopted shortcut has no download receipt to reverse truncation.
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item(
+        "docs",
+        "native",
+        &source,
+        revolution_drive_domain::ItemKind::GoogleDoc { url: url.into() },
+    );
+    fs::create_dir_all(&f.root).unwrap();
+    let path = f.root.join(format!("{}.html", "a".repeat(250)));
+    let bytes = revolution_drive_domain::local_name::google_doc_shortcut(&source, url);
+    fs::write(&path, bytes.as_bytes()).unwrap();
+    assert!(f.pass().await.conflicts.is_empty());
+    assert_eq!(f.mapped("native"), path);
+    assert!(f.state().shortcut_titles(&f.owner.id).unwrap().is_empty());
+    f.drive.rename("native", &target);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[], &|_| {})
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+    assert_eq!(f.mapped("native"), path);
+    assert!(!f.root.join(format!("{}.html", "z".repeat(250))).exists());
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn generated_shortcut_numbers_do_not_change_document_extensions() {
+    private_volume!();
+    let doc = |i: usize| revolution_drive_domain::ItemKind::GoogleDoc {
+        url: format!("https://example.invalid/doc/{i}"),
+    };
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("sub", "original", "same.txt", doc(0));
+    for i in 1..=30 {
+        let folder = format!("folder{i}");
+        f.drive = f.drive.with_folder("docs", &folder, &folder).with_item(
+            &folder,
+            &format!("doc{i}"),
+            "same.txt",
+            doc(i),
+        );
+    }
+    f.pass().await;
+    for i in 1..=30 {
+        f.drive.move_to(&format!("doc{i}"), "sub");
+    }
+    assert!(f.pass().await.conflicts.is_empty());
+    assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, 30]);
+    assert!(f.drive.requests().is_empty());
+    for i in 1..=30 {
+        assert!(
+            f.root
+                .join(format!("Sub/same.txt ({}).html", i + 1))
+                .is_file()
+        );
+        f.drive.rename(&format!("doc{i}"), &format!("new{i}.txt"));
+    }
+    assert!(f.pass().await.conflicts.is_empty());
+    let counts = observed_counts(&f);
+    assert_eq!(counts.by_rule, [30, 0, 0, 30, 0]);
+    for i in 1..=30 {
+        assert!(
+            fs::read_to_string(f.root.join(format!("Sub/new{i}.txt.html")))
+                .unwrap()
+                .contains(&format!("https://example.invalid/doc/{i}"))
+        );
+    }
+    assert!(f.drive.requests().is_empty());
+
+    // A provider title can itself end in a numeric suffix.
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_item("docs", "literal", "report.txt (2)", doc(1));
+    f.pass().await;
+    f.drive.rename("literal", "final.txt");
+    f.pass().await;
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 1]);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn empty_folder_cleanup_and_shortcut_rebuilds_are_not_deletions() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_folder("docs", "source", "Source");
+    for i in 0..50 {
+        f.drive = f
+            .drive
+            .with_content("source", &format!("file{i}"), &format!("{i}.txt"), "first")
+            .with_item(
+                "source",
+                &format!("doc{i}"),
+                &format!("native{i}"),
+                revolution_drive_domain::ItemKind::GoogleDoc {
+                    url: format!("https://example.invalid/doc/{i}"),
+                },
+            );
+    }
+    f.pass().await;
+    for i in 0..50 {
+        f.drive.move_to(&format!("file{i}"), "sub");
+        f.drive.move_to(&format!("doc{i}"), "sub");
+    }
+    f.drive.remove("source");
+    f.pass().await;
+    assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, 100]);
+    assert!(f.drive.requests().is_empty());
+    assert!(!f.root.join("Source").exists());
+    for i in 0..50 {
+        assert_eq!(
+            fs::read(f.root.join(format!("Sub/{i}.txt"))).unwrap(),
+            b"first"
+        );
+        assert!(
+            fs::read_to_string(f.root.join(format!("Sub/native{i}.html")))
+                .unwrap()
+                .contains(&format!("https://example.invalid/doc/{i}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn compare_source_bytes_before_moves_and_swaps() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..100 {
+        f.drive = f
+            .drive
+            .with_content("docs", &format!("file{i}"), &format!("{i}.txt"), "first");
+    }
+    f.pass().await;
+    for i in 0..100 {
+        fs::File::open(f.root.join(format!("{i}.txt")))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123))
+            .unwrap();
+        f.drive.move_to(&format!("file{i}"), "sub");
+    }
+    f.pass().await;
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(observed_counts(&f).categories, [0, 0, 0, 0, 0, 100]);
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("docs", "other", "other.txt", "first");
+    f.pass().await;
+    fs::write(f.root.join("résumé.txt"), b"edited").unwrap();
+    f.drive.rename("sample", "other.txt");
+    f.drive.rename("other", "résumé.txt");
+    f.pass().await;
+    f.check("sample", "other.txt", b"edited");
+    f.check("other", "résumé.txt", b"first");
+    assert_eq!(observed_counts(&f).categories, [0, 1, 0, 2, 0, 0]);
+    // Confirm a different local revision along with a folder move.
+    fs::write(f.root.join("Sub/inner"), b"second").unwrap();
+    f.drive.rename("sub", "Renamed");
+    f.pass().await;
+    assert_eq!(observed_counts(&f).categories, [0, 2, 0, 2, 0, 1]);
+    f.check("child", "Renamed/inner", b"second");
+}
+#[tokio::test]
+async fn mass_rename_and_extension_stop_the_mirror_batch() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::MassStatus;
+    let mut f = Fixture::new();
+    for i in 0..99 {
+        f.drive = f
+            .drive
+            .with_content("docs", &format!("id{i}"), &format!("file{i}.txt"), "data");
+    }
+    f.pass().await;
+    for i in 0..99 {
+        fs::rename(
+            f.root.join(format!("file{i}.txt")),
+            f.root.join(format!("renamed{i}.txt")),
+        )
+        .unwrap();
+    }
+    fs::rename(f.root.join("résumé.txt"), f.root.join("résumé.pdf")).unwrap();
+    let state = f.state();
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[], &|_| {})
+        .await;
+    assert!(result.is_err());
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(fs::read(f.root.join("résumé.pdf")).unwrap(), b"first");
+    let Some(MassStatus::Alarm(counts)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(counts.by_rule, [100, 0, 0, 100, 1]);
+}
+
+#[tokio::test]
+async fn repeated_names_in_different_folders_move_without_renaming() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "other", "Other")
+        .with_folder("docs", "third", "Third")
+        .with_content("sub", "one", "same.txt", "first")
+        .with_content("other", "two", "same.txt", "second");
+    f.pass().await;
+    f.drive.move_to("one", "docs");
+    f.drive.move_to("two", "third");
+    f.pass().await;
+    f.idle().await;
+    let counts = observed_counts(&f);
+    assert_eq!(counts.categories, [0, 0, 0, 0, 0, 2]);
+    assert_eq!(counts.total(), 2);
+    assert_eq!(fs::read(f.root.join("same.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(f.root.join("Third/same.txt")).unwrap(), b"second");
+    assert!(f.drive.requests().is_empty());
+}
+
+fn observed_counts(f: &Fixture) -> revolution_drive_application::mass_changes::Counts {
+    use revolution_drive_application::mass_changes::{Observation, evaluate};
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join("profile/installation.json")).unwrap())
+            .unwrap();
+    let events: Vec<Observation> = serde_json::from_value(record["observations"].clone()).unwrap();
+    evaluate(&events, events.iter().map(|row| row.2).max().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn stream_extension_is_observed_before_the_move_request() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::{mass_changes::MassStatus, streaming::IndexedDrive};
+    let f = Fixture::new();
+    let token = f.tokens().access_token(&f.owner).await.unwrap();
+    let parent = DriveItemId::new("docs");
+    let root = f.tmp.path().join("profile");
+    let (state, index) = Profile::initialize(&root).unwrap();
+    let prior: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(i.to_string())).unwrap(),
+                Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &prior).unwrap();
+    let log = f.drive.mutation_log();
+    let drive = IndexedDrive::new(
+        f.drive,
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    assert!(
+        drive
+            .move_item(
+                &token,
+                &DriveItemId::new("sample"),
+                &parent,
+                &parent,
+                "new.pdf"
+            )
+            .await
+            .is_err()
+    );
+    assert!(log().is_empty());
+    let Some(MassStatus::Alarm(counts)) = Profile::mass_status(&root, None) else {
+        panic!()
+    };
+    assert_eq!(counts.by_rule, [30, 0, 0, 30, 30]);
+}
+
 #[tokio::test]
 async fn metadata_only_replacements_do_not_trigger_a_global_pause() {
     private_volume!();
@@ -2240,6 +6479,46 @@ async fn confirmed_subtree_retires_each_matching_member_prompt() {
     assert!(review.ready());
     assert!(Profile::open(&root).is_err());
     assert_eq!(f.drive.requests(), [("A".into(), "trash", "sub".into())]);
+}
+
+#[tokio::test]
+async fn restored_children_of_a_moved_folder_keep_their_content_identity() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..99 {
+        f.drive = f.drive.with_content(
+            "sub",
+            &format!("new{i}"),
+            &format!("file{i}.txt"),
+            "unchanged",
+        );
+    }
+    f.pass().await;
+    fs::remove_dir_all(f.mapped("sub")).unwrap();
+    f.drive.rename("sub", "Renamed");
+    assert!(f.pass().await.conflicts.is_empty());
+    let counts = observed_counts(&f);
+    assert_eq!(counts.total(), 100);
+    assert_eq!(counts.categories, [0, 0, 0, 0, 0, 100]);
+    assert_eq!(counts.by_rule, [100, 0, 0, 0, 0]);
+    assert!(f.drive.requests().is_empty());
+    for i in 0..99 {
+        assert_eq!(
+            fs::read(f.root.join(format!("Renamed/file{i}.txt"))).unwrap(),
+            b"unchanged"
+        );
+    }
+    let f = Fixture::new();
+    f.pass().await;
+    fs::remove_file(f.mapped("sample")).unwrap();
+    f.drive.rename("sample", "renamed.pdf");
+    f.drive.set_content("sample", "changed");
+    f.pass().await;
+    let counts = observed_counts(&f);
+    assert_eq!(counts.total(), 1);
+    assert_eq!(counts.categories, [0, 1, 0, 1, 1, 0]);
+    f.check("sample", "renamed.pdf", b"changed");
+    assert!(f.drive.requests().is_empty());
 }
 
 #[tokio::test]
@@ -6779,6 +11058,13 @@ async fn q03_stream_a_hundred_confirmed_creates_use_one_root_inventory() {
     client.upload_pending().await;
     assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(f.drive.requests().len(), 100);
+    let id = f.drive.find("docs", "file99").unwrap().id;
+    let item = ports::MassFile::item("root", &id).unwrap();
+    let before = observed_counts(&f);
+    ports::Journal::observe(&_state, &f.owner.id, &[(item, ports::Change::Rename)]).unwrap();
+    let counts = observed_counts(&f);
+    assert_eq!(counts.total(), before.total());
+    assert_eq!(counts.categories, [before.total(), 0, 0, 1, 0, 0]);
 }
 
 #[tokio::test]

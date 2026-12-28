@@ -43,6 +43,71 @@
   },
   "FS03": {
     "tests": [
+      "file_operations/fs03_renamed_child_keeps_remote_deletion_after_parent_move",
+      "file_operations/fs03_incoming_folder_can_restore_a_chain_of_absent_files",
+      "file_operations/fs03_parent_and_file_renames_keep_a_local_only_edit",
+      "file_operations/fs03_late_cleanup_cannot_release_an_earlier_destination",
+      "file_operations/fs03_incoming_parent_retains_the_renamed_child_conflict",
+      "file_operations/fs03_late_aside_collision_stops_the_swap_before_sharing",
+      "file_operations/fs03_displaced_third_owner_keeps_its_saved_slot",
+      "file_operations/fs03_changed_shortcut_cannot_promise_a_release",
+      "file_operations/fs03_departing_owner_must_be_able_to_release_the_name",
+      "file_operations/fs03_download_after_release_does_not_inherit_the_previous_copy",
+      "file_operations/fs03_folder_waits_for_a_free_member_destination",
+      "file_operations/fs03_incoming_file_requires_its_original_source_route",
+      "file_operations/fs03_shared_parent_accepts_a_verified_child_swap",
+      "file_operations/fs03_new_members_count_once_before_the_folder_moves",
+      "file_operations/fs03_child_download_follows_both_parent_moves",
+      "file_operations/fs03_inherited_move_cannot_rebind_a_child_update",
+      "file_operations/fs03_displaced_member_is_verified_before_sharing",
+      "file_operations/fs03_new_members_checked_before_sharing",
+      "file_operations/fs03_late_file_exchange_cannot_rebind_the_moving_id",
+      "file_operations/fs03_renamed_conflicting_member_holds_its_drive_parent",
+      "file_operations/fs03_outgoing_folder_rechecks_current_members",
+      "file_operations/fs03_departing_folder_carries_its_own_subtree",
+      "file_operations/fs03_restore_waits_for_verified_folder_cleanup",
+      "file_operations/fs03_switched_source_blocks_move_and_update",
+      "file_operations/fs03_conflicted_drive_child_holds_outgoing_parent",
+      "file_operations/fs03_outgoing_move_follows_incoming_parent",
+      "file_operations/fs03_departure_before_ancestor_rename_preserves_incoming_subtree",
+      "file_operations/fs03_extracted_file_never_travels_with_shared_folder",
+      "file_operations/fs03_mkdir_cannot_reassign_a_mapped_directory",
+      "file_operations/fs03_adoption_cannot_claim_another_empty_folder",
+      "file_operations/fs03_incoming_move_uses_locally_moved_parent_without_counting_a_deletion",
+      "file_operations/fs03_nested_outgoing_moves_follow_actual_parent_ids",
+      "file_operations/fs03_cross_root_move_rechecks_source",
+      "file_operations/fs03_removed_child_waits_for_confirmed_parent_move",
+      "file_operations/fs03_missing_directory_cycles_hold_their_owners",
+      "file_operations/fs03_missing_directory_chain_releases_names_in_one_scan",
+      "file_operations/fs03_move_waits_for_parent_move_and_file_release",
+      "file_operations/fs03_same_parent_rename_uses_live_route_without_adding_children",
+      "file_operations/fs03_move_preserves_prior_directory_identity_in_both_directions",
+      "file_operations/fs03_two_missing_names_block_directory_dependencies",
+      "file_operations/fs03_missing_source_blocks_its_own_new_parent",
+      "file_operations/fs03_folder_move_into_a_new_parent",
+      "file_operations/fs03_cross_root_move_rechecks_destination",
+      "file_operations/fs03_cross_root_move_preserves_late_local_edit",
+      "file_operations/fs03_cleanup_retains_a_historical_misplaced_mapping",
+      "file_operations/fs03_replaced_ancestor_prevents_create_with_unchanged_parent",
+      "file_operations/fs03_swapped_parents_block_disputed_mkdir",
+      "file_operations/fs03_swapped_parents_block_disputed_nested_upload",
+      "file_operations/fs03_writable_shared_parent_follows_verified_swap",
+      "file_operations/fs03_interrupted_swap_preserves_selected_temporary_file",
+      "file_operations/fs03_local_directory_crosses_selected_roots",
+      "file_operations/fs03_remote_directory_crosses_selected_roots",
+      "file_operations/fs03_reopen_after_cross_root_directory_move",
+      "file_operations/fs03_missing_swap_has_durable_conflicts",
+      "file_operations/fs03_reuse_waits_for_the_saved_path_in_either_id_order",
+      "file_operations/fs03_occupied_folder_target_never_authorizes_a_child_upload",
+      "file_operations/fs03_replaced_folder_stops_the_outgoing_move_before_dispatch",
+      "file_operations/fs03_displaced_file_requires_evidence_beyond_matching_metadata",
+      "file_operations/fs03_next_rename_uses_the_verified_destination_selection",
+      "file_operations/fs03_missing_local_entry_does_not_release_a_mapped_destination",
+      "file_operations/fs03_simultaneous_folder_swap_holds_the_dependent_upload",
+      "file_operations/fs03_plain_html_local_move_and_drive_rename_preserve_identity",
+      "file_operations/fs03_folder_swap_preserves_children_and_new_upload_parent",
+      "file_operations/fs03_restart_after_local_rename_reconciles_one_attempt",
+      "file_operations/fs03_move_receipts_reject_missing_and_contradictory_mappings",
       "file_operations/fs03_nested_moves",
       "file_operations/fs03_cross_root_move_and_replacement_preserve_the_original_id",
       "file_operations/fs03_atomic_save_then_unmapped_move_keeps_the_source",
@@ -76,7 +141,13 @@
       "file_operations/queued_edit::up14_reserved_namesake_blocks_adoption_and_child_upload_after_restart",
       "revolution_drive_adapter_google/drive::transport::up08_live_permission_read_cannot_move_a_create_outside_the_selection",
       "file_operations/q02_stream_parent_refusal_survives_ticks_and_restart_without_repeated_gets",
-      "file_operations/up08_mirror_rechecks_the_source_after_the_last_receipt_request"
+      "file_operations/up08_mirror_rechecks_the_source_after_the_last_receipt_request",
+      "file_operations/fs03_shortcut_title_survives_move_before_extension_alarm",
+      "file_operations/fs03_literal_shortcut_number_survives_expiry_before_extension_alarm",
+      "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit",
+      "file_operations/fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles",
+      "file_operations/fs03_edited_displaced_shortcut_stays_local_across_restart",
+      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes"
     ],
     "gap": "Move nested folders between parents in both directions"
   },
@@ -373,6 +444,8 @@
   },
   "EX01": {
     "tests": [
+      "file_operations/fs03_cleanup_retains_a_historical_misplaced_mapping",
+      "file_operations/fs03_interrupted_swap_preserves_selected_temporary_file",
       "file_operations/ex01_protect_edits_across_reopen",
       "revolution_drive_application/use_cases::change_selection::tests::deselect_can_remove_unchanged_copies_only",
       "file_operations/ex01_equal_size_and_timestamp_do_not_prove_clean_content",
@@ -434,6 +507,23 @@
   },
   "CF01": {
     "tests": [
+      "file_operations/fs03_renamed_child_keeps_remote_deletion_after_parent_move",
+      "file_operations/fs03_incoming_folder_can_restore_a_chain_of_absent_files",
+      "file_operations/fs03_parent_and_file_renames_keep_a_local_only_edit",
+      "file_operations/fs03_late_cleanup_cannot_release_an_earlier_destination",
+      "file_operations/fs03_incoming_parent_retains_the_renamed_child_conflict",
+      "file_operations/fs03_late_aside_collision_stops_the_swap_before_sharing",
+      "file_operations/fs03_displaced_third_owner_keeps_its_saved_slot",
+      "file_operations/fs03_changed_shortcut_cannot_promise_a_release",
+      "file_operations/fs03_departing_owner_must_be_able_to_release_the_name",
+      "file_operations/fs03_folder_waits_for_a_free_member_destination",
+      "file_operations/fs03_incoming_file_requires_its_original_source_route",
+      "file_operations/fs03_inherited_move_cannot_rebind_a_child_update",
+      "file_operations/fs03_displaced_member_is_verified_before_sharing",
+      "file_operations/fs03_new_members_checked_before_sharing",
+      "file_operations/fs03_renamed_conflicting_member_holds_its_drive_parent",
+      "file_operations/fs03_outgoing_folder_rechecks_current_members",
+      "file_operations/fs03_conflicted_drive_child_holds_outgoing_parent",
       "revolution_drive_application/use_cases::sync::tests::changed_on_both_sides_keeps_both_versions",
       "revolution_drive_composition/host::tests::each_problem_is_notified_once_until_it_recovers",
       "file_operations/cf01_reselection_never_overwrites_or_uploads_divergent_edits",
@@ -483,7 +573,9 @@
       "file_operations/up09_recovery_requires_current_parent_access_for_bound_files_and_folders",
       "revolution_drive_adapter_google/drive::transport::up08_live_permission_read_cannot_move_a_create_outside_the_selection",
       "file_operations/up08_mirror_rechecks_the_source_after_the_last_receipt_request",
-      "file_operations/up08_direct_success_rechecks_content_after_the_final_parent_get"
+      "file_operations/up08_direct_success_rechecks_content_after_the_final_parent_get",
+      "file_operations/fs03_edited_displaced_shortcut_stays_local_across_restart",
+      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes"
     ],
     "gap": "Durable file choices and protected copies have synthetic coverage. Verify installed multi-account selection, conflict previews, late edits and interruption during replacement."
   },
@@ -686,6 +778,10 @@
   },
   "RC02": {
     "tests": [
+      "file_operations/fs03_interrupted_swap_preserves_selected_temporary_file",
+      "file_operations/fs03_reopen_after_cross_root_directory_move",
+      "file_operations/fs03_restart_after_local_rename_reconciles_one_attempt",
+      "file_operations/fs03_move_receipts_reject_missing_and_contradictory_mappings",
       "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
       "revolution_drive_adapter_localfs/staging::tests::pending_bytes_are_bound_to_their_account_and_record",
       "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
@@ -790,7 +886,8 @@
       "file_operations/q01_stream_refill_counts_a_hundred_creates_around_an_update",
       "file_operations/q01_stream_reopened_folders_and_files_share_one_eligible_batch",
       "file_operations/up18_stream_reopen_verifies_only_the_bound_revision_and_never_issues_a_second_create",
-      "file_operations/up16_stream_rejects_a_generated_root_before_binding_a_file_or_folder"
+      "file_operations/up16_stream_rejects_a_generated_root_before_binding_a_file_or_folder",
+      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes"
     ],
     "gap": "Exercise process termination after provider acceptance, live mapping races and stale conflict decisions."
   },
@@ -1343,18 +1440,42 @@
   },
   "MC01": {
     "tests": [
+      "file_operations/fs03_new_members_count_once_before_the_folder_moves",
       "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
-      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause"
+      "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause",
+      "revolution_drive_application/mass_changes::tests::inclusive_rule_boundaries_and_overlapping_files",
+      "revolution_drive_application/mass_changes::tests::separate_windows_and_simultaneous_causes",
+      "revolution_drive_application/mass_changes::tests::inconsistent_evidence_never_allows_a_write",
+      "revolution_drive_adapter_sqlite/checks::historical_counts_survive_expiry_but_incomplete_evidence_stays_unknown",
+      "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage",
+      "file_operations/mass_rename_and_extension_stop_the_mirror_batch",
+      "file_operations/stream_extension_is_observed_before_the_move_request",
+      "file_operations/numbered_projection_still_renames_the_provider_item",
+      "file_operations/actual_move_source_trips_extension_rule_before_download",
+      "file_operations/compare_source_bytes_before_moves_and_swaps",
+      "revolution_drive_application/mass_changes::tests::local_and_provider_extensions_use_the_same_last_dot",
+      "file_operations/second_dot_extension_stops_thirty_provider_renames",
+      "file_operations/restored_children_of_a_moved_folder_keep_their_content_identity",
+      "file_operations/shortcut_extensions_agree_for_moved_present_and_missing_copies",
+      "file_operations/moved_html_retains_its_extension_at_the_rename_limit",
+      "file_operations/generated_shortcut_numbers_do_not_change_document_extensions",
+      "file_operations/shortcut_extensions_compare_original_slashes_and_literal_lookalikes",
+      "file_operations/truncated_shortcuts_use_the_confirmed_title_or_hold_the_plan",
+      "file_operations/changed_documents_keep_both_rules_at_an_unchanged_shortcut_path",
+      "file_operations/same_path_document_refresh_does_not_invent_a_move",
+      "file_operations/fs03_shortcut_title_survives_move_before_extension_alarm",
+      "file_operations/fs03_literal_shortcut_number_survives_expiry_before_extension_alarm",
+      "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit"
     ],
-    "gap": "Extend pure limit checks with complete Stream and multi-account dispatch fixtures and above-limit batches."
+    "gap": "Verify every limit at actual dispatch for complete Stream and multi-account plans, including batches above the thresholds."
   },
   "MC02": {
     "tests": [],
-    "gap": "Settings. Verify defaults, custom counts, windows and delay, invalid input, cancel, reset, persistence and updates during an active pause."
+    "gap": "Settings. Verify defaults, custom counts, windows and delay, invalid input, cancel, reset, persistence and updates during an active pause. Stage 4.5 temporary choices, expiry, early restoration and permanent-disable rejection remain untested."
   },
   "MC03": {
     "tests": [],
-    "gap": "Delay. A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch."
+    "gap": "Delay. A single eligible overwrite remains held before 30 seconds. At expiry revalidate. At zero delay a qualifying batch is still blocked before dispatch. Delay and temporary deactivation must remain distinct."
   },
   "MC04": {
     "tests": [
@@ -1364,12 +1485,21 @@
   },
   "MC05": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account"
+      "file_operations/fs03_new_members_count_once_before_the_folder_moves",
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "revolution_drive_application/mass_changes::tests::separate_windows_and_simultaneous_causes",
+      "revolution_drive_adapter_sqlite/checks::additions_and_moves_share_a_single_cross_account_limit",
+      "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage",
+      "file_operations/repeated_names_in_different_folders_move_without_renaming",
+      "file_operations/restored_children_of_a_moved_folder_keep_their_content_identity"
     ],
-    "gap": "Combined rule. Spread 200 distinct additions and moves across folders and accounts within 60 seconds. Confirm a single incident and an accurate unique total."
+    "gap": "Repeat the 200-file combined case across real worker boundaries, folders and accounts with concurrent Mirror and Stream dispatch."
   },
   "MC06": {
     "tests": [
+      "file_operations/fs03_download_after_release_does_not_inherit_the_previous_copy",
+      "file_operations/fs03_folder_swap_preserves_children_and_new_upload_parent",
+      "file_operations/fs03_new_members_count_once_before_the_folder_moves",
       "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
       "file_operations/metadata_only_replacements_do_not_trigger_a_global_pause",
       "file_operations/queued_edit::t03_rename_endpoints_rescan_without_transient_deletion",
@@ -1377,19 +1507,53 @@
       "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
       "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
       "file_operations/queued_edit::t03_former_temporary_mapping_does_not_hide_the_final_save",
-      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts",
+      "revolution_drive_application/mass_changes::tests::inclusive_rule_boundaries_and_overlapping_files",
+      "revolution_drive_application/mass_changes::tests::names_stages_and_scoped_identities",
+      "revolution_drive_adapter_sqlite/checks::additions_and_moves_share_a_single_cross_account_limit",
+      "revolution_drive_composition/same_incident_explanation_in_gui_and_cli_status",
+      "file_operations/mass_rename_and_extension_stop_the_mirror_batch",
+      "file_operations/repeated_names_in_different_folders_move_without_renaming",
+      "file_operations/stream_extension_is_observed_before_the_move_request",
+      "file_operations/fs04_atomic_save",
+      "file_operations/queued_edit::r4_mirror_edit_choices",
+      "file_operations/fs01_real_bytes_and_mappings",
+      "file_operations/q03_stream_a_hundred_confirmed_creates_use_one_root_inventory",
+      "file_operations/fs09_duplicate_survivors_and_other_account",
+      "file_operations/numbered_projection_still_renames_the_provider_item",
+      "file_operations/actual_move_source_trips_extension_rule_before_download",
+      "file_operations/compare_source_bytes_before_moves_and_swaps",
+      "file_operations/empty_folder_cleanup_and_shortcut_rebuilds_are_not_deletions",
+      "revolution_drive_application/mass_changes::tests::local_and_provider_extensions_use_the_same_last_dot",
+      "file_operations/second_dot_extension_stops_thirty_provider_renames",
+      "file_operations/restored_children_of_a_moved_folder_keep_their_content_identity",
+      "file_operations/shortcut_extensions_agree_for_moved_present_and_missing_copies",
+      "file_operations/moved_html_retains_its_extension_at_the_rename_limit",
+      "file_operations/generated_shortcut_numbers_do_not_change_document_extensions",
+      "file_operations/shortcut_extensions_compare_original_slashes_and_literal_lookalikes",
+      "file_operations/truncated_shortcuts_use_the_confirmed_title_or_hold_the_plan",
+      "file_operations/changed_documents_keep_both_rules_at_an_unchanged_shortcut_path",
+      "file_operations/same_path_document_refresh_does_not_invent_a_move",
+      "file_operations/fs03_shortcut_title_survives_move_before_extension_alarm",
+      "file_operations/fs03_literal_shortcut_number_survives_expiry_before_extension_alarm",
+      "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit",
+      "file_operations/fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles"
     ],
-    "gap": "Exercise atomic replacements, duplicate names across accounts, verified echoes and extension changes through all clients."
+    "gap": "Verify cross-client identity continuity through creation, atomic replacements, stage changes and verified echoes across accounts."
   },
   "MC07": {
     "tests": [
-      "file_operations/stale_or_incomplete_subtree_holds_every_mapping"
+      "file_operations/stale_or_incomplete_subtree_holds_every_mapping",
+      "revolution_drive_application/use_cases::sync::tests::many_deletions_wait_for_confirmation",
+      "file_operations/empty_folder_cleanup_and_shortcut_rebuilds_are_not_deletions",
+      "revolution_drive_adapter_sqlite/problems::tests::account_deletion_prompt_does_not_claim_a_global_hold",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
-    "gap": "Verify folder descendant limits, independent ratio and threshold ordering with incomplete scans."
+    "gap": "Verify full folder coverage and threshold ordering with incomplete scans and the independent deletion ratio. Retest independent safeguards during temporary deactivation."
   },
   "MC08": {
     "tests": [],
-    "gap": "Both directions and all clients. Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause."
+    "gap": "Both directions and all clients. Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause. Verify shared temporary protection state across clients and processes."
   },
   "MC09": {
     "tests": [
@@ -1397,9 +1561,14 @@
       "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
       "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval",
       "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
-      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only"
+      "revolution_drive_adapter_sqlite/problems::tests::reading_a_real_pending_operation_is_navigation_only",
+      "revolution_drive_application/mass_changes::tests::inconsistent_evidence_never_allows_a_write",
+      "revolution_drive_adapter_sqlite/checks::historical_counts_survive_expiry_but_incomplete_evidence_stays_unknown",
+      "revolution_drive_adapter_sqlite/checks::invalid_clock_or_kind_holds_without_a_fictitious_limit",
+      "locale_tests.recovery",
+      "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage"
     ],
-    "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock change and a failed state write cannot silently release work."
+    "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock changes across restarts and a failed state write cannot silently release work. Also test temporary expiry and safe restoration across sleep, process and system restarts, invalid clocks and damaged state."
   },
   "MC10": {
     "tests": [],
@@ -1407,7 +1576,7 @@
   },
   "MC11": {
     "tests": [],
-    "gap": "Review and resume. Reject stale or repeated approval. Accept the unchanged batch once. Detect a new burst immediately and preserve independent manual pauses."
+    "gap": "Review and resume. Reject stale or repeated approval. Accept the unchanged batch once. Detect a new burst immediately and preserve independent manual pauses. Temporary deactivation must preserve existing incidents and decisions."
   },
   "MC12": {
     "tests": [],
@@ -1415,14 +1584,19 @@
   },
   "MC13": {
     "tests": [],
-    "gap": "Versioning and recovery. Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause."
+    "gap": "Versioning and recovery. Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause. Verify independent versioning and recovery while protection is temporarily off."
   },
   "MC14": {
     "tests": [
       "catalogs/protection_messages_preserve_review_choices_and_private_notifications",
-      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes"
+      "revolution_drive_gui/tray::tests::overlays_override_activity_at_panel_sizes",
+      "revolution_drive_composition/same_incident_explanation_in_gui_and_cli_status",
+      "revolution_drive_gui/mass_details_wrap_without_an_approval_action",
+      "locale_tests.recovery",
+      "revolution_drive_adapter_sqlite/problems::tests::account_deletion_prompt_does_not_claim_a_global_hold",
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
     ],
-    "gap": "Verify actual alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback."
+    "gap": "Verify installed desktop alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback. Cover accessible temporary deactivation, cancellation and reactivation in all locales."
   },
   "DB01": {
     "tests": [
@@ -1723,6 +1897,9 @@
   },
   "DB09": {
     "tests": [
+      "file_operations/fs03_reopen_after_cross_root_directory_move",
+      "file_operations/fs03_restart_after_local_rename_reconciles_one_attempt",
+      "file_operations/fs03_move_receipts_reject_missing_and_contradictory_mappings",
       "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
       "revolution_drive_adapter_sqlite/checks::journal_transactions_survive_reopen_and_reject_stale_acknowledgements",
       "file_operations/lost_update_or_move_needs_id_content_and_current_destination",
@@ -1857,7 +2034,8 @@
       "file_operations/q03_stream_a_hundred_confirmed_creates_use_one_root_inventory",
       "file_operations/q01_stream_refill_counts_a_hundred_creates_around_an_update",
       "file_operations/q01_stream_reopened_folders_and_files_share_one_eligible_batch",
-      "file_operations/up16_stream_rejects_a_generated_root_before_binding_a_file_or_folder"
+      "file_operations/up16_stream_rejects_a_generated_root_before_binding_a_file_or_folder",
+      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes"
     ],
     "gap": "Exercise interrupted restore and staged creation, conflicting changes after acceptance and safe unblocking of uncertain results. R4, R6, R7 and J2 require reconciliation of journal attempts across an unknown external result."
   },

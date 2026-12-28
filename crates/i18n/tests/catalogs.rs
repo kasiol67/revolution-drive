@@ -240,6 +240,14 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
         let notification = &signature["mass-notification"][&None];
         assert!(notification.args.is_empty() && notification.refs.is_empty());
         for id in [
+            "mass-held",
+            "problem-deletions",
+            "mass-unavailable",
+            "mass-all",
+            "mass-content",
+            "mass-deletions",
+            "mass-renames",
+            "mass-extensions",
             "mass-notification",
             "recovery-paused",
             "recovery-keep",
@@ -294,6 +302,22 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
             let text = locale.tr(id);
             assert!(!text.is_empty() && text != id);
         }
+        for id in ["mass-trigger", "mass-rule"] {
+            let text = locale.tr_args(
+                id,
+                [
+                    ("name", "rule-X".into()),
+                    ("count", 101.into()),
+                    ("threshold", 100.into()),
+                    ("seconds", 30.into()),
+                ],
+            );
+            for expected in ["rule-X", "101", "100", "30"] {
+                assert!(text.contains(expected));
+            }
+        }
+        assert_eq!(signature["mass-breakdown"][&None].args.len(), 6);
+        assert_eq!(signature["mass-total"][&None].args.len(), 2);
         let prompt = locale.tr("analysis-prompt");
         assert_eq!(prompt.matches("APPROVE").count(), 1);
         let date = locale.date_time(std::time::UNIX_EPOCH);

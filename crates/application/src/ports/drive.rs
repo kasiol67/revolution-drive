@@ -123,7 +123,7 @@ pub async fn receipt_route(
     parent: &DriveItemId,
     expected: &[DriveItemId],
 ) -> Result<Drive, PortError> {
-    checked_route(drive, token, parent, expected, true).await
+    checked_route(drive, token, parent, expected, Route::Receipt).await
 }
 
 /// Verify every selected ancestor, even when both the old and new
@@ -134,15 +134,43 @@ pub async fn creation_route(
     parent: &DriveItemId,
     expected: &[DriveItemId],
 ) -> Result<Drive, PortError> {
-    checked_route(drive, token, parent, expected, false).await
+    checked_route(drive, token, parent, expected, Route::Creation).await
 }
 
-async fn checked_route(
+enum Route {
+    Creation,
+    Receipt,
+    Observation,
+}
+
+/// A rename needs the same live ancestry but adds no child.
+pub(crate) async fn observation_route(
     drive: &impl DriveService,
     token: &AccessToken,
     parent: &DriveItemId,
     expected: &[DriveItemId],
-    creating: bool,
+) -> Result<Drive, PortError> {
+    checked_route(drive, token, parent, expected, Route::Observation).await
+}
+
+/// Identify the source drive without treating a parent ID as a drive or
+/// requiring permission to add a child. This read never authorizes a write.
+pub(crate) async fn observation_root<D: DriveService + ?Sized>(
+    drive: &D,
+    token: &AccessToken,
+    parent: &DriveItemId,
+) -> Result<DriveItemId, PortError> {
+    Ok(checked_route(drive, token, parent, &[], Route::Observation)
+        .await?
+        .root)
+}
+
+async fn checked_route<D: DriveService + ?Sized>(
+    drive: &D,
+    token: &AccessToken,
+    parent: &DriveItemId,
+    expected: &[DriveItemId],
+    purpose: Route,
 ) -> Result<Drive, PortError> {
     // Folder exclusions apply even when temporary files are permitted.
     // The same ID can acquire a protected name during a resumable upload.
@@ -156,7 +184,7 @@ async fn checked_route(
         if id.as_str().is_empty() || !seen.insert(id.clone()) {
             return Err(PortError::isolation());
         }
-        let folder = if depth == 0 && creating {
+        let folder = if depth == 0 && matches!(purpose, Route::Receipt) {
             drive.creation_parent(token, &id).await?
         } else {
             drive.item(token, &id).await?
@@ -164,7 +192,9 @@ async fn checked_route(
         if folder.id != id
             || folder.kind != revolution_drive_domain::ItemKind::Folder
             || !policy.permits_provider(&folder.name, &folder.kind)
-            || (id == *parent && !folder.capabilities.edit)
+            || (!matches!(purpose, Route::Observation)
+                && id == *parent
+                && !folder.capabilities.edit)
         {
             return Err(PortError::isolation());
         }
@@ -736,7 +766,6 @@ pub(crate) async fn verified_trash<D: DriveService + ?Sized>(
     parent: &DriveItemId,
     scope: TrashScope,
 ) -> Result<Vec<DriveItem>, PortError> {
-    use revolution_drive_domain::ItemKind;
     if !root.capabilities.trash
         || !revision_evidence(root)
         || root.parents.as_slice() != std::slice::from_ref(parent)
@@ -744,6 +773,17 @@ pub(crate) async fn verified_trash<D: DriveService + ?Sized>(
     {
         return Err(PortError::isolation());
     }
+    verified_members(drive, token, root, scope).await
+}
+
+/// Membership evidence only. Permission and disposition stay with the caller.
+pub(crate) async fn verified_members<D: DriveService + ?Sized>(
+    drive: &D,
+    token: &AccessToken,
+    root: &DriveItem,
+    scope: TrashScope,
+) -> Result<Vec<DriveItem>, PortError> {
+    use revolution_drive_domain::ItemKind;
     if root.kind != ItemKind::Folder {
         return Ok(vec![root.clone()]);
     }
@@ -823,8 +863,16 @@ pub(crate) async fn restore_checked<D: DriveService + ?Sized>(
         }
         drive.restore(token, id).await
     };
+    let mut changes = Vec::new();
+    if journal.is_some() && original.kind != revolution_drive_domain::ItemKind::Folder {
+        let root = observation_root(drive, token, parent).await?;
+        changes.push((
+            super::MassFile::item(root.as_str(), id)?,
+            super::Change::Addition,
+        ));
+    }
     intent
-        .send(journal, request, |item| {
+        .send(journal, &changes, request, |item| {
             if item.id != *id
                 || item.parents != original.parents
                 || item.name != original.name

@@ -44,7 +44,7 @@ fn symbol(badge: Badge, state: &str) -> Symbol {
         Some(Category::SignIn | Category::Storage | Category::Schedule | Category::Mount) => {
             Symbol::Critical
         }
-        Some(Category::Conflict) => Symbol::Decision,
+        Some(Category::Conflict | Category::Deletions) => Symbol::Decision,
         Some(Category::Transfer | Category::Unconfirmed | Category::Download) => Symbol::Warning,
         Some(Category::Offline) => Symbol::Offline,
         _ if state == STATE_PAUSED => Symbol::Paused,
@@ -194,6 +194,7 @@ impl Tray {
                     Category::Mount,
                     Category::Storage,
                     Category::SignIn,
+                    Category::Deletions,
                     Category::Conflict,
                     Category::Download,
                     Category::Unconfirmed,
@@ -466,6 +467,7 @@ mod tests {
             (Category::Mass, Symbol::Mass),
             (Category::Transfer, Symbol::Warning),
             (Category::Unconfirmed, Symbol::Warning),
+            (Category::Deletions, Symbol::Decision),
             (Category::Conflict, Symbol::Decision),
             (Category::Schedule, Symbol::Critical),
             (Category::Storage, Symbol::Critical),

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use revolution_drive_domain::local_name::{drive_name, google_doc_shortcut};
 use revolution_drive_domain::{Account, DriveItem, DriveItemId, ItemKind};
 
-use super::plan::{Op, is_aside, replace_prefix};
+use super::plan::{Op, is_aside, replace_prefix, shortcut_digest, shortcut_refresh};
 use super::remote::Wanted;
 use super::{ConflictReason, SyncProgress, SyncReport};
 use crate::ports::{
@@ -20,11 +20,62 @@ use crate::ports::{
     PortError, SyncStateStore, SyncedItem, SyncedKind, UploadTarget,
 };
 use crate::ports::{Intent, Mapping, Operation};
-use crate::use_cases::local_copies::{Removal, remove_local_copy};
+use crate::use_cases::local_copies::{Removal, remove_local_copy, unchanged};
 use crate::{AppError, TokenProvider};
 
 pub(super) fn revision(item: &SyncedItem) -> String {
     item.revision()
+}
+
+/// A planned Drive path cannot authorize a write until every local
+/// directory in its route has reached that path with the expected ID.
+pub(super) fn verified_parent(
+    path: &Path,
+    parent: &DriveItemId,
+    device: u64,
+    state: &HashMap<DriveItemId, SyncedItem>,
+    remote: &BTreeMap<DriveItemId, Wanted>,
+    metadata: impl Fn(&Path) -> Option<LocalMetadata>,
+) -> bool {
+    let Some(target) = remote.get(parent) else {
+        return false;
+    };
+    let mut current = parent;
+    let mut expected = path.parent();
+    loop {
+        let (Some(row), Some(folder)) = (state.get(current), remote.get(current)) else {
+            return false;
+        };
+        if row.kind != SyncedKind::Folder
+            || folder.item.kind != ItemKind::Folder
+            || folder.item.id != *current
+            || row.local_inode == 0
+            || folder.drive != target.drive
+            || folder.selection != target.selection
+            || row.selection != target.selection
+            || row.path != folder.path
+            || expected != Some(folder.path.as_path())
+            || !metadata(&row.path)
+                .is_some_and(|m| m.is_dir && m.inode == row.local_inode && m.device == device)
+        {
+            return false;
+        }
+        if current == &target.selection {
+            return true;
+        }
+        let [next] = folder.item.parents.as_slice() else {
+            return false;
+        };
+        current = next;
+        expected = folder.path.parent();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberCheck {
+    Folder,
+    Local,
+    Provider,
 }
 
 pub(super) struct Executor<'a, A, C, D, F, T> {
@@ -48,6 +99,9 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     pub state: HashMap<DriveItemId, SyncedItem>,
     /// Drive folder id for each local folder path.
     pub folders: BTreeMap<PathBuf, DriveItemId>,
+    pub scanned_dirs: BTreeMap<PathBuf, LocalMetadata>,
+    pub moving_files: HashMap<DriveItemId, LocalMetadata>,
+    pub move_sources: HashMap<DriveItemId, super::plan::MoveSource>,
     pub report: SyncReport,
     pub progress: SyncProgress,
     /// Items whose local move failed, and what is inside such folders.
@@ -69,7 +123,7 @@ where
     ) -> Result<(), AppError> {
         for op in &ops {
             match op {
-                Op::Download(id) | Op::DownloadOrAdopt(id) => {
+                Op::Download(id) | Op::DownloadMissing(id) | Op::DownloadOrAdopt(id) => {
                     self.progress.files_total += 1;
                     self.progress.bytes_total +=
                         self.remote.get(id).map_or(0, |w| file_size(&w.item));
@@ -83,6 +137,12 @@ where
             }
         }
         on_progress(&self.progress);
+        self.check_policy()?;
+        self.protect_moving_files(&ops).await?;
+        // An empty directory entry is not proof that a previous owner
+        // released its path. Recheck a contested path at execution time,
+        // after any preceding moves, deletions or holds.
+        let mut prior_paths: Option<HashSet<PathBuf>> = None;
         let mut allowed_parents = HashMap::new();
         let mut blocked: Vec<PathBuf> = Vec::new();
         let mut recreated = HashSet::new();
@@ -103,6 +163,7 @@ where
             let counted = matches!(
                 op,
                 Op::Download(_)
+                    | Op::DownloadMissing(_)
                     | Op::DownloadOrAdopt(_)
                     | Op::UploadNew { .. }
                     | Op::UploadUpdate { .. }
@@ -113,13 +174,15 @@ where
             let affected = self.protected.iter().any(|hold| {
                 let touches = |path: &PathBuf| hold.protects(item.as_ref(), path);
                 label.as_ref().is_some_and(touches)
+                    || matches!(&op,Op::MoveLocal{id,..} if self.remote.get(id).is_some_and(|w|touches(&w.path)))
                     || saved.is_some_and(|row| touches(&row.path))
                     || matches!(&op,Op::MoveLocal{from,..} if touches(from))
             });
-            if affected && !matches!(&op, Op::Keep { .. }) {
+            let moving = matches!(&op, Op::MoveLocal { .. } | Op::MoveRemote { .. });
+            if affected && !moving && !matches!(&op, Op::Keep { .. }) {
                 continue;
             }
-            if let Op::Keep { path, reason } = &op
+            if let Op::Keep { path, reason, .. } = &op
                 && self
                     .report
                     .conflicts
@@ -128,20 +191,56 @@ where
             {
                 continue;
             }
-            let held = op_item(&op).is_some_and(|id| self.held.contains(id))
-                || label
-                    .as_ref()
-                    .is_some_and(|p| blocked.iter().any(|parent| p.starts_with(parent)));
+            let from = match &op {
+                Op::MoveLocal { from, .. } => Some(from.clone()),
+                _ => None,
+            };
+            let blocked_path = |p: &PathBuf| blocked.iter().any(|root| p.starts_with(root));
+            let prior = self.report.conflicts.len();
+            let previous_holds = self.protected.len();
+            let mut held = item.as_ref().is_some_and(|id| self.held.contains(id))
+                || label.as_ref().is_some_and(blocked_path)
+                || (moving
+                    && (affected
+                        || from.as_ref().is_some_and(blocked_path)
+                        || saved.is_some_and(|row| blocked_path(&row.path))));
+            if !held
+                && matches!(
+                    &op,
+                    Op::MakeLocalDir(_)
+                        | Op::Download(_)
+                        | Op::DownloadMissing(_)
+                        | Op::DownloadOrAdopt(_)
+                        | Op::Record(..)
+                )
+                && let (Some(id), Some(path)) = (&item, &label)
+                && saved.is_none_or(|s| s.path != *path)
+                && prior_paths
+                    .get_or_insert_with(|| self.state.values().map(|s| s.path.clone()).collect())
+                    .contains(path)
+                && self.state.values().any(|s| &s.id != id && s.path == *path)
+            {
+                // A missing file cannot borrow the identity of the folder
+                // still occupying its target. Let verified cleanup proceed
+                // and restore the file on the next scan.
+                if remaining.as_slice().iter().any(|other| matches!(other,
+                    Op::RemoveLocal{id:owner,path:p} if p==path && owner!=id && self.state.get(owner).is_some_and(|s|s.path==*p))) {
+                    continue;
+                }
+                blocked.push(path.clone());
+                held = true;
+                let origin = saved.map_or(path, |s| &s.path);
+                self.report
+                    .conflict(self.dir.join(origin), ConflictReason::LocalVersion);
+            }
             let updating = matches!(&op, Op::UploadUpdate { .. });
             let allocating = matches!(&op, Op::UploadNew { .. } | Op::MakeRemoteDir { .. });
-            let failed_move = match &op {
-                Op::MoveLocal { id, from, .. } => Some((id.clone(), from.clone())),
+            let failed_trash = match &op {
                 Op::Trash(id) => self.state.get(id).map(|s| (id.clone(), s.path.clone())),
                 _ => None,
             };
             let previous_revision = saved.map(revision);
             let previous_path = saved.map(|entry| entry.path.clone());
-            let prior = self.report.conflicts.len();
             let needs_id =
                 !held && allocating && label.as_ref().is_some_and(|p| !assigned.contains(p));
             let allocation_error = if needs_id {
@@ -167,9 +266,11 @@ where
                                 .is_some_and(|p| p.item.capabilities.edit)
                         })
                         && self.fs.metadata(&self.dir.join(path)).is_ok_and(|m| {
-                            m.is_some_and(|m| {
-                                m.inode != 0
-                                    && m.is_dir == matches!(candidate, Op::MakeRemoteDir { .. })
+                            m.is_some_and(|m| match candidate {
+                                Op::MakeRemoteDir { source, .. } => {
+                                    self.unclaimed_directory(source, &m)
+                                }
+                                _ => !m.is_dir && m.inode != 0,
                             })
                         })
                     {
@@ -200,6 +301,10 @@ where
                 }
                 self.ready_creates = ready.len();
             }
+            let creation = match &op {
+                Op::UploadNew { source, .. } => Some(*source),
+                _ => None,
+            };
             let result = if held {
                 Ok(())
             } else if let Some(e) = allocation_error {
@@ -207,12 +312,46 @@ where
             } else {
                 self.apply(op).await
             };
+            if moving {
+                // A folder move can change the path of any descendant.
+                prior_paths = None;
+            }
+            // A refused move has not released any name. Propagate this
+            // through skipped steps as well, including a new ID attempting
+            // to take the old path or create a subtree there.
+            if moving
+                && let Some(id) = &item
+                && (held || result.is_err() || self.held.contains(id))
+            {
+                if let Some(path) = &previous_path {
+                    self.hold(id, path);
+                    blocked.push(path.clone());
+                }
+                // An incoming member of a refused Drive folder can
+                // still be outside its former local prefix.
+                if matches!(self.state.get(id),Some(s) if s.kind==SyncedKind::Folder) {
+                    self.held.extend(self.provider_descendants(id));
+                }
+                blocked.extend(from);
+                blocked.extend(label.iter().cloned());
+                blocked.extend(self.remote.get(id).map(|w| w.path.clone()));
+            }
             if let Some(journal) = self.store.journal() {
                 for conflict in &self.report.conflicts[prior..] {
                     let relative = conflict
                         .path
                         .strip_prefix(&self.dir)
                         .map_err(|_| AppError::Storage(PortError::isolation()))?;
+                    // A late subtree check can already have committed
+                    // this file's own evidence. Do not copy it to the
+                    // moving parent under a second, incorrect ID.
+                    if moving
+                        && self.protected[previous_holds..]
+                            .iter()
+                            .any(|h| h.path == relative && h.item != item)
+                    {
+                        continue;
+                    }
                     if conflict.reason == ConflictReason::DeletionUnconfirmed
                         && recreated.contains(relative)
                     {
@@ -328,7 +467,7 @@ where
                         })
                         .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
                     journal
-                        .confirm(&active, id, &self.effects)
+                        .confirm_observed(&active, id, &self.effects, creation.as_ref())
                         .map_err(AppError::Storage)?;
                     if active.intent.action == "mkdir-local" {
                         recreated.insert(active.intent.path.clone());
@@ -341,7 +480,7 @@ where
                 // Bookkeeping failures make the state unreliable: stop.
                 Err(e @ AppError::Storage(_)) if label.is_none() => return Err(e),
                 Err(e) => {
-                    if let Some((id, from)) = failed_move {
+                    if let Some((id, from)) = failed_trash {
                         self.hold(&id, &from);
                     }
                     if let Some(path) = &label {
@@ -602,7 +741,7 @@ where
             return Err(AppError::Storage(PortError::isolation()));
         }
         self.check_policy()?;
-        if self.local_meta(path)? != *source {
+        if self.local_meta(path)? != *source || self.folder_id(path)? != parent {
             return Err(AppError::Storage(PortError::isolation()));
         }
         let op = token
@@ -622,6 +761,7 @@ where
             .map_err(AppError::Drive)?;
         self.check_policy()?;
         if current.root != root.root
+            || self.folder_id(path)? != parent
             || self.local_meta(path)? != *source
             || op.planned.as_ref().is_none_or(|id| {
                 self.observed.contains(id)
@@ -651,19 +791,35 @@ where
     async fn apply(&mut self, op: Op) -> Result<(), AppError> {
         match op {
             Op::Forget(id) => self.forget(&id),
-            Op::Keep { path, reason } => {
+            Op::Keep { path, reason, .. } => {
                 self.report.conflict(self.dir.join(path), reason);
                 Ok(())
             }
             Op::RemoveLocal { id, path } => self.remove_local(&id, &path),
             Op::Trash(id) => self.trash(&id).await,
-            Op::MoveLocal { id, from, to } => self.move_local(&id, &from, &to),
+            Op::MoveLocal { id, from, to } => self.move_local(&id, &from, &to).await,
             Op::MoveRemote { id, to } => self.move_remote(&id, &to).await,
             Op::MakeLocalDir(id) => self.make_local_dir(&id),
-            Op::MakeRemoteDir { path, selection } => self.make_remote_dir(&path, &selection).await,
-            Op::Download(id) => self.download(&id).await,
+            Op::MakeRemoteDir {
+                path,
+                selection,
+                source,
+            } => self.make_remote_dir(&path, &selection, &source).await,
+            Op::Download(id) | Op::DownloadMissing(id) => self.download(&id).await,
             Op::DownloadOrAdopt(id) => self.download_or_adopt(&id).await,
-            Op::UploadUpdate { id, path } => {
+            Op::UploadUpdate { id, path, source } => {
+                // Inherited folder moves need the scan's evidence too.
+                // A legal save-by-replacement already present at scan
+                // time need not have the old mapping's inode.
+                if self.local_meta(&path)? != source
+                    || (self.moving_files.contains_key(&id)
+                        && !self.scanned_file_matches(&id, &source))
+                {
+                    self.hold(&id, &path);
+                    self.report
+                        .conflict(self.dir.join(path), ConflictReason::LocalVersion);
+                    return Ok(());
+                }
                 let w = self.wanted(&id)?.clone();
                 let selection = w.selection.clone();
                 // Editor replace and timestamp changes can leave every byte intact.
@@ -672,7 +828,7 @@ where
                     ..
                 } = &w.item.kind
                 {
-                    let before = self.local_meta(&path)?;
+                    let before = source;
                     let actual = self
                         .fs
                         .md5_hex(&self.dir.join(&path))
@@ -680,10 +836,7 @@ where
                         .map_err(AppError::Storage)?;
                     if &actual == expected {
                         let after = self.local_meta(&path)?;
-                        if before.modified != after.modified
-                            || before.inode != after.inode
-                            || before.size != after.size
-                        {
+                        if before != after {
                             return Err(AppError::Storage(PortError::new(
                                 "local.changed_while_reading",
                             )));
@@ -737,16 +890,48 @@ where
                         .conflict(self.dir.join(&path), ConflictReason::LocalVersion);
                     return Ok(());
                 }
-                self.upload(UploadKind::Update(&id), &path, &selection)
+                self.upload(UploadKind::Update(&id), &path, &selection, source)
                     .await
             }
-            Op::UploadNew { path, selection } => {
-                self.upload(UploadKind::New, &path, &selection).await
+            Op::UploadNew {
+                path,
+                selection,
+                source,
+            } => {
+                if self.store.journal().is_some() && self.local_meta(&path)? != source {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+                self.upload(UploadKind::New, &path, &selection, source)
+                    .await
             }
-            Op::Record(id) => {
+            Op::Record(id, scanned) => {
                 let w = self.wanted(&id)?.clone();
-                let meta = self.local_meta(&w.path)?;
-                self.record(&w.item, &w.selection, &w.path, &meta)
+                let saved = self.state.get(&id);
+                let current = self.local_meta(&w.path)?;
+                let already_mapped = saved.is_some_and(|s| {
+                    s.path == w.path && s.selection == w.selection && s.local_inode != 0
+                });
+                // A directory may gain children during execution. Its device
+                // and inode must still match both scan and previous mapping.
+                // Repath already moved the evidence, including descendants.
+                if (scanned.is_dir
+                    && (!current.is_dir
+                        || current.device != scanned.device
+                        || current.inode == 0
+                        || current.inode != scanned.inode
+                        || saved
+                            .is_some_and(|s| s.local_inode != 0 && s.local_inode != current.inode)))
+                    || (!scanned.is_dir && !already_mapped && current != scanned)
+                {
+                    self.hold(&id, &w.path);
+                    self.report
+                        .conflict(self.dir.join(&w.path), ConflictReason::LocalVersion);
+                    return Ok(());
+                }
+                if already_mapped {
+                    return Ok(());
+                }
+                self.record(&w.item, &w.selection, &w.path, &current)
             }
         }
     }
@@ -767,8 +952,15 @@ where
     }
 
     fn folder_id(&self, path: &Path) -> Result<DriveItemId, AppError> {
+        let source = self.local_meta(path)?;
         path.parent()
             .and_then(|parent| self.folders.get(parent))
+            .filter(|id| {
+                !self.held.contains(*id)
+                    && verified_parent(path, id, source.device, &self.state, &self.remote, |p| {
+                        self.local_meta(p).ok()
+                    })
+            })
             .cloned()
             .ok_or_else(|| {
                 AppError::Drive(PortError::new(format!(
@@ -813,16 +1005,17 @@ where
         let Some(synced) = self.state.get(id).cloned() else {
             return Ok(());
         };
-        let absolute = self.dir.join(path);
+        // Only a confirmed step can make a projected path authoritative.
+        // Absence at a future destination says nothing about the old copy.
+        if synced.path != path {
+            self.hold(id, &synced.path);
+            self.report
+                .conflict(self.dir.join(&synced.path), ConflictReason::RemoteDeletion);
+            return Ok(());
+        }
+        let absolute = self.dir.join(&synced.path);
         self.begin("remove-local", Some(id), None, path, None)?;
-        match remove_local_copy(
-            self.fs,
-            &absolute,
-            &SyncedItem {
-                path: path.to_owned(),
-                ..synced
-            },
-        ) {
+        match remove_local_copy(self.fs, &absolute, &synced) {
             Ok(Removal::Removed) => self.report.removed += 1,
             Ok(Removal::KeptChanged | Removal::KeptNotEmpty) => {
                 self.hold(id, path);
@@ -970,19 +1163,329 @@ where
         Ok(())
     }
 
-    fn move_local(&mut self, id: &DriveItemId, from: &Path, to: &Path) -> Result<(), AppError> {
-        if let Some(parent) = self.dir.join(to).parent() {
+    /// A step can use a path released earlier in a swap, but a missing
+    /// directory entry alone never releases another item's mapping.
+    /// A file can move between two selected folders on the same drive.
+    /// Bind a change of selection to a known parent at the exact destination.
+    fn move_selection(
+        &self,
+        id: &DriveItemId,
+        to: &Path,
+        outgoing: Option<&DriveItemId>,
+        device: u64,
+    ) -> Result<Option<DriveItemId>, AppError> {
+        let saved = self
+            .state
+            .get(id)
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let w = self.wanted(id)?;
+        let occupied = self.state.values().any(|row| {
+            (&row.id != id
+                && (row.path == to
+                    || (saved.kind == SyncedKind::Folder && row.path.starts_with(to))))
+                || (row.kind != SyncedKind::Folder && row.path != to && to.starts_with(&row.path))
+        });
+        if occupied
+            || (saved.kind == SyncedKind::Folder) != (w.item.kind == ItemKind::Folder)
+            || (outgoing.is_some() && saved.selection != w.selection)
+        {
+            return Ok(None);
+        }
+        if saved.kind == SyncedKind::Folder
+            && self
+                .state
+                .values()
+                .any(|row| row.path.starts_with(&saved.path) && row.selection != saved.selection)
+        {
+            return Ok(None);
+        }
+        let temporary = outgoing.is_none() && to != w.path && is_aside(to);
+        // An intermediate local step uses the physical directory of its
+        // source. The remote item's eventual parent may be somewhere else.
+        let parent = match (outgoing, w.item.parents.as_slice()) {
+            (Some(p), _) => p,
+            (None, _) if temporary => {
+                let Some(p) = to.parent().and_then(|p| self.folders.get(p)) else {
+                    return Ok(None);
+                };
+                p
+            }
+            (None, [p]) if to == w.path && id != &w.selection => p,
+            (None, _) if to == w.path && id == &w.selection && saved.selection == w.selection => {
+                return Ok(Some(saved.selection.clone()));
+            }
+            _ => return Ok(None),
+        };
+        let Some(target) = self.remote.get(parent) else {
+            return Ok(None);
+        };
+        if target.drive != w.drive
+            || target.item.kind != ItemKind::Folder
+            || to.parent() != Some(target.path.as_path())
+            || (!temporary && outgoing.is_none() && w.selection != target.selection)
+            || self.held.contains(parent)
+            || !verified_parent(to, parent, device, &self.state, &self.remote, |p| {
+                self.local_meta(p).ok()
+            })
+            || (saved.selection != target.selection
+                && (!matches!(saved.kind, SyncedKind::File | SyncedKind::Folder)
+                    || self.remote.get(&saved.selection).is_none_or(|root| {
+                        root.drive != w.drive || root.selection != saved.selection
+                    })))
+        {
+            return Ok(None);
+        }
+        Ok(Some(target.selection.clone()))
+    }
+
+    /// A step changes paths, never the identity of a saved subdirectory.
+    /// Inspect its physical location, which may be ahead of the journal.
+    fn directory_tree_matches(
+        &self,
+        id: &DriveItemId,
+        physical: &Path,
+        device: u64,
+    ) -> Result<bool, AppError> {
+        let root = &self.state[id];
+        for row in self
+            .state
+            .values()
+            .filter(|s| s.kind == SyncedKind::Folder && s.path.starts_with(&root.path))
+        {
+            let path = replace_prefix(&row.path, &root.path, physical);
+            if !self
+                .fs
+                .metadata(&self.dir.join(path))
+                .map_err(AppError::Storage)?
+                .is_some_and(|m| {
+                    m.is_dir && m.device == device && m.inode != 0 && m.inode == row.local_inode
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The provider's new parent says nothing about the old local route.
+    /// Walk the current confirmed parents, including completed swap steps.
+    /// A displaced file may also have an untracked intermediate directory
+    /// from this scan, but still needs independent inode and byte checks.
+    fn local_source_matches(
+        &self,
+        saved: &SyncedItem,
+        from: &Path,
+        device: u64,
+    ) -> Result<bool, AppError> {
+        if saved.id == saved.selection {
+            return Ok(saved.kind == SyncedKind::Folder && saved.path == from);
+        }
+        let displaced = saved.path != from;
+        for path in from.ancestors().skip(1) {
+            let Some(meta) = self
+                .fs
+                .metadata(&self.dir.join(path))
+                .map_err(AppError::Storage)?
+            else {
+                return Ok(false);
+            };
+            if !meta.is_dir || meta.device != device || meta.inode == 0 {
+                return Ok(false);
+            }
+            let mut owners = self.state.values().filter(|s| s.path == path);
+            if let Some(row) = owners.next() {
+                if owners.next().is_some()
+                    || row.kind != SyncedKind::Folder
+                    || row.local_inode != meta.inode
+                    || self.held.contains(&row.id)
+                {
+                    return Ok(false);
+                }
+                if row.id == row.selection {
+                    return Ok(displaced || row.id == saved.selection);
+                }
+            } else if !displaced
+                || !self
+                    .scanned_dirs
+                    .get(path)
+                    .is_some_and(|s| s.device == device && s.inode == meta.inode)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    fn scanned_file_matches(&self, id: &DriveItemId, current: &LocalMetadata) -> bool {
+        current.inode != 0
+            && self.moving_files.get(id) == Some(current)
+            && !self
+                .state
+                .values()
+                .any(|s| &s.id != id && s.local_inode == current.inode)
+    }
+
+    /// A parent rename carries its contents even if the plan has no
+    /// separate move for them. An in-place edit can travel with it
+    /// without becoming the new synchronized baseline.
+    fn changed_member(&self, from: &Path, at: &Path) -> Result<Option<DriveItemId>, AppError> {
+        for (child, source) in &self.move_sources {
+            if !source.path.starts_with(from)
+                || (source.path == from && source.scanned.is_some_and(|m| m.is_dir))
+            {
+                continue;
+            }
+            let Some(scan) = source.scanned else {
+                continue;
+            };
+            let path = replace_prefix(&source.path, from, at);
+            let current = self
+                .fs
+                .metadata(&self.dir.join(path))
+                .map_err(AppError::Storage)?;
+            if !current.is_some_and(|m| {
+                m.is_dir == scan.is_dir
+                    && m.device == scan.device
+                    && m.inode != 0
+                    && m.inode == scan.inode
+            }) {
+                return Ok(Some(child.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn move_local(
+        &mut self,
+        id: &DriveItemId,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), AppError> {
+        let before = self.local_meta(from)?;
+        let selection = self.move_selection(id, to, None, before.device)?;
+        if before.is_dir && !self.local_dependents_match(id).await? {
+            self.hold(id, from);
+            return Ok(());
+        }
+        if before.is_dir
+            && let Some(child) = self.changed_member(from, from)?
+        {
+            self.member_conflict(&child, ConflictReason::LocalVersion)?;
+            self.hold(id, from);
+            return Ok(());
+        }
+        let saved = &self.state[id];
+        // An editor may replace a file before the scan. A different
+        // source after the scan or a second owner cannot authorize a
+        // move, even at the saved path within the same selection.
+        let displaced = saved.path != from;
+        let doc = saved.kind == SyncedKind::GoogleDoc;
+        let wanted = self.wanted(id)?;
+        let verify_bytes =
+            !before.is_dir && (doc || displaced || selection.as_ref() != Some(&saved.selection));
+        let source = self.dir.join(from);
+        if selection.is_none()
+            || doc != matches!(wanted.item.kind, ItemKind::GoogleDoc { .. })
+            || (doc && self.reviewed.contains_key(id))
+            || before.is_dir != (saved.kind == SyncedKind::Folder)
+            || (!before.is_dir && !self.scanned_file_matches(id, &before))
+            || !self.local_source_matches(saved, from, before.device)?
+            || (before.is_dir && !self.directory_tree_matches(id, from, before.device)?)
+            || (verify_bytes
+                && (saved.local_inode == 0
+                    || before.inode != saved.local_inode
+                    || !unchanged(saved, &before)
+                    || !self.safe_to_replace(id, &source, Some(before))?
+                    || self.local_meta(from)? != before))
+        {
+            self.hold(id, from);
+            self.report.conflict(source, ConflictReason::LocalVersion);
+            return Ok(());
+        }
+        let selection = selection.ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let dest = self.dir.join(to);
+        if let Some(parent) = dest.parent() {
             self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
         }
-        self.begin("move-local", Some(id), None, to, None)?;
-        self.fs
-            .rename(&self.dir.join(from), &self.dir.join(to))
-            .map_err(AppError::Storage)?;
+        if self
+            .fs
+            .metadata(&dest)
+            .map_err(AppError::Storage)?
+            .is_some()
+        {
+            self.hold(id, from);
+            self.report.conflict(dest, ConflictReason::LocalVersion);
+            // Retain the operation failure without starting an
+            // uncertain journal entry for a known occupied target.
+            return Err(AppError::Storage(PortError::new(std::io::Error::from(
+                std::io::ErrorKind::AlreadyExists,
+            ))));
+        }
+        let temporary = to != wanted.path && is_aside(to);
+        let step_parent = if temporary {
+            to.parent().and_then(|p| self.folders.get(p)).cloned()
+        } else {
+            None
+        };
+        // The intermediate name in a cycle still carries the old bytes.
+        // Bind the final step to the generated HTML before touching the file.
+        let refresh = if doc && !temporary {
+            shortcut_refresh(saved, &wanted.item)
+        } else {
+            None
+        };
+        let rebuild = refresh.is_some();
+        self.begin("move-local", Some(id), step_parent.as_ref(), to, refresh)?;
+        self.fs.rename(&source, &dest).map_err(AppError::Storage)?;
+        if (before.is_dir && self.changed_member(from, to)?.is_some())
+            || (verify_bytes && !self.safe_to_replace(id, &dest, Some(before))?)
+            || self.local_meta(to)? != before
+        {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        if rebuild {
+            // Keep the old row for byte checks. Only the final baseline
+            // may be saved by this move, together with its acknowledgement.
+            self.download_to(id, Some(before)).await?;
+        } else {
+            self.repath(id, to, &selection)?;
+        }
         // A step aside is half of one move, not a move of its own.
-        if !is_aside(to) {
+        if !temporary {
             self.report.moved += 1;
         }
-        self.repath(id, from, to)
+        // These are physical coordinates, so only a completed local
+        // step changes them, including a temporary step in a swap.
+        if before.is_dir {
+            super::plan::rename_prefix(&mut self.scanned_dirs, from, to);
+            for source in self.move_sources.values_mut() {
+                if let Some(mapped) = &mut source.mapped
+                    && mapped.starts_with(from)
+                {
+                    *mapped = replace_prefix(mapped, from, to);
+                }
+                if let Some(aside) = &mut source.temporary
+                    && aside.starts_with(from)
+                {
+                    *aside = replace_prefix(aside, from, to);
+                }
+                if source.target != from && source.target.starts_with(from) {
+                    source.target = replace_prefix(&source.target, from, to);
+                }
+                if source.path.starts_with(from) {
+                    source.path = replace_prefix(&source.path, from, to);
+                }
+            }
+        }
+        if let Some(source) = self.move_sources.get_mut(id) {
+            source.path = to.to_owned();
+            source.mapped = Some(to.to_owned());
+            source.temporary = None;
+            if !temporary {
+                source.release = None;
+            }
+        }
+        Ok(())
     }
 
     /// Leaves an item whose move from `from` failed, and everything inside it
@@ -1003,42 +1506,690 @@ where
         }
     }
 
-    /// Records new paths for an item and, for folders, everything inside it.
-    fn repath(&mut self, id: &DriveItemId, from: &Path, to: &Path) -> Result<(), AppError> {
-        let folder = self
+    /// The ID identifies the moved item even when the user has already moved
+    /// its local copy. Record this step's destination, including a temporary one.
+    fn repath(
+        &mut self,
+        id: &DriveItemId,
+        to: &Path,
+        selection: &DriveItemId,
+    ) -> Result<(), AppError> {
+        let mut root = self
             .state
             .get(id)
-            .is_some_and(|s| s.kind == SyncedKind::Folder);
-        let ids: Vec<DriveItemId> = self
-            .state
-            .values()
-            .filter(|s| &s.id == id || (folder && s.path.starts_with(from)))
-            .map(|s| s.id.clone())
-            .collect();
-        for moved in ids {
-            if let Some(mut synced) = self.state.get(&moved).cloned() {
-                synced.path = replace_prefix(&synced.path, from, to);
-                // Reparenting alone cannot authenticate a replacement or restore
-                // an identity invalidated during an earlier exclusion.
-                self.save(&synced)?;
-                self.state.insert(moved, synced);
+            .cloned()
+            .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let folder = root.kind == SyncedKind::Folder;
+        if folder && !self.directory_tree_matches(id, to, self.local_meta(to)?.device)? {
+            return Err(AppError::Storage(PortError::isolation()));
+        }
+        root.selection = selection.clone();
+        let from = std::mem::replace(&mut root.path, to.to_owned());
+        self.save(&root)?;
+        self.state.insert(id.clone(), root);
+
+        if folder {
+            // Only saved descendants inherit the prefix change. The planner
+            // already indexed Drive parents by their final paths in folders.
+            let children: Vec<_> = self
+                .state
+                .values()
+                .filter(|s| &s.id != id && s.path != from && s.path.starts_with(&from))
+                .map(|s| s.id.clone())
+                .collect();
+            for child in children {
+                let mut row = self.state[&child].clone();
+                row.path = replace_prefix(&row.path, &from, to);
+                row.selection = selection.clone();
+                self.save(&row)?;
+                self.state.insert(child, row);
             }
         }
-        if folder {
-            let inside: Vec<PathBuf> = self
-                .folders
-                .keys()
-                .filter(|p| p.starts_with(from))
-                .cloned()
-                .collect();
-            for path in inside {
-                if let Some(folder_id) = self.folders.remove(&path) {
-                    self.folders
-                        .insert(replace_prefix(&path, from, to), folder_id);
+        Ok(())
+    }
+
+    fn provider_descendants(&self, id: &DriveItemId) -> Vec<DriveItemId> {
+        provider_descendants(&self.remote, id)
+    }
+
+    fn moved_selection(&mut self, id: &DriveItemId, selection: &DriveItemId) {
+        for child in self.provider_descendants(id) {
+            if let Some(row) = self.remote.get_mut(&child) {
+                row.selection = selection.clone();
+            }
+        }
+    }
+
+    /// Recheck scan anchors from the selected root down. A file in
+    /// place of a directory must be reported before looking below it.
+    fn route_intact(&self, path: &Path) -> Result<bool, AppError> {
+        let mut prefix = PathBuf::new();
+        for part in path.parent().unwrap_or(Path::new("")).components() {
+            prefix.push(part);
+            if let Some(scan) = self.scanned_dirs.get(&prefix) {
+                let current = self
+                    .fs
+                    .metadata(&self.dir.join(&prefix))
+                    .map_err(AppError::Storage)?;
+                if !current.is_some_and(|m| {
+                    m.is_dir && m.inode != 0 && m.inode == scan.inode && m.device == scan.device
+                }) || self.state.values().any(|row| {
+                    row.kind == SyncedKind::Folder
+                        && row.path == prefix
+                        && row.local_inode != scan.inode
+                }) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A file already on its own route may have an unsent local edit.
+    /// Only the exact update scheduled for this scan can follow that
+    /// rename. It cannot authorize moving a folder on Drive.
+    fn local_update_matches(
+        &self,
+        check: MemberCheck,
+        saved: &SyncedItem,
+        meta: &LocalMetadata,
+    ) -> bool {
+        let source = &self.move_sources[&saved.id];
+        check == MemberCheck::Local
+            && source.update
+            && !source.remote_edit
+            && saved.kind == SyncedKind::File
+            && source.path == saved.path
+            && source.mapped.as_ref() == Some(&saved.path)
+            && source.scanned == Some(*meta)
+            && self.scanned_file_matches(&saved.id, meta)
+    }
+
+    /// Trace ownership to the end of the chain before any containing
+    /// folder can move. A fully checked cycle is a swap. An unrelated
+    /// obstacle belongs to the step that would actually encounter it.
+    fn blocked_target(
+        &self,
+        first: &DriveItemId,
+        check: MemberCheck,
+    ) -> Result<Option<(DriveItemId, PathBuf)>, AppError> {
+        let mut current = first.clone();
+        let mut seen = HashSet::new();
+        while seen.insert(current.clone()) {
+            let step = &self.move_sources[&current];
+            let path = &step.target;
+            if let Some(aside) = &step.temporary
+                && !matches!(self.fs.metadata(&self.dir.join(aside)), Ok(None))
+            {
+                return Ok(Some((current, aside.clone())));
+            }
+            if path == &step.path && !step.awaits_release {
+                break;
+            }
+            let blocked = || Some((current.clone(), path.clone()));
+            if !self.route_intact(path)? {
+                return Ok(blocked());
+            }
+            let absolute = self.dir.join(path);
+            let Ok(occupant) = self.fs.metadata(&absolute) else {
+                return Ok(blocked());
+            };
+            let mut owners = self.move_sources.iter().filter(|(id, s)| {
+                *id != &current
+                    && self.state.contains_key(*id)
+                    && (&s.path == path || s.mapped.as_ref() == Some(path))
+            });
+            let Some((id, source)) = owners.next() else {
+                return Ok(if occupant.is_some() { blocked() } else { None });
+            };
+            let saved = &self.state[id];
+            if owners.next().is_some() || (path != &source.path && occupant.is_some()) {
+                return Ok(blocked());
+            }
+            let owner_blocked = || Some((id.clone(), source.path.clone()));
+            if source.conflict.is_some()
+                || self.held.contains(id)
+                || self
+                    .protected
+                    .iter()
+                    .any(|h| h.protects(Some(id), path) || h.protects(Some(id), &source.path))
+                || !self.route_intact(&source.path)?
+            {
+                return Ok(owner_blocked());
+            }
+            // Only a later restoration can depend on rebinding an
+            // absent file. Follow its owner to a verified free end.
+            if let (Some(a), Some(b)) = (source.restore, step.restore)
+                && a < b
+                && source.target != source.path
+                && source.mapped.as_ref() == Some(path)
+                && &source.path == path
+                && source.scanned.is_none()
+                && self.remote.contains_key(id)
+            {
+                if occupant.is_some() {
+                    return Ok(owner_blocked());
+                }
+                current = id.clone();
+                continue;
+            }
+            if !matches!((source.release,step.claim),(Some(a),Some(b)) if a<b) {
+                return Ok(blocked());
+            }
+            let absolute = self.dir.join(&source.path);
+            let Ok(Some(meta)) = self.fs.metadata(&absolute) else {
+                return Ok(owner_blocked());
+            };
+            let update = self.local_update_matches(check, saved, &meta);
+            if meta.inode == 0
+                || (!update && meta.inode != saved.local_inode)
+                || !self.local_source_matches(saved, &source.path, meta.device)?
+            {
+                return Ok(owner_blocked());
+            }
+            if meta.is_dir {
+                if saved.kind != SyncedKind::Folder
+                    || source
+                        .scanned
+                        .is_none_or(|s| s.inode != meta.inode || s.device != meta.device)
+                {
+                    return Ok(owner_blocked());
+                }
+            } else if source.scanned != Some(meta)
+                || (!update
+                    && (!unchanged(saved, &meta)
+                        || !self.safe_to_replace(id, &absolute, Some(meta))?))
+                || self.fs.metadata(&absolute).map_err(AppError::Storage)? != Some(meta)
+                || (self.moving_files.contains_key(id) && !self.scanned_file_matches(id, &meta))
+            {
+                return Ok(owner_blocked());
+            }
+            // A removal has no destination. A moving owner, even one
+            // outside the provider subtree, has a further dependency.
+            if source.target == source.path {
+                return Ok(if self.remote.contains_key(id) {
+                    blocked()
+                } else {
+                    None
+                });
+            }
+            current = id.clone();
+        }
+        Ok(None)
+    }
+
+    /// A member can enter a folder on Drive before its local copy
+    /// follows. Check both endpoints before carrying the folder.
+    fn member_paths_match(
+        &mut self,
+        child: &DriveItemId,
+        check: MemberCheck,
+    ) -> Result<bool, AppError> {
+        let Some(source) = self.move_sources.get(child) else {
+            return Ok(false);
+        };
+        if !self.route_intact(&source.path)? {
+            self.member_conflict(child, ConflictReason::LocalVersion)?;
+            return Ok(false);
+        }
+        if (check != MemberCheck::Folder || source.temporary.is_some())
+            && let Some((blocked, target)) = self.blocked_target(child, check)?
+        {
+            if self.held.contains(&blocked)
+                || self
+                    .protected
+                    .iter()
+                    .any(|h| h.protects(Some(&blocked), &target))
+            {
+                return Ok(false);
+            }
+            let folder = self
+                .remote
+                .get(&blocked)
+                .is_some_and(|w| w.item.kind == ItemKind::Folder);
+            let reason = if self
+                .fs
+                .metadata(&self.dir.join(&target))
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.is_dir != folder)
+            {
+                ConflictReason::TypeClash
+            } else {
+                ConflictReason::LocalVersion
+            };
+            self.member_conflict_at(&blocked, &target, reason)?;
+            return Ok(false);
+        }
+        let Some(saved) = self.state.get(child) else {
+            return Ok(true);
+        };
+        if let Some(scan) = source.scanned
+            && ((saved.kind == SyncedKind::Folder
+                && !self
+                    .fs
+                    .metadata(&self.dir.join(&source.path))
+                    .map_err(AppError::Storage)?
+                    .is_some_and(|m| {
+                        m.is_dir
+                            && m.inode != 0
+                            && m.inode == saved.local_inode
+                            && m.inode == scan.inode
+                            && m.device == scan.device
+                    }))
+                || (source.release.is_some()
+                    && !self.local_source_matches(saved, &source.path, scan.device)?))
+        {
+            self.member_conflict(child, ConflictReason::LocalVersion)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn local_dependents_match(&mut self, id: &DriveItemId) -> Result<bool, AppError> {
+        // Keep can refer only to a new local name. Preserve the ID and
+        // physical evidence before a parent changes the saved prefix.
+        // Include files that have already left this parent on Drive.
+        let root = &self.state[id].path;
+        let mut members = self.provider_descendants(id);
+        members.extend(
+            self.move_sources
+                .iter()
+                .filter(|(_, s)| s.path.starts_with(root) && s.conflict.is_some())
+                .map(|(id, _)| id.clone()),
+        );
+        members.sort();
+        members.dedup();
+        let mut matches = true;
+        for child in members {
+            let Some(source) = self.move_sources.get(&child) else {
+                continue;
+            };
+            if let Some(reason) = source.conflict {
+                if !self
+                    .protected
+                    .iter()
+                    .any(|h| h.item.as_ref() == Some(&child))
+                {
+                    self.member_conflict(&child, reason)?;
+                }
+                matches = false;
+            } else if (source.release.is_some()
+                || source.awaits_release
+                || (source.claim.is_some()
+                    && (source.target != source.path
+                        || source.remote_edit
+                        || !self.state.contains_key(&child))))
+                && self
+                    .disputed_member(&child, MemberCheck::Local, false)
+                    .await?
+            {
+                matches = false;
+            }
+        }
+        Ok(matches)
+    }
+
+    async fn protect_moving_files(&mut self, ops: &[Op]) -> Result<(), AppError> {
+        // Bind releases to the final, filtered schedule. In a swap the
+        // first step vacates the saved name and the last claims the new
+        // one. Directory cleanup runs last and is never a promise that
+        // the name will be free for an earlier dependent operation.
+        for (index, op) in ops.iter().enumerate() {
+            let Some(id) = op_item(op) else {
+                continue;
+            };
+            let Some(source) = self.move_sources.get_mut(id) else {
+                continue;
+            };
+            match op {
+                Op::MoveLocal { to, .. } => {
+                    source.release.get_or_insert(index);
+                    source.claim = Some(index);
+                    if is_aside(to) && *to != self.remote[id].path {
+                        source.temporary =
+                            to.file_name().map(|name| source.path.with_file_name(name));
+                    }
+                }
+                Op::RemoveLocal { .. } if self.state[id].kind != SyncedKind::Folder => {
+                    source.release = Some(index);
+                }
+                Op::UploadUpdate {
+                    source: meta, path, ..
+                } if source.scanned == Some(*meta)
+                    && self.remote.get(id).is_some_and(|w| w.path == *path) =>
+                {
+                    source.update = true;
+                }
+                Op::DownloadMissing(_) | Op::MakeLocalDir(_) => {
+                    source.restore = Some(index);
+                    source.claim.get_or_insert(index);
+                }
+                Op::Download(_) | Op::DownloadOrAdopt(_) | Op::Record(..) => {
+                    source.claim.get_or_insert(index);
+                }
+                _ => {}
+            }
+        }
+        // A renamed child which disappeared from Drive has no provider
+        // parent left to visit. Keep each physical name and its original
+        // ID before even a temporary step can change the stored prefix.
+        let mut paths = Vec::new();
+        let aliases: Vec<_> = self
+            .move_sources
+            .iter()
+            .filter(|(_, s)| !s.deleted_aliases.is_empty())
+            .map(|(id, s)| (id.clone(), s.deleted_aliases.clone()))
+            .collect();
+        for (child, names) in aliases {
+            self.held.insert(child.clone());
+            paths.push(self.state[&child].path.clone());
+            for name in names {
+                if !self
+                    .protected
+                    .iter()
+                    .any(|h| h.item.as_ref() == Some(&child) && h.path == name)
+                {
+                    self.member_conflict_at(&child, &name, ConflictReason::RemoteDeletion)?;
+                }
+                paths.push(name);
+            }
+        }
+        for op in ops {
+            let (Op::MoveRemote { id, .. } | Op::MoveLocal { id, .. }) = op else {
+                continue;
+            };
+            if self.state[id].kind != SyncedKind::Folder {
+                continue;
+            }
+            if !self.member_paths_match(id, MemberCheck::Folder)? {
+                self.held.insert(id.clone());
+                continue;
+            }
+            if matches!(op, Op::MoveLocal { .. }) {
+                let from = &self.state[id].path;
+                if let Some(child) = self.changed_member(from, from)? {
+                    if !self
+                        .protected
+                        .iter()
+                        .any(|h| h.item.as_ref() == Some(&child))
+                    {
+                        self.member_conflict(&child, ConflictReason::LocalVersion)?;
+                    }
+                    self.held.insert(id.clone());
+                } else if !self.local_dependents_match(id).await? {
+                    self.held.insert(id.clone());
+                }
+            } else {
+                for child in self.provider_descendants(id) {
+                    if self
+                        .disputed_member(&child, MemberCheck::Provider, false)
+                        .await?
+                    {
+                        self.held.insert(id.clone());
+                    }
+                }
+            }
+        }
+        // A later refusal in a swap must also hold the first step
+        // aside. Close the set of connected moves before any mutation.
+        if !self.held.is_empty() {
+            let mut added = HashSet::new();
+            loop {
+                let prior = added.len();
+                for op in ops {
+                    let (id, from, to) = match op {
+                        Op::MoveLocal { id, from, to } => (id, Some(from), to),
+                        Op::MoveRemote { id, to } => (id, None, to),
+                        _ => continue,
+                    };
+                    let ends = [
+                        Some(to),
+                        from,
+                        self.state.get(id).map(|s| &s.path),
+                        self.remote.get(id).map(|w| &w.path),
+                    ];
+                    if (self.held.contains(id)
+                        || ends.iter().flatten().any(|p| {
+                            paths
+                                .iter()
+                                .any(|q: &PathBuf| p.starts_with(q) || q.starts_with(p))
+                        }))
+                        && added.insert(id.clone())
+                    {
+                        self.held.insert(id.clone());
+                        paths.extend(ends.into_iter().flatten().cloned());
+                    }
+                }
+                if prior == added.len() {
+                    break;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn disputed_member(
+        &mut self,
+        child: &DriveItemId,
+        check: MemberCheck,
+        changed_since_scan: bool,
+    ) -> Result<bool, AppError> {
+        if !self.member_paths_match(child, check)? {
+            return Ok(true);
+        }
+        let Some(wanted) = self.remote.get(child) else {
+            return Ok(true);
+        };
+        let prior = self.state.get(child);
+        let source = self.move_sources.get(child);
+        if self.protected.iter().any(|h| {
+            h.protects(Some(child), &wanted.path)
+                || prior.is_some_and(|s| h.protects(Some(child), &s.path))
+                || source.is_some_and(|s| h.protects(Some(child), &s.path))
+        }) {
+            return Ok(true);
+        }
+        let Some(source) = source else {
+            return Ok(true);
+        };
+        let absolute = self.dir.join(&source.path);
+        let before = self.fs.metadata(&absolute).map_err(AppError::Storage)?;
+        let mut reason = source.conflict;
+        if source.awaits_release && reason.is_none() && !changed_since_scan {
+            // The checked occupant is a predecessor, not an adoption.
+            return Ok(false);
+        }
+        if let Some(meta) = before
+            && meta.is_dir != (wanted.item.kind == ItemKind::Folder)
+        {
+            reason = Some(ConflictReason::TypeClash);
+        }
+        if reason.is_none() && !changed_since_scan {
+            let compatible = if let Some(saved) = prior {
+                // A file brought into this folder on Drive may still
+                // have a displaced local source. Check the move's byte
+                // evidence before dispatching its provider parent.
+                let moving = self.moving_files.contains_key(child);
+                let same_identity = match (source.scanned, before) {
+                    (None, None) => true,
+                    (Some(scan), Some(meta)) => {
+                        scan.is_dir == meta.is_dir
+                            && scan.device == meta.device
+                            && scan.inode != 0
+                            && scan.inode == meta.inode
+                    }
+                    _ => false,
+                };
+                if before.is_some_and(|meta| self.local_update_matches(check, saved, &meta)) {
+                    true
+                } else if !moving
+                    && (!source.remote_edit || (source.scanned.is_none() && before.is_none()))
+                {
+                    // Restoring an absent copy does not replace local bytes.
+                    same_identity
+                } else {
+                    before == source.scanned
+                        && before.is_some_and(|m| {
+                            !moving
+                                || (unchanged(saved, &m) && self.scanned_file_matches(child, &m))
+                        })
+                        && self.safe_to_replace(child, &absolute, before)?
+                }
+            } else {
+                // Use the very same comparison as adoption, before
+                // exposing any bytes to another selected directory.
+                match before {
+                    None => source.scanned.is_none(),
+                    Some(meta) if meta.is_dir => source
+                        .scanned
+                        .is_some_and(|scan| self.unclaimed_directory(&scan, &meta)),
+                    Some(meta) => {
+                        meta.inode != 0
+                            && before == source.scanned
+                            && self.same_content(&wanted.item, &absolute).await?
+                    }
+                }
+            };
+            if compatible && self.fs.metadata(&absolute).map_err(AppError::Storage)? == before {
+                return Ok(false);
+            }
+        }
+        self.member_conflict(child, reason.unwrap_or(ConflictReason::LocalVersion))?;
+        Ok(true)
+    }
+
+    fn member_conflict(
+        &mut self,
+        child: &DriveItemId,
+        reason: ConflictReason,
+    ) -> Result<(), AppError> {
+        let path = self.move_sources[child].path.clone();
+        self.member_conflict_at(child, &path, reason)
+    }
+
+    fn member_conflict_at(
+        &mut self,
+        child: &DriveItemId,
+        path: &Path,
+        reason: ConflictReason,
+    ) -> Result<(), AppError> {
+        let source = &self.move_sources[child];
+        let saved = self.state.get(child);
+        let absolute = self.dir.join(path);
+        // An invalid ancestor can itself prevent reading the leaf.
+        // Missing evidence never authorizes a write.
+        let before = self.fs.metadata(&absolute).ok().flatten();
+        let inode = before.map_or(0, |m| m.inode);
+        let digest = before
+            .filter(|m| !m.is_dir)
+            .and_then(|_| self.fs.cleanup_digest(&absolute).ok());
+        let key = match reason {
+            ConflictReason::TypeClash => "type-clash",
+            ConflictReason::ReadOnly => "read-only",
+            ConflictReason::RemoteDeletion => "remote-deletion",
+            _ => "local-version",
+        };
+        let revision = format!(
+            "inode={inode}:digest={}:{}",
+            digest.as_deref().unwrap_or_default(),
+            saved.map(revision).unwrap_or_default()
+        );
+        if let Some(journal) = self.store.journal() {
+            journal
+                .conflict(&self.account.id, Some(child), path, key, &revision)
+                .map_err(AppError::Storage)?;
+        }
+        self.report.conflict(absolute, reason);
+        for path in [path, &source.path, &source.target]
+            .into_iter()
+            .chain(saved.map(|s| s.path.as_path()))
+            .chain(self.remote.get(child).map(|w| w.path.as_path()))
+        {
+            self.protected.push(crate::ports::ConflictHold {
+                item: Some(child.clone()),
+                path: path.to_owned(),
+                reason: key.into(),
+                inode,
+                digest: digest.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The provider moves every actual member. Reconcile fresh, unfiltered
+    /// child listings with the current ID graph, including earlier receipts.
+    async fn provider_tree_matches(
+        &mut self,
+        token: &crate::ports::AccessToken,
+        id: &DriveItemId,
+    ) -> Result<bool, AppError> {
+        let mut expected: HashSet<_> = self.provider_descendants(id).into_iter().collect();
+        let mut pending = vec![id.clone()];
+        let mut consistent = true;
+        while let Some(parent) = pending.pop() {
+            for item in self
+                .drive
+                .fresh_children(token, &parent)
+                .await
+                .map_err(AppError::Drive)?
+            {
+                if !expected.remove(&item.id) {
+                    self.held.insert(item.id.clone());
+                    consistent = false;
+                    continue;
+                }
+                let changed = self.remote[&item.id].item != item;
+                let disputed = self
+                    .disputed_member(&item.id, MemberCheck::Provider, changed)
+                    .await?;
+                if item.parents.as_slice() != std::slice::from_ref(&parent)
+                    || disputed
+                    || changed
+                    || self.held.contains(&item.id)
+                {
+                    consistent = false;
+                }
+                if item.kind == ItemKind::Folder {
+                    pending.push(item.id);
+                }
+            }
+        }
+        Ok(consistent && expected.is_empty())
+    }
+
+    /// Drive moves a directory with its contents in a single request.
+    /// A later file move cannot undo temporary exposure of a file the
+    /// user already took out. Check saved members still present on Drive,
+    /// without demanding a local copy of newly arriving Drive children.
+    fn outgoing_tree_matches(
+        &self,
+        id: &DriveItemId,
+        physical: &Path,
+        device: u64,
+    ) -> Result<bool, AppError> {
+        if !self.directory_tree_matches(id, physical, device)? {
+            return Ok(false);
+        }
+        let from = &self.state[id].path;
+        for row in self.state.values().filter(|s| {
+            s.kind != SyncedKind::Folder
+                && s.path.starts_with(from)
+                && self.remote.contains_key(&s.id)
+        }) {
+            let path = replace_prefix(&row.path, from, physical);
+            if !self
+                .fs
+                .metadata(&self.dir.join(path))
+                .map_err(AppError::Storage)?
+                .is_some_and(|m| {
+                    !m.is_dir && m.device == device && m.inode != 0 && m.inode == row.local_inode
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn move_remote(&mut self, id: &DriveItemId, to: &Path) -> Result<(), AppError> {
@@ -1053,11 +2204,6 @@ where
                 return Ok(());
             }
         }
-        let from_path = self
-            .state
-            .get(id)
-            .map(|s| s.path.clone())
-            .unwrap_or_else(|| w.path.clone());
         let from_parent = w
             .item
             .parents
@@ -1065,18 +2211,70 @@ where
             .cloned()
             .ok_or_else(|| AppError::Drive(PortError::new(format!("{id} has no parent"))))?;
         let to_parent = self.folder_id(to)?;
-        let local_name = to
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name = drive_name(&local_name, &w.item.kind);
+        let selection = self.move_selection(id, to, Some(&to_parent), before.device)?;
+        if selection.is_none()
+            || before.is_dir != (w.item.kind == ItemKind::Folder)
+            || (before.is_dir && !self.outgoing_tree_matches(id, to, before.device)?)
+        {
+            self.hold(id, &w.path);
+            self.report
+                .conflict(self.dir.join(to), ConflictReason::LocalVersion);
+            return Ok(());
+        }
+        let selection = selection.ok_or_else(|| AppError::Storage(PortError::isolation()))?;
+        let name = destination_name(to, &w.item.kind);
         let token = self.tokens.access_token(self.account).await?;
         if self.store.journal().is_some()
             && (!crate::ports::revision_evidence(&w.item)
                 || !w.item.capabilities.edit
-                || w.item.parents.len() != 1
-                || self.drive.item(&token, id).await.map_err(AppError::Drive)? != w.item)
+                || w.item.parents.len() != 1)
+            || self.local_meta(to)? != before
         {
+            self.hold(id, &w.path);
+            self.report
+                .conflict(self.dir.join(to), ConflictReason::LocalVersion);
+            return Ok(());
+        }
+        if let Some(journal) = self.store.journal() {
+            // The child can still point at the same parent after that
+            // parent has left the selected source. Check both live routes.
+            let source = self.selected_route(Some(&from_parent), &w.drive)?;
+            let origin = crate::ports::observation_route(self.drive, &token, &from_parent, &source)
+                .await
+                .map_err(AppError::Drive)?;
+            if origin.root.as_str() != w.drive || source.last() != Some(&w.selection) {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            if from_parent != to_parent {
+                let route = self.selected_route(Some(&to_parent), &w.drive)?;
+                crate::ports::check_destination(
+                    self.drive,
+                    journal,
+                    &self.account.id,
+                    &token,
+                    &to_parent,
+                )
+                .await
+                .map_err(AppError::Drive)?;
+                let dest = crate::ports::creation_route(self.drive, &token, &to_parent, &route)
+                    .await
+                    .map_err(AppError::Drive)?;
+                if dest.root.as_str() != w.drive || route.last() != Some(&selection) {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+            }
+            if (before.is_dir && !self.provider_tree_matches(&token, id).await?)
+                || self.drive.item(&token, id).await.map_err(AppError::Drive)? != w.item
+                || self.local_meta(to)? != before
+                || self.folder_id(to)? != to_parent
+            {
+                self.hold(id, &w.path);
+                self.report
+                    .conflict(self.dir.join(to), ConflictReason::LocalVersion);
+                return Ok(());
+            }
+        }
+        if before.is_dir && !self.outgoing_tree_matches(id, to, before.device)? {
             self.hold(id, &w.path);
             self.report
                 .conflict(self.dir.join(to), ConflictReason::LocalVersion);
@@ -1100,20 +2298,23 @@ where
             return Err(AppError::Storage(PortError::isolation()));
         }
         self.report.moved_in_drive += 1;
-        self.repath(id, &from_path, to)?;
+        self.repath(id, to, &selection)?;
         if let Some(w) = self.remote.get_mut(id) {
+            w.selection = selection.clone();
             w.item = item.clone();
             w.path = to.to_owned();
         }
         if item.kind == ItemKind::Folder {
             self.folders.insert(to.to_owned(), id.clone());
+            if w.selection != selection {
+                self.moved_selection(id, &selection);
+            }
         }
         if matches!(item.kind, ItemKind::GoogleDoc { .. }) {
             // A confirmed rename updates the generated title. Revalidate
             // against the old baseline even after the remote move.
             return self.download(id).await;
         }
-        let selection = self.wanted(id)?.selection.clone();
         self.record(&item, &selection, to, &before)
     }
 
@@ -1140,24 +2341,45 @@ where
         self.record(&w.item, &w.selection, &w.path, &meta)
     }
 
+    fn unclaimed_directory(&self, scanned: &LocalMetadata, current: &LocalMetadata) -> bool {
+        current.is_dir
+            && current.inode != 0
+            && current.inode == scanned.inode
+            && current.device == scanned.device
+            && !self
+                .state
+                .values()
+                .any(|s| s.kind == SyncedKind::Folder && s.local_inode == current.inode)
+    }
+
     async fn make_remote_dir(
         &mut self,
         path: &Path,
         selection: &DriveItemId,
+        scanned: &LocalMetadata,
     ) -> Result<(), AppError> {
+        let token = self.tokens.access_token(self.account).await?;
+        let source = self.local_meta(path)?;
+        if !self.unclaimed_directory(scanned, &source) {
+            self.report
+                .conflict(self.dir.join(path), ConflictReason::LocalVersion);
+            return Ok(());
+        }
         let parent = self.folder_id(path)?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let token = self.tokens.access_token(self.account).await?;
-        let source = self.local_meta(path)?;
         self.begin_checked("mkdir", None, Some(&parent), path, None, Some(&source))?;
         let planned = self.reserve_create(&token, path, &source).await?;
         let item = self
             .drive
             .create_reserved_folder(&token, &parent, &name, planned.as_ref(), &|| {
-                if self.check_policy().is_err() || self.local_meta(path).ok() != Some(source) {
+                if self.check_policy().is_err()
+                    || !self.unclaimed_directory(scanned, &source)
+                    || self.local_meta(path).ok() != Some(source)
+                    || self.folder_id(path).ok().as_ref() != Some(&parent)
+                {
                     return Err(PortError::isolation());
                 }
                 Ok(())
@@ -1502,7 +2724,11 @@ where
             journal
                 .observe(
                     &self.account.id,
-                    &[(format!("new:{copy:?}"), crate::ports::Change::Addition)],
+                    &[(
+                        crate::ports::MassFile::copy(&row.drive, id, &decision.evidence)
+                            .map_err(AppError::Storage)?,
+                        crate::ports::Change::Addition,
+                    )],
                 )
                 .map_err(AppError::Storage)?;
             journal.check().map_err(AppError::Storage)?;
@@ -1571,7 +2797,9 @@ where
                 journal.uncertain(&op).map_err(AppError::Storage)?;
                 return Err(invalid());
             }
-            journal.confirm(&op, id, &[]).map_err(AppError::Storage)?;
+            journal
+                .confirm_observed(&op, id, &[], Some(&result?))
+                .map_err(AppError::Storage)?;
         }
         Ok(())
     }
@@ -1617,16 +2845,35 @@ where
     }
 
     async fn download(&mut self, id: &DriveItemId) -> Result<(), AppError> {
+        self.download_to(id, None).await
+    }
+
+    async fn download_to(
+        &mut self,
+        id: &DriveItemId,
+        moved: Option<LocalMetadata>,
+    ) -> Result<(), AppError> {
         self.preserve_review(id).await?;
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
         // Only the item's own copy may be replaced. Anything else there is
         // another item's file that could not move away, or the user's.
-        let own = self.state.get(id).is_some_and(|s| s.path == w.path);
+        let own = moved.is_some() || self.state.get(id).is_some_and(|s| s.path == w.path);
         let existing = self.fs.metadata(&path).map_err(AppError::Storage)?;
-        if own && existing.is_some() && !self.safe_to_replace(id, &path, existing)? {
+        // Once rename has run a refusal must leave an uncertain operation.
+        // Never recreate a vanished source or confirm a move without a save.
+        let refused = || {
+            if moved.is_some() {
+                Err(AppError::Storage(PortError::isolation()))
+            } else {
+                Ok(())
+            }
+        };
+        if (moved.is_some() && existing != moved)
+            || (own && existing.is_some() && !self.safe_to_replace(id, &path, existing)?)
+        {
             self.report.conflict(path, ConflictReason::LocalVersion);
-            return Ok(());
+            return refused();
         }
         if !own && existing.is_some() {
             return Err(AppError::Storage(PortError::new(format!(
@@ -1682,6 +2929,12 @@ where
                     .write(shortcut.as_bytes())
                     .await
                     .map_err(download_error)?;
+                if moved.is_some() {
+                    let token = self.tokens.access_token(self.account).await?;
+                    if self.drive.item(&token, id).await.map_err(AppError::Drive)? != w.item {
+                        return Err(AppError::Drive(PortError::isolation()));
+                    }
+                }
             }
             ItemKind::File { md5, size } => {
                 let token = self.tokens.access_token(self.account).await?;
@@ -1718,7 +2971,7 @@ where
         }
         if !self.safe_to_replace(id, &path, existing)? {
             self.report.conflict(path, ConflictReason::LocalVersion);
-            return Ok(());
+            return refused();
         }
         if self.active.is_none() {
             self.begin("download", Some(id), None, &w.path, Some(writer.md5_hex()))?
@@ -1730,6 +2983,17 @@ where
         let meta = self
             .fs
             .commit_checked(writer, w.item.modified, || {
+                if let Some(source) = moved {
+                    self.check_policy().map_err(|_| PortError::isolation())?;
+                    if self
+                        .move_selection(id, &w.path, None, source.device)
+                        .map_err(|_| PortError::isolation())?
+                        .as_ref()
+                        != Some(&w.selection)
+                    {
+                        return Err(PortError::isolation());
+                    }
+                }
                 if !self
                     .safe_to_replace(id, &path, existing)
                     .map_err(|_| PortError::isolation())?
@@ -1760,9 +3024,19 @@ where
                 return Err(AppError::Storage(PortError::isolation()));
             }
         }
-        self.progress.bytes_done += meta.size;
-        self.report.downloaded += 1;
-        self.report.downloaded_bytes += meta.size;
+        if let Some(source) = moved {
+            if meta.device != source.device
+                || meta.inode == 0
+                || !self.same_content(&w.item, &path).await?
+                || self.local_meta(&w.path)? != meta
+            {
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+        } else {
+            self.progress.bytes_done += meta.size;
+            self.report.downloaded += 1;
+            self.report.downloaded_bytes += meta.size;
+        }
         self.record(&w.item, &w.selection, &w.path, &meta)
     }
 
@@ -1770,20 +3044,7 @@ where
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
         let before = self.local_meta(&w.path)?;
-        let identical = match &w.item.kind {
-            ItemKind::File { md5: Some(md5), .. } => {
-                self.fs.md5_hex(&path).await.map_err(AppError::Storage)? == *md5
-            }
-            // Shortcuts are generated, so the expected content is known exactly.
-            ItemKind::GoogleDoc { url } => {
-                let shortcut = google_doc_shortcut(&w.item.name, url);
-                self.fs
-                    .has_content(&path, shortcut.as_bytes())
-                    .await
-                    .map_err(AppError::Storage)?
-            }
-            _ => false,
-        };
+        let identical = self.same_content(&w.item, &path).await?;
         if identical && self.local_meta(&w.path)? == before {
             return self.record(&w.item, &w.selection, &w.path, &before);
         }
@@ -1791,15 +3052,37 @@ where
         Ok(())
     }
 
+    async fn same_content(&self, item: &DriveItem, path: &Path) -> Result<bool, AppError> {
+        Ok(match &item.kind {
+            ItemKind::File { md5: Some(md5), .. } => {
+                self.fs.md5_hex(path).await.map_err(AppError::Storage)? == *md5
+            }
+            // Shortcuts have a deterministic local representation.
+            ItemKind::GoogleDoc { url } => {
+                let shortcut = google_doc_shortcut(&item.name, url);
+                self.fs
+                    .has_content(path, shortcut.as_bytes())
+                    .await
+                    .map_err(AppError::Storage)?
+            }
+            _ => false,
+        })
+    }
+
     async fn upload(
         &mut self,
         kind: UploadKind<'_>,
         path: &Path,
         selection: &DriveItemId,
+        meta: LocalMetadata,
     ) -> Result<(), AppError> {
-        // Taken before reading: if the file changes during the upload, its
-        // new mtime marks it as changed for the next sync.
-        let meta = self.local_meta(path)?;
+        // The source is fixed before any asynchronous digest or adoption
+        // check. Reopening the file must not establish a new identity.
+        if self.local_meta(path)? != meta {
+            self.report
+                .conflict(self.dir.join(path), ConflictReason::LocalVersion);
+            return Ok(());
+        }
         let mut reader = self
             .fs
             .open_read(&self.dir.join(path))
@@ -1809,9 +3092,15 @@ where
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let directory = self.folder_id(path)?;
         let parent = match kind {
-            UploadKind::New => Some(self.folder_id(path)?),
-            UploadKind::Update(_) => None,
+            UploadKind::New => Some(directory.clone()),
+            UploadKind::Update(id) => {
+                if self.wanted(id)?.item.parents.as_slice() != std::slice::from_ref(&directory) {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+                None
+            }
         };
         let original = match kind {
             UploadKind::Update(id) => Some(self.wanted(id)?.item.clone()),
@@ -1965,6 +3254,9 @@ where
                     if self.fs.metadata(&self.dir.join(path))? != Some(meta) {
                         return Err(PortError::isolation());
                     }
+                    if self.folder_id(path).ok().as_ref() != Some(&directory) {
+                        return Err(PortError::isolation());
+                    }
                     if let Some(id) = id {
                         self.check_review(id).map_err(|_| PortError::isolation())?;
                     }
@@ -2060,13 +3352,15 @@ pub(super) fn op_item(op: &Op) -> Option<&DriveItemId> {
         | Op::Trash(id)
         | Op::MakeLocalDir(id)
         | Op::Download(id)
+        | Op::DownloadMissing(id)
         | Op::DownloadOrAdopt(id)
-        | Op::Record(id)
+        | Op::Record(id, _)
         | Op::RemoveLocal { id, .. }
         | Op::MoveLocal { id, .. }
         | Op::MoveRemote { id, .. }
         | Op::UploadUpdate { id, .. } => Some(id),
-        Op::MakeRemoteDir { .. } | Op::UploadNew { .. } | Op::Keep { .. } => None,
+        Op::Keep { owner, .. } => owner.as_ref(),
+        Op::MakeRemoteDir { .. } | Op::UploadNew { .. } => None,
     }
 }
 
@@ -2084,8 +3378,9 @@ pub(super) fn op_path(op: &Op, remote: &BTreeMap<DriveItemId, Wanted>) -> Option
         Op::Trash(id)
         | Op::MakeLocalDir(id)
         | Op::Download(id)
+        | Op::DownloadMissing(id)
         | Op::DownloadOrAdopt(id)
-        | Op::Record(id) => of(id),
+        | Op::Record(id, _) => of(id),
     }
 }
 
@@ -2096,18 +3391,148 @@ fn file_size(item: &DriveItem) -> u64 {
     }
 }
 
+fn destination_name(to: &Path, kind: &ItemKind) -> String {
+    let local = to.file_name().unwrap_or_default().to_string_lossy();
+    drive_name(&local, kind)
+}
+
+struct ShortcutHistory<'a> {
+    account: &'a revolution_drive_domain::AccountId,
+    journal: &'a dyn crate::ports::Journal,
+    titles: Option<crate::ports::ShortcutTitles>,
+}
+
+impl ShortcutHistory<'_> {
+    /// Compare both native document titles in Drive coordinates. A generated
+    /// suffix, collision number, substituted slash or truncated stem is not
+    /// evidence of an extension change.
+    fn local_movement(
+        &mut self,
+        from: &Path,
+        wanted: &Wanted,
+        saved: Option<&SyncedItem>,
+    ) -> Result<crate::ports::Change, AppError> {
+        use crate::ports::Change;
+        use revolution_drive_domain::local_name::{is_variant, local_name};
+        let item = &wanted.item;
+        let ItemKind::GoogleDoc { url } = &item.kind else {
+            return Ok(Change::movement(from, &wanted.path));
+        };
+        let invalid = || AppError::Storage(PortError::isolation());
+        let prior = saved.ok_or_else(invalid)?;
+        let name = from
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        let source = drive_name(name, &item.kind);
+        if prior.path.file_name() != from.file_name() {
+            // A distinct local rename has its own literal outgoing title.
+            return Ok(Change::provider_movement(&source, &item.name));
+        }
+        let digest = prior.remote_md5.as_ref().ok_or_else(invalid)?;
+        let confirmed = |title: &str| {
+            is_variant(name, &local_name(title, &item.kind))
+                && shortcut_digest(title, url) == *digest
+        };
+        if confirmed(&item.name) {
+            return Ok(Change::Move);
+        }
+        if confirmed(&source) {
+            return Ok(Change::provider_movement(&source, &item.name));
+        }
+        if let Some((title, _)) = source.rsplit_once(" (")
+            && confirmed(title)
+        {
+            return Ok(Change::provider_movement(title, &item.name));
+        }
+        // At most one history read per plan. A projected component alone
+        // cannot recover a lossy name, even when the shortcut is missing.
+        if self.titles.is_none() {
+            self.titles = Some(
+                self.journal
+                    .shortcut_titles(self.account)
+                    .map_err(AppError::Storage)?,
+            );
+        }
+        let key = (wanted.drive.clone(), item.id.clone(), digest.clone());
+        let original = self
+            .titles
+            .as_ref()
+            .and_then(|titles| titles.get(&key))
+            .and_then(Option::as_deref)
+            .filter(|title| confirmed(title))
+            .ok_or_else(invalid)?;
+        Ok(Change::provider_movement(original, &item.name))
+    }
+}
+
+/// The plan already contains final paths. Only provider parent edges
+/// identify which items travelled with this particular folder.
+fn provider_descendants(
+    remote: &BTreeMap<DriveItemId, Wanted>,
+    id: &DriveItemId,
+) -> Vec<DriveItemId> {
+    let mut descendants = Vec::new();
+    let mut children: HashMap<_, Vec<_>> = HashMap::new();
+    for row in remote.values() {
+        if row.item.id == row.selection || row.item.id == *id {
+            continue;
+        }
+        // Include every possible edge when withholding a move. The
+        // live listing below must prove a single parent for dispatch.
+        for parent in &row.item.parents {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(row.item.id.clone());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut pending = vec![id.clone()];
+    while let Some(folder) = pending.pop() {
+        for child in children.remove(&folder).into_iter().flatten() {
+            if !seen.insert(child.clone()) {
+                continue;
+            }
+            if remote[&child].item.kind == ItemKind::Folder {
+                pending.push(child.clone());
+            }
+            descendants.push(child);
+        }
+    }
+    descendants
+}
+
 /// Observe the complete available Mirror batch before the independent deletion prompt.
 pub(super) async fn observe(
     fs: &impl LocalFileSystem,
     dir: &Path,
     plan: &super::plan::Plan,
     state: &HashMap<DriveItemId, SyncedItem>,
-) -> Result<Vec<(String, crate::ports::Change)>, AppError> {
-    use crate::ports::Change;
+    account: &revolution_drive_domain::AccountId,
+    journal: &dyn crate::ports::Journal,
+) -> Result<Vec<(crate::ports::MassFile, crate::ports::Change)>, AppError> {
+    use crate::ports::{Change, MassFile};
+    let mut history = ShortcutHistory {
+        account,
+        journal,
+        titles: None,
+    };
+    let invalid = || AppError::Storage(PortError::isolation());
+    let drive = |id: &DriveItemId| {
+        plan.remote
+            .get(id)
+            .or_else(|| state.get(id).and_then(|s| plan.remote.get(&s.selection)))
+            .map(|w| w.drive.as_str())
+            .ok_or_else(invalid)
+    };
     let mut changes = Vec::new();
+    let mut local_moves: Vec<(&Path, &Path)> = Vec::new();
+    let mut moved = HashSet::new();
+    let mut shortcuts = HashSet::new();
     for op in &plan.ops {
         let saved = op_item(op).and_then(|id| state.get(id));
-        if matches!(op, Op::UploadUpdate { .. } | Op::DownloadOrAdopt(_))
+        if matches!(op, Op::UploadUpdate { .. })
             && let Some(w) = op_item(op).and_then(|id| plan.remote.get(id))
             && let ItemKind::File {
                 md5: Some(digest),
@@ -2115,7 +3540,15 @@ pub(super) async fn observe(
             } = &w.item.kind
             && let Some(relative) = op_path(op, &plan.remote)
         {
-            let path = dir.join(relative);
+            // The plan uses post-move paths. Compare bytes on the scanned
+            // source, including nested folder moves and temporary swap steps.
+            let mut scanned = relative;
+            for &(from, to) in local_moves.iter().rev() {
+                if scanned.starts_with(to) {
+                    scanned = replace_prefix(&scanned, to, from);
+                }
+            }
+            let path = dir.join(scanned);
             if let Some(meta) = fs.metadata(&path).map_err(AppError::Storage)?
                 && !meta.is_dir
                 && meta.size == *size
@@ -2126,33 +3559,163 @@ pub(super) async fn observe(
             }
         }
         let kind = match op {
-            Op::UploadNew { .. } => Change::Addition,
-            Op::UploadUpdate { .. } => Change::Replacement,
-            Op::Download(_) | Op::DownloadOrAdopt(_) if saved.is_some() => Change::Replacement,
-            Op::Download(_) | Op::DownloadOrAdopt(_) if !state.is_empty() => Change::Addition,
-            Op::Trash(_) | Op::RemoveLocal { .. } => Change::Deletion,
-            Op::MoveLocal { to, .. } | Op::MoveRemote { to, .. } => {
-                if saved.is_some_and(|s| s.path.extension() != to.extension()) {
-                    Change::Extension
-                } else {
-                    Change::Rename
+            Op::UploadNew {
+                selection,
+                source,
+                path,
+            } => {
+                let key = MassFile::local(drive(selection)?, source.device, source.inode)
+                    .map_err(AppError::Storage)?;
+                // A local file can travel in a folder before its create.
+                if local_moves.iter().any(|(_, to)| path.starts_with(to)) {
+                    changes.push((key.clone(), Change::Move));
                 }
+                changes.push((key, Change::Addition));
+                continue;
+            }
+            Op::UploadUpdate { .. } => Change::Replacement,
+            // The new provider identity is an addition even when an
+            // identical copy needs no transfer. An existing pair being
+            // verified contributes no replacement.
+            Op::DownloadOrAdopt(_) if saved.is_some() => continue,
+            Op::DownloadOrAdopt(_) | Op::Download(_) if saved.is_none() => {
+                if state.is_empty() {
+                    continue;
+                }
+                Change::Addition
+            }
+            Op::Download(id) | Op::DownloadMissing(id) => {
+                let prior = saved.ok_or_else(invalid)?;
+                let wanted = plan.remote.get(id).ok_or_else(invalid)?;
+                let missing = matches!(op, Op::DownloadMissing(_));
+                let rebuilt = shortcuts.contains(id);
+                // Recreating missing bytes or rebuilding a shortcut after a
+                // move is not itself proof of a separate content change.
+                let replacement =
+                    (!missing && !rebuilt) || super::plan::remote_changed(prior, &wanted.item);
+
+                // Different Drive titles can have the very same local name.
+                // A download can therefore include a rename as well as a
+                // replacement, even without a separate local move operation.
+                // Rebuilt shortcuts already contributed their original title.
+                let relocated = missing && prior.path != wanted.path;
+                if relocated || (prior.kind == SyncedKind::GoogleDoc && !rebuilt) {
+                    let movement = history.local_movement(&prior.path, wanted, saved)?;
+                    if movement != Change::Move || relocated {
+                        changes.push((
+                            MassFile::item(&wanted.drive, id).map_err(AppError::Storage)?,
+                            movement,
+                        ));
+                        if !replacement {
+                            continue;
+                        }
+                    }
+                }
+                if replacement {
+                    Change::Replacement
+                } else if missing {
+                    Change::Addition
+                } else {
+                    continue;
+                }
+            }
+            // Folder cleanup only removes an empty directory. Its actual file
+            // removals, moves and retained conflicts were planned individually.
+            Op::RemoveLocal { .. } if saved.is_some_and(|s| s.kind == SyncedKind::Folder) => {
+                continue;
+            }
+            Op::RemoveLocal { id, path }
+                if saved.is_some_and(|s| s.kind == SyncedKind::GoogleDoc)
+                    && plan.remote.contains_key(id) =>
+            {
+                // Mirror rebuilds an HTML shortcut when a native document moves.
+                let wanted = &plan.remote[id];
+                shortcuts.insert(id);
+                history.local_movement(path, wanted, saved)?
+            }
+            Op::Trash(_) | Op::RemoveLocal { .. } => Change::Deletion,
+            Op::MoveRemote { id, to } => {
+                let item = &plan.remote.get(id).ok_or_else(invalid)?.item;
+                Change::provider_movement(&item.name, &destination_name(to, &item.kind))
+            }
+            Op::MoveLocal { id, from, to } => {
+                local_moves.push((from, to));
+                // One observation from the actual source to the final name.
+                if !moved.insert(id) {
+                    continue;
+                }
+                let wanted = plan.remote.get(id).ok_or_else(invalid)?;
+                let movement = history.local_movement(from, wanted, saved)?;
+                // A rebuilt title is part of the move. Keep an independent
+                // provider revision change even without a separate Download.
+                if let Some(prior) = saved
+                    && prior.kind == SyncedKind::GoogleDoc
+                    && super::plan::remote_changed(prior, &wanted.item)
+                {
+                    changes.push((
+                        MassFile::item(&wanted.drive, id).map_err(AppError::Storage)?,
+                        Change::Replacement,
+                    ));
+                }
+                movement
             }
             _ => continue,
         };
+        let id = op_item(op).ok_or_else(invalid)?;
+        let root = drive(id)?;
         if let Some(item) = saved
             && item.kind == SyncedKind::Folder
         {
+            // Moving a folder changes its descendants' location, not their names.
+            if matches!(op, Op::MoveRemote { .. }) {
+                // The provider carries actual members, including files
+                // without a saved mapping. The same key may also be new.
+                for child in provider_descendants(&plan.remote, id) {
+                    let w = &plan.remote[&child];
+                    if w.item.kind != ItemKind::Folder {
+                        changes.push((
+                            MassFile::item(&w.drive, &child).map_err(AppError::Storage)?,
+                            Change::Move,
+                        ));
+                    }
+                }
+                continue;
+            }
+            if let Op::MoveLocal { from, .. } = op {
+                // For new files, determine presence at this step from
+                // the scan and the preceding moves, not the final path.
+                for (child, source) in &plan.move_sources {
+                    if state.contains_key(child) || source.scanned.is_none_or(|m| m.is_dir) {
+                        continue;
+                    }
+                    let mut path = source.path.clone();
+                    for &(old, new) in &local_moves[..local_moves.len() - 1] {
+                        path = replace_prefix(&path, old, new);
+                    }
+                    if path.starts_with(from) {
+                        changes.push((
+                            MassFile::item(drive(child)?, child).map_err(AppError::Storage)?,
+                            Change::Move,
+                        ));
+                    }
+                }
+            }
+            let effect = if kind == Change::Deletion {
+                kind
+            } else {
+                Change::Move
+            };
             for child in state
                 .values()
                 .filter(|s| s.kind != SyncedKind::Folder && s.path.starts_with(&item.path))
             {
-                changes.push((format!("id:{}", child.id), kind))
+                changes.push((
+                    MassFile::item(root, &child.id).map_err(AppError::Storage)?,
+                    effect,
+                ));
             }
-        } else if let Some(id) = op_item(op) {
-            changes.push((format!("id:{id}"), kind))
-        } else if let Some(path) = op_path(op, &plan.remote) {
-            changes.push((format!("new:{path:?}"), kind))
+        } else {
+            changes.push((MassFile::item(root, id).map_err(AppError::Storage)?, kind));
         }
     }
     Ok(changes)
@@ -2177,16 +3740,7 @@ pub(super) fn baseline(
         remote_md5: match &item.kind {
             ItemKind::File { md5, .. } => md5.clone().filter(|value| !value.is_empty()),
             // Derive the baseline from the generator, never from an editable path.
-            ItemKind::GoogleDoc { url } => {
-                use md5::{Digest, Md5};
-                let bytes = google_doc_shortcut(&item.name, url);
-                Some(
-                    Md5::digest(bytes.as_bytes())
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
-                )
-            }
+            ItemKind::GoogleDoc { url } => Some(shortcut_digest(&item.name, url)),
             _ => None,
         },
         local_size: if local.is_dir { 0 } else { local.size },

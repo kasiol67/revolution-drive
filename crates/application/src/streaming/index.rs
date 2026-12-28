@@ -12,6 +12,7 @@ use crate::ports::{
     DriveAccountInfo, DriveIndex, DriveService, FileReader, FileWriter, Intent, ItemChange,
     PortError, UploadTarget,
 };
+use crate::ports::{Change, MassFile, observation_root};
 use crate::{AppError, TokenProvider};
 
 /// The whole Drive is listed again this often, a safety net for anything
@@ -200,6 +201,34 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
             .contains(id))
     }
 
+    async fn movement(
+        &self,
+        token: &AccessToken,
+        source: &DriveItem,
+        from: &DriveItemId,
+        name: &str,
+    ) -> Result<Vec<(MassFile, Change)>, PortError> {
+        if self.journal().is_none() {
+            return Ok(Vec::new());
+        }
+        let root = observation_root(&self.drive, token, from).await?;
+        if source.kind == revolution_drive_domain::ItemKind::Folder {
+            return crate::ports::verified_members(
+                &self.drive,
+                token,
+                source,
+                crate::ports::TrashScope::Tree,
+            )
+            .await?
+            .into_iter()
+            .filter(|item| item.kind != revolution_drive_domain::ItemKind::Folder)
+            .map(|item| Ok((MassFile::item(root.as_str(), &item.id)?, Change::Move)))
+            .collect();
+        }
+        let change = Change::provider_movement(&source.name, name);
+        Ok(vec![(MassFile::item(root.as_str(), &source.id)?, change)])
+    }
+
     async fn bind_create(
         &self,
         token: &AccessToken,
@@ -211,7 +240,18 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
         };
         let parent = intent.parent.as_ref().ok_or_else(PortError::isolation)?;
         crate::ports::check_destination(&self.drive, journal, &self.account, token, parent).await?;
-        let queued = intent.queue(journal)?;
+        let changes = match intent.action.as_str() {
+            "stream-mkdir" => Vec::new(),
+            "stream-create" => vec![(
+                MassFile::stage(
+                    &intent.drive,
+                    intent.stage.as_deref().ok_or_else(PortError::isolation)?,
+                )?,
+                Change::Addition,
+            )],
+            _ => return Err(PortError::isolation()),
+        };
+        let queued = intent.queue(journal, &changes)?;
         token
             .bind_create(&self.drive, journal, queued, demand, |id| async move {
                 Ok(self.known_creation_ids(token, parent).await?.contains(&id)
@@ -759,6 +799,23 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             }
             content.check_source()?;
             self.bind_create(token, &intent, demand).await?
+        } else if let Some(journal) = self.journal() {
+            let parent = intent.parent.as_ref().ok_or_else(PortError::isolation)?;
+            let id = intent.item.as_ref().ok_or_else(PortError::isolation)?;
+            let root = match observation_root(&self.drive, token, parent).await {
+                Ok(root) => root,
+                Err(error) if error.deferred_request() => return Err(error),
+                Err(error) => {
+                    let op = journal.enqueue(intent.clone())?;
+                    let error = error.before_upload();
+                    journal.preflight_failed(&op, error.upload_failure())?;
+                    return Err(error);
+                }
+            };
+            Some(intent.queue(
+                journal,
+                &[(MassFile::item(root.as_str(), id)?, Change::Replacement)],
+            )?)
         } else {
             None
         };
@@ -898,6 +955,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         let item = intent
             .send(
                 self.journal(),
+                &self.movement(token, original, from, name).await?,
                 self.drive.move_observed(token, original, from, to, name),
                 |item| moved_item(original, item, to, name),
             )
@@ -946,9 +1004,15 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             target.modified,
             super::staged_version(target)
         );
+        let mut changes = self.movement(token, source, from, name).await?;
+        if self.journal().is_some() && target.kind != revolution_drive_domain::ItemKind::Folder {
+            let root = observation_root(&self.drive, token, to).await?;
+            changes.push((MassFile::item(root.as_str(), &target.id)?, Change::Deletion));
+        }
         let item = intent
             .send(
                 self.journal(),
+                &changes,
                 self.drive
                     .replace_observed(token, source, from, to, name, target),
                 |item| moved_item(source, item, to, name),
@@ -1000,9 +1064,19 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             item.modified,
             super::staged_version(item)
         );
+        let mut changes = Vec::new();
+        if self.journal().is_some() {
+            let root = observation_root(&self.drive, token, parent).await?;
+            for entry in &entries {
+                if entry.kind != revolution_drive_domain::ItemKind::Folder {
+                    changes.push((MassFile::item(root.as_str(), &entry.id)?, Change::Deletion));
+                }
+            }
+        }
         intent
             .send(
                 self.journal(),
+                &changes,
                 async {
                     token.check().await?;
                     if self.drive.item(token, id).await? != *item {

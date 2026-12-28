@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+- Refresh a moved Google document shortcut under its new Drive title before confirming the local move. Preserve local edits and count the next extension change even when a literal number looks like a collision suffix.
+
+- Verify the parent chain before publishing into a moved Mirror folder. Keep temporary copies under their actual selection, confirm a directory and its descendants together across selected folders, and surface conflicts when missing files trade names.
+
+- Keep Mirror's file mapping in sync when a local move and a Drive rename happen before the same scan. Check the destination before confirming a move and keep uploads under the correct parent when folders trade names.
+
+- Recognize extension changes after a leading dot and behind the generated HTML suffix of native document shortcuts. Exclude verified shortcut collision numbers from document extensions and check original titles after slash substitution or truncation, including planned downloads at unchanged local paths. Avoid false content alarms when rebuilding unchanged copies of moved files.
+
+- Count moved files at their actual endpoints, preserve the identity of confirmed additions and distinguish deletion prompts from all-account holds.
+
+- Share distinct mass change counts across detection, GTK and CLI. Include extension changes in renames, separate move-only events, preserve every triggered rule and keep older incidents paused when the explanation cannot be verified.
+
+- Document the approved stage 4.5 requirements for temporary mass change protection deactivation and restoration. Implementation is pending.
+
 - Retire cargo-nextest after the local comparison. Classic Cargo is the only Rust test runner locally and in CI. Preserve settled measurement records and charges as read-only history.
 
 - Enable the pinned Cargo archive cache. Trusted dev builds seed a separate read-only PR lane. Keep locked fetching and offline validation on every path.

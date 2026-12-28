@@ -1,3 +1,4 @@
+pub use crate::mass_changes::{Change, MassFile, mass_limit};
 pub use allocation::valid_id;
 mod account_repository;
 mod allocation;
@@ -10,8 +11,8 @@ mod error;
 mod journal;
 mod local_fs;
 pub use journal::{
-    Change, ConflictHold, CopyBalance, CopyCapacity, GenerationLease, Intent, Journal, Mapping,
-    MirrorSource, Operation, PatchProof, Reviewed, mass_limit,
+    ConflictHold, CopyBalance, CopyCapacity, GenerationLease, Intent, Journal, Mapping,
+    MirrorSource, Operation, PatchProof, Reviewed, ShortcutTitles,
 };
 mod settings;
 mod staging;
@@ -31,8 +32,8 @@ pub use drive::{
     creation_root, creation_route, receipt_route,
 };
 pub(crate) use drive::{
-    CheckedBody, check_destination, restore_checked, revision_evidence, same_move_content,
-    verified_trash,
+    CheckedBody, check_destination, observation_root, observation_route, restore_checked,
+    revision_evidence, same_move_content, verified_members, verified_trash,
 };
 pub use drive_index::{DriveIndex, IndexStatus};
 pub use error::{PortError, SpaceDeferred, UploadFailure};

@@ -121,21 +121,51 @@ impl LocalServices {
     pub fn incident_warning(lang: &Localizer, target: Option<&str>) -> Option<String> {
         let root = active_data()?;
         client_storage(&root).ok()?;
-        let (total, counts) = Profile::mass_status(&root, target)?;
-        let summary = lang.tr_args(
-            "mass-count",
-            [("count", revolution_drive_i18n::FluentValue::from(total))],
+        use revolution_drive_application::mass_changes::{MassStatus, Rule, TOTAL_WINDOW};
+        let MassStatus::Alarm(counts) = Profile::mass_status(&root, target)? else {
+            return Some(lang.tr("mass-unavailable"));
+        };
+        let mut lines = vec![lang.tr("mass-notification")];
+        let files = lang.tr_args("mass-count", [("count", counts.total().into())]);
+        lines.push(lang.tr_args(
+            "mass-total",
+            [("files", files.into()), ("seconds", TOTAL_WINDOW.into())],
+        ));
+        lines.push(
+            lang.tr_args(
+                "mass-breakdown",
+                ["add", "replace", "remove", "rename", "extension", "move"]
+                    .into_iter()
+                    .zip(
+                        counts
+                            .categories
+                            .map(revolution_drive_i18n::FluentValue::from),
+                    ),
+            ),
         );
-        let detail = lang.tr_args(
-            "mass-breakdown",
-            ["add", "replace", "remove", "rename", "extension"]
-                .into_iter()
-                .zip(counts.map(revolution_drive_i18n::FluentValue::from)),
-        );
-        Some(format!(
-            "{}\n{summary}\n{detail}",
-            lang.tr("mass-notification")
-        ))
+        for result in counts.rules() {
+            let name = lang.tr(match result.rule {
+                Rule::All => "mass-all",
+                Rule::Content => "mass-content",
+                Rule::Deletions => "mass-deletions",
+                Rule::Renames => "mass-renames",
+                Rule::Extensions => "mass-extensions",
+            });
+            lines.push(lang.tr_args(
+                if result.reached() {
+                    "mass-trigger"
+                } else {
+                    "mass-rule"
+                },
+                [
+                    ("name", name.into()),
+                    ("count", result.count.into()),
+                    ("threshold", result.threshold.into()),
+                    ("seconds", result.seconds.into()),
+                ],
+            ));
+        }
+        Some(lines.join("\n"))
     }
     pub fn open_maintenance(token: &str) -> Option<String> {
         let root = active_data()?;
@@ -539,4 +569,71 @@ fn recovery_tokens(i18n: &Localizer) -> Result<Tokens, String> {
         GoogleAuthenticator::new(credentials.clone(), page),
         credentials,
     ))
+}
+
+#[test]
+fn same_incident_explanation_in_gui_and_cli_status() {
+    private_volume!();
+    use revolution_drive_application::ports::{Change, Journal, MassFile};
+    use revolution_drive_domain::{AccountId, DriveItemId};
+    let root = revolution_drive_adapter_config::data_dir().unwrap();
+    let state = Profile::initialize(&root).unwrap().0;
+    let changes: Vec<_> = (0..100)
+        .map(|id| {
+            (
+                MassFile::item(
+                    "private-drive",
+                    &DriveItemId::new(format!("private-file-{id}")),
+                )
+                .unwrap(),
+                if id == 99 {
+                    Change::Extension
+                } else {
+                    Change::Rename
+                },
+            )
+        })
+        .collect();
+    assert!(
+        state
+            .observe(&AccountId::new("private-account"), &changes)
+            .is_err()
+    );
+    drop(state);
+    let path = root.join("installation.json");
+    let original = std::fs::read(&path).unwrap();
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let lang = Localizer::new(tag);
+        let gui = LocalServices::incident_warning(&lang, None).unwrap();
+        assert_eq!(
+            LocalServices::pause_status(&lang).as_deref(),
+            Some(gui.as_str())
+        );
+        assert!(gui.starts_with(&lang.tr("mass-notification")));
+        assert!(!gui.contains("private-") && !gui.contains("mass-") && !gui.contains('$'));
+        assert!(gui.contains(&lang.tr_args("mass-count", [("count", 100.into())])));
+        let expected = lang.tr_args(
+            "mass-trigger",
+            [
+                ("name", lang.tr("mass-renames").into()),
+                ("count", 100.into()),
+                ("threshold", 100.into()),
+                ("seconds", 30.into()),
+            ],
+        );
+        assert!(gui.lines().any(|line| line == expected));
+        let extension = lang.tr_args(
+            "mass-rule",
+            [
+                ("name", lang.tr("mass-extensions").into()),
+                ("count", 1.into()),
+                ("threshold", 30.into()),
+                ("seconds", 30.into()),
+            ],
+        );
+        assert!(gui.lines().any(|line| line == extension));
+        assert!(LocalServices::incident_warning(&lang, Some("stale")).is_none());
+    }
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert!(Profile::open(&root).is_err());
 }

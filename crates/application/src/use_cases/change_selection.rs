@@ -136,13 +136,27 @@ where
             return Err(AppError::SyncInProgress(account.email.clone()));
         }
         self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
-        let mut synced: Vec<_> = self
-            .state
-            .items(&account.id)
-            .map_err(AppError::Storage)?
-            .into_iter()
-            .filter(|item| item.selection == *folder)
+        let items = self.state.items(&account.id).map_err(AppError::Storage)?;
+        // A historical intermediate move can have the previous selection
+        // on a path below another, still selected root. Do not invalidate
+        // its inode or remove the only copy on the strength of that label.
+        let retained: Vec<_> = items
+            .iter()
+            .filter(|s| {
+                s.kind == crate::ports::SyncedKind::Folder
+                    && settings.is_selected(&account.id, &s.id)
+            })
+            .map(|s| s.path.clone())
             .collect();
+        let mut report = DeselectReport::default();
+        let mut synced = Vec::new();
+        for item in items.into_iter().filter(|s| s.selection == *folder) {
+            if retained.iter().any(|root| item.path.starts_with(root)) {
+                report.kept.push(dir.join(&item.path));
+            } else {
+                synced.push(item);
+            }
+        }
         let protected = self
             .state
             .journal()
@@ -166,7 +180,6 @@ where
         // Deepest first, so folders are empty by the time they are reached.
         synced.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
 
-        let mut report = DeselectReport::default();
         for item in synced {
             self.state
                 .check_cleanup(&account.id)

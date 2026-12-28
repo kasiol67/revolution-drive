@@ -76,14 +76,17 @@ impl SqliteSyncState {
         claim: bool,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
-        self.publish_checked(technical, claim, None, f)
+        self.publish_checked(technical, claim, None, |tx, _| f(tx))
     }
     fn publish_checked<T>(
         &self,
         technical: bool,
         claim: bool,
         manual: Option<(&revolution_drive_application::ports::Operation, i64)>,
-        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+        f: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &mut Option<revolution_drive_application::mass_changes::ConfirmedAddition>,
+        ) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
         self.lease.check().map_err(|_| PortError::isolation())?;
         let mut connection = self.connection.lock().map_err(|_| PortError::isolation())?;
@@ -120,10 +123,18 @@ impl SqliteSyncState {
             .check_schema(&tx, schema::Kind::State)
             .map_err(PortError::new)?;
         schema::occupancy(&tx).map_err(PortError::new)?;
-        let result = f(&tx).map_err(PortError::new)?;
+        let mut addition = None;
+        let result = f(&tx, &mut addition).map_err(PortError::new)?;
         self.lease.check().map_err(|_| PortError::isolation())?;
-        segments::commit(tx, &self.lease.root, &mut profile, technical, None)
-            .map_err(PortError::new)?;
+        segments::commit(
+            tx,
+            &self.lease.root,
+            &mut profile,
+            technical,
+            None,
+            addition,
+        )
+        .map_err(PortError::new)?;
         // A post-commit protection fault must stop new effects without
         // changing an already durable confirmation into a failed transfer.
         if !claim

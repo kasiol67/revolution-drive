@@ -332,6 +332,7 @@ pub(super) fn publish(
     p: &mut Installation,
     mut prep: Prepare,
     activation: Option<Activation<'_>>,
+    addition: Option<revolution_drive_application::mass_changes::ConfirmedAddition>,
 ) -> Result<()> {
     let branch = activation.as_ref().map(|a| a.incident);
     let b = p.journal.as_ref().unwrap();
@@ -491,6 +492,11 @@ pub(super) fn publish(
         volume.allocate_at(root, peak, |_| {
             points::attest(root, p.journal.as_ref().unwrap())
         })?;
+        // The reservation must retain the old observation until SQL has
+        // committed and the publication has been independently verified.
+        if let Some(binding) = addition {
+            binding.apply(&mut p.observations);
+        }
         boundary("journal-witness");
         volume.allocate_at(root, peak, |_| storage::json(&marker, p, true))?;
         if seal_now {
@@ -850,7 +856,7 @@ mod tests {
                 )
                 .unwrap();
                 schema::record_occupancy(&tx).unwrap();
-                publish(tx, root, &mut p, record, None).unwrap();
+                publish(tx, root, &mut p, record, None, None).unwrap();
                 let b = p.journal.as_ref().unwrap();
                 let path = b.cut.path(root).unwrap();
                 let initial = first.get_or_insert_with(|| path.clone());

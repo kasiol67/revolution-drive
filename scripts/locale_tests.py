@@ -325,6 +325,21 @@ def recovery():
         assert report["state_verified"] and report["journal_verified"] and not report["recovery"]
         assert report["until_utc"] - report["from_utc"] == 86400
         assert report["partial"] and report["events"] == {}
+        # Exercise the real status command on a legacy incident with no alarm proof.
+        installation = profile / "installation.json"
+        clean = installation.read_bytes()
+        held = json.loads(clean)
+        held.update(incident="private-incident", mass_paused=True, observations=[["private-item", 4, 1]])
+        installation.write_text(json.dumps(held))
+        prior = installation.read_bytes()
+        for language, tag in [("pl_PL", "pl"), ("es_ES", "es"), ("pt_BR", "pt-BR"), ("en_US", "en-US")]:
+            env["LC_ALL"] = env["LANG"] = language + ".UTF-8"
+            catalog = Path("crates/i18n/locales", tag, "main.ftl").read_text().splitlines()
+            expected = [next(line.split(" = ", 1)[1] for line in catalog if line.startswith(key + " = "))
+                        for key in ("mass-unavailable",)]
+            assert run("status").decode().splitlines() == expected
+            assert installation.read_bytes() == prior
+        installation.write_bytes(clean)
         db.write_bytes(b"synthetic-damage")
         run("account", "list", expected=1)
         assert marker.exists()

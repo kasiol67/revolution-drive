@@ -212,6 +212,14 @@ where
                 {
                     return Err(AppError::Drive(crate::ports::PortError::isolation()));
                 }
+                if saved.id != root.id {
+                    exact &= matches!(entry.item.parents.as_slice(), [parent]
+                        if state.get(parent).is_some_and(|p| p.kind == crate::ports::SyncedKind::Folder
+                            && p.path.starts_with(&root.path)
+                            && saved.path.parent() == Some(p.path.as_path())
+                            && p.selection == saved.selection)
+                        && remote.get(parent).is_some_and(|p| p.drive == entry.drive));
+                }
                 exact &=
                     apply::baseline(&entry.item, &entry.selection, &entry.path, meta) == *saved;
             } else {
@@ -849,6 +857,90 @@ where
                 if !matches!(operation.phase.as_str(), "uncertain" | "sending" | "held") {
                     continue;
                 }
+                // A folder rename can have completed on either side before
+                // acknowledgement. Prove the whole projected tree again. Never
+                // repeat a provider move or infer success from one directory.
+                if operation.phase == "uncertain"
+                    && matches!(target.action.as_str(), "move" | "move-local")
+                    && let (Some(id), Some(parent)) = (&target.item, &target.parent)
+                    && let (Some(saved), Some(found), Some(meta)) =
+                        (state.get(id), remote.get(id), local.get(&target.path))
+                    && saved.kind == crate::ports::SyncedKind::Folder
+                    && found.item.kind == ItemKind::Folder
+                    && saved.remote_modified == found.item.modified
+                    && found.item.id == *id
+                    && meta.is_dir
+                    && meta.inode != 0
+                    && meta.inode == saved.local_inode
+                    && target.drive == found.drive
+                    && target.path == found.path
+                    && saved.path != target.path
+                    && !local.contains_key(&saved.path)
+                    && saved.revision() == target.revision
+                    && target.provider_name.as_ref() == Some(&found.item.name)
+                    && found.item.parents.as_slice() == std::slice::from_ref(parent)
+                    && settings.is_selected(&account.id, &saved.selection)
+                    && settings.is_selected(&account.id, &found.selection)
+                    && remote
+                        .get(&saved.selection)
+                        .is_some_and(|root| root.drive == found.drive)
+                    && remote
+                        .get(parent)
+                        .is_some_and(|p| p.selection == found.selection && p.drive == found.drive)
+                    && apply::verified_parent(
+                        &target.path,
+                        parent,
+                        meta.device,
+                        &state,
+                        &remote,
+                        |p| local.get(p).copied(),
+                    )
+                    && !state.values().any(|s| {
+                        s.path.starts_with(&target.path)
+                            || (s.path.starts_with(&saved.path)
+                                && (s.selection != saved.selection
+                                    || s.local_inode == 0
+                                    || inactive.contains(&s.id)
+                                    || protected.iter().any(|h| h.protects(Some(&s.id), &s.path))))
+                    })
+                {
+                    let mut moved = HashMap::new();
+                    for prior in state.values().filter(|s| s.path.starts_with(&saved.path)) {
+                        let mut row = prior.clone();
+                        row.path = plan::replace_prefix(&row.path, &saved.path, &target.path);
+                        row.selection = found.selection.clone();
+                        moved.insert(row.id.clone(), row);
+                    }
+                    if self
+                        .returned_tree(&moved[id], &token, &dir, &remote, &local, &moved)
+                        .await?
+                        .exact
+                        && apply::verified_parent(
+                            &target.path,
+                            parent,
+                            meta.device,
+                            &state,
+                            &remote,
+                            |p| self.fs.metadata(&dir.join(p)).ok().flatten(),
+                        )
+                        && moved.values().all(|row| {
+                            self.fs
+                                .metadata(&dir.join(&row.path))
+                                .is_ok_and(|m| m.as_ref() == local.get(&row.path))
+                        })
+                    {
+                        let mappings = moved
+                            .values()
+                            .cloned()
+                            .map(Mapping::Save)
+                            .collect::<Vec<_>>();
+                        journal
+                            .confirm(&operation, id, &mappings)
+                            .map_err(AppError::Storage)?;
+                        state.extend(moved);
+                        continue;
+                    }
+                }
                 let confirmation = async {
                     let path = dir.join(&target.path);
                     let mut content = None;
@@ -964,7 +1056,12 @@ where
                             let matched =
                                 apply::baseline(&found.item, &found.selection, &found.path, meta);
                             journal
-                                .confirm(&operation, id, &[Mapping::Save(matched.clone())])
+                                .confirm_observed(
+                                    &operation,
+                                    id,
+                                    &[Mapping::Save(matched.clone())],
+                                    Some(meta),
+                                )
                                 .map_err(AppError::Storage)?;
                             return Ok(Some((id.clone(), matched)));
                         }
@@ -987,7 +1084,25 @@ where
                         && target.parent.as_ref().is_some_and(|parent| {
                             found.item.parents.as_slice() == std::slice::from_ref(parent)
                         })
-                        && found.selection == saved.selection
+                        && (found.selection == saved.selection
+                            || (matches!(target.action.as_str(), "move" | "move-local")
+                                && settings.is_selected(&account.id, &saved.selection)
+                                && settings.is_selected(&account.id, &found.selection)
+                                && remote
+                                    .get(&saved.selection)
+                                    .is_some_and(|root| root.drive == found.drive)
+                                && target.parent.as_ref().is_some_and(|p| {
+                                    remote.get(p).is_some_and(|w| {
+                                        w.selection == found.selection && w.drive == found.drive
+                                    }) && apply::verified_parent(
+                                        &target.path,
+                                        p,
+                                        meta.device,
+                                        &state,
+                                        &remote,
+                                        |p| self.fs.metadata(&dir.join(p)).ok().flatten(),
+                                    )
+                                })))
                         && saved.revision() == target.revision
                         && (target.action != "update" || target.matches_source(saved, meta))
                         && let ItemKind::File {
@@ -1331,6 +1446,64 @@ where
             .filter(|(id, s)| !inactive.contains(*id) && !hidden.contains(&s.path))
             .map(|(id, s)| (id.clone(), s.clone()))
             .collect();
+        // The planner projects folder moves before scheduling their children.
+        // Compare original locations before a swap creates temporary paths.
+        let scanned_dirs: BTreeMap<_, _> = local
+            .iter()
+            .filter(|(_, m)| m.is_dir && m.inode != 0)
+            .map(|(p, m)| (p.clone(), *m))
+            .collect();
+        let directory_inodes: HashSet<_> = scanned_dirs.values().map(|m| m.inode).collect();
+        let mut disputed = std::collections::BTreeSet::new();
+        let mut inherited = HashMap::new();
+        let mut displaced = HashSet::new();
+        let mut deferred = HashSet::new();
+        for row in state.values() {
+            if row.kind == crate::ports::SyncedKind::Folder
+                && !inactive.contains(&row.id)
+                && let Some(w) = remote.get(&row.id)
+                && w.path != row.path
+                && match local.get(&row.path) {
+                    Some(m) => !m.is_dir || row.local_inode == 0 || m.inode != row.local_inode,
+                    None => directory_inodes.contains(&row.local_inode),
+                }
+            {
+                // A rename of an ancestor changes the absolute Drive
+                // path without changing this child's name or parent.
+                // Exempt it only for a proven separate outgoing move.
+                if !local.contains_key(&row.path)
+                    && w.selection == row.selection
+                    && w.path.file_name() == row.path.file_name()
+                    && let [parent] = w.item.parents.as_slice()
+                    && state.get(parent).is_some_and(|s| {
+                        s.kind == crate::ports::SyncedKind::Folder
+                            && Some(s.path.as_path()) == row.path.parent()
+                    })
+                {
+                    let locations: Vec<_> = local
+                        .iter()
+                        .filter(|(_, m)| m.is_dir && m.inode == row.local_inode)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    if let [dest] = locations.as_slice() {
+                        inherited.insert(row.id.clone(), (w.path.clone(), dest.clone()));
+                        continue;
+                    }
+                }
+                // A collision can prevent even the first MoveLocal from
+                // being planned. Both coordinates are still unsafe.
+                deferred.insert(w.path.clone());
+                deferred.insert(row.path.clone());
+                disputed.insert(row.path.clone());
+                displaced.insert(row.local_inode);
+            }
+        }
+        deferred.extend(
+            local
+                .iter()
+                .filter(|(_, m)| m.is_dir && m.inode != 0 && displaced.contains(&m.inode))
+                .map(|(p, _)| p.clone()),
+        );
         let mut plan = plan::plan(
             remote,
             &roots,
@@ -1340,6 +1513,26 @@ where
             missing,
             (&held_moves, &changed),
         );
+        // An outgoing step binds the entire saved subtree. A descendant
+        // needs no extra move when both its physical and projected paths
+        // preserve the same suffix. The executor verifies each directory.
+        for op in &plan.ops {
+            if let plan::Op::MoveRemote { id, to } = op
+                && state[id].kind == crate::ports::SyncedKind::Folder
+            {
+                inherited.retain(|child, (_, physical)| {
+                    let Ok(suffix) = state[child].path.strip_prefix(&state[id].path) else {
+                        return true;
+                    };
+                    to.join(suffix) != *physical
+                        || plan.remote.get(child).is_none_or(|w| w.path != *physical)
+                });
+            }
+        }
+        for (id, (target, physical)) in inherited {
+            disputed.insert(state[&id].path.clone());
+            deferred.extend([state[&id].path.clone(), target, physical]);
+        }
         for entry in reviewed.values() {
             plan.ops.retain(|op| {
                 apply::op_item(op) != Some(&entry.id)
@@ -1348,73 +1541,212 @@ where
             plan.ops.push(if entry.effect == "local" {
                 plan::Op::UploadUpdate {
                     id: entry.id.clone(),
+                    source: *pairs
+                        .get(&entry.id)
+                        .ok_or_else(|| AppError::Storage(crate::ports::PortError::isolation()))?,
                     path: entry.path.clone(),
                 }
             } else {
                 plan::Op::Download(entry.id.clone())
             });
         }
-        // The planner projects folder moves before scheduling children.
         // If a move is withheld, neither endpoint can be used as evidence
         // for another move, a child upload, a download or a mapping change.
-        let mut deferred = HashSet::new();
-        let overlaps = |p: &std::path::Path, paths: &HashSet<PathBuf>| {
-            paths.iter().any(|h| h.starts_with(p) || p.starts_with(h))
-        };
-        loop {
-            let count = deferred.len();
-            for op in &plan.ops {
-                let (id, from, to) = match op {
-                    plan::Op::MoveLocal { id, from, to } => (id, Some(from), to),
-                    plan::Op::MoveRemote { id, to } => (id, None, to),
-                    _ => continue,
-                };
-                let endpoints = [
-                    Some(to),
-                    from,
-                    state.get(id).map(|s| &s.path),
-                    plan.remote.get(id).map(|w| &w.path),
-                ];
-                if endpoints.iter().flatten().any(|p| {
-                    overlaps(p, &hidden)
-                        || overlaps(p, &deferred)
-                        || protected.iter().any(|h| h.protects(Some(id), p))
-                }) {
-                    deferred.extend(endpoints.into_iter().flatten().cloned());
+        let defer_moves = |plan: &mut plan::Plan, mut deferred: HashSet<PathBuf>| {
+            let overlaps = |p: &std::path::Path, paths: &HashSet<PathBuf>| {
+                paths.iter().any(|h| h.starts_with(p) || p.starts_with(h))
+            };
+            loop {
+                let count = deferred.len();
+                for op in &plan.ops {
+                    let (id, from, to) = match op {
+                        plan::Op::MoveLocal { id, from, to } => (id, Some(from), to),
+                        plan::Op::MoveRemote { id, to } => (id, None, to),
+                        _ => continue,
+                    };
+                    let endpoints = [
+                        Some(to),
+                        from,
+                        state.get(id).map(|s| &s.path),
+                        plan.remote.get(id).map(|w| &w.path),
+                    ];
+                    if endpoints.iter().flatten().any(|p| {
+                        overlaps(p, &hidden)
+                            || overlaps(p, &deferred)
+                            || protected.iter().any(|h| h.protects(Some(id), p))
+                    }) {
+                        deferred.extend(endpoints.into_iter().flatten().cloned());
+                    }
+                }
+                if deferred.len() == count {
+                    break;
                 }
             }
-            if deferred.len() == count {
-                break;
-            }
-        }
-        plan.ops.retain(|op| {
-            let destructive = matches!(
-                op,
-                plan::Op::Trash(_)
-                    | plan::Op::Forget(_)
-                    | plan::Op::MoveRemote { .. }
-                    | plan::Op::MoveLocal { .. }
-                    | plan::Op::RemoveLocal { .. }
-            );
-            let touches = |p: &PathBuf| {
-                deferred.iter().any(|root| p.starts_with(root))
-                    || (destructive && (overlaps(p, &hidden) || overlaps(p, &deferred)))
-            };
-            !(apply::op_path(op, &plan.remote)
-                .as_ref()
-                .is_some_and(touches)
-                || apply::op_item(op)
-                    .and_then(|id| state.get(id))
-                    .is_some_and(|s| touches(&s.path))
-                || matches!(op,plan::Op::MoveLocal{from,..} if touches(from)))
-        });
+            plan.ops.retain(|op| {
+                let destructive = matches!(
+                    op,
+                    plan::Op::Trash(_)
+                        | plan::Op::Forget(_)
+                        | plan::Op::MoveRemote { .. }
+                        | plan::Op::MoveLocal { .. }
+                        | plan::Op::RemoveLocal { .. }
+                );
+                let touches = |p: &PathBuf| {
+                    deferred.iter().any(|root| p.starts_with(root))
+                        || (destructive && (overlaps(p, &hidden) || overlaps(p, &deferred)))
+                };
+                !(apply::op_path(op, &plan.remote)
+                    .as_ref()
+                    .is_some_and(touches)
+                    || apply::op_item(op)
+                        .and_then(|id| state.get(id))
+                        .is_some_and(|s| touches(&s.path))
+                    || matches!(op,plan::Op::MoveLocal{from,..} if touches(from)))
+            });
+        };
+        // An older interrupted move may still name the deselected source.
+        // Absence from the active listing cannot authorize cleanup of that
+        // copy, or even identify a drive on which to count a deletion.
+        let retained: HashSet<_> = visible
+            .values()
+            .filter(|s| {
+                !is_selected(&s.selection)
+                    && !plan.remote.contains_key(&s.id)
+                    && roots.iter().any(|r| s.path.starts_with(&r.path))
+            })
+            .map(|s| s.path.clone())
+            .collect();
+        let retained_reasons: HashMap<_, _> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                plan::Op::Keep { path, reason, .. } if retained.contains(path) => {
+                    Some((path.clone(), *reason))
+                }
+                _ => None,
+            })
+            .collect();
+        disputed.extend(retained.iter().cloned());
+        deferred.extend(retained.iter().cloned());
+        defer_moves(&mut plan, retained);
         if let Some(journal) = self.state.journal() {
             journal
                 .observe(
                     &account.id,
-                    &apply::observe(self.fs, &dir, &plan, &state).await?,
+                    &apply::observe(self.fs, &dir, &plan, &state, &account.id, journal).await?,
                 )
                 .map_err(AppError::Storage)?;
+        }
+        // Creation and adoption both assign a Drive identity. A directory
+        // can belong to another mapped folder even if it had no children.
+        // Compare scan identity to the original owners before executing
+        // any release, including a confirmed deletion of the old name.
+        let mut owners: HashMap<_, Vec<_>> = HashMap::new();
+        for row in state
+            .values()
+            .filter(|s| s.kind == crate::ports::SyncedKind::Folder && s.local_inode != 0)
+        {
+            owners.entry(row.local_inode).or_default().push(row);
+        }
+        for op in &plan.ops {
+            let (id, meta, target) = match op {
+                plan::Op::Record(id, meta) if meta.is_dir => {
+                    (Some(id), meta, &plan.remote[id].path)
+                }
+                plan::Op::MakeRemoteDir { path, source, .. } => (None, source, path),
+                _ => continue,
+            };
+            if let Some(prior) = owners.get(&meta.inode) {
+                for row in prior.iter().filter(|s| Some(&s.id) != id) {
+                    disputed.insert(row.path.clone());
+                    disputed.insert(target.clone());
+                    deferred.insert(row.path.clone());
+                    deferred.insert(target.clone());
+                    if let Some(w) = plan.remote.get(&row.id) {
+                        deferred.insert(w.path.clone());
+                    }
+                }
+            }
+        }
+        // Observation uses even the stalled steps. Report unresolved
+        // cycles against committed identities. A projected path may still
+        // belong to another item, or not exist on disk yet.
+        for op in &plan.stalled {
+            if let Some(target) = apply::op_path(op, &plan.remote) {
+                deferred.insert(target.clone());
+                if let Some(saved) = apply::op_item(op).and_then(|id| state.get(id)) {
+                    disputed.insert(saved.path.clone());
+                    deferred.insert(saved.path.clone());
+                } else if state.values().any(|row| row.path == target) {
+                    disputed.insert(target);
+                }
+            }
+        }
+        // An occupied destination can leave only a type conflict at
+        // the original folder, even when its inode still matches.
+        let clashes: HashSet<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                plan::Op::Keep {
+                    path,
+                    reason: ConflictReason::TypeClash,
+                    ..
+                } => Some(path),
+                _ => None,
+            })
+            .collect();
+        for row in state.values() {
+            if row.kind == crate::ports::SyncedKind::Folder
+                && let Some(w) = plan.remote.get(&row.id)
+                && (plan.folder_clashes.contains_key(&row.id)
+                    || (clashes.contains(&row.path) && w.path != row.path))
+            {
+                disputed.insert(row.path.clone());
+                if let Some(projected) = plan.folder_clashes.get(&row.id) {
+                    deferred.insert(projected.clone());
+                }
+                deferred.insert(row.path.clone());
+                deferred.insert(w.path.clone());
+            }
+        }
+        // Preserve observation of the original plan, even when execution
+        // has to wait for the user to resolve a folder identity conflict.
+        if !disputed.is_empty() {
+            let disputed_folders: HashSet<_> = plan
+                .folder_clashes
+                .keys()
+                .filter_map(|id| state.get(id).map(|row| &row.path))
+                .collect();
+            let conflicts: Vec<_> = disputed
+                .into_iter()
+                .map(|path| {
+                    let reason = plan
+                        .ops
+                        .iter()
+                        .find_map(|op| match op {
+                            plan::Op::Keep {
+                                path: original,
+                                reason,
+                                ..
+                            } if original == &path => Some(*reason),
+                            _ => None,
+                        })
+                        .or_else(|| retained_reasons.get(&path).copied())
+                        .unwrap_or(if disputed_folders.contains(&path) {
+                            ConflictReason::TypeClash
+                        } else {
+                            ConflictReason::LocalVersion
+                        });
+                    plan::Op::Keep {
+                        owner: None,
+                        path,
+                        reason,
+                    }
+                })
+                .collect();
+            defer_moves(&mut plan, deferred);
+            plan.ops.extend(conflicts);
         }
         if options.deletions == Deletions::Ask
             && plan.deletions > MASS_DELETION_MIN
@@ -1440,6 +1772,9 @@ where
             })
         };
         let mut executor = apply::Executor {
+            scanned_dirs,
+            moving_files: plan.moving_files,
+            move_sources: plan.move_sources,
             queued: None,
             ready_creates: 0,
             current_policy: &current_policy,

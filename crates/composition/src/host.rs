@@ -496,7 +496,7 @@ async fn run(
                         | AppError::MissingCredentials(_) => Category::SignIn,
                         AppError::Drive(e) if e.is_revoked() => Category::SignIn,
                         AppError::Drive(_) => Category::Offline,
-                        AppError::MassDeletion { .. } => Category::Mass,
+                        AppError::MassDeletion { .. } => Category::Deletions,
                         _ => Category::Storage,
                     };
                     let signal = match &event {

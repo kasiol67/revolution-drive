@@ -1,5 +1,5 @@
 //! Durable evidence supplied by the local state adapter.
-use super::{PortError, SyncedItem};
+use super::{Change, MassFile, PortError, SyncedItem};
 use revolution_drive_domain::{AccountId, DriveItemId};
 use std::path::PathBuf;
 
@@ -51,44 +51,6 @@ impl std::fmt::Debug for PatchProof {
 pub enum Mapping {
     Save(SyncedItem),
     Remove(DriveItemId),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Change {
-    Addition,
-    Replacement,
-    Deletion,
-    Rename,
-    Extension,
-}
-
-/// Distinct identities, across all accounts, including observations on the boundary.
-pub fn mass_limit(history: &[(String, u8, u64)], now: u64) -> bool {
-    use std::collections::BTreeSet;
-    let mut groups: [BTreeSet<&str>; 5] = Default::default();
-    for (key, kind, time) in history {
-        let Some(age) = now.checked_sub(*time) else {
-            return true;
-        };
-        if age <= 60 {
-            groups[0].insert(key);
-        }
-        let rule = usize::from(*kind);
-        if rule >= groups.len() {
-            return true;
-        }
-        if age <= 30 && rule > 0 {
-            groups[rule].insert(key);
-            if *kind == Change::Extension as u8 {
-                groups[Change::Rename as usize].insert(key);
-            }
-        }
-    }
-    groups
-        .iter()
-        .zip([200, 100, 50, 100, 30])
-        .any(|(set, n)| set.len() >= n)
 }
 
 /// Durable content conflicts are distinct from prompts for a fresh Trash
@@ -185,6 +147,10 @@ pub trait CopyCapacity: Send {
 pub trait CopyBalance: Send + Sync {
     fn recheck(&mut self, unwritten: u64) -> Result<(), PortError>;
 }
+/// Confirmed downloads and local move refreshes for this account's native documents.
+/// Keyed by drive root, item and recorded digest. An ambiguous title is absent.
+pub type ShortcutTitles = std::collections::BTreeMap<(String, DriveItemId, String), Option<String>>;
+
 pub trait Journal: Send + Sync {
     /// A live session may consume only an existing write's shared budget.
     fn prepare_patch(
@@ -301,7 +267,9 @@ pub trait Journal: Send + Sync {
     }
 
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError>;
-    fn observe(&self, account: &AccountId, changes: &[(String, Change)]) -> Result<(), PortError>;
+    fn shortcut_titles(&self, account: &AccountId) -> Result<ShortcutTitles, PortError>;
+    fn observe(&self, account: &AccountId, changes: &[(MassFile, Change)])
+    -> Result<(), PortError>;
     /// Confirmation and removal of a Stream stage use different stores.
     fn completed_stage(
         &self,
@@ -341,6 +309,16 @@ pub trait Journal: Send + Sync {
         operation: &Operation,
         result: &DriveItemId,
         mappings: &[Mapping],
+    ) -> Result<(), PortError> {
+        self.confirm_observed(operation, result, mappings, None)
+    }
+    /// Include the verified local creation identity only when available.
+    fn confirm_observed(
+        &self,
+        operation: &Operation,
+        result: &DriveItemId,
+        mappings: &[Mapping],
+        local: Option<&super::LocalMetadata>,
     ) -> Result<(), PortError>;
     fn conflict(
         &self,
@@ -407,9 +385,10 @@ impl Intent {
         Ok(())
     }
 
-    pub async fn send<T>(
+    pub(crate) async fn send<T>(
         self,
         journal: Option<&dyn Journal>,
+        changes: &[(MassFile, Change)],
         request: impl Future<Output = Result<T, PortError>> + Send,
         identify: impl FnOnce(&T) -> Result<DriveItemId, PortError> + Send,
     ) -> Result<T, PortError> {
@@ -422,28 +401,16 @@ impl Intent {
             }
             return Ok(result);
         };
-        let operation = self.queue(journal)?;
+        let operation = self.queue(journal, changes)?;
         Self::execute(journal, operation, request, identify).await
     }
 
-    pub(crate) fn queue(&self, journal: &dyn Journal) -> Result<Operation, PortError> {
-        let kind = match self.action.as_str() {
-            "stream-update" => Change::Replacement,
-            "stream-trash" => Change::Deletion,
-            "stream-move" | "stream-replace" => Change::Rename,
-            _ => Change::Addition,
-        };
-        let key = self
-            .item
-            .as_ref()
-            .map(|id| format!("id:{id}"))
-            .or_else(|| self.stage.clone())
-            .unwrap_or_else(|| format!("{:?}", self.path));
-        let mut changes = vec![(key, kind)];
-        if let Some(id) = &self.replacement {
-            changes.push((format!("id:{id}"), Change::Deletion));
-        }
-        journal.observe(&self.account, &changes)?;
+    pub(crate) fn queue(
+        &self,
+        journal: &dyn Journal,
+        changes: &[(MassFile, Change)],
+    ) -> Result<Operation, PortError> {
+        journal.observe(&self.account, changes)?;
         journal.enqueue(self.clone())
     }
 
@@ -464,7 +431,8 @@ impl Intent {
                 )
                 .await
             }
-            None => self.clone().send(journal, request, identify).await,
+            None if journal.is_none() => self.clone().send(None, &[], request, identify).await,
+            None => Err(PortError::isolation()),
         }
     }
 

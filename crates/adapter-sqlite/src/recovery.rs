@@ -798,6 +798,7 @@ impl Review {
                         volume: &mut device,
                         space: &mut space,
                     }),
+                    None,
                 )
             });
             // The journal accounts for its own directory on I/O errors.
@@ -2137,6 +2138,7 @@ pub fn replace(
         next.mass_paused = previous.mass_paused;
         next.incident = previous.incident.clone();
         next.observations = previous.observations.clone();
+        next.mass_summary = previous.mass_summary.clone();
         next.storage_paused = previous.storage_paused;
         next.manual_paused =
             previous.manual_paused || storage::inspect(&root.join("manual-pause.json"))?;
@@ -2156,6 +2158,8 @@ pub fn replace(
         let current = report.check_loss(root)?;
         if current.mass_paused != previous.mass_paused
             || current.incident != previous.incident
+            || current.mass_summary != previous.mass_summary
+            || current.observations != previous.observations
             || current.manual_paused != previous.manual_paused
             || current.storage_paused != previous.storage_paused
             || current.generation != previous.generation
@@ -2449,7 +2453,7 @@ fn health_under_lock(root: &Path) -> Result<Health> {
             .or_else(|| p.journal.as_ref().map(super::segments::interval)),
         review_revision: Incident::status(root).ok().flatten().map(|r| r.revision),
         manual: p.manual_paused || storage::inspect(&root.join("manual-pause.json"))?,
-        mass: p.mass_paused || p.incident.is_some(),
+        mass: p.mass_held(),
         maintenance: storage::inspect(&root.join("maintenance.json"))?,
         storage: p.storage_paused
             || storage::pressure(root)?.0

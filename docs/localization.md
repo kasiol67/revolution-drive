@@ -72,7 +72,7 @@ All four shipped catalogs include initial copy for the [planned views](interface
 
 | Message group | Acceptance |
 | --- | --- |
-| mass-* | Preserve [approved actions](mass-change-protection.md#alert-and-actions), including the exact Polish labels, distinct-file count and elapsed time. The notification takes no private arguments. |
+| mass-* | Preserve [approved actions](mass-change-protection.md#alert-and-actions), including the exact Polish labels, distinct-file count and elapsed time. Distinguish overlapping categories, each count and limit, the observation window, all triggered rules and unavailable historical data. The notification takes no private arguments. |
 | recovery-* | Explain [paused recovery](sqlite-recovery.md#review-and-resume) even at zero differences. Keep approval separate from ordinary Resume. |
 | history-* | Explain [plaintext storage and restore effects](versioning.md), including watched destinations. |
 | space-* | Display [required, available and missing capacity](storage-management.md#settings-and-notifications), preserving the current file. |

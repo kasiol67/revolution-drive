@@ -37,13 +37,48 @@ Add **Settings → Security → Mass change protection**. Enable monitoring by d
 - Persist settings locally across restarts. Apply saved changes consistently to running workers. Reevaluate pending changes before dispatch. A settings edit must never acknowledge an incident, authorize a deletion or flush a queue immediately without evaluation.
 - Display the delay separately from the observation windows. Changing the delay must leave the thresholds and windows unchanged. Restore defaults only on explicit request.
 
+## Temporary deactivation (stage 4.5)
+
+**Approved for 0.1.0, pending implementation in stage 4.5.** This section governs every client and worker. Protection starts enabled. Only an explicit, confirmed and temporary choice may suspend automatic stopping for new mass changes. Reject permanent deactivation everywhere, including GTK, CLI, configuration, APIs and background interfaces. Offer exactly four choices and allow immediate manual reactivation at any time.
+
+| Choice | Restore automatically |
+| --- | --- |
+| 15 minutes | At the original deadline or system restart, whichever comes first |
+| 1 hour | At the original deadline or system restart, whichever comes first |
+| Until application restart | On restart of the application or system |
+| Until computer restart | On system restart |
+
+Use one effective state across all processes, clients and accounts. Closing a GTK window while workers continue is no application restart. Restarting the application must preserve the original expiry of the other three choices. Sleep is distinct from reboot and counts towards timed periods. A wall clock rollback must never extend them. Restore protection when validity cannot be established, including missing or damaged state. Recheck **before** admitting protected work on startup, wake and every synchronization process restart.
+
+### Confirmation and visibility
+
+Ask whether to turn protection off temporarily. Explain that Revolution Drive will no longer stop synchronization automatically because many files changed. Warn about uploading unwanted edits, deletions and files encrypted by ransomware. State exactly when the selected choice ends, including the reboot rule. The following Polish example illustrates a timed choice.
+
+> Czy chcesz tymczasowo wyłączyć ochronę przed masowymi zmianami?
+>
+> Podczas wyłączenia ochrony Revolution Drive nie będzie automatycznie zatrzymywać synchronizacji z powodu wykrycia dużej liczby zmian w plikach.
+>
+> Może to spowodować przesłanie niepożądanych zmian, usunięć lub plików zaszyfrowanych przez ransomware.
+>
+> Ochrona zostanie automatycznie przywrócona po upływie wybranego czasu lub po ponownym uruchomieniu komputera.
+
+Adapt the final sentence to the choice. Default to **Cancel** (“Anuluj”). Require deliberate **Turn off protection** (“Wyłącz ochronę”). Closing, Escape, silence and loss of the interface never give consent.
+
+While off, show an orange warning icon where a tray exists, a persistent main-window warning, time remaining or the restoration condition, **Turn on protection now** (“Włącz ochronę teraz”) and CLI status. Provide accessible text and controls including on GNOME without a tray. Color alone is insufficient.
+
+### Independent safeguards
+
+Temporary deactivation, zero safety delay, pausing synchronization and approving an incident are four separate decisions. Zero delay keeps detection active. **Consult the owner before stage 4.5** about the effect of temporary deactivation on the safety delay. No behavior for that interaction has been approved.
+
+Keep every existing hold, incident and stopped operation pending its own decisions. Deactivation grants no consent, releases no batch and replaces no other decision. Preserve the independent mass-deletion guard, conflict detection and handling, data-loss checks, pending data, SQLite recovery, space checks, enabled versioning, account isolation and file identity and revision checks. Confirmed Drive removals still go only to Trash. Never delete permanently or empty Trash.
+
 ## Counting rules
 
 Use the following implementation conventions for consistent results across clients.
 
 1. Observe both directions in Mirror and Stream, including My Drive and shared drives. Aggregate activity across folders and accounts. Keep the original account, drive, direction and item identity for every operation. Use stable IDs and a durable local identity for an item awaiting a Drive ID.
 2. Count distinct affected files within each rolling window. Trigger when **any count reaches or exceeds its threshold**. Include events exactly on the window boundary. Evaluate a complete available batch before dispatching its first write. Keep recent observations across plan boundaries and worker restarts.
-3. Count a file at most once per applicable rule per window. An extension change may also be a rename. Count the file once in the combined total even when several rules match. Include new files and moves in the combined rule, even when they have no separate threshold. A burst across several directories must contribute to the same rolling count. Record the affected folder count for review.
+3. Count a file at most once per applicable rule per window. Every extension change also counts as a rename. For ordinary file names compare the suffix after the last non-leading dot. For example, `.hidden` has no extension and `..txt` has the extension `txt`. Compare the whole provider name, even if it includes a slash. A move without a change of name counts only toward the combined rule. Count the file once in the combined total even when several rules match. Include new files and moves in the combined rule, even when they have no separate threshold. A burst across several directories must contribute to the same rolling count. Record the affected folder count for review.
 4. Count the known affected descendants of a folder operation. A single folder containing 75 tracked files can trip the deletion rule. Preserve the existing one-request folder Trash behavior. Incomplete enumeration or uncertain ownership must block unsafe work independently of the count.
 5. Collapse duplicate watcher events, repeated change pages and atomic-save sequences using verified identity and content. Ignore timestamp-only edits and proven echoes of Revolution Drive's own operation. Treat a genuine replacement as a modification even when the file size is unchanged.
 6. Establish initial inventory separately. Suppress only verified first-time population and the exact expected effects of an explicitly reviewed restore. Keep monitoring unrelated changes during both. Never classify lost mappings, an empty mount, an interrupted scan or a reconnect backlog as a fresh installation.
@@ -51,9 +86,19 @@ Use the following implementation conventions for consistent results across clien
 
 For [temporary names and final saves](temporary-files.md), distinguish suppression from deletion. Deduplicate observations of a verified final edit. Recheck eligible work on filter changes without clearing activity or existing holds. The Mirror event quiet period and the safety delay have separate purposes. Neither a filter toggle nor recovery approval overrides the dispatch checks.
 
+### Observed counts and alarm history
+
+At the observation instant, use the combined window for the distinct total and for each overlapping category. Count a file once per category. Compute the five rule counts separately over their respective windows. Report every rule that reached its limit alongside all counts, thresholds and windows. Never add category counts to derive the total. Count discovery times when actual edit times are unknown.
+
+For example, 99 distinct renames and an extension change on another file within 30 seconds give 100 distinct files, 100 renames and one extension change. Only the rename rule triggers. A deletion observed 31 seconds ago still contributes to the 60-second total and deletion category, but contributes zero to the 30-second deletion rule.
+
+Freeze the explanation when the installation stops. Never age an earlier cause out of the report or infer it from whatever observations remain. If the time, evidence or historical format is inadequate, retain the hold and report that the explanation is unavailable.
+
+Stage 4.1 shares the evaluator and persists a bounded numerical explanation. A complete revision-bound incident, its evidence beyond the detail limit and failure recovery remain for stage 4.2. Complete Mirror and Stream coverage, including interrupted identity handoffs, verified echoes and outstanding batches, remains for stages 4.3 and 4.4. No report authorizes dispatch.
+
 ## Safety delay and dispatch
 
-Implement the decision in the Rust application layer, shared by the GUI, CLI, background service, D-Bus requests, scheduled retries and Stream writes. The GUI displays state and submits decisions. A hidden or unavailable GUI cannot disable the protection.
+Implement the decision in the Rust application layer, shared by the GUI, CLI, background service, D-Bus requests, scheduled retries and Stream writes. The GUI displays state and submits decisions. A hidden or unavailable GUI cannot disable the protection. The only approved exception to automatic stopping for new bursts is [temporary deactivation](#temporary-deactivation-stage-45).
 
 - Hold operations that could overwrite, replace, rename, move or remove existing Drive data. Apply the same rule to incoming changes that would replace or remove local data. Include exported document write-back and native document replacement. Pure additions may proceed after evaluation when they cannot overwrite an existing item.
 - Start the delay at the first observation of each pending change. A new substantive change to that item invalidates its old plan and starts a fresh delay for the new version. Do not reset unrelated timers. Use a monotonic clock while running. After restart, conservatively reapply any delay whose remaining duration cannot be established.
@@ -135,4 +180,4 @@ Use a controllable clock, disposable files, local SQLite fixtures, a simulated D
 
 ## Acceptance tracking
 
-[Regression cases](tests.md#data-protection-and-recovery) MC01–MC14 follow the table above in order. The [release checklist](requirements.md#acceptance-checklist) defines scope. See the [implementation sequence](architecture.md#release-gaps-and-proposed-sequence) for outstanding work.
+[Regression cases](tests.md#data-protection-and-recovery) MC01–MC14 follow the table above in order. The [stage 4.5 subcases](tests.md#temporary-deactivation-acceptance) extend these cases. The [release checklist](requirements.md#acceptance-checklist) defines scope. See the [implementation sequence](architecture.md#release-gaps-and-proposed-sequence) for outstanding work.

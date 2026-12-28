@@ -119,7 +119,7 @@ impl View {
         for (active, key) in [
             (db.recovery, "recovery-paused"),
             (db.manual, "status-paused"),
-            (db.mass, "mass-notification"),
+            (db.mass, "mass-held"),
             (db.storage, "recovery-blocked"),
             (
                 db.state.is_none() || db.index.is_none() || self.journal.is_none(),

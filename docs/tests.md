@@ -124,6 +124,46 @@ Run every row in FULL. Test each listed direction or failure separately. The [sy
 | FS08 | Apply filename and extension filters. Add a link pointing outside the test root to a sentinel in the disposable parent directory. | Filtered items do not propagate. The sentinel stays unchanged. No read, upload or deletion through the link. |
 | FS09 | Create the same filename under two IDs and a matching path on account B. Remove the first sibling, add another and restart. | Preserve stable names for surviving IDs. No update reaches the wrong file or account. Repeat with duplicate folder names. |
 
+### FS03 simultaneous moves and interrupted confirmation
+
+Move an ordinary HTML file into a local subfolder and rename its original Drive item before the next scan. Repeat with a binary file and an extension change. Check one local move, matching bytes, identity, counts and a single confirmed destination in SQLite. Reopen for a quiet scan without transfers, deletion or conflicts. Swap two folders and verify the intermediate step, both children and the parent ID of a new upload.
+
+Also change local bytes in place while preserving size and time, keep a physically missing destination mapped to a different ID and swap the same folders on both sides. Check that the worker preserves ambiguous data and makes no dependent write. Move a regular file into another selected folder on the same drive and immediately rename it locally. Require a single verified provider move without a stale selection or pending operation.
+
+Try both ID orders for a move chain and reuse a freed name for a new folder. Repeat a denied move with a new file or a folder on the previous path. Protect children of an occupied folder even without a planned move. Substitute a regular file for an outgoing folder between scan and dispatch and check for zero requests.
+
+For RC02 and DB09 interrupt a dispatched local move after the rename. Reject the obsolete mapping before and after reopening. Reconcile one attempt from current evidence and repeat the scan. For both Mirror move directions, reject missing, mismatched and unrelated mapping records atomically. Check that a repeated acknowledgement cannot restore an obsolete path.
+
+Swap two parents while a child changes its Drive name to an occupied name. Check both a local folder and private contents inside a nested folder. Observe the first attempt as well as recorded provider requests. Repeat with an unambiguous writable shared parent and verify the actual parent of each new object.
+
+Interrupt a file swap at the temporary step. Reopen SQLite and exclude the original selection with cleanup. Check that the selected copy and the edited sibling survive. Move a directory tree between selected roots on the same drive, from either side. Reopen after dispatch and before confirmation, reject a mixed selection and verify the complete subtree and a quiet scan. With both local files absent, a remote name swap must not leave the worker silently waiting.
+
+Retain an earlier inconsistent temporary mapping under a still selected root without migrating it. Replace the selected grandparent during creation while keeping the parent directory and file inodes unchanged. Confirm that no provider write is sent.
+
+Check both directions with a newly discovered destination parent. Relocate a destination after scanning and require zero Drive mutations. Edit a child after scanning and require its bytes to reach Drive on the next pass. Verify the restart refusal with an extra provider parent, followed by recovery once the evidence agrees. Exercise the missing-file cycle through a new directory, and check progress outside a retained historical conflict.
+
+Move a folder under a parent whose own move comes first or last by ID, and under a new folder that needs a file to release its name. Verify both directions with a substituted directory, including restart. Check a rename in place without child creation permission and with changed ancestry. Verify both durable conflicts in a missing pair that blocks two new directories.
+
+Nest two outgoing folder moves in both ID orders. Check both live routes, a removed child during incoming and outgoing moves (including an edit preserving size and time), a file and directory trading names, two missing subtrees trading names and the equivalent chain with a free destination. Check the original IDs after reopening.
+
+Move an empty mapped folder onto a newly listed writable share and check that neither adoption nor a child write occurs. Move a parent locally and a child into that parent on Drive with both ID orders. Check both receipts and the exact movement count without any deletion, including a subtree of 50 files.
+
+Exercise the reverse parent dependency and an outgoing departure from a renamed ancestor, in both ID orders. Check actual identities and movement counts with up to 50 descendants. Extract a file before moving its folder into a writable share and check that neither permission setting allows temporary exposure. Recreate the old name of a mapped directory and check that creation cannot assign a second ID before or after a scan.
+
+Check the prior subtree when its parent leaves a renamed ancestor. Restore a missing file only after verified release of a folder name and preserve an unexpected occupant. Replace the local source parent before and after the scan and distinguish an atomic file save. For CF01 verify both versions, durable file identity, no folder dispatch, restart and independent progress when a disputed file already belongs or just moved into a folder on Drive.
+
+Exchange the source files after the scan, including a full swap. Rename an edited file locally while its Drive parent moves, with changed and identical timestamps and sizes. Exercise ambiguous parent edges and a late provider edit under a nested folder. Check the actual owner of each conflict and both versions after restart.
+
+Move an edited child both on its own and through a parent, then exchange its source after scanning. Check a provider edit through successive moves in opposite directions. Before sharing a folder, exercise new provider IDs with absent, identical, differing and wrong-type local copies. Include a displaced incoming member with the same size, time and inode but different bytes. Check the positive cases and restart after each conflict.
+
+Exercise a member with an occupied destination, including a late arrival and a type clash in each direction. Replace the source parent while retaining the original leaf, both before and after the scan. Verify the child's durable conflict, independent progress on restart and a positive swap between two legitimate owners. At 199 and 200 files, include newly listed matching copies in a moving folder. Check both categories against the distinct total, mappings below the limit and absence of dispatch at the limit.
+
+Follow a release chain outside the moving provider folder, both to a free end and to a file or directory collision. Reopen SQLite and verify the owner and path of the unresolved conflict. Check the original and new owners of a reused name in each direction. Mix adoption and a local create at 199 and 200 files. Check the durable observation keys after a verified create and a subsequent scan.
+
+Try to claim a directory before its final cleanup, both by moving a file and by restoring missing bytes. Check the original ID of a renamed conflict after taking its local copy outside the scan. Occupy an intermediate swap name after scanning. Displace a third owner in a release chain and test both a clear and a blocked end. Touch a native shortcut that would need to be removed before its name can be reused.
+
+Delete a renamed child on Drive while moving the parent in either direction and take the conflicting file out of the scan. Verify the decision by ID across restart. Restore a chain of missing files with a free end and introduce an unexpected local file after scanning. Rename a file and its parent after a local timestamp change or an atomic save. Distinguish verified adoption from a single upload.
+
 ### Worked example for FS09
 
 1. Seed fake account A with two files named `TMP/Scan.pdf`, with distinct IDs `a1` and `a2` and different bytes. Give account B a third file at the same path with ID `b1`. Record the expected bytes and versions.
@@ -263,6 +303,27 @@ Keep FS05–FS08, ST01–ST02, EX05, TR05, RC01–RC03 and LC01–LC08 active. E
 | MC12 | Expected activity | Initial population and an explicit restore do not create false alarms for their verified scope. Concurrent unrelated changes remain protected. |
 | MC13 | Versioning and recovery | Exercise disabled versioning, a pending local archive queue and a returning share. No pruning, suspect publication or NAS administration occurs during the pause. |
 | MC14 | User interface | Check all shipped locales, pluralization, the exact Polish labels, keyboard behavior, notification privacy and access without a tray. |
+
+#### Counting checks in stage 4.1
+
+- FS03, MC01 and MC06 move a shortcut into Sub while its Drive title changes at the same URL and revision. Check the actual HTML, mapping, inode, digest, one move receipt and exact title history after reopening SQLite. Follow a.txt → b.txt → b.enc and d.txt → d.txt (2) → z.txt with 29 other distinct extension changes in the second scan. Age the first literal observation beyond both windows in the private fixture. Require 30 extension identities and only the extension alarm before any effect. With a generated collision number, exactly 29 extensions must proceed. Check a lossy title, a separate revision change and an idle scan.
+- FS03 and CF01 preserve local edits with the same size and timestamp before and after the move. RC02 and DB09 interrupt the worker at the provider recheck after rename, reject the prior fingerprint under the new path and reject two saves. Reopen twice with the same uncertain intent, one attempt, unchanged baseline and preserved bytes. Dropping this worker does not simulate loss of power.
+
+- MC01, MC05 and MC06 use a controlled observation instant. Test one below, exactly at and one above every default threshold, both sides of each inclusive window, simultaneous causes and 99 renames plus one extension change. Exercise repeated observations, account and drive separation, moves, duplicate names, atomic saves, Mirror batch rejection and Stream preflight with simulated Drive.
+- MC06 also covers the second dot as an extension separator (30 distinct `..txt` to `..enc` renames), literal slashes in provider names, a numbered local projection, swaps, the actual source before local moves, metadata-only edits, the extension limit for 30 native documents with moved, present or missing shortcuts, ordinary HTML files at the rename limit, generated and literal numbers on shortcuts, original and lookalike slashes across present and missing copies, truncated titles with and without download evidence, simultaneous version and extension changes at 30 unchanged local paths (15 present and 15 missing), plain document refresh without movement, unchanged and changed contents when recreating missing files, empty-folder cleanup and confirmed identity changes for new files and retained copies.
+- MC07 retains the independent deletion ratio checks and distinguishes account prompts from installation holds. MC09 covers invalid times, old and damaged summaries, expiry after detection and a batch exceeding 1,000 observations. MC14 checks the shared GTK and CLI explanation, private fallback and four catalogs. Use the [case map](../scripts/cases.json) for exact evidence and remaining integration gaps.
+- A passing counting check cannot establish complete dispatch, durable incident recovery, installed desktop behavior or approval. Keep those acceptance cases open.
+
+#### Temporary deactivation acceptance
+
+These [approved stage 4.5 requirements](mass-change-protection.md#temporary-deactivation-stage-45) extend existing cases. All subcases below lack executable coverage. Use controlled clocks, process and boot identities, synthetic accounts and a simulated Drive.
+
+| Parent cases | Required future evidence |
+| --- | --- |
+| MC02, MC03 | Start enabled. Exercise 15 minutes, one hour, until application restart and until computer restart. Reject permanent choices through every interface. Verify early manual reactivation for each option. Zero delay keeps detection active. Consult the owner about delay while off. |
+| MC02, MC09 | For each option restart the application and reboot the computer. Check original expiry before, at and after deadlines. Sleep through expiry, wake before expiry, roll back the clock and lose or corrupt the record. Verify safe restoration before the first protected operation, including worker restart. |
+| MC08, MC14 | Check consistent state across accounts, processes and clients. Closing GTK alone with active workers preserves the session. Exercise accessible confirmation, safe defaults, Escape, close, silence, interface loss, warning text, tray and trayless GNOME, CLI status and manual reactivation in every locale. |
+| MC07, MC11, MC13 | Repeat with an active incident, pending changes and independent holds. Verify every [independent safeguard](mass-change-protection.md#independent-safeguards), attempted requests and unchanged held bytes. No implicit approval, release, permanent deletion or emptying Trash. |
 
 ### DB · [Sqlite recovery](sqlite-recovery.md#acceptance-tests)
 

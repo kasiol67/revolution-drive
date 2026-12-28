@@ -837,6 +837,7 @@ pub(super) fn commit(
     p: &mut Installation,
     technical: bool,
     branch: Option<Activation<'_>>,
+    addition: Option<revolution_drive_application::mass_changes::ConfirmedAddition>,
 ) -> Result<()> {
     let activation = branch.is_some();
     let changes = take_delta(&tx)?;
@@ -916,7 +917,7 @@ pub(super) fn commit(
         return Err("journal.upgrade".into());
     }
     p.journal.as_mut().unwrap().format2 = true;
-    group::publish(tx, root, p, prep, branch)
+    group::publish(tx, root, p, prep, branch, addition)
 }
 fn records(
     root: &Path,

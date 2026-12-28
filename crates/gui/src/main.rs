@@ -430,6 +430,19 @@ fn show_review(
     keep.grab_focus();
 }
 
+fn incident_details(lang: &Localizer, message: &str) -> gtk::Expander {
+    let detail = gtk::Expander::new(Some(&lang.tr("mass-details")));
+    detail.set_child(Some(
+        &gtk::Label::builder()
+            .label(message)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .build(),
+    ));
+    detail
+}
+
 fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
     if let Some(window) = app
         .windows()
@@ -448,11 +461,7 @@ fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
     window.set_widget_name("mass-incident");
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     actions.append(&diagnostics::button(lang));
-    let detail = gtk::Expander::new(Some(&lang.tr("mass-details")));
-    detail.set_child(Some(
-        &gtk::Label::builder().label(message).wrap(true).build(),
-    ));
-    actions.append(&detail);
+    actions.append(&incident_details(lang, message));
     let stop = gtk::Button::with_label(&lang.tr("mass-close"));
     let application = app.downgrade();
     stop.connect_clicked(move |_| {
@@ -466,7 +475,7 @@ fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
     let page = adw::StatusPage::builder()
         .icon_name("dialog-warning-symbolic")
         .title(lang.tr("status-paused"))
-        .description(lang.tr("mass-notification"))
+        .description(message.lines().next().unwrap_or_default())
         .child(&actions)
         .build();
     toolbar.set_content(Some(&page));
@@ -1163,5 +1172,47 @@ fn b07_hidden_rows_invalidate_keyboard_selection() {
         select_visible(&rows, true);
         assert!(rows[2].1.is_active() && !rows[0].1.is_active());
         window.close();
+    }
+}
+
+#[test]
+fn mass_details_wrap_without_an_approval_action() {
+    if std::env::var_os("RD_MASS_DETAILS_GUI").is_none() {
+        let child = std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mass_details_wrap_without_an_approval_action",
+                "--nocapture",
+            ])
+            .env("RD_MASS_DETAILS_GUI", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    adw::init().unwrap();
+    for tag in ["en-US", "pl", "es", "pt-BR"] {
+        let lang = Localizer::new(tag);
+        let message = format!(
+            "{}\n{}",
+            lang.tr("mass-notification"),
+            lang.tr("mass-unavailable")
+        );
+        let details = incident_details(&lang, &message);
+        assert!(!details.is_expanded());
+        details.set_expanded(true);
+        assert_eq!(
+            details.label().as_deref(),
+            Some(lang.tr("mass-details").as_str())
+        );
+        let label = details.child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert!(label.wraps() && !label.uses_markup());
+        assert_eq!(label.text().as_str(), message);
     }
 }

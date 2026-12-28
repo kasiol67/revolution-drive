@@ -405,6 +405,10 @@ fn desktop_text_contains_only_localized_counts_and_categories() {
     for tag in ["pl", "en-US", "es", "pt-BR"] {
         let i18n = Localizer::new(tag);
         for n in [1, 2, 3, 5, 200] {
+            let deletions = body(&i18n, Category::Deletions, n);
+            assert!(deletions.contains(&i18n.tr("problem-deletions")));
+            assert!(!deletions.contains(&i18n.tr("mass-held")));
+            assert!(body(&i18n, Category::Mass, n).contains(&i18n.tr("mass-held")));
             let alert = body(&i18n, Category::Schedule, n);
             assert!(alert.contains(&i18n.tr("problem-schedule")));
             assert!(!alert.contains(['@', '/', '\\']));

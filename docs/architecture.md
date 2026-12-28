@@ -62,9 +62,15 @@ The [token provider](../crates/application/src/tokens.rs) serializes refresh per
 
 The composition root now checks settings and delegates profile startup to the [SQLite adapter](database.md#phase-3-implementation). The Stream index keeps its own reader and writer, while name assignments use the shared authoritative state connection. The recovery gate runs before normal workers. A blocked profile does not start synchronization. Review the [remaining acceptance gaps](../scripts/cases.json) before relying on recovery.
 
+### Shared change counts
+
+The application module `mass_changes` owns observation identities, categories, rolling windows, rule counts and trigger decisions. Mirror and Stream supply verified evidence. The SQLite adapter serializes observations under installation authority and retains the [numerical result](database.md#mass-observations). Composition formats the same result for GTK and CLI. The function that evaluates counts has no dependency on settings, authorization, storage or the system clock.
+
 ## Approved responsibilities for 0.1.0
 
 The application layer must serialize authorization with [mass change detection](mass-change-protection.md) across Mirror plans, Stream writes, Trash, D-Bus, the host and retries. Check independent pauses before dispatch, continuation, commit and cleanup. The adapters supply stable identities, staged bytes and verified outcomes. GUI and CLI present decisions. A hidden GUI cannot enable writes.
+
+Keep counting independent of the effective protection policy. For [temporary deactivation](mass-change-protection.md#temporary-deactivation-stage-45) the application must validate one installation-wide decision before protected work across processes, including on restart and wake. Keep all other authorization gates independent. This is an approved stage 4.5 requirement, still pending.
 
 Composition must establish a verified local profile and check [recovery state](sqlite-recovery.md) before opening normal services. SQLite owns the durable journal, mappings and acknowledgements. Stream metadata and [version history](versioning.md) use independent projections. A filesystem or archive operation and SQLite cannot commit atomically together. Recovery reconciles each interrupted step from durable evidence.
 

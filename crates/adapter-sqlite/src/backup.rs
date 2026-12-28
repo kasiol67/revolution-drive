@@ -665,7 +665,7 @@ pub(crate) fn resolved(root: &Path, owner: &str, prior: &Connection) -> Result<b
         return Ok(true);
     }
     let p: crate::profile::Installation = storage::read(&root.join("installation.json"))?;
-    if p.id != owner || p.committing.is_some() || p.incident.is_some() || p.mass_paused {
+    if p.id != owner || p.committing.is_some() || p.mass_held() {
         return Ok(false);
     }
     let mut current = false;

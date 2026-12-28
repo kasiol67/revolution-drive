@@ -96,7 +96,8 @@ impl Journal for AtDispatch<'_> {
         fn upload_failed(op: &Operation, error: ports::UploadFailure) -> ();
         fn reviewed(owner: &AccountId) -> Vec<ports::Reviewed>;
         fn unresolved(owner: &AccountId) -> Vec<ConflictHold>;
-        fn observe(owner: &AccountId, changes: &[(String, Change)]) -> ();
+        fn shortcut_titles(owner: &AccountId) -> ports::ShortcutTitles;
+        fn observe(owner: &AccountId, changes: &[(revolution_drive_application::ports::MassFile, Change)]) -> ();
         fn pending(owner: &AccountId) -> Vec<Operation>;
         fn preserved(op: &Operation) -> ();
         fn uncertain(op: &Operation) -> ();
@@ -104,7 +105,7 @@ impl Journal for AtDispatch<'_> {
         fn deletion_prompts(owner: &AccountId) -> Vec<DriveItemId>;
         fn returned(owner: &AccountId, item: &SyncedItem, manifest: &str) -> ();
         fn adopt(owner: &AccountId, prior: &SyncedItem, current: &SyncedItem, digest: &str) -> ();
-        fn confirm(op: &Operation, result: &DriveItemId, mappings: &[Mapping]) -> ();
+        fn confirm_observed(op: &Operation, result: &DriveItemId, mappings: &[Mapping], local: Option<&ports::LocalMetadata>) -> ();
         fn conflict(owner: &AccountId, item: Option<&DriveItemId>, path: &Path, reason: &str, revision: &str) -> ();
         fn check() -> ();
     }
@@ -415,6 +416,7 @@ async fn r4_mirror_edit_choices() {
                 requests.push(("A".into(), "create", "docs".into()));
                 let created = f.drive.find("docs", name).unwrap();
                 assert_ne!(created.id.as_str(), "sample");
+                assert_eq!(observed_counts(f).categories[0], 1);
                 f.check(created.id.as_str(), name, EDIT);
             } else {
                 assert!(!sibling.exists());

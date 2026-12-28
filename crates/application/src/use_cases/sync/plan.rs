@@ -41,29 +41,66 @@ pub(super) enum Op {
     MakeRemoteDir {
         path: PathBuf,
         selection: DriveItemId,
+        source: LocalMetadata,
     },
     Download(DriveItemId),
+    /// A known file has no local copy at the time of the scan. Restoring
+    /// its bytes does not by itself prove a change of content.
+    DownloadMissing(DriveItemId),
     /// An untracked local file is where a Drive file goes: take it over if
     /// identical, otherwise keep it as a conflict copy.
     DownloadOrAdopt(DriveItemId),
     UploadUpdate {
         id: DriveItemId,
         path: PathBuf,
+        source: LocalMetadata,
     },
     UploadNew {
+        source: LocalMetadata,
         path: PathBuf,
         selection: DriveItemId,
     },
-    /// Nothing changed but the recorded path or selection.
-    Record(DriveItemId),
+    /// Record a directory or a selection change using the scan's identity.
+    Record(DriveItemId, LocalMetadata),
     /// Leave it alone and report it.
     Keep {
+        owner: Option<DriveItemId>,
         path: PathBuf,
         reason: ConflictReason,
     },
 }
 
+/// Physical source of an edit that can conflict before a folder move.
+pub(super) struct MoveSource {
+    pub path: PathBuf,
+    /// The final name expressed under the current physical parent.
+    pub target: PathBuf,
+    /// Saved coordinate projected back into the physical scan. A
+    /// displacement can leave a mapped name empty but still owned.
+    pub mapped: Option<PathBuf>,
+    pub release: Option<usize>,
+    /// Only an earlier restoration may release a missing mapping.
+    pub restore: Option<usize>,
+    /// A planned update can travel with a local rename of its own file.
+    pub update: bool,
+    /// Keep every locally renamed version, including hard links.
+    pub deleted_aliases: Vec<PathBuf>,
+    pub claim: Option<usize>,
+    pub temporary: Option<PathBuf>,
+    /// A predecessor owns this name until a checked local release.
+    pub awaits_release: bool,
+    pub remote_edit: bool,
+    pub scanned: Option<LocalMetadata>,
+    pub conflict: Option<ConflictReason>,
+}
+
 pub(super) struct Plan {
+    /// Original file identity follows the ID through every local step.
+    pub moving_files: HashMap<DriveItemId, LocalMetadata>,
+    pub move_sources: HashMap<DriveItemId, MoveSource>,
+    pub folder_clashes: HashMap<DriveItemId, PathBuf>,
+    /// Moves and restorations whose dependencies never became ready.
+    pub stalled: Vec<Op>,
     pub ops: Vec<Op>,
     /// Drive's view after the planned moves, by item.
     pub remote: BTreeMap<DriveItemId, Wanted>,
@@ -241,7 +278,8 @@ pub(super) fn plan(
                 // A rename during exclusion may carry an unsent edit. Preserve the
                 // original identity even when metadata changed or links are ambiguous.
                 for path in alternatives {
-                    planner.keep(
+                    planner.keep_for(
+                        Some(b.id.clone()),
                         path,
                         if r.is_none() {
                             ConflictReason::RemoteDeletion
@@ -290,9 +328,17 @@ pub(super) fn plan(
         let selection = root.selection.clone();
         let path = path.clone();
         if meta.is_dir {
-            planner.dirs.push(Op::MakeRemoteDir { path, selection });
+            planner.dirs.push(Op::MakeRemoteDir {
+                path,
+                selection,
+                source: *meta,
+            });
         } else {
-            planner.files.push(Op::UploadNew { path, selection });
+            planner.files.push(Op::UploadNew {
+                path,
+                selection,
+                source: *meta,
+            });
         }
     }
 
@@ -301,14 +347,15 @@ pub(super) fn plan(
             .keys()
             .map(PathBuf::as_path)
             .chain(remote.values().map(|w| w.path.as_path()))
+            .chain(tracked.iter().map(|path| path.as_path()))
             .collect();
         order_local_moves(std::mem::take(&mut planner.moves), &|path| {
             occupied.contains(path)
         })
     };
-    planner.files.splice(0..0, moves);
+    planner.dirs.extend(moves);
 
-    planner.finish(remote, tracked_files)
+    planner.finish(remote, tracked_files, &base, state, &local)
 }
 
 /// Local file moves in an order where none waits on a path another move has
@@ -318,9 +365,14 @@ fn order_local_moves(mut pending: Vec<LocalMove>, occupied: &dyn Fn(&Path) -> bo
     let mut ops = Vec::with_capacity(pending.len());
     let mut asides: HashSet<PathBuf> = HashSet::new();
     while !pending.is_empty() {
-        let sources: HashSet<PathBuf> = pending.iter().map(|m| m.from.clone()).collect();
-        let (ready, blocked): (Vec<_>, Vec<_>) =
-            pending.into_iter().partition(|m| !sources.contains(&m.to));
+        // The physical source can differ only for an untracked local name
+        // outside the set of possible targets. Wait on the stored path in
+        // that case too. A file can return to its own path immediately,
+        // but must step aside before its name can become a directory.
+        let sources: HashSet<PathBuf> = pending.iter().map(|m| m.saved.clone()).collect();
+        let (ready, blocked): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|m| m.to == m.saved || !m.to.ancestors().any(|p| sources.contains(p)));
         pending = blocked;
         if !ready.is_empty() {
             ops.extend(ready.into_iter().map(|m| Op::MoveLocal {
@@ -336,12 +388,17 @@ fn order_local_moves(mut pending: Vec<LocalMove>, occupied: &dyn Fn(&Path) -> bo
             let by_source: HashMap<&Path, usize> = pending
                 .iter()
                 .enumerate()
-                .map(|(i, m)| (m.from.as_path(), i))
+                .map(|(i, m)| (m.saved.as_path(), i))
                 .collect();
             let mut seen = HashSet::new();
             let mut i = 0;
             while seen.insert(i) {
-                i = by_source[pending[i].to.as_path()];
+                i = pending[i]
+                    .to
+                    .ancestors()
+                    .find_map(|p| by_source.get(p))
+                    .copied()
+                    .expect("every blocked step waits on a source");
             }
             i
         };
@@ -350,6 +407,7 @@ fn order_local_moves(mut pending: Vec<LocalMove>, occupied: &dyn Fn(&Path) -> bo
             occupied(path) || asides.contains(path)
         });
         asides.insert(aside.clone());
+        m.saved = aside.clone();
         ops.push(Op::MoveLocal {
             id: m.id.clone(),
             from: std::mem::replace(&mut m.from, aside.clone()),
@@ -384,6 +442,7 @@ pub(super) fn is_aside(path: &Path) -> bool {
 
 #[derive(Default)]
 struct Planner {
+    folder_clashes: HashMap<DriveItemId, PathBuf>,
     /// Phases, run in this order.
     delete: Vec<Op>,
     dirs: Vec<Op>,
@@ -404,6 +463,7 @@ struct Planner {
 
 struct LocalMove {
     id: DriveItemId,
+    saved: PathBuf,
     from: PathBuf,
     to: PathBuf,
 }
@@ -420,9 +480,10 @@ impl Planner {
                 self.claimed.insert(b.path.clone());
                 if w.path != b.path {
                     // Drive moved it but the local move was not possible.
+                    self.folder_clashes.insert(b.id.clone(), b.path.clone());
                     self.keep(&b.path, ConflictReason::TypeClash);
                 } else if w.selection != b.selection || b.local_inode == 0 {
-                    self.files.push(Op::Record(b.id.clone()));
+                    self.files.push(Op::Record(b.id.clone(), *meta));
                 }
             }
             (Some(meta), None) if meta.is_dir => {
@@ -511,6 +572,7 @@ impl Planner {
                     if moved {
                         self.moves.push(LocalMove {
                             id: id(),
+                            saved: b.path.clone(),
                             from: b.path.clone(),
                             to: w.path.clone(),
                         });
@@ -520,22 +582,29 @@ impl Planner {
                         self.files.push(Op::Download(id()));
                     } else if changed_locally && w.item.capabilities.edit {
                         self.files.push(Op::UploadUpdate {
+                            source: *meta,
                             id: id(),
                             path: w.path.clone(),
                         });
                     } else if changed_locally {
                         self.keep(&w.path, ConflictReason::ReadOnly);
                     } else if !moved && w.selection != b.selection {
-                        self.files.push(Op::Record(id()));
+                        self.files.push(Op::Record(id(), *meta));
                     }
                 }
             }
             None => match (moved_to, r) {
                 (Some(to), None) => {
-                    self.claimed.insert(to.clone());
-                    self.keep(to, ConflictReason::RemoteDeletion);
+                    // Neither the saved path nor the provider listing
+                    // can recover this ID from the local name. Keep the
+                    // same binding even for a metadata-preserving edit.
+                    self.keep_for(Some(id()), to, ConflictReason::RemoteDeletion);
                 }
-                (Some(to), Some(w)) if w.path == b.path && !remote_changed(b, &w.item) => {
+                (Some(to), Some(w))
+                    if w.path == b.path
+                        && !remote_changed(b, &w.item)
+                        && shortcut_refresh(b, &w.item).is_none() =>
+                {
                     self.claimed.insert(to.clone());
                     self.files.push(Op::MoveRemote {
                         id: id(),
@@ -548,10 +617,13 @@ impl Planner {
                     self.claimed.insert(w.path.clone());
                     self.moves.push(LocalMove {
                         id: id(),
+                        saved: b.path.clone(),
                         from: to.clone(),
                         to: w.path.clone(),
                     });
-                    if remote_changed(b, &w.item) {
+                    // The final local move publishes a refreshed shortcut
+                    // under the same intent, including a changed revision.
+                    if !doc && remote_changed(b, &w.item) {
                         self.files.push(Op::Download(id()));
                     }
                 }
@@ -563,7 +635,7 @@ impl Planner {
                         || remote_changed(b, &w.item) =>
                 {
                     self.claimed.insert(w.path.clone());
-                    self.files.push(Op::Download(id()));
+                    self.files.push(Op::DownloadMissing(id()));
                 }
                 (None, Some(_)) => {
                     self.deletions += 1;
@@ -593,7 +665,7 @@ impl Planner {
             _ if taken => self.keep(&w.path, ConflictReason::TypeClash),
             None if folder => self.dirs.push(Op::MakeLocalDir(id.clone())),
             None => self.files.push(Op::Download(id.clone())),
-            Some(meta) if meta.is_dir && folder => self.files.push(Op::Record(id.clone())),
+            Some(meta) if meta.is_dir && folder => self.dirs.push(Op::Record(id.clone(), *meta)),
             Some(meta) if !meta.is_dir && !folder => {
                 self.files.push(Op::DownloadOrAdopt(id.clone()))
             }
@@ -602,36 +674,351 @@ impl Planner {
     }
 
     fn keep(&mut self, path: &Path, reason: ConflictReason) {
+        self.keep_for(None, path, reason);
+    }
+
+    fn keep_for(&mut self, owner: Option<DriveItemId>, path: &Path, reason: ConflictReason) {
         self.claimed.insert(path.to_owned());
         self.files.push(Op::Keep {
+            owner,
             path: path.to_owned(),
             reason,
         });
     }
 
-    fn finish(mut self, remote: BTreeMap<DriveItemId, Wanted>, tracked_files: usize) -> Plan {
-        // Parents before children; moves were already planned in that order.
-        self.dirs.sort_by_key(|op| match op {
-            Op::MakeRemoteDir { path, .. } => path.components().count(),
-            Op::MakeLocalDir(id) => remote.get(id).map_or(0, |w| w.path.components().count()),
-            _ => 0,
-        });
-        self.cleanup
-            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-        let ops = self
+    fn finish(
+        mut self,
+        remote: BTreeMap<DriveItemId, Wanted>,
+        tracked_files: usize,
+        base: &BTreeMap<DriveItemId, SyncedItem>,
+        original: &HashMap<DriveItemId, SyncedItem>,
+        local: &BTreeMap<PathBuf, LocalMetadata>,
+    ) -> Plan {
+        // Folder projection has already updated these paths in the scan.
+        // A temporary file step must keep the original file's evidence.
+        let mut moving_files = HashMap::new();
+        for op in &self.dirs {
+            if let Op::MoveLocal { id, from, .. } = op
+                && base[id].kind != SyncedKind::Folder
+                && let Some(source) = local.get(from)
+            {
+                moving_files.entry(id.clone()).or_insert(*source);
+            }
+        }
+        // Preserve the actual file coordinate before a deferred folder
+        // move can invalidate a projected Keep. Only local folder steps
+        // change where the scan found a file.
+        let mut move_sources = HashMap::new();
+        if self.dirs.iter().any(|op| {
+            matches!(op, Op::MoveRemote { .. })
+                || matches!(op, Op::MoveLocal {id,..} if base[id].kind==SyncedKind::Folder)
+        }) {
+            let mut locations: HashMap<u64, Vec<&PathBuf>> = HashMap::new();
+            for (p, m) in local.iter().filter(|(_, m)| !m.is_dir && m.inode != 0) {
+                locations.entry(m.inode).or_default().push(p);
+            }
+            let conflicts: HashMap<_, _> = self
+                .files
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Keep { path, reason, .. }
+                        if matches!(
+                            reason,
+                            ConflictReason::LocalVersion
+                                | ConflictReason::TypeClash
+                                | ConflictReason::ReadOnly
+                        ) =>
+                    {
+                        Some((path, *reason))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // The scan's view was projected through local folder moves.
+            // Undo only these projections to get physical coordinates.
+            let physical = |mut path: PathBuf| {
+                for op in self.dirs.iter().rev() {
+                    if let Op::MoveLocal { id, from, to } = op
+                        && base[id].kind == SyncedKind::Folder
+                        && path.starts_with(to)
+                    {
+                        path = replace_prefix(&path, to, from);
+                    }
+                }
+                path
+            };
+            let mut deleted_aliases: HashMap<_, Vec<_>> = HashMap::new();
+            for op in &self.files {
+                if let Op::Keep {
+                    owner: Some(id),
+                    path,
+                    reason: ConflictReason::RemoteDeletion,
+                } = op
+                {
+                    deleted_aliases
+                        .entry(id)
+                        .or_default()
+                        .push(physical(path.clone()));
+                }
+            }
+            // These IDs do not yet have a row. A conflicting local file
+            // may still occupy the path of a new provider member.
+            for (id, w) in remote.iter().filter(|(id, _)| !base.contains_key(*id)) {
+                move_sources.insert(
+                    id.clone(),
+                    MoveSource {
+                        path: physical(w.path.clone()),
+                        target: physical(w.path.clone()),
+                        mapped: None,
+                        release: None,
+                        restore: None,
+                        update: false,
+                        deleted_aliases: Vec::new(),
+                        claim: None,
+                        temporary: None,
+                        awaits_release: self.freed.contains(&w.path),
+                        // The file currently here belongs to the departing
+                        // ID. A later download cannot inherit that move.
+                        scanned: if self.freed.contains(&w.path) {
+                            None
+                        } else {
+                            local.get(&w.path).copied()
+                        },
+                        conflict: conflicts.get(&w.path).copied(),
+                        remote_edit: false,
+                    },
+                );
+            }
+            for row in base.values() {
+                // Resolve the local side independently of its provider
+                // parent. A renamed file can be a planned Keep or the
+                // source of a later move with unchanged size and time.
+                let locations = locations
+                    .get(&row.local_inode)
+                    .map_or(&[][..], Vec::as_slice);
+                let path = match locations {
+                    [only] => *only,
+                    _ => &row.path,
+                };
+                let conflict = conflicts
+                    .get(&row.path)
+                    .or_else(|| conflicts.get(path))
+                    .copied()
+                    .or_else(|| {
+                        (locations.len() > 1
+                            || (path != &row.path && local.contains_key(&row.path)))
+                        .then_some(ConflictReason::LocalVersion)
+                    });
+                let remote_edit = row.kind != SyncedKind::Folder
+                    && remote
+                        .get(&row.id)
+                        .is_some_and(|w| remote_changed(row, &w.item));
+                let scanned = local.get(path).copied();
+                let path = physical(path.clone());
+                // Project the parent only. Reversing the child's own
+                // rename would hide an unrelated occupant of its target.
+                let target = remote
+                    .get(&row.id)
+                    .and_then(|w| {
+                        Some(physical(w.path.parent()?.to_owned()).join(w.path.file_name()?))
+                    })
+                    .unwrap_or_else(|| path.clone());
+                move_sources.insert(
+                    row.id.clone(),
+                    MoveSource {
+                        path,
+                        conflict,
+                        target,
+                        mapped: Some(physical(row.path.clone())),
+                        release: None,
+                        restore: None,
+                        update: false,
+                        deleted_aliases: deleted_aliases.remove(&row.id).unwrap_or_default(),
+                        claim: None,
+                        temporary: None,
+                        awaits_release: false,
+                        remote_edit,
+                        scanned,
+                    },
+                );
+            }
+        }
+        // A projected removal must follow the move establishing its parent
+        // and precede the next owner of that name. Keep the original order
+        // of unrelated removals and perform directory cleanup last.
+        let (removals, earlier): (Vec<_>, Vec<_>) = self
             .delete
             .into_iter()
+            .partition(|op| matches!(op, Op::RemoveLocal { .. }));
+        let (restore, files): (Vec<_>, Vec<_>) = self
+            .files
+            .into_iter()
+            .partition(|op| matches!(op, Op::DownloadMissing(_)));
+        let steps = removals
+            .into_iter()
             .chain(self.dirs)
-            .chain(self.files)
+            .chain(restore)
+            .collect();
+        let (steps, stalled) = order_steps(steps, &remote, base, original);
+        self.cleanup
+            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        let ops: Vec<_> = earlier
+            .into_iter()
+            .chain(steps)
+            .chain(files)
             .chain(self.cleanup.into_iter().map(|(_, op)| op))
             .collect();
         Plan {
+            stalled,
+            moving_files,
+            move_sources,
+            folder_clashes: self.folder_clashes,
             ops,
             remote,
             deletions: self.deletions,
             tracked_files,
         }
     }
+}
+
+/// Preserve the planner's order among ready steps. A directory can be
+/// created, adopted or moved into place, sometimes only after a file
+/// has released its old mapping. A step aside releases that name once.
+fn order_steps(
+    steps: Vec<Op>,
+    remote: &BTreeMap<DriveItemId, Wanted>,
+    base: &BTreeMap<DriveItemId, SyncedItem>,
+    original: &HashMap<DriveItemId, SyncedItem>,
+) -> (Vec<Op>, Vec<Op>) {
+    let mut folders = HashMap::new();
+    let mut restored = HashMap::new();
+    let mut releases = HashMap::new();
+    // A folder already taken out locally must leave its committed
+    // prefix before a local move can rebind the remaining subtree.
+    let mut departures: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut targets = Vec::new();
+    for (i, op) in steps.iter().enumerate() {
+        if let Op::MoveRemote { id, .. } = op {
+            for ancestor in original[id].path.ancestors().skip(1) {
+                departures.entry(ancestor).or_default().push(i);
+            }
+        }
+        let path = match op {
+            Op::RemoveLocal { path, .. } => {
+                releases.insert(path.as_path(), i);
+                path
+            }
+            Op::MoveLocal { id, from, to } => {
+                let prior = &base[id];
+                let folder = prior.kind == SyncedKind::Folder;
+                if folder {
+                    if !folders.contains_key(from.as_path()) {
+                        releases.entry(from.as_path()).or_insert(i);
+                    }
+                    folders.insert(to.as_path(), i);
+                } else {
+                    releases.entry(prior.path.as_path()).or_insert(i);
+                }
+                to
+            }
+            Op::MakeLocalDir(id) | Op::Record(id, _) | Op::DownloadMissing(id) => {
+                let path = &remote[id].path;
+                if !matches!(op, Op::DownloadMissing(_)) {
+                    folders.insert(path.as_path(), i);
+                }
+                // Restoring an absent item releases its own mapping only.
+                // A missing folder still owns its name, as do its children.
+                if let Some(old) = base.get(id)
+                    && old.path != *path
+                {
+                    restored.insert(old.path.as_path(), i);
+                }
+                path
+            }
+            Op::MakeRemoteDir { path, .. } | Op::MoveRemote { to: path, .. } => {
+                folders.insert(path.as_path(), i);
+                path
+            }
+            _ => unreachable!("only releases, moves and restorations are ordered here"),
+        };
+        targets.push(path.as_path());
+    }
+    let mut next = vec![Vec::new(); steps.len()];
+    let mut waiting = vec![0usize; steps.len()];
+    let mut ready = std::collections::BTreeSet::new();
+    let mut previous = HashMap::new();
+    for (i, op) in steps.iter().enumerate() {
+        let mut require = |j: usize| {
+            if i != j {
+                next[j].push(i);
+                waiting[i] += 1;
+            }
+        };
+        for parent in targets[i].ancestors().skip(1) {
+            if let Some(&j) = folders.get(parent) {
+                require(j);
+            }
+        }
+        if let Some(&j) = releases.get(targets[i]) {
+            require(j);
+        }
+        // An existing physical move cannot assume a missing copy's
+        // restoration. Such a collision still requires the identity check.
+        if matches!(op, Op::MakeLocalDir(_) | Op::DownloadMissing(_))
+            && let Some(&j) = restored.get(targets[i])
+        {
+            require(j);
+        }
+        if let Op::MoveLocal { id, from, to } = op {
+            if let Some(exits) = departures.get(original[id].path.as_path()) {
+                for &j in exits {
+                    if !targets[j].starts_with(to) {
+                        require(j);
+                    }
+                }
+            }
+            if let Some(j) = previous.insert(id, i) {
+                require(j);
+            }
+            for parent in from.ancestors().skip(1) {
+                if let Some(&j) = folders.get(parent)
+                    && j < i
+                {
+                    require(j);
+                }
+            }
+        }
+        if waiting[i] == 0 {
+            ready.insert(i);
+        }
+    }
+    let mut order = Vec::new();
+    while let Some(i) = ready.pop_first() {
+        order.push(i);
+        for &j in &next[i] {
+            waiting[j] -= 1;
+            if waiting[j] == 0 {
+                ready.insert(j);
+            }
+        }
+    }
+    // Preserve all observations. A residual cycle is held by the caller
+    // before execution, never interpreted as an absent source.
+    let mut stalled = Vec::new();
+    for (i, deps) in waiting.into_iter().enumerate() {
+        if deps != 0 {
+            stalled.push(steps[i].clone());
+            order.push(i);
+        }
+    }
+    let mut steps: Vec<_> = steps.into_iter().map(Some).collect();
+    (
+        order
+            .into_iter()
+            .map(|i| steps[i].take().expect("unique step"))
+            .collect(),
+        stalled,
+    )
 }
 
 /// Folder moves are resolved first, shallowest first, and every path below a
@@ -652,8 +1039,60 @@ fn follow_folder_moves(
         .filter(|b| b.kind == SyncedKind::Folder)
         .map(|b| b.id.clone())
         .collect();
+    // A folder may have three different parents. Settle its ancestors
+    // in the saved, Drive and physical trees before interpreting the
+    // remainder as an independent move. Keep these edges by ID so they
+    // survive intermediate names and prefix changes.
+    let by_path: HashMap<_, _> = pending
+        .iter()
+        .map(|id| (base[id].path.as_path(), id))
+        .collect();
+    let provider: HashMap<_, _> = remote
+        .iter()
+        .filter(|(_, w)| w.item.kind == ItemKind::Folder)
+        .map(|(id, w)| (w.path.as_path(), id))
+        .collect();
+    let by_inode: HashMap<_, _> = pending
+        .iter()
+        .filter(|id| base[*id].local_inode != 0)
+        .map(|id| (base[id].local_inode, id))
+        .collect();
+    let mut ancestors: HashMap<DriveItemId, HashSet<DriveItemId>> = HashMap::new();
+    for id in &pending {
+        let edges = ancestors.entry(id.clone()).or_default();
+        edges.extend(
+            base[id]
+                .path
+                .ancestors()
+                .skip(1)
+                .filter_map(|p| by_path.get(p).copied())
+                .cloned(),
+        );
+        if let Some(w) = remote.get(id) {
+            edges.extend(
+                w.path
+                    .ancestors()
+                    .skip(1)
+                    .filter_map(|p| provider.get(p).copied())
+                    .cloned(),
+            );
+        }
+    }
+    for (path, meta) in local.iter().filter(|(_, m)| m.is_dir) {
+        if let Some(&id) = by_inode.get(&meta.inode) {
+            let edges = ancestors.entry(id.clone()).or_default();
+            for parent in path.ancestors().skip(1) {
+                if let Some(other) = local.get(parent).and_then(|m| by_inode.get(&m.inode))
+                    && *other != id
+                {
+                    edges.insert((*other).clone());
+                }
+            }
+        }
+    }
     while !pending.is_empty() {
         pending.sort_by_key(|id| base[id].path.components().count());
+        let prior_count = pending.len();
         // Not decided yet in this round or an earlier one.
         let mut open: HashSet<DriveItemId> = pending.iter().cloned().collect();
         // A waiting move, and the folder whose place it waits for.
@@ -666,17 +1105,14 @@ fn follow_folder_moves(
                 open.remove(&id);
                 continue;
             };
+            if !ancestors[&id].is_disjoint(&open) {
+                waiting.push(id);
+                continue;
+            }
             let here = local.get(&b_path).is_some_and(|m| m.is_dir);
             if w_path != b_path && here {
                 // Moved in Drive.
-                let above_moves = open.iter().any(|other| {
-                    other != &id
-                        && b_path.starts_with(&base[other].path)
-                        && moves_in_drive(other, base, remote, local)
-                });
-                if above_moves {
-                    waiting.push(id);
-                } else if !local.contains_key(&w_path) {
+                if !local.contains_key(&w_path) {
                     move_folder(planner, base, local, &id, &b_path, &w_path);
                     open.remove(&id);
                     progress = true;
@@ -723,7 +1159,7 @@ fn follow_folder_moves(
             }
         }
         pending = waiting;
-        if pending.is_empty() || progress {
+        if pending.is_empty() || progress || pending.len() < prior_count {
             continue;
         }
         // Nothing could move: folders trading places, unless what they wait
@@ -994,7 +1430,7 @@ fn trash_deleted_folders(
                     && remote.get(&b.id).is_some_and(|w| w.path == b.path)
                 {
                     handled.insert(b.id.clone());
-                    planner.files.push(Op::Download(b.id.clone()));
+                    planner.files.push(Op::DownloadMissing(b.id.clone()));
                 }
             }
             continue;
@@ -1010,6 +1446,26 @@ fn trash_deleted_folders(
         }
     }
     handled
+}
+
+pub(super) fn shortcut_digest(name: &str, url: &str) -> String {
+    use md5::{Digest, Md5};
+    use revolution_drive_domain::local_name::google_doc_shortcut;
+    let bytes = google_doc_shortcut(name, url);
+    Md5::digest(bytes.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A title can change without a new provider timestamp, even when both
+/// titles project to the same numbered, escaped or truncated local name.
+pub(super) fn shortcut_refresh(saved: &SyncedItem, item: &DriveItem) -> Option<String> {
+    let ItemKind::GoogleDoc { url } = &item.kind else {
+        return None;
+    };
+    let digest = shortcut_digest(&item.name, url);
+    (saved.remote_md5.as_ref() != Some(&digest) || remote_changed(saved, item)).then_some(digest)
 }
 
 pub(super) fn remote_changed(synced: &SyncedItem, item: &DriveItem) -> bool {
@@ -1039,7 +1495,7 @@ pub(super) fn replace_prefix(path: &Path, from: &Path, to: &Path) -> PathBuf {
     }
 }
 
-fn rename_prefix(local: &mut BTreeMap<PathBuf, LocalMetadata>, from: &Path, to: &Path) {
+pub(super) fn rename_prefix(local: &mut BTreeMap<PathBuf, LocalMetadata>, from: &Path, to: &Path) {
     let moved: Vec<PathBuf> = local
         .keys()
         .filter(|p| p.starts_with(from))

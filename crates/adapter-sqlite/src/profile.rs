@@ -4,6 +4,7 @@ use super::{
     schema::{self, Kind},
     storage,
 };
+use revolution_drive_application::mass_changes::{self, Counts, Incomplete, MassStatus};
 use revolution_drive_application::ports::PortError;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -49,10 +50,104 @@ pub(crate) struct Installation {
     pub journal: Option<super::segments::Book>,
     pub state_inode: Option<u64>,
     pub mass_paused: bool,
-    pub observations: Vec<(String, u8, u64)>,
+    pub observations: Vec<mass_changes::Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_summary: Option<MassSummary>,
     pub incident: Option<String>,
     pub manual_paused: bool,
     pub storage_paused: bool,
+}
+
+/// Only aggregate evidence for the existing hold. A complete operation
+/// inventory, incident revision and review protocol remain separate work.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MassSummary {
+    version: u8,
+    at: u64,
+    categories: [usize; 6],
+    by_rule: [usize; 5],
+    checksum: String,
+}
+
+impl Installation {
+    pub(crate) fn mass_held(&self) -> bool {
+        self.mass_paused || self.incident.is_some() || self.mass_summary.is_some()
+    }
+
+    fn mass_checksum(&self, at: u64, counts: Counts) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let rules = counts
+            .rules()
+            .map(|r| (r.rule as u8, r.count, r.threshold, r.seconds));
+        let bytes = serde_json::to_vec(&(
+            "mass-v1",
+            &self.incident,
+            at,
+            counts.categories,
+            rules,
+            &self.observations,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn mass_status(&self) -> MassStatus {
+        if self.mass_paused
+            && self.incident.as_ref().is_some_and(|s| !s.is_empty())
+            && let Some(s) = &self.mass_summary
+            && s.version == 1
+        {
+            let counts = Counts {
+                categories: s.categories,
+                by_rule: s.by_rule,
+            };
+            if counts.triggered()
+                && self
+                    .mass_checksum(s.at, counts)
+                    .is_ok_and(|hash| hash == s.checksum)
+            {
+                return MassStatus::Alarm(counts);
+            }
+        }
+        MassStatus::Unavailable
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        owner: &revolution_drive_domain::AccountId,
+        changes: &[(mass_changes::MassFile, mass_changes::Change)],
+        at: u64,
+    ) -> Result<()> {
+        if self.mass_held() {
+            return Err("profile.paused".into());
+        }
+        let result = match mass_changes::merge(&self.observations, owner, changes, at) {
+            Ok(rows) => {
+                self.observations = rows;
+                mass_changes::evaluate(&self.observations, at)
+            }
+            Err(Incomplete::LegacyWindow) => return Err("profile.legacy_window".into()),
+            Err(reason) => Err(reason),
+        };
+        if matches!(result,Ok(counts) if !counts.triggered()) {
+            return Ok(());
+        }
+        self.mass_paused = true;
+        self.incident = Some(id()?);
+        if let Ok(counts) = result {
+            // Bound the old detail list only after evaluating the entire batch.
+            // While held no later observation can replace the frozen totals.
+            self.observations.truncate(1000);
+            self.mass_summary = Some(MassSummary {
+                version: 1,
+                at,
+                categories: counts.categories,
+                by_rule: counts.by_rule,
+                checksum: self.mass_checksum(at, counts)?,
+            });
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Lease {
@@ -114,8 +209,7 @@ impl Lease {
             || !record.initialized
             || record.committing.is_some()
             || self.owner != record.id
-            || record.incident.is_some()
-            || record.mass_paused
+            || record.mass_held()
             || (record.manual_paused && !allow_manual)
             || record.storage_paused
             || storage::inspect(&self.root.join("maintenance.json"))?
@@ -316,8 +410,7 @@ pub(crate) fn start(
         if record.id.is_empty()
             || (!record.initialized && !exclusive)
             || record.generation < 0
-            || ((!record.initialized || !exclusive)
-                && (record.incident.is_some() || record.mass_paused))
+            || ((!record.initialized || !exclusive) && record.mass_held())
             || record.storage_paused
         {
             return Err("profile.paused".into());
@@ -345,6 +438,7 @@ pub(crate) fn start(
             state_inode: None,
             mass_paused: false,
             observations: Vec::new(),
+            mass_summary: None,
             incident: None,
             manual_paused: false,
             storage_paused: false,
@@ -382,11 +476,8 @@ pub(crate) fn start(
     };
     let repair_marker = root.join("projection-repair.json");
     let interrupted_repair = storage::inspect(&repair_marker)?;
-    let can_repair = !setup
-        && exclusive
-        && state_version.is_some_and(|v| v > 0)
-        && !installation.mass_paused
-        && installation.incident.is_none();
+    let can_repair =
+        !setup && exclusive && state_version.is_some_and(|v| v > 0) && !installation.mass_held();
     if interrupted_repair && !can_repair {
         return Err("index.interrupted".into());
     }
@@ -429,7 +520,7 @@ pub(crate) fn start(
             return Err("profile.rollback".into());
         }
         // The independent incident permits preparing an isolated candidate only.
-        if installation.mass_paused || installation.incident.is_some() {
+        if installation.mass_held() {
             return Err("profile.paused".into());
         }
         let current = schema::generation(&source)?;
@@ -531,7 +622,7 @@ pub(crate) fn start(
             "UPDATE operations SET phase='uncertain' WHERE phase='sending'",
             [],
         )?;
-        super::segments::commit(tx, root, &mut installation, false, None)?;
+        super::segments::commit(tx, root, &mut installation, false, None, None)?;
         super::segments::points::progress(&state, root, false)?;
         backup::due(&state, root, owner, now()?)?;
         if interrupted {
@@ -601,7 +692,7 @@ impl Profile {
             storage::read(&root.join("installation.json")).map_err(PortError::new)?;
         Ok(
             storage::inspect(&root.join("recovery.json")).map_err(PortError::new)?
-                || record.mass_paused
+                || record.mass_held()
                 || record.storage_paused
                 || storage::pressure(root).map_err(PortError::new)?.0
                 || record.manual_paused
