@@ -139,6 +139,14 @@ where
                 return Err(AppError::FolderExists(to.clone()));
             }
         }
+        // Moving the root, rollback and changing the configured location
+        // form one local operation. No network calls in this section.
+        let _admission = self
+            .state
+            .journal()
+            .map(|j| j.begin_effect())
+            .transpose()
+            .map_err(AppError::Storage)?;
         self.fs.create_dir_all(&root).map_err(AppError::Storage)?;
         let mut done: Vec<&(PathBuf, PathBuf)> = Vec::new();
         for pair @ (from, to) in &moves {

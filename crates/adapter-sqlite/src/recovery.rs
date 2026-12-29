@@ -2139,6 +2139,7 @@ pub fn replace(
         next.incident = previous.incident.clone();
         next.observations = previous.observations.clone();
         next.mass_summary = previous.mass_summary.clone();
+        super::mass::inherit(root, &previous, &path, &mut next)?;
         next.storage_paused = previous.storage_paused;
         next.manual_paused =
             previous.manual_paused || storage::inspect(&root.join("manual-pause.json"))?;
@@ -2146,7 +2147,7 @@ pub fn replace(
         let link = Successor {
             previous: previous.id.clone(),
             child,
-            owner: next.id,
+            owner: next.id.clone(),
         };
         report.check_loss(root)?;
         let destinations = prepare(&path)?;
@@ -2156,7 +2157,10 @@ pub fn replace(
         // A returned disk or an independent incident invalidates authorization
         // even if it appeared while the destination was being prepared.
         let current = report.check_loss(root)?;
-        if current.mass_paused != previous.mass_paused
+        super::mass::check(root, &current, true)?;
+        super::mass::check(&path, &next, true)?;
+        if current.activity != previous.activity
+            || current.mass_paused != previous.mass_paused
             || current.incident != previous.incident
             || current.mass_summary != previous.mass_summary
             || current.observations != previous.observations
@@ -2453,7 +2457,7 @@ fn health_under_lock(root: &Path) -> Result<Health> {
             .or_else(|| p.journal.as_ref().map(super::segments::interval)),
         review_revision: Incident::status(root).ok().flatten().map(|r| r.revision),
         manual: p.manual_paused || storage::inspect(&root.join("manual-pause.json"))?,
-        mass: p.mass_held(),
+        mass: p.mass_held() || super::mass::check(root, &p, true).is_err(),
         maintenance: storage::inspect(&root.join("maintenance.json"))?,
         storage: p.storage_paused
             || storage::pressure(root)?.0

@@ -82,7 +82,7 @@ impl SqliteDriveIndex {
 
     fn write<T>(
         &self,
-        f: impl FnOnce(Transaction<'_>) -> rusqlite::Result<T>,
+        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
         self.authority.check_dispatch()?;
         let mut connection = self
@@ -96,7 +96,20 @@ impl SqliteDriveIndex {
             .lease
             .check_schema(&tx, crate::schema::Kind::Stream)
             .map_err(PortError::new)?;
-        f(tx).map_err(PortError::new)
+        let result = f(&tx).map_err(PortError::new)?;
+        // Staging is invisible to readers. Order the actual publication
+        // against observers only after the entire projection is validated.
+        #[cfg(test)]
+        if crate::segments::FAULT.get() == "index-before-grant" {
+            tests::competing_process(&self.authority.lease.root, "alarm");
+        }
+        let _grant = self.authority.enter_effect()?;
+        #[cfg(test)]
+        if crate::segments::FAULT.get() == "index-granted" {
+            tests::competing_process(&self.authority.lease.root, "probe");
+        }
+        tx.commit().map_err(PortError::new)?;
+        Ok(result)
     }
 }
 
@@ -276,20 +289,16 @@ impl DriveIndex for SqliteDriveIndex {
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            match get_item(&tx, owner, &item.id)? {
+            match get_item(tx, owner, &item.id)? {
                 Some(current) if &current != item => return Err(rusqlite::Error::InvalidQuery),
                 Some(_) => {}
-                None if crate::schema::generation(&tx)? >= observed &&
+                None if crate::schema::generation(tx)? >= observed &&
                     !tx.prepare("SELECT 1 FROM feed_observations WHERE account_id=?1 AND item_id IN ('',?2) AND generation>?3")?.exists(params![owner,item.id.as_str(),observed])?=>{
-                    insert_item(&tx, owner, item)?
+                    insert_item(tx, owner, item)?
                 }
                 None => return Err(rusqlite::Error::InvalidQuery),
             }
-            crate::schema::validate_graph(&tx, Some(owner))?;
-            self.authority
-                .check_dispatch()
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            tx.commit()
+            crate::schema::validate_graph(tx, Some(owner))
         })
     }
     fn known_ids(
@@ -359,10 +368,10 @@ impl DriveIndex for SqliteDriveIndex {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             tx.execute("UPDATE identity SET generation=generation+1", [])?;
-            delete_account(&tx, account)?;
-            write_drives(&tx, account, drives)?;
+            delete_account(tx, account)?;
+            write_drives(tx, account, drives)?;
             for item in items {
-                insert_item(&tx, account, item)?;
+                insert_item(tx, account, item)?;
             }
             tx.execute(
                 "INSERT INTO index_status (account_id, cursor, built) VALUES (?1, ?2, ?3)",
@@ -370,16 +379,9 @@ impl DriveIndex for SqliteDriveIndex {
             )?;
             // Readers keep the previous generation until the new membership,
             // cursor, schema and ownership have been checked together.
-            crate::schema::validate(
-                &tx,
-                crate::schema::Kind::Stream,
-                &self.authority.lease.owner,
-            )
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            self.authority
-                .check_dispatch()
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            tx.commit()
+            crate::schema::validate(tx, crate::schema::Kind::Stream, &self.authority.lease.owner)
+                .map(|_| ())
+                .map_err(|_| rusqlite::Error::InvalidQuery)
         })
     }
 
@@ -396,7 +398,7 @@ impl DriveIndex for SqliteDriveIndex {
                 if drives.is_empty() {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
-                write_drives(&tx, account, drives)?;
+                write_drives(tx, account, drives)?;
             }
             tx.execute("UPDATE identity SET generation=generation+1", [])?;
             let mut folders = Vec::new();
@@ -409,14 +411,14 @@ impl DriveIndex for SqliteDriveIndex {
                 if id.as_str().is_empty() {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
-                let old = get_item(&tx, account, id)?;
+                let old = get_item(tx, account, id)?;
                 if old.as_ref() == new {
                     continue;
                 }
                 folders.extend(old.iter().chain(new).flat_map(|i| i.parents.clone()));
-                delete_item(&tx, account, id)?;
+                delete_item(tx, account, id)?;
                 if let Some(item) = new {
-                    insert_item(&tx, account, item)?;
+                    insert_item(tx, account, item)?;
                 }
             }
             if let Some(cursor) = cursor {
@@ -432,12 +434,8 @@ impl DriveIndex for SqliteDriveIndex {
                 }
             }
             if !changes.is_empty() || drives.is_some() {
-                crate::schema::validate_graph(&tx, Some(account))?;
+                crate::schema::validate_graph(tx, Some(account))?;
             }
-            self.authority
-                .check_dispatch()
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            tx.commit()?;
             folders.sort();
             folders.dedup();
             Ok(folders)
@@ -536,8 +534,7 @@ impl DriveIndex for SqliteDriveIndex {
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {
         self.write(|tx| {
             tx.execute("UPDATE identity SET generation=generation+1", [])?;
-            delete_account(&tx, account.as_str())?;
-            tx.commit()
+            delete_account(tx, account.as_str())
         })?;
         self.authority.change(|tx| {
             tx.execute(
@@ -590,6 +587,152 @@ mod tests {
                 },
             },
         ]
+    }
+
+    pub(super) fn competing_process(root: &std::path::Path, mode: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "drive_index::tests::mass_alarm_orders_stream_publication_and_cursor",
+            ])
+            .env("RD_INDEX_OBSERVER", mode)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn mass_alarm_orders_stream_publication_and_cursor() {
+        private_volume!();
+        use crate::{Profile, segments::FAULT};
+        use revolution_drive_application::ports::{Change, Journal, MassFile};
+        use revolution_drive_domain::local_name::google_doc_shortcut;
+
+        if let Ok(mode) = std::env::var("RD_INDEX_OBSERVER") {
+            let root = std::env::current_dir().unwrap();
+            if mode == "probe" {
+                for name in ["executing", "observe"] {
+                    let lock =
+                        crate::storage::existing_lock(&root.join("locks").join(name)).unwrap();
+                    assert!(matches!(
+                        lock.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                }
+                return;
+            }
+            let peer = Profile::open(&root).unwrap().0;
+            let burst = (0..50)
+                .map(|id| {
+                    (
+                        MassFile::item("team", &DriveItemId::new(id.to_string())).unwrap(),
+                        Change::Deletion,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(peer.observe(&AccountId::new("other"), &burst).is_err());
+            assert!(matches!(
+                Profile::mass_status(&root, None),
+                Some(revolution_drive_application::mass_changes::MassStatus::Alarm(_))
+            ));
+            return;
+        }
+        let a = AccountId::new("ana");
+        let doc = |url: &str| item("native", "root", ItemKind::GoogleDoc { url: url.into() });
+        let old = doc("https://example.invalid/first");
+        let new = doc("https://example.invalid/second");
+        let html = |entry: &DriveItem| {
+            let ItemKind::GoogleDoc { url } = &entry.kind else {
+                panic!()
+            };
+            google_doc_shortcut(&entry.name, url).into_bytes()
+        };
+        assert_ne!(html(&old), html(&new));
+        for mode in ["batch", "rebuild", "create", "forget", "granted"] {
+            let (dir, index) = open();
+            let root = dir.path();
+            index
+                .rebuild(
+                    &a,
+                    &drives(),
+                    std::slice::from_ref(&old),
+                    "before",
+                    SystemTime::now(),
+                )
+                .unwrap();
+            let seen = index.feed_revision().unwrap();
+            let feed = |db: &Connection| {
+                db.query_row("SELECT count(*) FROM feed_observations", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            let before = feed(&index.reader.lock().unwrap());
+            let created = item("late", "root", ItemKind::Folder);
+            let granted = mode == "granted";
+            FAULT.set(if granted {
+                "index-granted"
+            } else {
+                "index-before-grant"
+            });
+            let result = match mode {
+                "create" => index.publish_creation(&a, &created, seen),
+                "rebuild" => index.rebuild(
+                    &a,
+                    &drives(),
+                    std::slice::from_ref(&new),
+                    "after",
+                    SystemTime::now(),
+                ),
+                "forget" => index.forget(&a),
+                _ => index
+                    .apply_batch(&a, &[ItemChange::Changed(new.clone())], Some("after"), None)
+                    .map(drop),
+            };
+            FAULT.set("");
+            assert_eq!(result.is_ok(), granted, "{mode}: {result:?}");
+            if granted {
+                competing_process(root, "alarm");
+            }
+            assert!(index.authority.check_dispatch().is_err());
+            let expected = if granted { &new } else { &old };
+            assert_eq!(
+                index.projected(&a, &old.id).unwrap().as_ref(),
+                Some(expected)
+            );
+            assert!(index.projected(&a, &created.id).unwrap().is_none());
+            drop(index);
+            assert!(Profile::open(root).is_err());
+            let db = crate::storage::connect(
+                &root.join(crate::schema::Kind::Stream.file()),
+                false,
+                true,
+            )
+            .unwrap();
+            let stored = get_item(&db, a.as_str(), &old.id).unwrap().unwrap();
+            assert_eq!(html(&stored), html(expected));
+            assert_eq!(&stored, expected);
+            assert!(get_item(&db, a.as_str(), &created.id).unwrap().is_none());
+            let cursor: String = db
+                .query_row(
+                    "SELECT cursor FROM index_status WHERE account_id='ana'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cursor, if granted { "after" } else { "before" });
+            assert_eq!(
+                crate::schema::generation(&db).unwrap(),
+                seen + i64::from(granted)
+            );
+            assert_eq!(feed(&db), before + i64::from(granted));
+            let parent:String=db.query_row("SELECT parent_id FROM index_parents WHERE account_id='ana' AND item_id='native'",[],|r|r.get(0)).unwrap();
+            assert_eq!(parent, "root");
+        }
     }
 
     #[test]

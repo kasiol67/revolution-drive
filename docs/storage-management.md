@@ -210,3 +210,9 @@ Capture **attempted** requests as well as successful calls. For every maintenanc
 ## Acceptance tracking
 
 [Regression cases](tests.md#data-protection-and-recovery) DS01–DS15 follow the table above in order. The [release checklist](requirements.md#acceptance-checklist) defines scope. See the [implementation sequence](architecture.md#release-gaps-and-proposed-sequence) for outstanding work.
+
+### Admission of Mirror scratch writes
+
+A capacity check never grants a later filesystem operation. Acquire installation admission before opening a scratch file and before taking a device reservation for allocation. Each local chunk is written without a deferred application buffer under a fresh grant after the provider or local read returns. Preparation of private preservation metadata also needs admission. The final descriptor checks and destination replacement use a separate grant. Only an unpublished temporary inode owned by this writer may be cleaned up on abort.
+
+Once either a new file or a replacement has been renamed successfully the scratch writer immediately loses cleanup ownership. A directory sync error or reuse of the old temporary name, even by the same inode, cannot reauthorize deletion.

@@ -260,19 +260,31 @@ where
         Ok(ReturnedTree { exact, conflicts })
     }
 
-    pub async fn execute(
-        &self,
-        account: &Account,
-        options: &SyncOptions,
-        on_progress: &(dyn Fn(&SyncProgress) + Sync),
-    ) -> Result<SyncReport, AppError> {
+    pub fn execute<'op>(
+        &'op self,
+        account: &'op Account,
+        options: &'op SyncOptions,
+        on_progress: &'op (dyn Fn(&SyncProgress) + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<SyncReport, AppError>> + Send + 'op>> {
         self.execute_confirmed(account, options, &[], on_progress)
-            .await
     }
 
     /// Only a reviewed snapshot of the original account and mapping can authorize Trash.
     /// A scan, CLI force switch or mass-change acknowledgement alone never suffices.
-    pub async fn execute_confirmed(
+    pub fn execute_confirmed<'op>(
+        &'op self,
+        account: &'op Account,
+        options: &'op SyncOptions,
+        confirmed: &'op [(revolution_drive_domain::AccountId, SyncedItem)],
+        on_progress: &'op (dyn Fn(&SyncProgress) + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<SyncReport, AppError>> + Send + 'op>> {
+        // Check Send once, with the actual lifetime of this execution. Spawning
+        // a worker must not require every borrowed path, mapping and local
+        // revision held by the executor to have an independent static lifetime.
+        Box::pin(self.execute_plan(account, options, confirmed, on_progress))
+    }
+
+    async fn execute_plan(
         &self,
         account: &Account,
         options: &SyncOptions,
@@ -1629,13 +1641,13 @@ where
         disputed.extend(retained.iter().cloned());
         deferred.extend(retained.iter().cloned());
         defer_moves(&mut plan, retained);
+        let mut discoveries = apply::Discoveries::default();
         if let Some(journal) = self.state.journal() {
+            let files = apply::observe(self.fs, &dir, &plan, &state, &account.id, journal).await?;
             journal
-                .observe(
-                    &account.id,
-                    &apply::observe(self.fs, &dir, &plan, &state, &account.id, journal).await?,
-                )
+                .observe(&account.id, &files)
                 .map_err(AppError::Storage)?;
+            discoveries.remember(&files)?;
         }
         // Creation and adoption both assign a Drive identity. A directory
         // can belong to another mapped folder even if it had no children.
@@ -1772,6 +1784,7 @@ where
             })
         };
         let mut executor = apply::Executor {
+            discoveries,
             scanned_dirs,
             moving_files: plan.moving_files,
             move_sources: plan.move_sources,

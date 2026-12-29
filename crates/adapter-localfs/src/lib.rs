@@ -19,7 +19,7 @@ use revolution_drive_application::ports::{
 /// Files being downloaded are hidden (leading dot) and only renamed to their
 /// real name once complete; sync ignores them.
 pub use revolution_drive_domain::local_name::PARTIAL_SUFFIX;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::AsyncReadExt;
 
 pub struct Filesystem;
 
@@ -169,16 +169,19 @@ pub struct Writer {
     original: Option<LocalMetadata>,
     original_change: Option<(i64, i64)>,
     temporary_inode: u64,
+    published: bool,
     target: PathBuf,
     partial: PathBuf,
-    file: Option<BufWriter<tokio::fs::File>>,
+    file: Option<fs::File>,
     hasher: Md5,
 }
 
 /// An unfinished download must not leave its partial file behind.
 impl Drop for Writer {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.partial).is_ok_and(|m| m.ino() == self.temporary_inode) {
+        if !self.published
+            && fs::symlink_metadata(&self.partial).is_ok_and(|m| m.ino() == self.temporary_inode)
+        {
             let _ = fs::remove_file(&self.partial);
         }
     }
@@ -243,7 +246,32 @@ fn partial_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}{PARTIAL_SUFFIX}"))
 }
 
+/// Never park an admitted operation on the blocking queue. Both desktop
+/// clients use the multithread runtime, where another thread can take over
+/// this worker's other tasks. On a single-thread runtime finish inline.
+fn scratch_io<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 impl Writer {
+    /// Revoke cleanup at the rename, before any fallible directory sync.
+    /// From here on even the same inode at the old name is user data.
+    fn publish(&mut self, destination: &Path) -> io::Result<()> {
+        if self.original.is_none() {
+            move_unique(&self.partial, destination)?;
+        } else {
+            fs::rename(&self.partial, destination)?;
+        }
+        self.published = true;
+        Ok(())
+    }
+
     fn allocate_copy(
         &mut self,
         device: u64,
@@ -251,11 +279,7 @@ impl Writer {
         expected: Option<LocalMetadata>,
     ) -> Result<bool, PortError> {
         use rustix::fs::{FallocateFlags, fallocate};
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(PortError::isolation)?
-            .get_ref();
+        let file = self.file.as_ref().ok_or_else(PortError::isolation)?;
         let info = rustix::fs::fstat(file).map_err(PortError::new)?;
         if self.reserved.is_some()
             || self.written != 0
@@ -306,11 +330,11 @@ impl FileWriter for Writer {
             balance.recheck(self.reserved.ok_or_else(PortError::isolation)? - self.written)?;
         }
         let file = self.file.as_mut().expect("writer used after commit");
-        file.write_all(chunk)
-            .await
+        // Finish each admitted local chunk in this call. Do not retain
+        // buffered bytes for a later poll after the grant has expired.
+        scratch_io(|| std::io::Write::write_all(file, chunk))
             .map_err(|e| error(&self.partial, e))?;
         if let Some(balance) = &mut self.balance {
-            file.flush().await.map_err(PortError::new)?;
             balance.recheck(self.reserved.ok_or_else(PortError::isolation)? - written)?;
         }
         self.hasher.update(chunk);
@@ -461,15 +485,16 @@ impl LocalFileSystem for Filesystem {
         let original = checked_metadata(&name).map_err(|e| error(path, e))?;
         let original_change = change_stamp(&name).map_err(|e| error(path, e))?;
         let partial = partial_path(&name);
-        let file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&partial)
-            .await
-            .map_err(|e| error(&partial, e))?;
-        let temporary_inode = file.metadata().await.map_err(|e| error(path, e))?.ino();
+        let file = scratch_io(|| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&partial)
+        })
+        .map_err(|e| error(&partial, e))?;
+        let temporary_inode = file.metadata().map_err(|e| error(path, e))?.ino();
         Ok(Writer {
             written: 0,
             reserved: None,
@@ -478,33 +503,35 @@ impl LocalFileSystem for Filesystem {
             original,
             original_change,
             temporary_inode,
+            published: false,
             target: path.to_owned(),
             partial,
-            file: Some(BufWriter::new(file)),
+            file: Some(file),
             hasher: Md5::new(),
         })
     }
 
-    async fn commit_checked(
+    async fn finish_write(
         &self,
         mut writer: Writer,
         modified: SystemTime,
-        check: impl FnOnce() -> Result<(), PortError> + Send,
+        journal: Option<&dyn revolution_drive_application::ports::Journal>,
+        check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> Result<LocalMetadata, PortError> {
-        let mut file = writer.file.take().expect("writer committed twice");
+        let staging = journal.map(|j| j.begin_effect()).transpose()?;
+        let file = writer.file.take().expect("writer committed twice");
         let partial = writer.partial.clone();
         let result = async {
-            file.flush().await?;
-            let file = file.into_inner();
-            // Verify the exact descriptor that will replace the previous copy.
             use tokio::io::AsyncSeekExt;
-            file.sync_all().await?;
-            if file.metadata().await?.len() != writer.written {
-                return Err(io::Error::other("local.length"));
-            }
-            let file = file.into_std().await;
-            file.set_modified(modified)?;
-            file.sync_all()?;
+            scratch_io(|| {
+                let _admission = staging;
+                file.sync_all()?;
+                if file.metadata()?.len() != writer.written {
+                    return Err(io::Error::other("local.length"));
+                }
+                file.set_modified(modified)?;
+                file.sync_all()
+            })?;
             let mut file = tokio::fs::File::from_std(file);
             file.rewind().await?;
             let initial = file.metadata().await?;
@@ -525,7 +552,7 @@ impl LocalFileSystem for Filesystem {
             }
             let file = file.into_std().await;
             let prepared = initial;
-            check().map_err(|_| io::Error::other("local.commit_blocked"))?;
+            let _admission = check().map_err(|_| io::Error::other("local.commit_blocked"))?;
             let final_meta = file.metadata()?;
             let (now, dest) = entry(&writer.target)?;
             let a = now.metadata()?;
@@ -541,11 +568,7 @@ impl LocalFileSystem for Filesystem {
             {
                 return Err(io::Error::other("local.replaced"));
             }
-            if writer.original.is_none() {
-                move_unique(&partial, &dest)?;
-            } else {
-                fs::rename(&partial, &dest)?;
-            }
+            writer.publish(&dest)?;
             fs::File::open(pinned(&writer.parent))?.sync_all()?;
             to_metadata(&file.metadata()?)
         }
@@ -747,6 +770,29 @@ mod tests {
             Filesystem.md5_hex(&target).await.unwrap(),
             "5eb63bbbe01eeed093cb22bb8f5acdc3"
         );
+    }
+
+    #[tokio::test]
+    async fn published_inode_returning_to_the_scratch_name_is_not_cleanup() {
+        for replacing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("document");
+            if replacing {
+                fs::write(&target, b"previous").unwrap();
+            }
+            let mut writer = Filesystem.begin_write(&target).await.unwrap();
+            writer.write(b"remote").await.unwrap();
+            let inode = writer.temporary_inode;
+            writer.publish(&target).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"remote");
+            // Interleave after the real rename but before the directory sync.
+            let scratch = partial_path(&target);
+            fs::rename(&target, &scratch).unwrap();
+            fs::write(&scratch, b"local edit").unwrap();
+            assert_eq!(fs::metadata(&scratch).unwrap().ino(), inode);
+            drop(writer);
+            assert_eq!(fs::read(&scratch).unwrap(), b"local edit");
+        }
     }
 
     #[tokio::test]

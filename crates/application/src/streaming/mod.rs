@@ -20,7 +20,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -190,6 +190,10 @@ impl Staging {
 struct Table {
     nodes: HashMap<NodeId, Node>,
     observed: HashMap<NodeId, DriveItem>,
+    /// Withdrawn observations still identify old handles for filtering.
+    /// No mutation may use them, even if a later listing reuses the Drive ID.
+    withdrawn: HashMap<NodeId, DriveItem>,
+    read_only_stages: HashSet<String>,
     /// (parent, what the child is) → node, so a node keeps its id when its
     /// folder is listed again, even if it was renamed.
     by_key: HashMap<(NodeId, String), NodeId>,
@@ -200,9 +204,9 @@ struct Table {
     /// Folders to list in the background (see `refresh_next`): stale ones
     /// shown first, then those listed ahead of being opened.
     refresh: VecDeque<NodeId>,
-    /// Bumped whenever listings are forgotten, so a background listing that
-    /// started before a change here is not stored over it.
-    epoch: u64,
+    /// Only changes to this directory or a full rebuild supersede a fetch.
+    rebuilt: u64,
+    revisions: HashMap<NodeId, u64>,
     /// Where the last read of each file ended, to recognize sequential reads.
     read_ends: HashMap<NodeId, u64>,
     /// Reserved until the provider returns or the request is cancelled.
@@ -230,10 +234,12 @@ struct Listing {
 
 impl Table {
     fn check_stage(&self, key: &str) -> Result<(), StreamError> {
-        if self.staged.get(key).is_some_and(|s| match &s.file.target {
-            StagedTarget::Existing { id, .. } => self.retiring.contains(id),
-            StagedTarget::New { parent } => self.retiring.contains(parent),
-        }) {
+        if self.read_only_stages.contains(key)
+            || self.staged.get(key).is_some_and(|s| match &s.file.target {
+                StagedTarget::Existing { id, .. } => self.retiring.contains(id),
+                StagedTarget::New { parent } => self.retiring.contains(parent),
+            })
+        {
             return Err(StreamError::NotPermitted);
         }
         Ok(())
@@ -271,7 +277,9 @@ impl Table {
 
     /// The node for `key` under `dir`, created if new.
     fn node_for(&mut self, dir: NodeId, key: String) -> NodeId {
-        if let Some(id) = self.by_key.get(&(dir, key.clone())) {
+        if let Some(id) = self.by_key.get(&(dir, key.clone()))
+            && !self.withdrawn.contains_key(id)
+        {
             return *id;
         }
         let id = self.next;
@@ -288,15 +296,70 @@ impl Table {
             .map(|(id, _)| *id)
     }
 
+    fn visible(&self, node: NodeId) -> Option<&DriveItem> {
+        self.observed
+            .get(&node)
+            .or_else(|| self.withdrawn.get(&node))
+    }
+
+    /// Revocation must work even when publication is forbidden. Keep the
+    /// old handle and listing readable, but discard responses already in flight.
+    fn withdraw(&mut self, ids: &[DriveItemId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let retired: Vec<_> = self
+            .observed
+            .extract_if(|_, item| ids.binary_search(&item.id).is_ok())
+            .collect();
+        let mut affected = HashSet::new();
+        for (node, item) in retired {
+            affected.extend(item.parents.iter().cloned());
+            self.supersede(node);
+            if let Some(Node {
+                content: Content::Staged(key),
+                ..
+            }) = self.nodes.get(&node)
+            {
+                self.read_only_stages.insert(key.clone());
+                self.staged_by_drive.remove(&item.id);
+            }
+            self.withdrawn.insert(node, item);
+        }
+        let parents: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(node, n)| match &n.content {
+                Content::Folder(folder) if affected.contains(folder) => Some(*node),
+                _ => None,
+            })
+            .collect();
+        for parent in parents {
+            self.supersede(parent);
+        }
+    }
+
+    fn generation(&self, dir: NodeId) -> (u64, u64) {
+        (
+            self.rebuilt,
+            self.revisions.get(&dir).copied().unwrap_or_default(),
+        )
+    }
+
+    fn supersede(&mut self, dir: NodeId) {
+        *self.revisions.entry(dir).or_default() += 1;
+    }
+
     /// Forgets a folder listing, so the next request asks Drive again.
     fn invalidate(&mut self, dir: NodeId) {
         self.listings.remove(&dir);
-        self.epoch += 1;
+        self.supersede(dir);
     }
 
     fn invalidate_all(&mut self) {
         self.listings.clear();
-        self.epoch += 1;
+        self.revisions.clear();
+        self.rebuilt += 1;
     }
 
     /// Queues `dir` to be listed in the background; `urgent` ones go first.
@@ -395,6 +458,13 @@ impl StreamState {
     }
 }
 
+/// A synchronous publication. Fields drop in declaration order, so readers
+/// can observe the entire change before an alarm can overtake it.
+struct ViewUpdate<'a> {
+    table: std::sync::MutexGuard<'a, Table>,
+    _admission: Option<Box<dyn Send + Sync>>,
+}
+
 /// One request against a mounted account.
 pub struct StreamingDrive<'a, A, C, D, K, S, G> {
     tokens: &'a TokenProvider<A, C>,
@@ -440,6 +510,21 @@ where
         }
     }
 
+    fn admit_effect(&self) -> Result<Option<Box<dyn Send + Sync>>, AppError> {
+        self.drive
+            .journal()
+            .map(|j| j.begin_effect())
+            .transpose()
+            .map_err(AppError::Storage)
+    }
+
+    fn begin_view_update(&self) -> Result<ViewUpdate<'_>, AppError> {
+        Ok(ViewUpdate {
+            table: self.state.table(),
+            _admission: self.admit_effect()?,
+        })
+    }
+
     /// `None` for ids this mount never handed out.
     pub fn attr(&self, id: NodeId) -> Option<NodeAttr> {
         self.state.table().attr(id)
@@ -451,14 +536,25 @@ where
             Vec::new()
         } else {
             let ttl = self.state.config.listing_ttl;
-            let shown = self.state.table().shown_listing(dir, ttl);
+            let (shown, generation) = {
+                let mut table = self.state.table();
+                (table.shown_listing(dir, ttl), table.generation(dir))
+            };
             match shown {
                 Some(children) => children,
                 None => {
+                    if self.drive.journal().is_some_and(|j| j.stop_transfer()) {
+                        return Err(StreamError::NotPermitted);
+                    }
                     let fetched = self.fetch_children(dir).await?;
-                    let mut table = self.state.table();
-                    self.store_listing(&mut table, dir, fetched)?;
-                    table.shown_listing(dir, ttl).unwrap_or_default()
+                    let mut update = self.begin_view_update()?;
+                    if update.table.generation(dir) == generation {
+                        self.store_listing(&mut update, dir, fetched)?;
+                    }
+                    update
+                        .table
+                        .shown_listing(dir, ttl)
+                        .ok_or(StreamError::NotFound)?
                 }
             }
         };
@@ -471,8 +567,8 @@ where
             .filter_map(|(name, id)| {
                 // Keep all provider identities reserved, even when hidden. The
                 // editor must still be able to open and rename a local stage.
-                if !matches!(table.content(id), Some(Content::Staged(_)))
-                    && table.observed.get(&id).is_some_and(|item| {
+                if !matches!(table.content(id), Some(Content::Staged(key)) if !table.read_only_stages.contains(&key))
+                    && table.visible(id).is_some_and(|item| {
                         let folder = item.kind == ItemKind::Folder;
                         !policy.permits(&name, folder)
                             || !policy.permits_provider(&item.name, &item.kind)
@@ -575,12 +671,37 @@ where
     /// Up to `size` bytes from `offset`, fetching only the blocks not cached yet.
     pub async fn read(&self, node: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
         let policy = self.policy()?;
-        let content = self.state.table().content(node);
-        let observed = self.state.table().observed.get(&node).cloned();
-        if matches!(
-            content,
-            Some(Content::File { .. } | Content::Shortcut { .. })
-        ) && let Some(item) = observed
+        let (content, observed) = {
+            let table = self.state.table();
+            let content = table.content(node);
+            let observed = match &content {
+                Some(Content::File { id, .. } | Content::Shortcut { id, .. }) => {
+                    let item = table
+                        .visible(node)
+                        .filter(|item| item.id == *id)
+                        .ok_or(StreamError::NotPermitted)?;
+                    Some(item.clone())
+                }
+                Some(Content::Staged(key)) if table.read_only_stages.contains(key) => Some(
+                    table
+                        .withdrawn
+                        .get(&node)
+                        .ok_or(StreamError::NotPermitted)?
+                        .clone(),
+                ),
+                _ => None,
+            };
+            if observed.is_some()
+                && table
+                    .shown
+                    .get(&node)
+                    .is_some_and(|name| !policy.permits(name, false))
+            {
+                return Err(StreamError::NotPermitted);
+            }
+            (content, observed)
+        };
+        if let Some(item) = observed
             && (!policy.permits_provider(&item.name, &item.kind)
                 || item.parents.iter().any(|p| {
                     !self
@@ -737,7 +858,7 @@ where
     /// skipped; if listing fails (e.g. offline), the stale listing is kept
     /// and trusted for another `listing_ttl` before trying again.
     pub async fn refresh_next(&self) -> bool {
-        let (dir, epoch) = {
+        let (dir, generation) = {
             let mut table = self.state.table();
             let Some(dir) = table.refresh.pop_front() else {
                 return false;
@@ -750,22 +871,25 @@ where
             if fresh {
                 return true;
             }
-            (dir, table.epoch)
+            (dir, table.generation(dir))
         };
-        let fetched = self.fetch_children(dir).await;
-        let mut table = self.state.table();
-        match fetched {
-            Ok(fetched) if table.epoch == epoch => {
-                self.store_listing(&mut table, dir, fetched).is_ok()
-            }
-            Ok(_) => true,
-            Err(_) => {
-                if let Some(listing) = table.listings.get_mut(&dir) {
-                    listing.at = Instant::now();
-                }
-                true
-            }
+        if self.drive.journal().is_some_and(|j| j.stop_transfer()) {
+            return false;
         }
+        let Ok(fetched) = self.fetch_children(dir).await else {
+            let mut table = self.state.table();
+            if table.generation(dir) == generation
+                && let Some(listing) = table.listings.get_mut(&dir)
+            {
+                listing.at = Instant::now();
+            }
+            return true;
+        };
+        let Ok(mut update) = self.begin_view_update() else {
+            return false;
+        };
+        update.table.generation(dir) != generation
+            || self.store_listing(&mut update, dir, fetched).is_ok()
     }
 
     /// Whether folders are waiting to be listed in the background.
@@ -968,10 +1092,11 @@ where
     /// Persist the complete assignment before publishing any nodes.
     fn store_listing(
         &self,
-        table: &mut Table,
+        update: &mut ViewUpdate<'_>,
         dir: NodeId,
         fetched: Fetched,
     ) -> Result<(), StreamError> {
+        let table = &mut *update.table;
         let Fetched {
             mut evidence,
             children,
@@ -980,9 +1105,23 @@ where
             recorded,
         } = fetched;
         let folder_id = match table.content(dir) {
-            Some(Content::Folder(folder)) => Some(folder),
-            _ => None,
+            Some(Content::Folder(folder)) if names_at.as_ref() == Some(&folder) => Some(folder),
+            Some(Content::Root) if names_at.is_none() => None,
+            Some(Content::SharedDrives)
+                if names_at
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == SHARED_DRIVES_NAMES) =>
+            {
+                None
+            }
+            _ => return Err(StreamError::NotPermitted),
         };
+        if evidence
+            .values()
+            .any(|item| table.retiring.contains(&item.id))
+        {
+            return Err(StreamError::NotPermitted);
+        }
         let mut names: Vec<String> = children.iter().map(|c| c.1.clone()).collect();
         if let Some(names_at) = names_at {
             let items: Vec<(DriveItemId, String)> = children
@@ -993,7 +1132,7 @@ where
             // release paths. Reserve their names without showing phantom nodes.
             let ids: std::collections::HashSet<_> = items.iter().map(|(id, _)| id).collect();
             if ids.len() != items.len() || ids.iter().any(|id| id.as_str().is_empty()) {
-                table.listings.remove(&dir);
+                table.invalidate(dir);
                 return Err(StreamError::NotPermitted);
             }
             let missing: Vec<_> = recorded
@@ -1023,7 +1162,7 @@ where
                 },
             );
             if assigned.len() != expected_len {
-                table.listings.remove(&dir);
+                table.invalidate(dir);
                 return Err(StreamError::NotPermitted);
             }
             names = items.iter().map(|(id, _)| assigned[id].clone()).collect();
@@ -1040,7 +1179,7 @@ where
                 })
             };
             if let Err(error) = published {
-                table.listings.remove(&dir);
+                table.invalidate(dir);
                 return Err(AppError::Storage(error).into());
             }
         }
@@ -1057,6 +1196,11 @@ where
                 && let Some(staged) = table.staged_by_drive.get(drive_id)
             {
                 content = Content::Staged(staged.clone());
+            }
+            if let Some(Content::Folder(old)) = table.nodes.get(&id).map(|node| &node.content)
+                && !matches!(&content,Content::Folder(new) if new==old)
+            {
+                table.invalidate(id);
             }
             table.nodes.insert(id, Node { content, modified });
             listing.push((name, id));
@@ -1083,6 +1227,7 @@ where
                 listing.push((name, id));
             }
         }
+        table.supersede(dir);
         table.listings.insert(
             dir,
             Listing {
@@ -1138,7 +1283,7 @@ fn update_revision(size: u64, modified: std::time::SystemTime, name: &str, base:
 }
 
 /// A legacy offline cache key is insufficient evidence for a write.
-fn staged_version(item: &DriveItem) -> String {
+pub(crate) fn staged_version(item: &DriveItem) -> String {
     let version = version_of(item);
     match &item.kind {
         ItemKind::File { size, md5 } if md5.as_deref().is_none_or(str::is_empty) => {

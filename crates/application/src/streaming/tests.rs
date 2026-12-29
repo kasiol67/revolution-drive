@@ -802,6 +802,73 @@ async fn restoring_from_the_desktop_trash_restores_from_the_drive_trash() {
 }
 
 #[tokio::test]
+async fn failed_trash_lookup_withdraws_write_evidence_but_keeps_read_filters() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let (files, _) = trash_folders(&w).await;
+    let node = w.node("Budget.html").await;
+    let prior = w.read_all(node).await;
+    // Two entries for the same item prevent selecting it after the receipt.
+    w.drive.trash_listing.store(2, Ordering::Relaxed);
+    assert!(
+        w.fs()
+            .rename(docs, "Budget.html", files, "Budget.html")
+            .await
+            .is_err()
+    );
+    assert_eq!(w.drive.trashed(), ["sheet"]);
+    assert_eq!(w.read_all(node).await, prior);
+    let before = w.drive.item_calls.load(Ordering::Relaxed);
+    assert!(w.fs().unlink(docs, "Budget.html").await.is_err());
+    assert_eq!(w.drive.item_calls.load(Ordering::Relaxed), before);
+    w.settings.update(|s| {
+        s.temporary =
+            revolution_drive_domain::local_name::TemporaryFiles::new(false, vec!["Budget".into()])
+                .unwrap()
+    });
+    assert!(w.fs().read(node, 0, 4096).await.is_err());
+    w.settings.update(|s| s.temporary = Default::default());
+    assert_eq!(w.read_all(node).await, prior);
+    assert_eq!(w.drive.trashed(), ["sheet"]);
+}
+
+#[tokio::test]
+async fn failed_trash_lookup_keeps_the_clean_stage_read_only() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let (files, _) = trash_folders(&w).await;
+    let node = w.node("a.txt").await;
+    w.fs().open_write(node, false).await.unwrap();
+    let prior = w.read_all(node).await;
+    w.drive.trash_listing.store(2, Ordering::Relaxed);
+    assert!(w.fs().rename(docs, "a.txt", files, "a.txt").await.is_err());
+    assert_eq!(w.drive.trashed(), ["a"]);
+    assert!(w.fs().write(node, 0, b"bad").is_err());
+    assert!(w.fs().open_write(node, true).await.is_err());
+    assert!(w.fs().set_len(node, 0).await.is_err());
+    assert_eq!(w.read_all(node).await, prior);
+    assert_eq!(w.staging.count(), 1);
+    assert!(w.staging.list().unwrap().is_empty());
+    assert_eq!(w.drive.trashed(), ["a"]);
+    assert!(w.fs().flush(node).await.unwrap().is_none());
+    let token = w.tokens.access_token(&w.account).await.unwrap();
+    w.drive
+        .restore(&token, &DriveItemId::new("a"))
+        .await
+        .unwrap();
+    w.state.index_changed(&IndexUpdate {
+        rebuilt: true,
+        ..Default::default()
+    });
+    let fresh = w.node("a.txt").await;
+    assert_ne!(fresh, node);
+    assert!(w.fs().write(node, 0, b"bad").is_err());
+    assert_eq!(w.read_all(node).await, prior);
+    assert_eq!(w.read_all(fresh).await, prior);
+    assert!(w.staging.list().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn emptying_the_desktop_trash_never_deletes_from_drive() {
     let w = world(Duration::from_secs(60));
     let docs = w.docs().await;

@@ -1961,6 +1961,15 @@ pub(crate) fn publish_json(
 }
 
 pub(crate) fn json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
+    #[cfg(test)]
+    if path.ends_with("maintenance.json")
+        && matches!(
+            crate::segments::FAULT.get(),
+            "mass-full" | "mass-preflight-full" | "mass-after-commit" | "mass-announce-full"
+        )
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+    }
     let parent = path.parent().ok_or("storage.parent")?;
     let dir = directory(parent, false)?;
     if inspect(path)? && !replace {
@@ -2147,9 +2156,15 @@ pub(crate) fn lease(path: &Path, create: bool) -> Result<Guard> {
 }
 
 pub(crate) fn lock(path: &Path) -> Result<Guard> {
+    open_lock(path, true)
+}
+pub(crate) fn existing_lock(path: &Path) -> Result<Guard> {
+    open_lock(path, false)
+}
+fn open_lock(path: &Path, create: bool) -> Result<Guard> {
     inspect(path)?;
     let handle = OpenOptions::new()
-        .create(true)
+        .create(create)
         .truncate(false)
         .write(true)
         .mode(0o600)

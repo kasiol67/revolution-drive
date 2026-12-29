@@ -121,9 +121,27 @@ impl LocalServices {
     pub fn incident_warning(lang: &Localizer, target: Option<&str>) -> Option<String> {
         let root = active_data()?;
         client_storage(&root).ok()?;
+        let notice = Profile::mass_notice(&root, target)?;
+        Some(Self::format_incident(lang, &notice))
+    }
+    /// The startup alert has no live services or writable notice ledger.
+    /// Its opaque action is resolved against the current revision on click.
+    pub fn incident_notification(lang: &Localizer) -> Option<String> {
+        let settings = active_settings(lang).ok()?;
+        if !GetSettings::new(&settings).execute().ok()?.notifications {
+            return None;
+        }
+        let root = active_data()?;
+        client_storage(&root).ok()?;
+        Some(Profile::mass_notice(&root, None)?.key)
+    }
+    pub fn format_incident(
+        lang: &Localizer,
+        notice: &revolution_drive_adapter_sqlite::problems::MassNotice,
+    ) -> String {
         use revolution_drive_application::mass_changes::{MassStatus, Rule, TOTAL_WINDOW};
-        let MassStatus::Alarm(counts) = Profile::mass_status(&root, target)? else {
-            return Some(lang.tr("mass-unavailable"));
+        let MassStatus::Alarm(counts) = notice.status else {
+            return lang.tr("mass-unavailable");
         };
         let mut lines = vec![lang.tr("mass-notification")];
         let files = lang.tr_args("mass-count", [("count", counts.total().into())]);
@@ -165,7 +183,36 @@ impl LocalServices {
                 ],
             ));
         }
-        Some(lines.join("\n"))
+        lines.push(lang.tr("mass-detected"));
+        if notice.incomplete {
+            lines.push(lang.tr("mass-limited"));
+        }
+        if let Some(at) = notice
+            .detected
+            .and_then(|t| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(t)))
+        {
+            lines.push(lang.tr_args(
+                "mass-scope",
+                [
+                    ("when", lang.date_time(at).into()),
+                    ("accounts", notice.accounts.into()),
+                ],
+            ));
+            if notice.incoming {
+                lines.push(lang.tr("mass-incoming"));
+            }
+            if notice.outgoing {
+                lines.push(lang.tr("mass-outgoing"));
+            }
+            lines.push(lang.tr_args(
+                "mass-revision",
+                [
+                    ("revision", notice.revision.into()),
+                    ("folders", notice.folders.into()),
+                ],
+            ));
+        }
+        lines.join("\n")
     }
     pub fn open_maintenance(token: &str) -> Option<String> {
         let root = active_data()?;
@@ -181,7 +228,8 @@ impl LocalServices {
         if client_storage(&data).is_err() {
             return blocked();
         }
-        match Incident::status(&data) {
+        let warning = Self::incident_warning(i18n, None);
+        let recovery = match Incident::status(&data) {
             Ok(Some(incident)) if incident.phase == "incomplete-search" => {
                 Some(i18n.tr("diag-incomplete-copy"))
             }
@@ -203,8 +251,13 @@ impl LocalServices {
                 Some(i18n.tr("recovery-paused"))
             }
             Ok(None) if matches!(Profile::paused(&data), Ok(false)) => None,
-            Ok(None) => Self::incident_warning(i18n, None).or_else(blocked),
+            Ok(None) if warning.is_some() => None,
+            Ok(None) => blocked(),
             _ => blocked(),
+        };
+        match (warning, recovery) {
+            (Some(mass), Some(recovery)) => Some(format!("{mass}\n{recovery}")),
+            (warning, recovery) => warning.or(recovery),
         }
     }
     fn open(i18n: &Localizer, setup: bool) -> Result<Self, String> {
@@ -609,6 +662,14 @@ fn same_incident_explanation_in_gui_and_cli_status() {
             LocalServices::pause_status(&lang).as_deref(),
             Some(gui.as_str())
         );
+        let token = LocalServices::incident_notification(&lang).unwrap();
+        assert!(!token.contains("private-"));
+        assert_eq!(
+            LocalServices::incident_warning(&lang, Some(&token)),
+            Some(gui.clone())
+        );
+        assert!(gui.contains(&lang.tr("mass-detected")));
+        assert!(gui.contains(&lang.tr("mass-limited")));
         assert!(gui.starts_with(&lang.tr("mass-notification")));
         assert!(!gui.contains("private-") && !gui.contains("mass-") && !gui.contains('$'));
         assert!(gui.contains(&lang.tr_args("mass-count", [("count", 100.into())])));

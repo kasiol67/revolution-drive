@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+- Reject outdated folder responses after an index change. Keep read filters active on Stream handles that lost write access, including clean copies left open after a Trash operation.
+
+- Keep already displayed Stream content readable when an installation alarm blocks a directory refresh, a desktop Trash move or a restore. Require fresh admission before changing the mounted view.
+
+- Record binary Mirror downloads before transport and preserve interrupted reads across alarms and restarts without acknowledging a local replacement.
+
+- Keep the installation grant through the Stream index commit so an alarm can stop an incoming projection and its cursor together.
+
+- Link both sides of a cross-drive Stream replacement to one receipt and distinguish shortcut revisions even when the provider timestamp stays unchanged.
+
+- End temporary file cleanup ownership at the successful rename even if the published inode returns to its former name.
+
+- Recheck installation admission before opening, allocating, writing and flushing each Mirror copy, including private recovery files and metadata.
+
+- Check Mirror source identity, length, kind and selection before recording a late upload result.
+
+- Bind each observed folder operation to its complete set of member versions, including rediscovery within one second.
+
+- Guard cache directory creation and temporary writes before publication. Exercise initial, status and resumed PUT admission against an actual installation journal.
+
+- Distinguish a live maintenance marker from an abandoned hold during transfer cancellation and validate notification clicks when installation evidence is missing.
+
+- Verify the full late receipt against the frozen attempt, source version, mapping scope and prior SQL state even with another detector waiting.
+
+- Bind a reused preflight row to its actual journal identity and keep unverified Stream coordinates distinct from the Drive root.
+
+- Keep physical download coordinates across parent swaps, retain both shortcut steps and reconcile a local folder with its verified Drive identity.
+
+- Verify both the original sealed 1,000-row legacy projection and a damaged copy when exercising recovery and relocation.
+
+- Show the active incident on startup, the host, D-Bus, the tray and CLI even alongside recovery or maintenance. Keep notification failure independent of the pause.
+
+- Synchronize the stalled-response test with the actual HTTP request before interrupting the body read.
+
+- Check ongoing Drive response reads and retry waits for cancellation, and require a new grant before modifying pending Stream data.
+
+- Record verified late replies once in a new incident revision. Preserve unresolved claims, mappings and the original alarm during reconciliation.
+
+- Bind queue entries to the observed plan and retain actual attempt numbers, provider results, deferred sends, preserved bytes and patch evidence.
+
+- Preserve the final Mirror endpoints and both member revisions. Record Stream folder membership once and count containing folders by their Drive identity.
+
+- Verify the complete detection window before dispatch and retention. Keep a separate durable stop for every observer waiting on another process.
+
+- Keep Mirror synchronization usable on background workers when a local download needs a final guarded replacement.
+
+- Recheck the installation at the first Drive request poll, resumable probes and chunks, cache publication and eviction, final file replacement and local cleanup. Honor alarms from another process even after a queued operation acquired a claim.
+
+- Keep the complete available mass change plan and its recent receipts outside rebuildable sync databases. Stop synchronization after an interrupted incident publication, including when a second emergency write fails.
+
 - Refresh a moved Google document shortcut under its new Drive title before confirming the local move. Preserve local edits and count the next extension change even when a literal number looks like a collision suffix.
 
 - Verify the parent chain before publishing into a moved Mirror folder. Keep temporary copies under their actual selection, confirm a directory and its descendants together across selected folders, and surface conflicts when missing files trade names.

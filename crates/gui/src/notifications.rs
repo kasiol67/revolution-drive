@@ -49,7 +49,7 @@ pub fn monitor(
     // One snapshot after a burst. Ignore Activity while the host is still
     // publishing a batch. Neither a reminder nor a click sends a command.
     let mut previous = None;
-    let mut alerted = false;
+    let mut alerted: Option<String> = None;
     glib::spawn_future_local(async move {
         loop {
             glib::timeout_future_seconds(2).await;
@@ -57,15 +57,23 @@ pub fn monitor(
                 break;
             }
             let worker = services.clone();
-            let Ok(Some((badge, enabled))) = crate::ctx::runtime()
+            let lang = i18n.clone();
+            let Ok(Some((badge, enabled, alert))) = crate::ctx::runtime()
                 .spawn_blocking(move || {
                     let enabled = worker
                         .local
                         .get_settings()
                         .execute()
                         .is_ok_and(|s| s.notifications);
+                    let alert = worker.local.state.mass_notice().map(|n| {
+                        let message = LocalServices::format_incident(&lang, &n);
+                        (n.key, message)
+                    });
                     let Ok(current) = worker.local.problem_snapshot(Request::Inspect) else {
-                        return None;
+                        let alert = alert?;
+                        let mut count = [0; CATEGORY_COUNT];
+                        count[Category::Mass as usize] = 1;
+                        return Some(((Some(Category::Mass), count), enabled, Some(alert)));
                     };
                     let mut count = [0; CATEGORY_COUNT];
                     for issue in &current.view.issues {
@@ -80,19 +88,18 @@ pub fn monitor(
                             .filter(|k| *k != Category::Pending),
                         count,
                     );
-                    Some((badge, enabled))
+                    Some((badge, enabled, alert))
                 })
                 .await
             else {
                 continue;
             };
             let Some(app) = weak.upgrade() else { break };
-            if badge.0 == Some(Category::Mass)
-                && !alerted
-                && let Some(message) = LocalServices::incident_warning(&i18n, None)
+            if let Some((key, message)) = alert
+                && alerted.as_ref() != Some(&key)
             {
-                alerted = true;
                 crate::show_incident(&app, &i18n, &message);
+                alerted = Some(key);
             }
             tx.send_if_modified(|old| {
                 if *old == badge {
@@ -128,6 +135,18 @@ pub fn monitor(
         }
     });
     rx
+}
+
+/// Also available when ordinary service startup is blocked.
+pub fn startup_incident(app: &adw::Application, i18n: &Localizer) {
+    if let Some(token) = LocalServices::incident_notification(i18n) {
+        let notification = gio::Notification::new(&i18n.tr("app-name"));
+        notification.set_body(Some(&i18n.tr("mass-held")));
+        notification.set_priority(gio::NotificationPriority::Normal);
+        notification
+            .set_default_action_and_target_value("app.open-problem", Some(&token.to_variant()));
+        app.send_notification(Some("incident"), &notification);
+    }
 }
 
 fn show(app: &adw::Application, target: Option<&str>) {

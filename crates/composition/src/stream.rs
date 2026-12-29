@@ -304,8 +304,11 @@ pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, S
                 .ok_or_else(|| i18n.tr("recovery-blocked"))?,
         )
     };
+    let journal = revolution_drive_adapter_sqlite::Profile::open(&active)
+        .map_err(|_| i18n.tr("recovery-blocked"))?
+        .0;
     DiskBlockCache::open(dir.join("blocks-v2"), limit)
-        .map(Arc::new)
+        .map(|cache| Arc::new(cache.with_journal(Arc::new(journal))))
         .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
 }
 

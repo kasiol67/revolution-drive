@@ -208,3 +208,5 @@ Use isolated temporary directories, real test files, disposable local SQLite dat
 ## Acceptance tracking
 
 [Regression cases](tests.md#data-protection-and-recovery) VE01–VE13 follow the table above in order. The [release checklist](requirements.md#acceptance-checklist) defines scope. See the [implementation sequence](architecture.md#release-gaps-and-proposed-sequence) for outstanding work.
+
+A mass incident prevents the current cache eviction, staged cleanup, reviewed copy publication and synchronized replacement paths from starting. Reconnecting storage cannot authorize a new effect. Archive retention and off-site version publication still require the future versioning implementation and separate verification.

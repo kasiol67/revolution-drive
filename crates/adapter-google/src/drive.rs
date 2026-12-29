@@ -13,6 +13,28 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+type TransferReply = Result<oauth2::reqwest::Response, oauth2::reqwest::Error>;
+type Transfer = std::pin::Pin<Box<dyn Future<Output = Result<TransferReply, PortError>> + Send>>;
+
+/// The first poll hands the request to the transport. A confirmed reply
+/// already available at cancellation wins, so callers can retain evidence.
+/// Dropping a pending request never proves a remote failure.
+async fn while_running<T>(
+    work: impl Future<Output = T>,
+    stop: impl Fn() -> bool,
+) -> Result<T, PortError> {
+    tokio::select! {
+        biased;
+        reply = work => Ok(reply),
+        () = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if stop() {break;}
+            }
+        } => Err(PortError::isolation()),
+    }
+}
+
 const API: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 /// Resumable uploads send content in pieces; Drive wants multiples of 256 KiB.
@@ -124,7 +146,7 @@ impl GoogleDrive {
     ) -> Result<(PortError, bool), PortError> {
         let status = response.status();
         let retry = response.headers().contains_key(header::RETRY_AFTER);
-        let (error, project) = provider_failure(response, opening).await;
+        let (error, project) = self.receive(provider_failure(response, opening)).await?;
         let failure = error.upload_failure();
         if !failure.permanent
             && (status == StatusCode::FORBIDDEN
@@ -312,6 +334,38 @@ impl GoogleDrive {
             serde_json::json!({"id":id.as_str(),"name":name,"parents":[parent.as_str()],"modifiedTime":modified}),
         )
     }
+    /// Hand off the request under a short installation grant. A delayed
+    /// response does not retain the grant. Dropping the future requests
+    /// cancellation without claiming the server discarded accepted bytes.
+    fn launch(&self, request: oauth2::reqwest::RequestBuilder) -> Transfer {
+        // The transport owns its cancellation signal and request. It
+        // cannot retain borrowed planner or worker state across a poll.
+        let journal = self.journal.clone();
+        Box::pin(async move {
+            let Some(journal) = journal else {
+                return Ok(request.send().await);
+            };
+            let mut first = true;
+            let mut future = std::pin::pin!(async move { request.send().await });
+            let reply = std::future::poll_fn(|cx| {
+                let _grant = if std::mem::take(&mut first) {
+                    Some(journal.begin_effect()?)
+                } else {
+                    None
+                };
+                future.as_mut().poll(cx).map(Ok)
+            });
+            while_running(reply, || journal.stop_transfer()).await?
+        })
+    }
+
+    async fn receive<T>(&self, work: impl Future<Output = T>) -> Result<T, PortError> {
+        match &self.journal {
+            Some(j) => while_running(work, || j.stop_transfer()).await,
+            None => Ok(work.await),
+        }
+    }
+
     async fn start_session(
         &self,
         token: &AccessToken,
@@ -326,18 +380,19 @@ impl GoogleDrive {
             ("supportsAllDrives", "true"),
         ];
         let response = self
-            .http
-            .request(method, url)
-            .query(&query)
-            .bearer_auth(token.secret())
-            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
-            .header("X-Upload-Content-Length", size)
-            .body(
-                serde_json::to_vec(&metadata)
-                    .map_err(|_| PortError::new("drive.request_failed"))?,
+            .launch(
+                self.http
+                    .request(method, url)
+                    .query(&query)
+                    .bearer_auth(token.secret())
+                    .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                    .header("X-Upload-Content-Length", size)
+                    .body(
+                        serde_json::to_vec(&metadata)
+                            .map_err(|_| PortError::new("drive.request_failed"))?,
+                    ),
             )
-            .send()
-            .await
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         let response = self.response(token, response, true).await?;
         let session = response
@@ -360,16 +415,17 @@ impl GoogleDrive {
         token.check().await?;
         self.check_dispatch(token)?;
         let mut response = self
-            .http
-            .get(url)
-            .query(&[
-                ("space", "drive"),
-                ("type", "files"),
-                ("count", &count.to_string()),
-            ])
-            .bearer_auth(token.secret())
-            .send()
-            .await
+            .launch(
+                self.http
+                    .get(url)
+                    .query(&[
+                        ("space", "drive"),
+                        ("type", "files"),
+                        ("count", &count.to_string()),
+                    ])
+                    .bearer_auth(token.secret()),
+            )
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         let status = response.status();
         if !status.is_success() {
@@ -397,7 +453,9 @@ impl GoogleDrive {
             space: String,
             ids: Vec<String>,
         }
-        let body = bounded_body(&mut response, 128 * 1024).await?;
+        let body = self
+            .receive(bounded_body(&mut response, 128 * 1024))
+            .await??;
         let result: Generated =
             serde_json::from_slice(&body).map_err(|_| PortError::new("drive.invalid_ids"))?;
         let ids = result
@@ -532,17 +590,13 @@ impl GoogleDrive {
         token.check().await?;
         self.check_dispatch(token)?;
         let response = self
-            .http
-            .get(url)
-            .query(query)
-            .bearer_auth(token.secret())
-            .send()
-            .await
+            .launch(self.http.get(url).query(query).bearer_auth(token.secret()))
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         let response = self.response(token, response, false).await?;
-        let body = response
-            .bytes()
-            .await
+        let body = self
+            .receive(response.bytes())
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         serde_json::from_slice(&body).map_err(|_| PortError::new("drive.request_failed"))
     }
@@ -572,19 +626,23 @@ impl GoogleDrive {
         self.check_dispatch(token)?;
         guard().map_err(PortError::before_upload)?;
         let response = self
-            .http
-            .request(method, url)
-            .query(query)
-            .bearer_auth(token.secret())
-            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
-            .body(serde_json::to_vec(body).map_err(|_| PortError::new("drive.request_failed"))?)
-            .send()
-            .await
+            .launch(
+                self.http
+                    .request(method, url)
+                    .query(query)
+                    .bearer_auth(token.secret())
+                    .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                    .body(
+                        serde_json::to_vec(body)
+                            .map_err(|_| PortError::new("drive.request_failed"))?,
+                    ),
+            )
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         let response = self.response(token, response, false).await?;
-        let bytes = response
-            .bytes()
-            .await
+        let bytes = self
+            .receive(response.bytes())
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         serde_json::from_slice(&bytes).map_err(|_| PortError::new("drive.request_failed"))
     }
@@ -595,13 +653,14 @@ impl GoogleDrive {
         session: &str,
         size: u64,
     ) -> Result<oauth2::reqwest::Response, PortError> {
-        self.http
-            .put(session)
-            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-            .header(header::CONTENT_LENGTH, 0)
-            .send()
-            .await
-            .map_err(|_| PortError::new("drive.request_failed"))
+        self.launch(
+            self.http
+                .put(session)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .header(header::CONTENT_LENGTH, 0),
+        )
+        .await?
+        .map_err(|_| PortError::new("drive.request_failed"))
     }
 
     async fn send_content<R: FileReader>(
@@ -722,18 +781,20 @@ impl GoogleDrive {
                 self.status_at(session, size).await?
             } else {
                 let result = self
-                    .http
-                    .put(session)
-                    .header(header::CONTENT_RANGE, range)
-                    .header(header::CONTENT_LENGTH, read)
-                    .body(buf[..read].to_vec())
-                    .send()
-                    .await;
+                    .launch(
+                        self.http
+                            .put(session)
+                            .header(header::CONTENT_RANGE, range)
+                            .header(header::CONTENT_LENGTH, read)
+                            .body(buf[..read].to_vec()),
+                    )
+                    .await?;
                 match result {
                     Ok(reply) => reply,
                     Err(_) => {
                         let wait = (checks.interrupted)(0)?;
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        self.receive(tokio::time::sleep(std::time::Duration::from_secs(wait)))
+                            .await?;
                         status = true;
                         pending = read;
                         continue;
@@ -750,14 +811,15 @@ impl GoogleDrive {
                     return Err(error);
                 }
                 let wait = (checks.interrupted)(failure.delay).map_err(|_| error)?;
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                self.receive(tokio::time::sleep(std::time::Duration::from_secs(wait)))
+                    .await?;
                 status = true;
                 pending = read;
                 continue;
             }
             if response.status() == StatusCode::NOT_FOUND {
                 // An expired session says nothing about the object.
-                return Err(provider_failure(response, false).await.0);
+                return Err(self.receive(provider_failure(response, false)).await?.0);
             }
             let end = sent + read as u64;
             if response.status() == StatusCode::PERMANENT_REDIRECT {
@@ -767,7 +829,8 @@ impl GoogleDrive {
                 }
                 if offset == sent && !probing {
                     let wait = (checks.interrupted)(0)?;
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    self.receive(tokio::time::sleep(std::time::Duration::from_secs(wait)))
+                        .await?;
                     status = true;
                 }
                 pending = (end - offset) as usize;
@@ -786,7 +849,9 @@ impl GoogleDrive {
                 return Err(PortError::isolation());
             }
             let mut response = response;
-            let bytes = bounded_body(&mut response, 128 * 1024).await?;
+            let bytes = self
+                .receive(bounded_body(&mut response, 128 * 1024))
+                .await??;
             let receipt: LiveFile = serde_json::from_slice(&bytes)
                 .map_err(|_| PortError::new("drive.request_failed"))?;
             if receipt
@@ -1724,26 +1789,26 @@ impl DriveService for GoogleDrive {
         token.check().await?;
         self.check_dispatch(token)?;
         let response = self
-            .http
-            .get(endpoint(&["files", id.as_str()]))
-            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-            .bearer_auth(token.secret())
-            .header(
-                header::RANGE,
-                format!("bytes={offset}-{}", offset + len - 1),
+            .launch(
+                self.http
+                    .get(endpoint(&["files", id.as_str()]))
+                    .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                    .bearer_auth(token.secret())
+                    .header(
+                        header::RANGE,
+                        format!("bytes={offset}-{}", offset + len - 1),
+                    ),
             )
-            .send()
-            .await
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(Vec::new()); // Starts past the end.
         }
         let ranged = response.status() == StatusCode::PARTIAL_CONTENT;
+        let response = self.response(token, response, false).await?;
         let bytes = self
-            .response(token, response, false)
+            .receive(response.bytes())
             .await?
-            .bytes()
-            .await
             .map_err(|_| PortError::new("drive.request_failed"))?;
         if ranged {
             return Ok(bytes.to_vec());
@@ -1817,19 +1882,23 @@ impl DriveService for GoogleDrive {
         token.check().await?;
         self.check_dispatch(token)?;
         let response = self
-            .http
-            .get(endpoint(&["files", id.as_str()]))
-            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-            .bearer_auth(token.secret())
-            .send()
-            .await
+            .launch(
+                self.http
+                    .get(endpoint(&["files", id.as_str()]))
+                    .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                    .bearer_auth(token.secret()),
+            )
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?;
         let mut response = self.response(token, response, false).await?;
-        while let Some(chunk) = response
-            .chunk()
-            .await
+        while let Some(chunk) = self
+            .receive(response.chunk())
+            .await?
             .map_err(|_| PortError::new("drive.request_failed"))?
         {
+            if self.journal.as_ref().is_some_and(|j| j.stop_transfer()) {
+                return Err(PortError::isolation());
+            }
             out.write(&chunk).await?;
         }
         Ok(())
@@ -2560,6 +2629,50 @@ mod transport {
     }
 
     #[tokio::test]
+    async fn mass_cancels_stalled_response_body_without_losing_a_ready_reply() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bytes", socket.local_addr().unwrap());
+        let client = crate::http_client();
+        let server = async move {
+            let (conn, _) = socket.accept().await.unwrap();
+            let mut conn = BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /bytes "));
+            while line != "\r\n" {
+                line.clear();
+                assert!(conn.read_line(&mut line).await.unwrap() > 0);
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nx")
+                .await
+                .unwrap();
+            conn
+        };
+        timeout(Duration::from_secs(5), async {
+            let (socket, reply) = tokio::join!(server, client.get(url).send());
+            let mut response = reply.unwrap();
+            assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"x");
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let remaining = while_running(response.bytes(), || {
+                stopped.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            tokio::pin!(remaining);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    remaining.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(remaining.await.is_err());
+            assert_eq!(while_running(async { 7 }, || true).await.unwrap(), 7);
+            drop(socket);
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
     async fn up05_opening_conflict_is_never_proof_of_rejection() {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/upload", socket.local_addr().unwrap());
@@ -2688,11 +2801,15 @@ mod transport {
 
     #[tokio::test]
     async fn up03_interrupted_session_reuses_exact_bytes_and_never_switches_target() {
+        private_volume!();
+        use revolution_drive_adapter_sqlite::Profile;
+        use revolution_drive_application::ports::{Change, Journal, MassFile};
         use sha2::{Digest, Sha256};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         struct Content<'a> {
             changed: &'a AtomicBool,
             reads: usize,
+            check: &'a (dyn Fn() + Sync),
         }
         impl FileReader for Content<'_> {
             async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
@@ -2702,6 +2819,7 @@ mod transport {
                 Ok(12)
             }
             fn check_source(&self) -> Result<(), PortError> {
+                (self.check)();
                 if self.changed.load(Ordering::Relaxed) {
                     Err(PortError::isolation())
                 } else {
@@ -2709,11 +2827,15 @@ mod transport {
                 }
             }
         }
-        let drive = GoogleDrive::new(crate::http_client());
         let token = AccessToken::new("synthetic");
         for mode in [
             "resume",
             "server-busy",
+            "stop-before-probe",
+            "alarm-initial",
+            "alarm-probe",
+            "alarm-resume",
+            "stop-before-resume",
             "probe-busy",
             "absent",
             "invalid",
@@ -2725,14 +2847,49 @@ mod transport {
             let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/session", socket.local_addr().unwrap());
             let changed = AtomicBool::new(false);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let state = Profile::initialize(root).unwrap().0;
+            let drive = GoogleDrive::new(crate::http_client())
+                .with_journal(std::sync::Arc::new(state.clone()));
+            let trip = match mode {
+                "alarm-initial" => 1,
+                "alarm-probe" => 3,
+                "alarm-resume" => 4,
+                _ => 0,
+            };
+            let passes = AtomicUsize::new(0);
+            let stop = || {
+                if passes.fetch_add(1, Ordering::SeqCst) + 1 == trip {
+                    // The last source check succeeds. An unrelated account
+                    // closes admission before the actual transport handoff.
+                    let changes = (0..50)
+                        .map(|id| {
+                            (
+                                MassFile::item("d", &DriveItemId::new(id.to_string())).unwrap(),
+                                Change::Deletion,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(state.observe(&AccountId::new("other"), &changes).is_err());
+                    assert!(state.stop_transfer());
+                }
+            };
             let mut reader = Content {
+                check: &stop,
                 changed: &changed,
                 reads: 0,
             };
             let interrupted = AtomicUsize::new(0);
             let probes = AtomicUsize::new(0);
+            let starts = AtomicUsize::new(0);
             let checks = SessionChecks {
-                validate: || async { Ok(()) },
+                validate: || async {
+                    if mode == "stop-before-resume" && probes.load(Ordering::Relaxed) == 1 {
+                        return Err(PortError::isolation());
+                    }
+                    Ok(())
+                },
                 interrupted: |minimum| {
                     assert_eq!(
                         minimum,
@@ -2747,10 +2904,16 @@ mod transport {
                 },
                 probe: || {
                     assert_eq!(probes.fetch_add(1, Ordering::Relaxed), 0);
+                    if mode == "stop-before-probe" {
+                        return Err(PortError::isolation());
+                    }
                     Ok(())
                 },
             };
             let server = async {
+                if mode == "alarm-initial" {
+                    return;
+                }
                 for round in 0..3 {
                     let (conn, _) = socket.accept().await.unwrap();
                     let mut stream = BufReader::new(conn);
@@ -2767,6 +2930,7 @@ mod transport {
                         headers.push(line.trim().to_ascii_lowercase());
                     }
                     assert!(!headers.iter().any(|h| h.starts_with("authorization:")));
+                    starts.fetch_add(1, Ordering::Relaxed);
                     let (range, data) = match round {
                         1 => ("*/12", ""),
                         2 if mode != "absent" => ("7-11/12", "hijkl"),
@@ -2778,6 +2942,9 @@ mod transport {
                     stream.read_exact(&mut body).await.unwrap();
                     assert_eq!(body, data.as_bytes());
                     if round == 0 {
+                        if matches!(mode, "stop-before-probe" | "alarm-probe") {
+                            return;
+                        }
                         if matches!(mode, "server-busy" | "probe-busy") {
                             stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 65\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         }
@@ -2802,7 +2969,14 @@ mod transport {
                             _ => "Range: bytes=0-6\r\n",
                         };
                         stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{extra}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
-                        if matches!(mode, "expired" | "invalid" | "changed") {
+                        if matches!(
+                            mode,
+                            "expired"
+                                | "invalid"
+                                | "changed"
+                                | "stop-before-resume"
+                                | "alarm-resume"
+                        ) {
                             return;
                         }
                         continue;
@@ -2831,8 +3005,27 @@ mod transport {
             .await
             .unwrap();
             assert_eq!(reader.reads, 1);
-            assert_eq!(interrupted.into_inner(), 1);
-            assert_eq!(probes.into_inner(), 1);
+            if trip != 0 {
+                assert_eq!(passes.load(Ordering::SeqCst), trip);
+                assert_eq!(
+                    starts.load(Ordering::SeqCst),
+                    match trip {
+                        1 => 0,
+                        3 => 1,
+                        _ => 2,
+                    }
+                );
+                assert!(Profile::mass_status(root, None).is_some());
+                assert!(Profile::open(root).is_err());
+            }
+            assert_eq!(interrupted.into_inner(), usize::from(trip != 1));
+            if mode == "stop-before-probe" {
+                assert_eq!(starts.load(Ordering::Relaxed), 1);
+            }
+            if mode == "stop-before-resume" {
+                assert_eq!(starts.load(Ordering::Relaxed), 2);
+            }
+            assert_eq!(probes.into_inner(), usize::from(trip != 1));
             if mode == "probe-busy" {
                 assert_eq!(result.as_ref().err().unwrap().upload_failure().delay, 93);
             }

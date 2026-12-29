@@ -147,7 +147,10 @@
       "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit",
       "file_operations/fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles",
       "file_operations/fs03_edited_displaced_shortcut_stays_local_across_restart",
-      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes"
+      "file_operations/fs03_shortcut_interruption_and_late_edit_never_confirm_stale_bytes",
+      "file_operations/mass_download_retains_physical_child_during_a_folder_swap",
+      "file_operations/mass_shortcut_rebuild_retains_both_receipts_for_one_rename",
+      "revolution_drive_adapter_localfs/tests::published_inode_returning_to_the_scratch_name_is_not_cleanup"
     ],
     "gap": "Move nested folders between parents in both directions"
   },
@@ -242,7 +245,8 @@
       "file_operations/queued_edit::t06_replacement_before_session_sends_no_bytes",
       "revolution_drive_adapter_localfs/t06_hash_requires_the_same_open_file_and_path",
       "revolution_drive_composition/host::t06_event_burst_waits_for_a_single_quiet_period",
-      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts"
+      "file_operations/queued_edit::t06_selection_replaced_during_reviewed_preflight_sends_no_parts",
+      "revolution_drive_adapter_localfs/tests::published_inode_returning_to_the_scratch_name_is_not_cleanup"
     ],
     "gap": "Disk full, denied writes and user edits during recovery"
   },
@@ -369,6 +373,8 @@
   },
   "TR04": {
     "tests": [
+      "revolution_drive_application/streaming::tests::failed_trash_lookup_keeps_the_clean_stage_read_only",
+      "revolution_drive_application/streaming::tests::failed_trash_lookup_withdraws_write_evidence_but_keeps_read_filters",
       "revolution_drive_adapter_google/drive::transport::trash_http_contract",
       "file_operations/lost_response_survives_reopen_without_duplicate_create_or_trash",
       "file_operations/provider_edit_after_planning_prevents_trash_and_update",
@@ -1125,6 +1131,15 @@
   },
   "ST01": {
     "tests": [
+      "file_operations/mass_alarm_keeps_replaced_handle_filtered",
+      "file_operations/stream_listing_rechecks_its_own_generation",
+      "revolution_drive_application/streaming::tests::failed_trash_lookup_keeps_the_clean_stage_read_only",
+      "revolution_drive_application/streaming::tests::failed_trash_lookup_withdraws_write_evidence_but_keeps_read_filters",
+      "file_operations/mass_alarm_orders_stream_list",
+      "file_operations/mass_alarm_orders_stream_refresh",
+      "file_operations/mass_alarm_preserves_both_stream_stages",
+      "file_operations/mass_alarm_preserves_stream_trash_view",
+      "revolution_drive_adapter_sqlite/drive_index::tests::mass_alarm_orders_stream_publication_and_cursor",
       "revolution_drive_application/streaming::tests::shows_the_drive_without_downloading_anything",
       "revolution_drive_application/streaming::tests::reads_fetch_only_the_blocks_needed_and_only_once",
       "revolution_drive_application/use_cases::offline::tests::the_streamed_folder_reads_offline_files_without_the_network",
@@ -1165,6 +1180,7 @@
   },
   "ST02": {
     "tests": [
+      "revolution_drive_application/streaming::tests::failed_trash_lookup_keeps_the_clean_stage_read_only",
       "revolution_drive_application/streaming::tests::failed_uploads_are_kept_and_retried_after_a_restart",
       "revolution_drive_adapter_cache/tests::pinned_files_are_never_evicted_and_do_not_count",
       "revolution_drive_adapter_localfs/staging::tests::keeps_content_and_details_across_reopening",
@@ -1465,7 +1481,11 @@
       "file_operations/same_path_document_refresh_does_not_invent_a_move",
       "file_operations/fs03_shortcut_title_survives_move_before_extension_alarm",
       "file_operations/fs03_literal_shortcut_number_survives_expiry_before_extension_alarm",
-      "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit"
+      "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit",
+      "revolution_drive_adapter_sqlite/mass::tests::every_discovery_survives_large_alarm_and_detects_damage",
+      "file_operations/incident_records_folder_before_enqueue_and_earlier_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::incomplete_window_or_same_size_damage_vetoes_maintenance_and_effects",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members"
     ],
     "gap": "Verify every limit at actual dispatch for complete Stream and multi-account plans, including batches above the thresholds."
   },
@@ -1479,7 +1499,17 @@
   },
   "MC04": {
     "tests": [
-      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account"
+      "file_operations/mass_alarm_keeps_replaced_handle_filtered",
+      "file_operations/mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes",
+      "file_operations/mass_alarm_orders_stream_list",
+      "file_operations/mass_alarm_orders_stream_refresh",
+      "file_operations/mass_alarm_preserves_both_stream_stages",
+      "file_operations/mass_alarm_preserves_stream_trash_view",
+      "revolution_drive_adapter_sqlite/drive_index::tests::mass_alarm_orders_stream_publication_and_cursor",
+      "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
+      "file_operations/queued_edit::process_alarm_between_claim_and_effect",
+      "revolution_drive_adapter_sqlite/mass::tests::observer_death_during_final_validation_never_grants_handoff",
+      "file_operations/mass_shortcut_rebuild_retains_both_receipts_for_one_rename"
     ],
     "gap": "Burst and timer race. Simulate the 50-file example. Also deliver the triggering event exactly as a timer expires. The blocked batch causes no new writes."
   },
@@ -1491,12 +1521,23 @@
       "revolution_drive_adapter_sqlite/checks::additions_and_moves_share_a_single_cross_account_limit",
       "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage",
       "file_operations/repeated_names_in_different_folders_move_without_renaming",
-      "file_operations/restored_children_of_a_moved_folder_keep_their_content_identity"
+      "file_operations/restored_children_of_a_moved_folder_keep_their_content_identity",
+      "revolution_drive_adapter_sqlite/mass::tests::exact_window_across_processes_keeps_queue_separate",
+      "revolution_drive_adapter_sqlite/mass::tests::every_discovery_survives_large_alarm_and_detects_damage",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "file_operations/fs03_folder_swap_preserves_children_and_new_upload_parent",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_results_track_the_claimed_attempt_and_the_exact_plan",
+      "file_operations/mass_mkdir_keeps_one_parent_across_receipt_stream_and_recreation",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_preflight_retry_keeps_the_verified_root_and_recent_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::folder_receipt_follows_member_versions_even_within_one_second",
+      "file_operations/mass_cross_drive_replacement_shares_a_plan_and_result",
+      "file_operations/mass_folder_shortcut_link_alone_changes_the_observed_plan"
     ],
     "gap": "Repeat the 200-file combined case across real worker boundaries, folders and accounts with concurrent Mirror and Stream dispatch."
   },
   "MC06": {
     "tests": [
+      "file_operations/mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes",
       "file_operations/fs03_download_after_release_does_not_inherit_the_previous_copy",
       "file_operations/fs03_folder_swap_preserves_children_and_new_upload_parent",
       "file_operations/fs03_new_members_count_once_before_the_folder_moves",
@@ -1537,7 +1578,20 @@
       "file_operations/fs03_shortcut_title_survives_move_before_extension_alarm",
       "file_operations/fs03_literal_shortcut_number_survives_expiry_before_extension_alarm",
       "file_operations/fs03_technical_shortcut_number_keeps_twenty_nine_extensions_below_limit",
-      "file_operations/fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles"
+      "file_operations/fs03_refreshed_shortcut_is_idle_and_recovers_lossy_titles",
+      "revolution_drive_adapter_sqlite/mass::tests::exact_window_across_processes_keeps_queue_separate",
+      "revolution_drive_adapter_sqlite/mass::tests::every_discovery_survives_large_alarm_and_detects_damage",
+      "file_operations/incident_records_folder_before_enqueue_and_earlier_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::incomplete_window_or_same_size_damage_vetoes_maintenance_and_effects",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_results_track_the_claimed_attempt_and_the_exact_plan",
+      "revolution_drive_adapter_sqlite/mass::tests::decisions_do_not_conflate_local_preservation_deferral_or_rejection",
+      "file_operations/mass_download_retains_physical_child_during_a_folder_swap",
+      "file_operations/fs03_child_download_follows_both_parent_moves",
+      "file_operations/mass_mkdir_keeps_one_parent_across_receipt_stream_and_recreation",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_preflight_retry_keeps_the_verified_root_and_recent_receipt",
+      "file_operations/mass_cross_drive_replacement_shares_a_plan_and_result",
+      "file_operations/mass_folder_shortcut_link_alone_changes_the_observed_plan"
     ],
     "gap": "Verify cross-client identity continuity through creation, atomic replacements, stage changes and verified echoes across accounts."
   },
@@ -1547,16 +1601,65 @@
       "revolution_drive_application/use_cases::sync::tests::many_deletions_wait_for_confirmation",
       "file_operations/empty_folder_cleanup_and_shortcut_rebuilds_are_not_deletions",
       "revolution_drive_adapter_sqlite/problems::tests::account_deletion_prompt_does_not_claim_a_global_hold",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "file_operations/incident_records_folder_before_enqueue_and_earlier_receipt",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "file_operations/fs03_folder_swap_preserves_children_and_new_upload_parent"
     ],
     "gap": "Verify full folder coverage and threshold ordering with incomplete scans and the independent deletion ratio. Retest independent safeguards during temporary deactivation."
   },
   "MC08": {
-    "tests": [],
+    "tests": [
+      "file_operations/mass_alarm_keeps_replaced_handle_filtered",
+      "file_operations/mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes",
+      "file_operations/mass_alarm_orders_stream_list",
+      "file_operations/mass_alarm_orders_stream_refresh",
+      "file_operations/mass_alarm_preserves_both_stream_stages",
+      "file_operations/mass_alarm_preserves_stream_trash_view",
+      "revolution_drive_adapter_sqlite/drive_index::tests::mass_alarm_orders_stream_publication_and_cursor",
+      "revolution_drive_adapter_sqlite/mass::tests::exact_window_across_processes_keeps_queue_separate",
+      "file_operations/incident_records_folder_before_enqueue_and_earlier_receipt",
+      "file_operations/queued_edit::process_alarm_between_claim_and_effect",
+      "revolution_drive_adapter_sqlite/mass::tests::lost_waiter_cannot_be_cleared_by_another_observer",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_receipt_publication_keeps_the_committed_result_and_stops_writes",
+      "revolution_drive_adapter_sqlite/mass::tests::observer_death_during_final_validation_never_grants_handoff",
+      "revolution_drive_adapter_sqlite/mass::tests::live_observation_denies_new_grants_without_cancelling_existing_transfers",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_results_track_the_claimed_attempt_and_the_exact_plan",
+      "revolution_drive_adapter_sqlite/mass::tests::decisions_do_not_conflate_local_preservation_deferral_or_rejection",
+      "file_operations/late_stream_move_updates_only_the_frozen_incident_once",
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_can_only_mark_an_abandoned_handoff_uncertain",
+      "file_operations/mass_alarm_retains_unsent_stream_bytes_and_vetoes_edits",
+      "revolution_drive_adapter_google/drive::transport::mass_cancels_stalled_response_body_without_losing_a_ready_reply",
+      "revolution_drive_adapter_google/drive::transport::up03_interrupted_session_reuses_exact_bytes_and_never_switches_target",
+      "revolution_drive_adapter_sqlite/problems::tests::maintenance_and_failed_delivery_never_hide_or_release_the_incident",
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+      "revolution_drive_composition/same_incident_explanation_in_gui_and_cli_status",
+      "revolution_drive_adapter_sqlite/checks::legacy_alarm_and_manual_pause_outlive_sql_recovery_and_profile_replacement",
+      "file_operations/mass_download_retains_physical_child_during_a_folder_swap",
+      "file_operations/shortcut_extensions_agree_for_moved_present_and_missing_copies",
+      "file_operations/mass_mkdir_keeps_one_parent_across_receipt_stream_and_recreation",
+      "file_operations/mass_shortcut_rebuild_retains_both_receipts_for_one_rename",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_preflight_retry_keeps_the_verified_root_and_recent_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::late_receipts_require_the_exact_result_even_during_another_detection",
+      "revolution_drive_adapter_sqlite/mass::tests::only_a_surviving_maintenance_marker_stops_active_transfers",
+      "revolution_drive_adapter_sqlite/mass::tests::unavailable_notification_opens_only_for_the_current_missing_evidence",
+      "revolution_drive_adapter_sqlite/mass::tests::folder_receipt_follows_member_versions_even_within_one_second",
+      "file_operations/mass_alarm_denies_open_allocation_following_chunk_and_displaced_metadata",
+      "file_operations/mass_cross_drive_replacement_shares_a_plan_and_result"
+    ],
     "gap": "Both directions and all clients. Trigger with incoming changes while outgoing writes are queued. Verify that Mirror, Stream, CLI, D-Bus, the tray and background retries all honor the same pause. Verify shared temporary protection state across clients and processes."
   },
   "MC09": {
     "tests": [
+      "file_operations/mass_alarm_keeps_replaced_handle_filtered",
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_settles_interrupted_mirror_read_once",
+      "file_operations/mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes",
+      "file_operations/mass_alarm_orders_stream_list",
+      "file_operations/mass_alarm_orders_stream_refresh",
+      "file_operations/mass_alarm_preserves_both_stream_stages",
+      "file_operations/mass_alarm_preserves_stream_trash_view",
+      "revolution_drive_adapter_sqlite/drive_index::tests::mass_alarm_orders_stream_publication_and_cursor",
       "revolution_drive_adapter_sqlite/checks::observed_thresholds_survive_restart_and_stop_every_account",
       "revolution_drive_adapter_sqlite/checks::manual_pause_survives_restart_and_a_recovery_approval",
       "revolution_drive_adapter_sqlite/checks::mass_pause_predating_loss_survives_candidate_and_approval",
@@ -1566,12 +1669,47 @@
       "revolution_drive_adapter_sqlite/checks::historical_counts_survive_expiry_but_incomplete_evidence_stays_unknown",
       "revolution_drive_adapter_sqlite/checks::invalid_clock_or_kind_holds_without_a_fictitious_limit",
       "locale_tests.recovery",
-      "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage"
+      "revolution_drive_adapter_sqlite/checks::complete_batch_counts_precede_bounded_detail_storage",
+      "revolution_drive_adapter_sqlite/mass::tests::every_discovery_survives_large_alarm_and_detects_damage",
+      "revolution_drive_adapter_sqlite/mass::tests::interrupted_publication_vetoes_peer_and_restart",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_evidence_and_emergency_marker_do_not_reopen",
+      "revolution_drive_adapter_sqlite/mass::tests::legacy_upgrade_and_successor_preserve_independent_evidence",
+      "file_operations/queued_edit::process_alarm_between_claim_and_effect",
+      "revolution_drive_adapter_sqlite/mass::tests::lost_waiter_cannot_be_cleared_by_another_observer",
+      "revolution_drive_adapter_sqlite/mass::tests::incomplete_window_or_same_size_damage_vetoes_maintenance_and_effects",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_receipt_publication_keeps_the_committed_result_and_stops_writes",
+      "revolution_drive_adapter_sqlite/mass::tests::observer_death_during_final_validation_never_grants_handoff",
+      "revolution_drive_adapter_sqlite/mass::tests::live_observation_denies_new_grants_without_cancelling_existing_transfers",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_results_track_the_claimed_attempt_and_the_exact_plan",
+      "file_operations/late_stream_move_updates_only_the_frozen_incident_once",
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_can_only_mark_an_abandoned_handoff_uncertain",
+      "file_operations/mass_alarm_retains_unsent_stream_bytes_and_vetoes_edits",
+      "revolution_drive_adapter_sqlite/problems::tests::maintenance_and_failed_delivery_never_hide_or_release_the_incident",
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused",
+      "revolution_drive_composition/same_incident_explanation_in_gui_and_cli_status",
+      "revolution_drive_adapter_sqlite/checks::legacy_alarm_and_manual_pause_outlive_sql_recovery_and_profile_replacement",
+      "revolution_drive_gui/mass_details_wrap_without_an_approval_action",
+      "file_operations/mass_shortcut_rebuild_retains_both_receipts_for_one_rename",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_preflight_retry_keeps_the_verified_root_and_recent_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::late_receipts_require_the_exact_result_even_during_another_detection",
+      "revolution_drive_adapter_sqlite/mass::tests::only_a_surviving_maintenance_marker_stops_active_transfers",
+      "revolution_drive_adapter_sqlite/mass::tests::unavailable_notification_opens_only_for_the_current_missing_evidence",
+      "revolution_drive_adapter_google/drive::transport::up03_interrupted_session_reuses_exact_bytes_and_never_switches_target",
+      "revolution_drive_adapter_sqlite/mass::tests::folder_receipt_follows_member_versions_even_within_one_second",
+      "file_operations/mass_alarm_denies_open_allocation_following_chunk_and_displaced_metadata",
+      "file_operations/mass_cross_drive_replacement_shares_a_plan_and_result",
+      "file_operations/mass_folder_shortcut_link_alone_changes_the_observed_plan"
     ],
     "gap": "Unattended operation. No GUI, failed notification, dismissal, restart, clock changes across restarts and a failed state write cannot silently release work. Also test temporary expiry and safe restoration across sleep, process and system restarts, invalid clocks and damaged state."
   },
   "MC10": {
-    "tests": [],
+    "tests": [
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_settles_interrupted_mirror_read_once",
+      "file_operations/late_stream_move_updates_only_the_frozen_incident_once",
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_can_only_mark_an_abandoned_handoff_uncertain",
+      "revolution_drive_adapter_sqlite/mass::tests::late_receipts_require_the_exact_result_even_during_another_detection"
+    ],
     "gap": "Close application. No worker continues to synchronize. Restart displays the incident before writes. Preserve queued data and reconcile uncertain requests."
   },
   "MC11": {
@@ -1594,7 +1732,9 @@
       "revolution_drive_gui/mass_details_wrap_without_an_approval_action",
       "locale_tests.recovery",
       "revolution_drive_adapter_sqlite/problems::tests::account_deletion_prompt_does_not_claim_a_global_hold",
-      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories"
+      "revolution_drive_gui/notifications::desktop_text_contains_only_localized_counts_and_categories",
+      "revolution_drive_adapter_sqlite/problems::tests::maintenance_and_failed_delivery_never_hide_or_release_the_incident",
+      "revolution_drive_composition/host::tests::disconnect_reconciliation_keeps_other_accounts_paused"
     ],
     "gap": "Verify installed desktop alert delivery, elapsed time, private rendering, keyboard interaction and tray fallback. Cover accessible temporary deactivation, cancellation and reactivation in all locales."
   },
@@ -2240,7 +2380,32 @@
       "revolution_drive_composition/host::tests::j7_audit_failure_cannot_be_cleared_by_the_inflight_tick",
       "revolution_drive_adapter_sqlite/segments::points::tests::j7_starved_audit_restarts_on_new_coverage_and_never_renews_a_damaged_range",
       "revolution_drive_adapter_sqlite/recovery::source_dependencies::j7_up09_recovery_uses_the_claims_of_the_image_before_replay",
-      "revolution_drive_adapter_sqlite/checks::rp07_busy_images_never_establish_loss_or_allow_replacement"
+      "revolution_drive_adapter_sqlite/checks::rp07_busy_images_never_establish_loss_or_allow_replacement",
+      "revolution_drive_adapter_sqlite/mass::tests::every_discovery_survives_large_alarm_and_detects_damage",
+      "revolution_drive_adapter_sqlite/mass::tests::interrupted_publication_vetoes_peer_and_restart",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_evidence_and_emergency_marker_do_not_reopen",
+      "revolution_drive_adapter_sqlite/mass::tests::legacy_upgrade_and_successor_preserve_independent_evidence",
+      "file_operations/incident_records_folder_before_enqueue_and_earlier_receipt",
+      "file_operations/queued_edit::process_alarm_between_claim_and_effect",
+      "revolution_drive_adapter_sqlite/mass::tests::lost_waiter_cannot_be_cleared_by_another_observer",
+      "revolution_drive_adapter_sqlite/mass::tests::incomplete_window_or_same_size_damage_vetoes_maintenance_and_effects",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_receipt_publication_keeps_the_committed_result_and_stops_writes",
+      "revolution_drive_adapter_sqlite/mass::tests::observer_death_during_final_validation_never_grants_handoff",
+      "revolution_drive_adapter_sqlite/mass::tests::live_observation_denies_new_grants_without_cancelling_existing_transfers",
+      "file_operations/stream_alarm_keeps_one_manifest_and_all_nested_members",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_results_track_the_claimed_attempt_and_the_exact_plan",
+      "revolution_drive_adapter_sqlite/mass::tests::decisions_do_not_conflate_local_preservation_deferral_or_rejection",
+      "file_operations/late_stream_move_updates_only_the_frozen_incident_once",
+      "revolution_drive_adapter_sqlite/mass::tests::exclusive_restart_can_only_mark_an_abandoned_handoff_uncertain",
+      "revolution_drive_adapter_sqlite/problems::tests::maintenance_and_failed_delivery_never_hide_or_release_the_incident",
+      "revolution_drive_adapter_sqlite/checks::legacy_alarm_and_manual_pause_outlive_sql_recovery_and_profile_replacement",
+      "file_operations/mass_mkdir_keeps_one_parent_across_receipt_stream_and_recreation",
+      "revolution_drive_adapter_sqlite/journal::retry_tests::mass_preflight_retry_keeps_the_verified_root_and_recent_receipt",
+      "revolution_drive_adapter_sqlite/mass::tests::late_receipts_require_the_exact_result_even_during_another_detection",
+      "revolution_drive_adapter_sqlite/mass::tests::only_a_surviving_maintenance_marker_stops_active_transfers",
+      "revolution_drive_adapter_sqlite/mass::tests::unavailable_notification_opens_only_for_the_current_missing_evidence",
+      "revolution_drive_adapter_sqlite/mass::tests::folder_receipt_follows_member_versions_even_within_one_second",
+      "file_operations/mass_alarm_denies_open_allocation_following_chunk_and_displaced_metadata"
     ],
     "gap": "Test reverse approval order and deliberate one-use mass incident release with active accounts. R8 and U3 require independent hold behavior in both approval orders."
   },
@@ -2652,7 +2817,18 @@
       "revolution_drive_adapter_sqlite/recovery::rp05_late_retention_deferral_retries_without_stranding_the_marker",
       "revolution_drive_adapter_sqlite/protection::tests::rp06_interrupted_migration_and_retention_images_are_protected_and_counted",
       "revolution_drive_adapter_sqlite/storage::rp05_migration_guards_trial_and_live_commits_and_preserves_a_sibling",
-      "revolution_drive_adapter_sqlite/checks::rp05_activation_protects_the_transaction_and_the_sibling_claim"
+      "revolution_drive_adapter_sqlite/checks::rp05_activation_protects_the_transaction_and_the_sibling_claim",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_evidence_and_emergency_marker_do_not_reopen",
+      "file_operations/queued_edit::process_alarm_between_claim_and_effect",
+      "revolution_drive_adapter_sqlite/mass::tests::lost_waiter_cannot_be_cleared_by_another_observer",
+      "revolution_drive_adapter_sqlite/mass::tests::incomplete_window_or_same_size_damage_vetoes_maintenance_and_effects",
+      "revolution_drive_adapter_sqlite/mass::tests::failed_receipt_publication_keeps_the_committed_result_and_stops_writes",
+      "revolution_drive_adapter_sqlite/mass::tests::observer_death_during_final_validation_never_grants_handoff",
+      "file_operations/mass_alarm_retains_unsent_stream_bytes_and_vetoes_edits",
+      "revolution_drive_adapter_sqlite/problems::tests::maintenance_and_failed_delivery_never_hide_or_release_the_incident",
+      "revolution_drive_adapter_sqlite/checks::legacy_alarm_and_manual_pause_outlive_sql_recovery_and_profile_replacement",
+      "revolution_drive_adapter_sqlite/mass::tests::only_a_surviving_maintenance_marker_stops_active_transfers",
+      "file_operations/mass_alarm_denies_open_allocation_following_chunk_and_displaced_metadata"
     ],
     "gap": "Exercise actual capacity recovery during independent pauses."
   },

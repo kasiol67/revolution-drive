@@ -78,7 +78,34 @@ enum MemberCheck {
     Provider,
 }
 
+type DiscoveryKey = (String, Option<String>, String);
+#[derive(Default)]
+pub(super) struct Discoveries(
+    HashMap<DiscoveryKey, (String, std::sync::Arc<crate::mass_changes::PlannedChange>)>,
+);
+impl Discoveries {
+    pub fn remember(
+        &mut self,
+        files: &[(crate::ports::MassFile, crate::ports::Change)],
+    ) -> Result<(), AppError> {
+        for (file, _) in files {
+            if let Some(plan) = &file.plan {
+                let key = (plan.action.clone(), plan.item.clone(), plan.to.clone());
+                let (drive, record) = self
+                    .0
+                    .entry(key)
+                    .or_insert_with(|| (file.drive.clone(), plan.clone()));
+                if *drive != file.drive || !std::sync::Arc::ptr_eq(record, plan) {
+                    return Err(AppError::Storage(PortError::isolation()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Executor<'a, A, C, D, F, T> {
+    pub discoveries: Discoveries,
     pub current_policy: &'a (dyn Fn() -> bool + Sync),
     pub reviewed: HashMap<DriveItemId, crate::ports::Reviewed>,
     pub active: Option<Operation>,
@@ -581,6 +608,7 @@ where
         }
         journal.dispatch(&op).map_err(AppError::Storage)?;
         self.active = Some(op);
+        journal.check().map_err(AppError::Storage)?;
         Ok(())
     }
 
@@ -605,7 +633,11 @@ where
             .or(parent)
             .and_then(|i| self.remote.get(i))
             .map(|w| w.drive.clone())
-            .or_else(|| saved.map(|s| s.selection.to_string()))
+            .or_else(|| {
+                saved
+                    .and_then(|s| self.remote.get(&s.selection))
+                    .map(|w| w.drive.clone())
+            })
             .ok_or_else(|| AppError::Storage(PortError::isolation()))?;
         let revision = if action == "create" {
             let meta = self.local_meta(path)?;
@@ -670,7 +702,26 @@ where
             version: None,
         };
         self.check_policy()?;
-        let op = journal.enqueue(intent).map_err(AppError::Storage)?;
+        let destination = if action == "move-local" {
+            id.and_then(|id| self.remote.get(id))
+                .map_or(path, |w| w.path.as_path())
+        } else {
+            path
+        };
+        let key = (
+            action.to_owned(),
+            id.map(ToString::to_string),
+            destination.to_string_lossy().into_owned(),
+        );
+        let op = if let Some((root, plan)) = self.discoveries.0.get(&key) {
+            if matches!(action, "create"|"update") && !matches!(&plan.local_source,Some((expected,md5)) if Some(expected)==source && intent.digest.as_ref()==Some(md5)){
+                return Err(AppError::Storage(PortError::isolation()));
+            }
+            journal.enqueue_observed(intent, root, plan)
+        } else {
+            journal.enqueue(intent)
+        }
+        .map_err(AppError::Storage)?;
         self.check_policy()?;
         if let Some(expected) = source
             && self.local_meta(path)? != *expected
@@ -774,6 +825,7 @@ where
         journal.dispatch(&op).map_err(AppError::Storage)?;
         let planned = op.planned.clone();
         self.active = Some(op);
+        journal.check().map_err(AppError::Storage)?;
         Ok(planned)
     }
 
@@ -1015,7 +1067,7 @@ where
         }
         let absolute = self.dir.join(&synced.path);
         self.begin("remove-local", Some(id), None, path, None)?;
-        match remove_local_copy(self.fs, &absolute, &synced) {
+        match remove_local_copy(self.fs, &absolute, &synced, self.store.journal()) {
             Ok(Removal::Removed) => self.report.removed += 1,
             Ok(Removal::KeptChanged | Removal::KeptNotEmpty) => {
                 self.hold(id, path);
@@ -1405,7 +1457,15 @@ where
         let selection = selection.ok_or_else(|| AppError::Storage(PortError::isolation()))?;
         let dest = self.dir.join(to);
         if let Some(parent) = dest.parent() {
-            self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
+            {
+                let _admission = self
+                    .store
+                    .journal()
+                    .map(|j| j.begin_effect())
+                    .transpose()
+                    .map_err(AppError::Storage)?;
+                self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
+            }
         }
         if self
             .fs
@@ -1436,7 +1496,15 @@ where
         };
         let rebuild = refresh.is_some();
         self.begin("move-local", Some(id), step_parent.as_ref(), to, refresh)?;
-        self.fs.rename(&source, &dest).map_err(AppError::Storage)?;
+        {
+            let _admission = self
+                .store
+                .journal()
+                .map(|j| j.begin_effect())
+                .transpose()
+                .map_err(AppError::Storage)?;
+            self.fs.rename(&source, &dest).map_err(AppError::Storage)?;
+        }
         if (before.is_dir && self.changed_member(from, to)?.is_some())
             || (verify_bytes && !self.safe_to_replace(id, &dest, Some(before))?)
             || self.local_meta(to)? != before
@@ -2332,7 +2400,15 @@ where
             return Ok(());
         }
         self.begin("mkdir-local", Some(id), Some(&w.selection), &w.path, None)?;
-        self.fs.create_new_dir(&dest).map_err(AppError::Storage)?;
+        {
+            let _admission = self
+                .store
+                .journal()
+                .map(|j| j.begin_effect())
+                .transpose()
+                .map_err(AppError::Storage)?;
+            self.fs.create_new_dir(&dest).map_err(AppError::Storage)?;
+        }
         self.folders.insert(w.path.clone(), id.clone());
         let meta = self.local_meta(&w.path)?;
         if !meta.is_dir || meta.inode == 0 || w.item.kind != ItemKind::Folder {
@@ -2548,6 +2624,53 @@ where
         self.check_review(id)
     }
 
+    fn begin_download(
+        &self,
+        row: &Wanted,
+        displaced: bool,
+    ) -> Result<Option<Box<dyn crate::ports::DownloadReceipt + '_>>, AppError> {
+        let Some(journal) = self.store.journal() else {
+            return Ok(None);
+        };
+        let id = &row.item.id;
+        let action = if displaced {
+            "update"
+        } else if self
+            .active
+            .as_ref()
+            .is_some_and(|op| op.intent.action == "move-local")
+        {
+            "move-local"
+        } else {
+            "download"
+        };
+        let key = (
+            action.to_owned(),
+            Some(id.to_string()),
+            row.path.to_string_lossy().into_owned(),
+        );
+        let plan = match self.discoveries.0.get(&key) {
+            Some((drive, plan)) if drive == &row.drive => Some(plan.as_ref()),
+            Some(_) => return Err(AppError::Storage(PortError::isolation())),
+            None => None,
+        };
+        self.check_policy()?;
+        journal
+            .begin_download(crate::ports::DownloadAttempt {
+                account: &self.account.id,
+                drive: &row.drive,
+                item: &row.item,
+                path: &row.path,
+                prior: self.state.get(id).map(SyncedItem::revision),
+                plan,
+                operation: self.active.as_ref().map(|op| op.id.as_str()),
+                review: self.reviewed.get(id).map(|d| d.evidence.as_str()),
+                displaced,
+            })
+            .map(Some)
+            .map_err(AppError::Storage)
+    }
+
     /// Keep a private, independently verified copy before any reviewed overwrite.
     async fn preserve_review(&self, id: &DriveItemId) -> Result<(), AppError> {
         use crate::ports::FileReader;
@@ -2634,15 +2757,20 @@ where
             .map_err(AppError::Storage)?;
         if !reuse {
             let copy_error = |e| AppError::Storage(journal.copy_error(&target, size, e));
-            let mut out = self.fs.begin_write(&target).await.map_err(copy_error)?;
+            let mut out = self
+                .fs
+                .begin_staged(&target, Some(journal))
+                .await
+                .map_err(copy_error)?;
             {
                 // Allocate or register the entire outstanding copy under
                 // the device lock. Never retain that lock during transfer.
-                let permit = journal.displaced_capacity(size).map_err(copy_error)?;
-                out.reserve_copy(permit, size, None).map_err(copy_error)?;
+                out.allocate(|| journal.displaced_capacity(size), size, None)
+                    .map_err(copy_error)?;
             }
             drop(journal.displaced_capacity(0).map_err(copy_error)?);
             if decision.effect == "local" {
+                let receipt = self.begin_download(row, true)?;
                 self.drive
                     .download(&token, id, &mut out)
                     .await
@@ -2653,6 +2781,11 @@ where
                             AppError::Drive(e)
                         }
                     })?;
+                let checked =
+                    (out.written() == size && out.md5_hex() == digest).then(|| digest.clone());
+                if let Some(receipt) = receipt {
+                    receipt.finish(checked).map_err(AppError::Storage)?;
+                }
             } else {
                 let mut reader = self.fs.open_read(&local).await.map_err(AppError::Storage)?;
                 let mut buf = vec![0; 65536];
@@ -2668,9 +2801,10 @@ where
                 return Err(invalid());
             }
             self.fs
-                .commit_checked(out, modified, || {
+                .publish_staged(out, modified, || {
                     journal.check()?;
-                    journal.displaced_capacity(0).map(drop)
+                    drop(journal.displaced_capacity(0)?);
+                    journal.begin_effect().map(Some)
                 })
                 .await
                 .map_err(copy_error)?;
@@ -2721,12 +2855,19 @@ where
             {
                 return Err(invalid());
             }
+            let evidence =
+                std::sync::Arc::new(crate::mass_changes::PlannedChange::intent(&publication));
             journal
                 .observe(
                     &self.account.id,
                     &[(
-                        crate::ports::MassFile::copy(&row.drive, id, &decision.evidence)
-                            .map_err(AppError::Storage)?,
+                        {
+                            let mut file =
+                                crate::ports::MassFile::copy(&row.drive, id, &decision.evidence)
+                                    .map_err(AppError::Storage)?;
+                            file.plan = Some(evidence.clone());
+                            file
+                        },
                         crate::ports::Change::Addition,
                     )],
                 )
@@ -2755,11 +2896,12 @@ where
                 .await
                 .map_err(AppError::Storage)?;
             let sibling_error = |e| AppError::Storage(journal.copy_error(&sibling, size, e));
-            let mut out = self.fs.begin_write(&sibling).await.map_err(sibling_error)?;
-            let permit = journal
-                .destination_capacity(&sibling, size)
+            let mut out = self
+                .fs
+                .begin_staged(&sibling, Some(journal))
+                .await
                 .map_err(sibling_error)?;
-            out.reserve_copy(permit, size, None)
+            out.allocate(|| journal.destination_capacity(&sibling, size), size, None)
                 .map_err(sibling_error)?;
             drop(
                 journal
@@ -2779,17 +2921,20 @@ where
             }
             self.review_version(id).await?;
             self.review_copy_target(id, &digest).await?;
-            let op = journal.enqueue(publication).map_err(AppError::Storage)?;
+            let op = journal
+                .enqueue_observed(publication, &row.drive, &evidence)
+                .map_err(AppError::Storage)?;
             journal.dispatch(&op).map_err(AppError::Storage)?;
             let result = self
                 .fs
-                .commit_checked(out, modified, || {
+                .publish_staged(out, modified, || {
                     journal.check()?;
                     drop(journal.destination_capacity(&sibling, 0)?);
                     if self.fs.metadata(&sibling)?.is_some() {
                         return Err(PortError::isolation());
                     }
-                    self.check_review(id).map_err(|_| PortError::isolation())
+                    self.check_review(id).map_err(|_| PortError::isolation())?;
+                    journal.begin_effect().map(Some)
                 })
                 .await
                 .map_err(sibling_error);
@@ -2882,7 +3027,15 @@ where
             ))));
         }
         if let Some(parent) = path.parent() {
-            self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
+            {
+                let _admission = self
+                    .store
+                    .journal()
+                    .map(|j| j.begin_effect())
+                    .transpose()
+                    .map_err(AppError::Storage)?;
+                self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
+            }
         }
         // An ordinary download and a reviewed replacement use the same
         // physical device. Neither may bypass its reservations or holds.
@@ -2908,13 +3061,14 @@ where
             None => e,
         };
         let download_error = |e| AppError::Storage(record_failure(e));
-        let mut writer = self.fs.begin_write(&path).await.map_err(download_error)?;
+        let mut writer = self
+            .fs
+            .begin_staged(&path, self.store.journal())
+            .await
+            .map_err(download_error)?;
         if let Some((journal, size)) = reservation {
-            let permit = journal
-                .destination_capacity(&path, size)
-                .map_err(download_error)?;
             writer
-                .reserve_copy(permit, size, existing)
+                .allocate(|| journal.destination_capacity(&path, size), size, existing)
                 .map_err(download_error)?;
             drop(
                 journal
@@ -2938,6 +3092,7 @@ where
             }
             ItemKind::File { md5, size } => {
                 let token = self.tokens.access_token(self.account).await?;
+                let receipt = self.begin_download(&w, false)?;
                 self.drive
                     .download(&token, id, &mut writer)
                     .await
@@ -2948,15 +3103,21 @@ where
                             AppError::Drive(e)
                         }
                     })?;
-                if writer.written() != *size
-                    || self.drive.item(&token, id).await.map_err(AppError::Drive)? != w.item
-                {
+                let matching = writer.written() == *size
+                    && self.drive.item(&token, id).await.map_err(AppError::Drive)? == w.item;
+                let digest = writer.md5_hex();
+                let checksum = md5
+                    .as_ref()
+                    .is_none_or(|expected| expected.is_empty() || *expected == digest);
+                if let Some(receipt) = receipt {
+                    receipt
+                        .finish((matching && checksum).then_some(digest))
+                        .map_err(AppError::Storage)?;
+                }
+                if !matching {
                     return Err(AppError::Drive(PortError::isolation()));
                 }
-                if let Some(expected) = md5
-                    && !expected.is_empty()
-                    && writer.md5_hex() != *expected
-                {
+                if !checksum {
                     return Err(AppError::Drive(PortError::new(
                         "downloaded content does not match its checksum",
                     )));
@@ -2982,7 +3143,7 @@ where
         let expected_len = writer.written();
         let meta = self
             .fs
-            .commit_checked(writer, w.item.modified, || {
+            .publish_staged(writer, w.item.modified, || {
                 if let Some(source) = moved {
                     self.check_policy().map_err(|_| PortError::isolation())?;
                     if self
@@ -3006,7 +3167,7 @@ where
                 if let Some((journal, _)) = reservation {
                     drop(journal.destination_capacity(&path, 0)?);
                 }
-                Ok(())
+                self.store.journal().map(|j| j.begin_effect()).transpose()
             })
             .await
             .map_err(download_error)?;
@@ -3503,6 +3664,158 @@ fn provider_descendants(
     descendants
 }
 
+fn provider_version(item: &DriveItem) -> String {
+    let content = match &item.kind {
+        ItemKind::GoogleDoc { url } => shortcut_digest(&item.name, url),
+        ItemKind::File { size, md5 } => format!("{size}/{md5:?}"),
+        ItemKind::Folder => "folder".into(),
+        _ => "other".into(),
+    };
+    format!(
+        "{:?}/{:?}/{:?}/{}",
+        item.parents, item.name, item.modified, content
+    )
+}
+
+fn describe(
+    op: &Op,
+    saved: Option<&SyncedItem>,
+    wanted: Option<&Wanted>,
+    plan: &super::plan::Plan,
+    dir: &Path,
+    fs: &impl LocalFileSystem,
+    moves: &[(&Path, &Path)],
+) -> crate::mass_changes::PlannedChange {
+    let (action, incoming) = match op {
+        Op::Trash(_) => ("trash", false),
+        Op::UploadNew { .. } => ("create", false),
+        Op::UploadUpdate { .. } => ("update", false),
+        Op::MoveRemote { .. } => ("move", false),
+        Op::MoveLocal { .. } => ("move-local", true),
+        Op::RemoveLocal { .. } => ("remove-local", true),
+        Op::MakeLocalDir(_) => ("mkdir-local", true),
+        Op::MakeRemoteDir { .. } => ("mkdir", false),
+        Op::Download(_) | Op::DownloadMissing(_) | Op::DownloadOrAdopt(_) => ("download", true),
+        _ => ("held", false),
+    };
+    // A swap's first local leg can target a private temporary name.
+    // The logical operation ends at the provider's final projection.
+    let path = match op {
+        Op::MoveLocal { .. } => wanted.map(|w| w.path.clone()),
+        _ => op_path(op, &plan.remote),
+    }
+    .unwrap_or_default();
+    let physical = |mut projected: PathBuf| {
+        for &(old, new) in moves.iter().rev() {
+            projected = replace_prefix(&projected, new, old);
+        }
+        projected
+    };
+    let from = match op {
+        Op::MoveLocal { from, .. } => physical(from.clone()),
+        Op::UploadNew { .. } | Op::UploadUpdate { .. } => physical(path.clone()),
+        // Only a projected path can be reversed. A saved mapping is
+        // historical and may now belong to the opposite side of a swap.
+        Op::Download(id) | Op::DownloadOrAdopt(id) | Op::RemoveLocal { id, .. } => plan
+            .move_sources
+            .get(id)
+            .filter(|s| s.scanned.is_some())
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| saved.map_or_else(|| physical(path.clone()), |s| s.path.clone())),
+        _ => saved.map_or_else(|| path.clone(), |s| s.path.clone()),
+    };
+    let prior = saved.map_or_else(|| "unmapped".into(), SyncedItem::revision);
+    let remote = wanted.map_or_else(|| "absent".into(), |w| provider_version(&w.item));
+    let mut complete = true;
+    let mut local_source = None;
+    let local = match op {
+        Op::UploadNew { source, .. } | Op::UploadUpdate { source, .. } => {
+            // A missing physical source is evidence of uncertainty. Execution
+            // still has to revalidate the file after any preceding moves.
+            let physical = dir.join(&from);
+            let digest = fs.cleanup_digest(&physical).ok();
+            complete = digest.as_ref().is_some_and(|s| !s.is_empty());
+            local_source = digest.clone().map(|bytes| (*source, bytes));
+            format!("{source:?}/{digest:?}/{prior}")
+        }
+        _ => prior,
+    };
+    let publishing = matches!(
+        op,
+        Op::UploadNew { .. } | Op::MoveRemote { .. } | Op::MakeRemoteDir { .. }
+    );
+    let parent = if publishing {
+        path.parent().and_then(|dir| {
+            plan.ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::MoveRemote { id, to }
+                        if to == dir
+                            && plan
+                                .remote
+                                .get(id)
+                                .is_some_and(|w| w.item.kind == ItemKind::Folder) =>
+                    {
+                        Some(id.to_string())
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    plan.remote
+                        .values()
+                        .find(|w| w.item.kind == ItemKind::Folder && w.path == dir)
+                        .map(|w| w.item.id.to_string())
+                })
+        })
+    } else {
+        wanted.and_then(|w| match w.item.parents.as_slice() {
+            [only] => Some(only.to_string()),
+            _ => None,
+        })
+    };
+    let local_parent = if publishing && parent.is_none() {
+        plan.ops.iter().find_map(|op| match op {
+            Op::MakeRemoteDir {
+                path: dir, source, ..
+            } if path.parent() == Some(dir.as_path()) && source.is_dir && source.inode != 0 => {
+                Some((source.device, source.inode))
+            }
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let name = if publishing {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| wanted.map_or_else(|| s.to_owned(), |w| drive_name(s, &w.item.kind)))
+    } else {
+        wanted.map(|w| w.item.name.clone())
+    };
+    let (source, target) = if incoming {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    crate::mass_changes::PlannedChange {
+        origin: None,
+        members: None,
+        local_parent,
+        local_source,
+        manifest: None,
+        complete: complete && (!publishing || parent.is_some() || local_parent.is_some()),
+        action: action.into(),
+        incoming,
+        item: op_item(op).map(ToString::to_string),
+        parent,
+        from: from.to_string_lossy().into_owned(),
+        to: path.to_string_lossy().into_owned(),
+        source,
+        target,
+        name,
+    }
+}
+
 /// Observe the complete available Mirror batch before the independent deletion prompt.
 pub(super) async fn observe(
     fs: &impl LocalFileSystem,
@@ -3529,7 +3842,7 @@ pub(super) async fn observe(
     let mut changes = Vec::new();
     let mut local_moves: Vec<(&Path, &Path)> = Vec::new();
     let mut moved = HashSet::new();
-    let mut shortcuts = HashSet::new();
+    let mut shortcuts = HashMap::new();
     for op in &plan.ops {
         let saved = op_item(op).and_then(|id| state.get(id));
         if matches!(op, Op::UploadUpdate { .. })
@@ -3558,6 +3871,41 @@ pub(super) async fn observe(
                 continue;
             }
         }
+        let wanted = op_item(op).and_then(|id| plan.remote.get(id));
+        let planned = std::sync::Arc::new(describe(op, saved, wanted, plan, dir, fs, &local_moves));
+        let mut emit = |(mut file, kind): (MassFile, Change)| {
+            if file.namespace == "item" {
+                let key = DriveItemId::new(file.identity.clone());
+                let prior = state.get(&key);
+                let current = plan.remote.get(&key);
+                file.member = prior.map(|s| (s.path.to_string_lossy().into_owned(), s.revision()));
+                file.provider = current.map(|w| {
+                    (
+                        w.path.to_string_lossy().into_owned(),
+                        provider_version(&w.item),
+                    )
+                });
+                file.folder = current
+                    .and_then(|w| match w.item.parents.as_slice() {
+                        [parent] => Some(parent.to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        prior
+                            .and_then(|s| s.path.parent())
+                            .and_then(|dir| {
+                                state
+                                    .values()
+                                    .find(|s| s.kind == SyncedKind::Folder && s.path == dir)
+                            })
+                            .map(|s| s.id.to_string())
+                    });
+            } else {
+                file.folder = planned.parent.clone();
+            }
+            file.plan = Some(planned.clone());
+            changes.push((file, kind));
+        };
         let kind = match op {
             Op::UploadNew {
                 selection,
@@ -3568,9 +3916,9 @@ pub(super) async fn observe(
                     .map_err(AppError::Storage)?;
                 // A local file can travel in a folder before its create.
                 if local_moves.iter().any(|(_, to)| path.starts_with(to)) {
-                    changes.push((key.clone(), Change::Move));
+                    emit((key.clone(), Change::Move));
                 }
-                changes.push((key, Change::Addition));
+                emit((key, Change::Addition));
                 continue;
             }
             Op::UploadUpdate { .. } => Change::Replacement,
@@ -3588,7 +3936,15 @@ pub(super) async fn observe(
                 let prior = saved.ok_or_else(invalid)?;
                 let wanted = plan.remote.get(id).ok_or_else(invalid)?;
                 let missing = matches!(op, Op::DownloadMissing(_));
-                let rebuilt = shortcuts.contains(id);
+                let rebuilt = shortcuts.contains_key(id);
+                // Both the removal and the final regenerated shortcut are
+                // evidence for a single movement, never two renamed files.
+                if let Some(kind) = shortcuts.get(id) {
+                    emit((
+                        MassFile::item(&wanted.drive, id).map_err(AppError::Storage)?,
+                        *kind,
+                    ));
+                }
                 // Recreating missing bytes or rebuilding a shortcut after a
                 // move is not itself proof of a separate content change.
                 let replacement =
@@ -3602,7 +3958,7 @@ pub(super) async fn observe(
                 if relocated || (prior.kind == SyncedKind::GoogleDoc && !rebuilt) {
                     let movement = history.local_movement(&prior.path, wanted, saved)?;
                     if movement != Change::Move || relocated {
-                        changes.push((
+                        emit((
                             MassFile::item(&wanted.drive, id).map_err(AppError::Storage)?,
                             movement,
                         ));
@@ -3630,8 +3986,9 @@ pub(super) async fn observe(
             {
                 // Mirror rebuilds an HTML shortcut when a native document moves.
                 let wanted = &plan.remote[id];
-                shortcuts.insert(id);
-                history.local_movement(path, wanted, saved)?
+                let movement = history.local_movement(path, wanted, saved)?;
+                shortcuts.insert(id, movement);
+                movement
             }
             Op::Trash(_) | Op::RemoveLocal { .. } => Change::Deletion,
             Op::MoveRemote { id, to } => {
@@ -3652,7 +4009,7 @@ pub(super) async fn observe(
                     && prior.kind == SyncedKind::GoogleDoc
                     && super::plan::remote_changed(prior, &wanted.item)
                 {
-                    changes.push((
+                    emit((
                         MassFile::item(&wanted.drive, id).map_err(AppError::Storage)?,
                         Change::Replacement,
                     ));
@@ -3673,7 +4030,7 @@ pub(super) async fn observe(
                 for child in provider_descendants(&plan.remote, id) {
                     let w = &plan.remote[&child];
                     if w.item.kind != ItemKind::Folder {
-                        changes.push((
+                        emit((
                             MassFile::item(&w.drive, &child).map_err(AppError::Storage)?,
                             Change::Move,
                         ));
@@ -3693,7 +4050,7 @@ pub(super) async fn observe(
                         path = replace_prefix(&path, old, new);
                     }
                     if path.starts_with(from) {
-                        changes.push((
+                        emit((
                             MassFile::item(drive(child)?, child).map_err(AppError::Storage)?,
                             Change::Move,
                         ));
@@ -3709,14 +4066,21 @@ pub(super) async fn observe(
                 .values()
                 .filter(|s| s.kind != SyncedKind::Folder && s.path.starts_with(&item.path))
             {
-                changes.push((
+                emit((
                     MassFile::item(root, &child.id).map_err(AppError::Storage)?,
                     effect,
                 ));
             }
         } else {
-            changes.push((MassFile::item(root, id).map_err(AppError::Storage)?, kind));
+            emit((MassFile::item(root, id).map_err(AppError::Storage)?, kind));
         }
+    }
+    // Each planner step emits adjacent rows, even when one member
+    // contributes several categories. Commit to their versions once.
+    for rows in changes.chunk_by_mut(|(x,_),(y,_)|matches!((&x.plan,&y.plan),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b))){
+        let Some(plan)=rows[0].0.plan.as_deref() else{return Err(invalid())};
+        let group=std::sync::Arc::new(plan.clone().with_members(rows));
+        for (file,_) in rows{file.plan=Some(group.clone());}
     }
     Ok(changes)
 }

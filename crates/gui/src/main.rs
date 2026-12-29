@@ -114,12 +114,19 @@ fn activate(app: &adw::Application, hidden: bool) {
             if revolution_drive_composition::recovery::Session::available()
                 || revolution_drive_composition::recovery::Session::needs_setup() =>
         {
-            return show_review(&window, &i18n, &message, None);
+            show_review(&window, &i18n, &message, None);
+            if let Some(warning) = LocalServices::incident_warning(&i18n, None) {
+                show_incident(app, &i18n, &warning);
+                notifications::startup_incident(app, &i18n);
+                tray::incident(app, i18n);
+            }
+            return;
         }
         Err(message) => {
             if let Some(warning) = LocalServices::incident_warning(&i18n, None) {
                 window.close();
                 show_incident(app, &i18n, &warning);
+                notifications::startup_incident(app, &i18n);
                 tray::incident(app, i18n);
             } else if hidden {
                 window.close();
@@ -444,20 +451,19 @@ fn incident_details(lang: &Localizer, message: &str) -> gtk::Expander {
 }
 
 fn show_incident(app: &adw::Application, lang: &Localizer, message: &str) {
-    if let Some(window) = app
+    let window = app
         .windows()
         .into_iter()
         .find(|w| w.widget_name() == "mass-incident")
-    {
-        window.present();
-        return;
-    }
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title(lang.tr("app-name"))
-        .default_width(510)
-        .default_height(420)
-        .build();
+        .and_then(|w| w.downcast::<adw::ApplicationWindow>().ok())
+        .unwrap_or_else(|| {
+            adw::ApplicationWindow::builder()
+                .application(app)
+                .title(lang.tr("app-name"))
+                .default_width(510)
+                .default_height(420)
+                .build()
+        });
     window.set_widget_name("mass-incident");
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     actions.append(&diagnostics::button(lang));
@@ -1197,6 +1203,11 @@ fn mass_details_wrap_without_an_approval_action() {
         return;
     }
     adw::init().unwrap();
+    let app = adw::Application::builder()
+        .application_id(crate::APP_ID)
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
     for tag in ["en-US", "pl", "es", "pt-BR"] {
         let lang = Localizer::new(tag);
         let message = format!(
@@ -1214,5 +1225,15 @@ fn mass_details_wrap_without_an_approval_action() {
         let label = details.child().unwrap().downcast::<gtk::Label>().unwrap();
         assert!(label.wraps() && !label.uses_markup());
         assert_eq!(label.text().as_str(), message);
+        show_incident(&app, &lang, &message);
+        show_incident(&app, &lang, &lang.tr("mass-unavailable"));
+        assert_eq!(app.windows().len(), 1);
+        let window = app.windows().remove(0);
+        assert!(window.is_visible());
+        window.close();
+        assert!(app.windows().is_empty());
+        show_incident(&app, &lang, &message);
+        assert_eq!(app.windows().len(), 1);
+        app.windows().remove(0).close();
     }
 }

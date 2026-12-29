@@ -18,6 +18,7 @@ pub(crate) fn remove_local_copy<F: LocalFileSystem>(
     fs: &F,
     path: &Path,
     synced: &SyncedItem,
+    journal: Option<&dyn crate::ports::Journal>,
 ) -> Result<Removal, PortError> {
     Ok(match (synced.kind, fs.metadata(path)?) {
         (_, None) => Removal::Absent,
@@ -29,6 +30,7 @@ pub(crate) fn remove_local_copy<F: LocalFileSystem>(
             Removal::KeptChanged
         }
         (SyncedKind::Folder, Some(meta)) => {
+            let _admission = journal.map(|j| j.begin_effect()).transpose()?;
             if fs.remove_verified(path, &meta, None)? {
                 Removal::Removed
             } else {
@@ -46,6 +48,7 @@ pub(crate) fn remove_local_copy<F: LocalFileSystem>(
             {
                 return Ok(Removal::KeptChanged);
             }
+            let _admission = journal.map(|j| j.begin_effect()).transpose()?;
             if fs.remove_verified(path, &meta, Some(expected))? {
                 Removal::Removed
             } else {

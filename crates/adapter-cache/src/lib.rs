@@ -18,6 +18,7 @@ use rustix::fs::{Mode, OFlags, mkdirat, openat};
 type Pin = (AccountId, DriveItemId, String);
 
 pub struct DiskBlockCache {
+    journal: Option<std::sync::Arc<dyn revolution_drive_application::ports::Journal>>,
     root: File,
     limit: AtomicU64,
     used: AtomicU64,
@@ -88,6 +89,7 @@ impl DiskBlockCache {
         let root = directory(File::open("/").map_err(PortError::new)?, relative, true)
             .map_err(PortError::new)?;
         let cache = Self {
+            journal: None,
             root,
             limit: AtomicU64::new(limit),
             used: AtomicU64::new(0),
@@ -98,6 +100,22 @@ impl DiskBlockCache {
         // populate later. Only a complete pin discovery authorizes eviction.
         cache.usage();
         Ok(cache)
+    }
+
+    pub fn with_journal(
+        mut self,
+        journal: std::sync::Arc<dyn revolution_drive_application::ports::Journal>,
+    ) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    fn admission(&self) -> io::Result<Option<Box<dyn Send + Sync>>> {
+        self.journal
+            .as_ref()
+            .map(|j| j.begin_effect())
+            .transpose()
+            .map_err(|_| io::Error::other("cache.paused"))
     }
 
     pub fn limit(&self) -> u64 {
@@ -192,6 +210,7 @@ impl DiskBlockCache {
     fn remove(&self, path: &Path) -> io::Result<()> {
         let (_dir, leaf) = self.parent(path, false)?;
         let _block = open_block(&leaf)?;
+        let _admission = self.admission()?;
         fs::remove_file(leaf)
     }
 
@@ -241,6 +260,7 @@ impl DiskBlockCache {
     }
 
     fn store(&self, key: &BlockKey, data: &[u8]) -> io::Result<u64> {
+        let staging = self.admission()?;
         let (dir, path) = self.parent(&self.path(key), true)?;
         let previous = match open_block(&path) {
             Ok(file) => file.metadata()?.len(),
@@ -250,6 +270,9 @@ impl DiskBlockCache {
         let mut tmp = tempfile::NamedTempFile::new_in(pinned_path(&dir))?;
         tmp.write_all(data)?;
         tmp.as_file().sync_all()?;
+        // Never reuse admission for staging as permission to publish.
+        drop(staging);
+        let _admission = self.admission()?;
         tmp.persist(path).map_err(|e| e.error)?;
         Ok(previous)
     }
@@ -261,7 +284,9 @@ impl BlockCache for DiskBlockCache {
             Ok(mut file) => {
                 let mut data = Vec::new();
                 file.read_to_end(&mut data).map_err(PortError::new)?;
-                let _ = file.set_modified(SystemTime::now());
+                if let Ok(_admission) = self.admission() {
+                    let _ = file.set_modified(SystemTime::now());
+                }
                 Ok(Some(data))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),

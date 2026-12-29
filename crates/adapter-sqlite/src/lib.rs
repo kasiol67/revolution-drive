@@ -11,6 +11,7 @@ mod drive_index;
 mod generation;
 pub use generation::RecoveryLimits;
 mod journal;
+mod mass;
 pub mod problems;
 pub use journal::UploadStatus;
 mod profile;
@@ -76,12 +77,36 @@ impl SqliteSyncState {
         claim: bool,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
-        self.publish_checked(technical, claim, None, |tx, _| f(tx))
+        self.publish_checked(technical, claim, None, None, |tx, _| f(tx))
     }
     fn publish_checked<T>(
         &self,
         technical: bool,
         claim: bool,
+        receipt: Option<mass::Event<'_>>,
+        manual: Option<(&revolution_drive_application::ports::Operation, i64)>,
+        f: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &mut Option<revolution_drive_application::mass_changes::ConfirmedAddition>,
+        ) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
+        let result = self.publish_active(technical, claim, receipt, manual, f);
+        if result.is_err()
+            && let Some(event @ (mass::Event::Phase(..) | mass::Event::Result(..))) = receipt
+        {
+            // The incident recorder never confirms SQL, issues a new claim
+            // or turns the blocked caller's result into permission to continue.
+            if self.capture_late(event).is_err() {
+                self.lease.hold_failed_storage();
+            }
+        }
+        result
+    }
+    fn publish_active<T>(
+        &self,
+        technical: bool,
+        claim: bool,
+        receipt: Option<mass::Event<'_>>,
         manual: Option<(&revolution_drive_application::ports::Operation, i64)>,
         f: impl FnOnce(
             &rusqlite::Transaction<'_>,
@@ -126,6 +151,16 @@ impl SqliteSyncState {
         let mut addition = None;
         let result = f(&tx, &mut addition).map_err(PortError::new)?;
         self.lease.check().map_err(|_| PortError::isolation())?;
+        let confirmed = receipt
+            .map(|event| mass::prepare_receipt(&self.lease.root, &profile, &tx, event))
+            .transpose()
+            .map_err(PortError::new)?
+            .flatten();
+        let publish_evidence =
+            confirmed.is_some() || (addition.is_some() && !profile.observations.is_empty());
+        if publish_evidence {
+            mass::reserve(&self.lease.root, &profile).map_err(PortError::new)?;
+        }
         segments::commit(
             tx,
             &self.lease.root,
@@ -135,6 +170,18 @@ impl SqliteSyncState {
             addition,
         )
         .map_err(PortError::new)?;
+        if publish_evidence {
+            let publication = match confirmed {
+                Some(work) => mass::receipt(&self.lease.root, &mut profile, work),
+                None => mass::reseal(&self.lease.root, &profile),
+            };
+            if publication.is_err() {
+                // SQL and the journal are committed. The spent witness blocks
+                // all subsequent writes, even if the fallback marker fails.
+                self.lease.hold_failed_storage();
+                return Ok(result);
+            }
+        }
         // A post-commit protection fault must stop new effects without
         // changing an already durable confirmation into a failed transfer.
         if !claim

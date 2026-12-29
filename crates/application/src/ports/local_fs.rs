@@ -61,6 +61,37 @@ pub trait FileWriter: Send {
     fn md5_hex(&self) -> String;
 }
 
+/// The transport only sees a FileWriter. Each chunk obtains its own local
+/// grant after it arrives. No grant spans a remote read or a retry wait.
+pub struct StagedWriter<'a, W> {
+    inner: W,
+    journal: Option<&'a dyn super::Journal>,
+}
+impl<W: FileWriter> StagedWriter<'_, W> {
+    /// Take installation admission before the device lease. Reversing this
+    /// order could make the capacity check wait for its own reservation.
+    pub fn allocate(
+        &mut self,
+        capacity: impl FnOnce() -> Result<Box<dyn super::CopyCapacity>, PortError>,
+        len: u64,
+        expected: Option<LocalMetadata>,
+    ) -> Result<(), PortError> {
+        let _admission = self.journal.map(|j| j.begin_effect()).transpose()?;
+        self.inner.reserve_copy(capacity()?, len, expected)
+    }
+}
+impl<W: FileWriter> FileWriter for StagedWriter<'_, W> {
+    fn written(&self) -> u64 {
+        self.inner.written()
+    }
+    fn md5_hex(&self) -> String {
+        self.inner.md5_hex()
+    }
+    async fn write(&mut self, chunk: &[u8]) -> Result<(), PortError> {
+        let _admission = self.journal.map(|j| j.begin_effect()).transpose()?;
+        self.inner.write(chunk).await
+    }
+}
 /// The local side of the sync. Paths are absolute.
 pub trait LocalFileSystem: Sync {
     /// Validate private, account-bound Stream metadata without starting a mount.
@@ -98,6 +129,29 @@ pub trait LocalFileSystem: Sync {
         path: &Path,
     ) -> impl Future<Output = Result<Self::Writer, PortError>> + Send;
 
+    fn begin_staged<'j>(
+        &self,
+        path: &Path,
+        journal: Option<&'j dyn super::Journal>,
+    ) -> impl Future<Output = Result<StagedWriter<'j, Self::Writer>, PortError>> + Send {
+        async move {
+            let _admission = journal.map(|j| j.begin_effect()).transpose()?;
+            Ok(StagedWriter {
+                inner: self.begin_write(path).await?,
+                journal,
+            })
+        }
+    }
+
+    fn publish_staged(
+        &self,
+        writer: StagedWriter<'_, Self::Writer>,
+        modified: SystemTime,
+        check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
+    ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
+        self.finish_write(writer.inner, modified, writer.journal, check)
+    }
+
     /// Moves the written content into place (replacing any file there) and
     /// sets its modification time.
     fn commit(
@@ -105,7 +159,7 @@ pub trait LocalFileSystem: Sync {
         writer: Self::Writer,
         modified: SystemTime,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
-        self.commit_checked(writer, modified, || Ok(()))
+        self.commit_checked(writer, modified, || Ok(None))
     }
 
     /// Revalidate the original bytes and dispatch permission after all slow
@@ -114,7 +168,16 @@ pub trait LocalFileSystem: Sync {
         &self,
         writer: Self::Writer,
         modified: SystemTime,
-        check: impl FnOnce() -> Result<(), PortError> + Send,
+        check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
+    ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
+        self.finish_write(writer, modified, None, check)
+    }
+    fn finish_write(
+        &self,
+        writer: Self::Writer,
+        modified: SystemTime,
+        journal: Option<&dyn super::Journal>,
+        check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send;
 
     /// Verify a local copy just before synchronous cleanup.

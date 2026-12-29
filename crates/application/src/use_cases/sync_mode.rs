@@ -102,7 +102,7 @@ where
             SyncMode::Stream => {
                 self.fs.ensure_unmounted(&dir).map_err(AppError::Storage)?;
                 change.removed = self.remove_mirrored_copies(account, &dir)?;
-                prune_empty_dirs(self.fs, &dir)?;
+                prune_empty_dirs(self.fs, &dir, self.state.journal())?;
                 let leftovers = self.fs.metadata(&dir).map_err(AppError::Storage)?.is_some()
                     && !self
                         .fs
@@ -111,7 +111,15 @@ where
                         .is_empty();
                 if leftovers {
                     let kept = self.free_sibling(&dir, kept_label)?;
-                    self.fs.rename(&dir, &kept).map_err(AppError::Storage)?;
+                    {
+                        let _admission = self
+                            .state
+                            .journal()
+                            .map(|j| j.begin_effect())
+                            .transpose()
+                            .map_err(AppError::Storage)?;
+                        self.fs.rename(&dir, &kept).map_err(AppError::Storage)?;
+                    }
                     change.kept_folder = Some(kept);
                 }
                 settings.selections.remove(&account.id);
@@ -125,7 +133,15 @@ where
             }
         }
         settings.set_mode(&account.id, mode);
-        self.settings.save(&settings).map_err(AppError::Storage)?;
+        {
+            let _admission = self
+                .state
+                .journal()
+                .map(|j| j.begin_effect())
+                .transpose()
+                .map_err(AppError::Storage)?;
+            self.settings.save(&settings).map_err(AppError::Storage)?;
+        }
         Ok(change)
     }
 
@@ -140,8 +156,9 @@ where
             self.state
                 .check_cleanup(&account.id)
                 .map_err(AppError::Storage)?;
-            if let Removal::Removed = remove_local_copy(self.fs, &dir.join(&item.path), &item)
-                .map_err(AppError::Storage)?
+            if let Removal::Removed =
+                remove_local_copy(self.fs, &dir.join(&item.path), &item, self.state.journal())
+                    .map_err(AppError::Storage)?
             {
                 removed += 1;
             }
@@ -179,7 +196,11 @@ where
 }
 
 /// Removes folders under `dir` that hold nothing but other empty folders.
-fn prune_empty_dirs<F: LocalFileSystem>(fs: &F, dir: &Path) -> Result<(), AppError> {
+fn prune_empty_dirs<F: LocalFileSystem>(
+    fs: &F,
+    dir: &Path,
+    journal: Option<&dyn crate::ports::Journal>,
+) -> Result<(), AppError> {
     if !fs
         .metadata(dir)
         .map_err(AppError::Storage)?
@@ -190,7 +211,11 @@ fn prune_empty_dirs<F: LocalFileSystem>(fs: &F, dir: &Path) -> Result<(), AppErr
     for entry in fs.list_dir(dir).map_err(AppError::Storage)? {
         if entry.metadata.is_dir {
             let child = dir.join(&entry.name);
-            prune_empty_dirs(fs, &child)?;
+            prune_empty_dirs(fs, &child, journal)?;
+            let _admission = journal
+                .map(|j| j.begin_effect())
+                .transpose()
+                .map_err(AppError::Storage)?;
             fs.remove_dir_if_empty(&child).map_err(AppError::Storage)?;
         }
     }

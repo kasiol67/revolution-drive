@@ -2,6 +2,10 @@
 
 mod auth;
 mod client_config;
+#[cfg(test)]
+#[macro_use]
+#[path = "../../adapter-sqlite/src/test_volume.rs"]
+mod test_volume;
 mod drive;
 
 pub use auth::{CallbackPage, GoogleAuthenticator, GooglePendingAuthorization};

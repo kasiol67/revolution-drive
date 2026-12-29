@@ -348,6 +348,7 @@ fn replaced_file_stops_dispatch_and_interrupted_upgrade_resumes() {
         initialized: false,
         fresh: false,
         had_index: false,
+        activity: None,
         mass_paused: false,
         observations: Vec::new(),
         mass_summary: None,
@@ -446,25 +447,29 @@ fn historical_counts_survive_expiry_but_incomplete_evidence_stays_unknown() {
     use revolution_drive_application::mass_changes::{Change, Counts, MassStatus, evaluate};
     let temp = tempdir().unwrap();
     let root = temp.path();
-    drop(Profile::initialize(root).unwrap());
+    let state = Profile::initialize(root).unwrap().0;
     let path = root.join("installation.json");
-    let mut record: profile::Installation = storage::read(&path).unwrap();
     let owner = AccountId::new("one");
-    record
-        .observe(&owner, &[(observed_file("drive", 1), Change::Deletion)], 1)
+    state
+        .observe_at(
+            &owner,
+            &[(observed_file("drive", 1), Change::Deletion)],
+            Some(1),
+        )
         .unwrap();
     let mut batch: Vec<_> = (0..99)
         .map(|i| (observed_file("drive", i), Change::Rename))
         .collect();
     batch.push((observed_file("drive", 99), Change::Extension));
-    record.observe(&owner, &batch, 32).unwrap();
+    assert!(state.observe_at(&owner, &batch, Some(32)).is_err());
+    drop(state);
+    let record: profile::Installation = storage::read(&path).unwrap();
     let expected = Counts {
         categories: [0, 0, 1, 100, 1, 0],
         by_rule: [100, 0, 0, 100, 1],
     };
     assert_eq!(evaluate(&record.observations, 32).unwrap(), expected);
     assert_eq!(evaluate(&record.observations, 93).unwrap().total(), 0);
-    storage::json(&path, &record, true).unwrap();
     assert!(Profile::open(root).is_err());
     assert_eq!(
         Profile::mass_status(root, None),
@@ -1062,6 +1067,76 @@ fn mass_pause_predating_loss_survives_candidate_and_approval() {
         )
     );
     assert_eq!(current.observations, previous.observations);
+}
+
+#[test]
+fn legacy_alarm_and_manual_pause_outlive_sql_recovery_and_profile_replacement() {
+    private_volume!();
+    use revolution_drive_application::ports::{Change, Journal};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let state = Profile::initialize(root).unwrap().0;
+    state.create_backup().unwrap();
+    let changes: Vec<_> = (0..1001)
+        .map(|id| (observed_file("drive", id), Change::Deletion))
+        .collect();
+    assert!(state.observe(&AccountId::new("one"), &changes).is_err());
+    state.manual_pause(true).unwrap();
+    drop(state);
+    // The old release has counts but no independent activity stream.
+    let marker = root.join("installation.json");
+    let mut previous: profile::Installation = storage::read(&marker).unwrap();
+    previous.activity = None;
+    // The historical cap was applied before sealing the counts. An
+    // independent truncation of even that projection is a damaged record.
+    assert_eq!(previous.observations.len(), 1000);
+    let mut damaged: profile::Installation = storage::read(&marker).unwrap();
+    damaged.observations.truncate(3);
+    assert!(matches!(
+        damaged.mass_status(),
+        revolution_drive_application::mass_changes::MassStatus::Unavailable
+    ));
+    storage::json(&marker, &previous, true).unwrap();
+    fs::remove_dir_all(root.join("mass-activity")).unwrap();
+    fs::remove_file(root.join("locks/observe")).unwrap();
+    fs::remove_file(root.join("locks/executing")).unwrap();
+    fs::remove_dir(root.join("locks/detections")).unwrap();
+    let notice = Profile::mass_notice(root, None).unwrap();
+    assert!(notice.incomplete && notice.revision == 0);
+    assert!(matches!(
+        notice.status,
+        revolution_drive_application::mass_changes::MassStatus::Alarm(_)
+    ));
+    assert!(Profile::open(root).is_err());
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let mut review = recovery::compare(root, empty()).unwrap();
+    review.acknowledge();
+    review.approve(root, empty()).unwrap();
+    assert_eq!(Profile::mass_notice(root, None).unwrap().key, notice.key);
+    assert!(root.join("manual-pause.json").exists());
+    assert!(Profile::open(root).is_err());
+    fs::rename(root.join("backups"), root.join("detached")).unwrap();
+    fs::remove_file(root.join("state.sqlite3")).unwrap();
+    assert!(Profile::open(root).is_err());
+    let loss = recovery::Incident::status(root).unwrap().unwrap();
+    assert!(loss.needs_setup());
+    let fresh = tempdir().unwrap();
+    let folder = fresh.path().join("empty");
+    let pin = storage::directory(&folder, true).unwrap();
+    recovery::replace(root, &loss, |_| Ok(vec![(folder, pin)])).unwrap();
+    let next = recovery::current(root).unwrap();
+    assert_ne!(next, root);
+    let current: profile::Installation = storage::read(&next.join("installation.json")).unwrap();
+    assert!(current.manual_paused && current.mass_paused);
+    assert_eq!(current.incident, previous.incident);
+    assert_eq!(current.observations, previous.observations);
+    for _ in 0..2 {
+        assert!(Profile::open(&next).is_err());
+        let again = Profile::mass_notice(&next, None).unwrap();
+        assert_eq!(again.status, notice.status);
+        assert!(again.incomplete && Profile::paused(&next).unwrap());
+    }
 }
 
 #[test]
@@ -1667,6 +1742,15 @@ fn process_death_at_sqlite_publication_upgrade_activation_and_rollback() {
                 .starts_with("rd-worker-")
         );
         match step.as_str() {
+            "mass-announced" | "mass-waiting" | "mass-armed" | "mass-synced" | "mass-data"
+            | "mass-marker" => {
+                use revolution_drive_application::ports::{Change, Journal};
+                let state = Profile::open(&root).unwrap().0;
+                let changes: Vec<_> = (0..50)
+                    .map(|id| (observed_file("drive", id), Change::Deletion))
+                    .collect();
+                let _ = state.observe(&AccountId::new("one"), &changes);
+            }
             "schedule-synced" | "schedule-renamed" => {
                 let state = Profile::open(&root).unwrap().0;
                 crate::generation::throttle(&state, &AccountId::new("one"), 120, true, 100, 0)

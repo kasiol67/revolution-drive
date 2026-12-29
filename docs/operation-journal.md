@@ -20,6 +20,8 @@ Review the report even when all files match. Resolve every file needing a decisi
 
 Keep the existing SQLite queue and atomic mapping updates. A second table in the same database, a diagnostic log or an extra WAL cannot supply this independent evidence. Do not introduce a database server. Neither snapshots nor the journal replace backups of user files. Loss of the entire storage device can destroy all local evidence.
 
+A Mirror binary GET has its own [installation evidence](database.md#mass-change-evidence) before transport. Its verified digest describes the staged response. It cannot confirm a replacement, consume a mutation attempt, acknowledge a mapping or grant a retry. The ordinary SQL operation and publication guards still apply after verification, including when Drive supplies no MD5.
+
 ## Ownership and counters
 
 Use a private `journal/` under the verified installation and profile data root, separate from the live database, backups, logs, cache, version storage and all sync trees. Keep it local, including under Flatpak. Check ownership, mount identity, permissions and aliases before opening or rotating files. Use the same private directory and file policy as SQLite. Bind each stream to one installation, profile and journal epoch. Scope effects to the exact account, drive and item or parent. Never join on email, path, inode, name, size, timestamp or matching content alone.
@@ -112,3 +114,9 @@ mirror-source/1/<device>/<inode>/<length>/<original mapped revision>
 Device, inode and byte length are canonical unsigned decimal values. The inode must be nonzero. The [SQLite adapter](../crates/adapter-sqlite/src/journal.rs) decodes them into `Intent.source` and returns the exact mapped revision separately. The existing digest cell describes the queued bytes. The coordinate fields, budget, operation ID and provider version retain their meanings. Unsupported versions, truncated or nested envelopes and malformed numbers fail closed. No old rows are rewritten.
 
 State v4 and binary format 1 already preserve the entire cell in transaction images, including its preimage. Restore uses the same backup boundary and verified replay. A legacy plain update has no independent source field. Reuse requires the exact recorded in-place identity, digest and mapped revision. Never fill in missing evidence during replay. A different inode on a legacy update requires a hold. Stream revisions and create intents have separate formats.
+
+### Replies after an installation stop
+
+An already published incident permits only an evidence update under the installation authority. Another waiting detector still vetoes dispatch. The recorder compares the queued identity, attempt, immutable intent, reserved ID and patch proof, then reuses the read-only mapping checks for moves, creates and the complete Trash manifest. A local stat cannot confirm a provider write. Stream moves, replacements and restores bind the returned content kind and version. Missing or contradictory proof leaves the outcome unresolved. Only the matching late result can advance the revision, without consuming a retry, changing a mapping or clearing the original stop.
+
+Mirror update receipts after a pause require the queued source inode and size, a regular file and the original selection. A matching destination digest alone cannot identify the uploaded source. Legacy updates without source evidence stay unresolved. Creation also requires a matching local creation receipt and selection route.

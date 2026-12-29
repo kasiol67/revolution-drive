@@ -65,8 +65,130 @@ impl Change {
 
 /// Domain-separated identities. Neither the visible path nor a parent folder
 /// substitutes for the drive root. The journal adds its account at observation.
-#[derive(Clone, PartialEq, Eq)]
-pub struct MassFile([u8; 32]);
+#[derive(Clone)]
+pub struct MassFile {
+    fingerprint: [u8; 32],
+    pub drive: String,
+    pub namespace: String,
+    pub identity: String,
+    pub member: Option<(String, String)>,
+    /// Current provider evidence, independent of the last synchronized pair.
+    pub provider: Option<(String, String)>,
+    /// Immediate containing folder, using a provider identity across clients.
+    pub folder: Option<String>,
+    pub plan: Option<std::sync::Arc<PlannedChange>>,
+}
+
+impl PartialEq for MassFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+impl Eq for MassFile {}
+
+/// Private coordinates at discovery. Never a dispatch capability. A folder
+/// operation shares one description across all of its counted descendants.
+#[derive(Clone)]
+pub struct PlannedChange {
+    /// The drive of the operation. Each member still carries its own root.
+    pub origin: Option<String>,
+    /// Commitment to the exact observed versions for this step, independent
+    /// of traversal order and duplicate discoveries.
+    pub members: Option<[u8; 32]>,
+    /// Native identity of a parent whose Drive creation is still pending.
+    pub local_parent: Option<(u64, u64)>,
+    pub local_source: Option<(crate::ports::LocalMetadata, String)>,
+    /// One manifest per plan, never per file or per category.
+    pub manifest: Option<std::sync::Arc<str>>,
+    pub complete: bool,
+    pub action: String,
+    pub incoming: bool,
+    pub item: Option<String>,
+    pub parent: Option<String>,
+    pub from: String,
+    pub to: String,
+    pub source: String,
+    pub target: String,
+    pub name: Option<String>,
+}
+
+impl PlannedChange {
+    pub fn with_members(mut self, files: &[(MassFile, Change)]) -> Self {
+        let mut keys = std::collections::BTreeSet::<[u8; 32]>::new();
+        for (file, kind) in files {
+            let mut item = Sha256::new();
+            item.update(file.fingerprint);
+            item.update([*kind as u8]);
+            for value in [
+                file.folder.as_ref(),
+                file.member.as_ref().map(|m| &m.0),
+                file.member.as_ref().map(|m| &m.1),
+                file.provider.as_ref().map(|m| &m.0),
+                file.provider.as_ref().map(|m| &m.1),
+            ] {
+                if let Some(value) = value {
+                    item.update([1]);
+                    item.update((value.len() as u64).to_be_bytes());
+                    item.update(value.as_bytes());
+                } else {
+                    item.update([0]);
+                }
+            }
+            keys.insert(item.finalize().into());
+        }
+        let mut batch = Sha256::new();
+        for key in keys {
+            batch.update(key);
+        }
+        // A replacement may move across drives. Derive the operation root
+        // from the moving side, independently of the order of its members.
+        self.origin = files
+            .iter()
+            .find(|(_, kind)| self.action != "stream-replace" || *kind != Change::Deletion)
+            .map(|(file, _)| file.drive.clone());
+        self.members = Some(batch.finalize().into());
+        self
+    }
+
+    pub fn intent(i: &crate::ports::Intent) -> Self {
+        let tree = i.digest.as_deref().filter(|d| d.starts_with("tree\n"));
+        let commitment =
+            tree.map(|data| format!("tree-sha256/{:x}", Sha256::digest(data.as_bytes())));
+        Self {
+            origin: None,
+            members: None,
+            local_parent: None,
+            local_source: None,
+            manifest: tree.map(Into::into),
+            complete: true,
+            action: i.action.clone(),
+            incoming: matches!(
+                i.action.as_str(),
+                "move-local" | "remove-local" | "mkdir-local" | "download" | "review-copy"
+            ),
+            item: i.item.as_ref().map(ToString::to_string),
+            parent: i.parent.as_ref().map(ToString::to_string),
+            from: i
+                .stage
+                .clone()
+                .or_else(|| i.item.as_ref().map(ToString::to_string))
+                .unwrap_or_default(),
+            to: i.path.to_string_lossy().into_owned(),
+            source: format!(
+                "{:?}/{:?}/{:?}/{}",
+                i.source,
+                commitment.as_ref().or(i.digest.as_ref()),
+                i.version,
+                i.revision
+            ),
+            target: format!(
+                "{:?}/{:?}/{:?}/{}",
+                i.replacement, i.parent, i.route, i.revision
+            ),
+            name: i.provider_name.clone(),
+        }
+    }
+}
 
 impl MassFile {
     fn new(drive: &str, domain: &str, parts: &[&str]) -> Result<Self, PortError> {
@@ -78,7 +200,16 @@ impl MassFile {
             digest.update((part.len() as u64).to_be_bytes());
             digest.update(part.as_bytes());
         }
-        Ok(Self(digest.finalize().into()))
+        Ok(Self {
+            fingerprint: digest.finalize().into(),
+            drive: drive.into(),
+            namespace: domain.into(),
+            identity: parts.join(":"),
+            member: None,
+            provider: None,
+            folder: None,
+            plan: None,
+        })
     }
     pub fn item(drive: &str, id: &DriveItemId) -> Result<Self, PortError> {
         Self::new(drive, "item", &[id.as_str()])
@@ -95,9 +226,9 @@ impl MassFile {
     pub(crate) fn copy(drive: &str, id: &DriveItemId, evidence: &str) -> Result<Self, PortError> {
         Self::new(drive, "review-copy", &[id.as_str(), evidence])
     }
-    fn tag(&self, owner: &AccountId) -> String {
+    pub fn tag(&self, owner: &AccountId) -> String {
         let hash = Sha256::new()
-            .chain_update(self.0)
+            .chain_update(self.fingerprint)
             .chain_update(owner.as_str())
             .finalize();
         format!("v1:{hash:x}")

@@ -22,6 +22,7 @@ const CHILD: &str = "RD_R4_WORKER";
 struct AtDispatch<'a> {
     state: SqliteSyncState,
     drive: &'a FakeDrive,
+    alarm: Option<&'a Path>,
 }
 
 // Keep the real SQLite implementation on both sides of the test boundary.
@@ -49,6 +50,12 @@ impl SyncStateStore for AtDispatch<'_> {
 }
 
 impl Journal for AtDispatch<'_> {
+    fn begin_download(
+        &self,
+        attempt: ports::DownloadAttempt<'_>,
+    ) -> Result<Box<dyn ports::DownloadReceipt + '_>, PortError> {
+        self.state.begin_download(attempt)
+    }
     fn bind(&self, op: &Operation, id: &DriveItemId) -> Result<Operation, PortError> {
         let directory = matches!(
             std::env::var(CHILD).as_deref(),
@@ -66,6 +73,12 @@ impl Journal for AtDispatch<'_> {
         self.state.bind(op, id)
     }
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
+        if let Some(root) = self.alarm {
+            assert_eq!(op.intent.action, "trash");
+            self.state.dispatch(op)?;
+            competing_observers(root);
+            return Ok(());
+        }
         if matches!(op.intent.action.as_str(), "create" | "mkdir") {
             assert!(op.planned.is_some() && self.drive.requests().is_empty());
             assert_eq!(
@@ -108,6 +121,7 @@ impl Journal for AtDispatch<'_> {
         fn confirm_observed(op: &Operation, result: &DriveItemId, mappings: &[Mapping], local: Option<&ports::LocalMetadata>) -> ();
         fn conflict(owner: &AccountId, item: Option<&DriveItemId>, path: &Path, reason: &str, revision: &str) -> ();
         fn check() -> ();
+        fn begin_effect() -> Box<dyn Send+Sync>;
     }
 }
 
@@ -133,6 +147,7 @@ async fn worker() {
     );
     assert_eq!(settings.load().unwrap().sync_root, dir.join("mirror"));
     let state = AtDispatch {
+        alarm: None,
         state: Profile::open(&dir.join("profile")).unwrap().0,
         drive: &f.drive,
     };
@@ -2578,4 +2593,164 @@ async fn up14_reserved_namesake_blocks_adoption_and_child_upload_after_restart()
             assert_eq!(f.state().items(&f.owner.id).unwrap(), prior);
         }
     }
+}
+
+const ALARM_CHILD: &str = "RD_PROCESS_ALARM";
+
+fn competing_observers(root: &Path) {
+    // Each child has opened the installation before either may observe.
+    let mut peers = Vec::new();
+    for account in ["second", "third"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "queued_edit::process_alarm_between_claim_and_effect",
+                "--nocapture",
+            ])
+            .env(ALARM_CHILD, account)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            (&mut output)
+                .lines()
+                .map_while(Result::ok)
+                .any(|s| s.contains("observer-ready"))
+        );
+        peers.push((child, output));
+    }
+    for (child, _) in &mut peers {
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    }
+    for (mut child, mut output) in peers {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut output, &mut text).unwrap();
+        assert!(
+            child.wait().unwrap().success() && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn process_alarm_between_claim_and_effect() {
+    private_volume!();
+    use ports::{BlockCache, BlockKey, FileWriter};
+    use revolution_drive_adapter_cache::DiskBlockCache;
+    use revolution_drive_application::mass_changes::MassStatus;
+    if let Ok(account) = std::env::var(ALARM_CHILD) {
+        assert!(matches!(account.as_str(), "second" | "third"));
+        let root = std::env::current_dir().unwrap();
+        assert!(root.ends_with("profile"));
+        let state = Profile::open(&root).unwrap().0;
+        println!("observer-ready");
+        std::io::stdout().flush().unwrap();
+        let mut go = String::new();
+        std::io::stdin().read_line(&mut go).unwrap();
+        assert_eq!(go.trim(), "go");
+        let files = (0..50)
+            .map(|id| {
+                (
+                    ports::MassFile::item("shared", &DriveItemId::new(id.to_string())).unwrap(),
+                    Change::Deletion,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(state.observe(&AccountId::new(account), &files).is_err());
+        return;
+    }
+    let f = Fixture::new();
+    f.pass().await;
+    let root = f.tmp.path().join("profile");
+    let victim = f.mapped("sample");
+    let evidence = f.evidence("sample");
+    fs::remove_file(&victim).unwrap();
+    let state = AtDispatch {
+        state: f.state(),
+        drive: &f.drive,
+        alarm: Some(&root),
+    };
+    let saved = state.items(&f.owner.id).unwrap();
+    let peer = f.state();
+    let cache = DiskBlockCache::open(f.tmp.path().join("cache"), 4096)
+        .unwrap()
+        .with_journal(std::sync::Arc::new(peer.clone()));
+    let key = BlockKey {
+        account: f.owner.id.clone(),
+        file: DriveItemId::new("cached"),
+        version: "v1".into(),
+        index: 0,
+    };
+    cache.put(&key, b"retained").unwrap();
+    let path = f.mapped("child");
+    let meta = Filesystem.metadata(&path).unwrap().unwrap();
+    let mut write = Filesystem.begin_write(&path).await.unwrap();
+    write.write(b"remote").await.unwrap();
+    drop(peer.begin_effect().unwrap());
+    let owner = AccountId::new("retry-owner");
+    let previous = peer
+        .enqueue(Intent::provider(
+            &owner,
+            "stream-create",
+            None,
+            Some(&DriveItemId::new("folder")),
+            "old",
+        ))
+        .unwrap();
+    peer.defer(&previous).unwrap();
+    let db = rusqlite::Connection::open(root.join("state.sqlite3")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE operations SET retry_at=0 WHERE operation_id=? AND phase='retry'",
+            [&previous.id]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let retry = peer.pending(&owner).unwrap().pop().unwrap();
+    assert!(peer.due(&retry).unwrap());
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[evidence], &|_| {})
+        .await;
+    assert!(result.is_err());
+    let Some(MassStatus::Alarm(counts)) = Profile::mass_status(&root, None) else {
+        panic!()
+    };
+    assert_eq!(counts.categories[2], 51);
+    assert_eq!(state.pending(&f.owner.id).unwrap()[0].phase, "sending");
+    assert_eq!(state.items(&f.owner.id).unwrap(), saved);
+    assert!(peer.stop_transfer() && peer.dispatch(&retry).is_err());
+    assert_eq!(peer.pending(&owner).unwrap(), [retry]);
+    assert!(
+        Filesystem
+            .commit_checked(write, meta.modified, || peer.begin_effect().map(Some))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(path).unwrap(), b"nested");
+    cache.set_limit(0);
+    let untouched = || fs::read_dir(f.tmp.path().join("cache")).unwrap().count();
+    let prior = untouched();
+    let other = BlockKey {
+        account: AccountId::new("other"),
+        file: DriveItemId::new("new"),
+        version: "v1".into(),
+        index: 0,
+    };
+    assert!(cache.put(&other, b"new").is_err());
+    assert_eq!(untouched(), prior);
+    assert!(cache.put(&key, b"replacement").is_err() && cache.clear_except(&[]).is_err());
+    assert_eq!(cache.get(&key).unwrap().unwrap(), b"retained");
+    assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+    assert_eq!(f.drive.raw("sample"), b"first");
+    drop((state, peer, cache));
+    assert!(Profile::open(&root).is_err());
+    assert_eq!(
+        Profile::mass_status(&root, None),
+        Some(MassStatus::Alarm(counts))
+    );
 }

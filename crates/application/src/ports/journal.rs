@@ -151,7 +151,39 @@ pub trait CopyBalance: Send + Sync {
 /// Keyed by drive root, item and recorded digest. An ambiguous title is absent.
 pub type ShortcutTitles = std::collections::BTreeMap<(String, DriveItemId, String), Option<String>>;
 
+/// One binary Mirror read. Its receipt is never permission to publish
+/// local bytes or to advance the operation journal.
+pub struct DownloadAttempt<'a> {
+    pub account: &'a AccountId,
+    pub drive: &'a str,
+    pub item: &'a revolution_drive_domain::DriveItem,
+    pub path: &'a std::path::Path,
+    pub prior: Option<String>,
+    pub plan: Option<&'a crate::mass_changes::PlannedChange>,
+    pub operation: Option<&'a str>,
+    pub review: Option<&'a str>,
+    pub displaced: bool,
+}
+
+pub trait DownloadReceipt: Send {
+    /// A checked digest describes the staged response only. None means a
+    /// positively invalid response. A dropped guard leaves an uncertain read.
+    fn finish(self: Box<Self>, digest: Option<String>) -> Result<(), PortError>;
+}
+
 pub trait Journal: Send + Sync {
+    fn begin_download(
+        &self,
+        attempt: DownloadAttempt<'_>,
+    ) -> Result<Box<dyn DownloadReceipt + '_>, PortError>;
+    /// Acquire immediately before a synchronous effect or first request
+    /// poll. Release before awaiting any network response.
+    fn begin_effect(&self) -> Result<Box<dyn Send + Sync>, PortError>;
+    /// A transport can abandon a pending response. This does not imply
+    /// the provider rejected or rolled back a request.
+    fn stop_transfer(&self) -> bool {
+        self.check().is_err()
+    }
     /// A live session may consume only an existing write's shared budget.
     fn prepare_patch(
         &self,
@@ -281,6 +313,16 @@ pub trait Journal: Send + Sync {
     fn pending(&self, account: &AccountId) -> Result<Vec<Operation>, PortError>;
     /// Queue the exact intent before any transfer. Replanning cannot replace an uncertain attempt.
     fn enqueue(&self, intent: Intent) -> Result<Operation, PortError>;
+    /// Bind exactly the discovery supplied by this planner invocation.
+    /// The binding is evidence only and does not authorize dispatch.
+    fn enqueue_observed(
+        &self,
+        intent: Intent,
+        _drive: &str,
+        _plan: &crate::mass_changes::PlannedChange,
+    ) -> Result<Operation, PortError> {
+        self.enqueue(intent)
+    }
     fn dispatch(&self, operation: &Operation) -> Result<(), PortError>;
     /// The local filesystem positively reported that the entry was kept intact.
     fn preserved(&self, op: &Operation) -> Result<(), PortError>;
@@ -312,6 +354,13 @@ pub trait Journal: Send + Sync {
     ) -> Result<(), PortError> {
         self.confirm_observed(operation, result, mappings, None)
     }
+    fn confirm_provider(
+        &self,
+        operation: &Operation,
+        item: &revolution_drive_domain::DriveItem,
+    ) -> Result<(), PortError> {
+        self.confirm(operation, &item.id, &[])
+    }
     /// Include the verified local creation identity only when available.
     fn confirm_observed(
         &self,
@@ -332,7 +381,35 @@ pub trait Journal: Send + Sync {
 }
 
 /// Stream uses stable Drive IDs as coordinates. A staging key is independent of the visible name.
+pub(crate) trait ProviderReply {
+    fn item(&self) -> Option<&revolution_drive_domain::DriveItem>;
+}
+impl ProviderReply for revolution_drive_domain::DriveItem {
+    fn item(&self) -> Option<&revolution_drive_domain::DriveItem> {
+        Some(self)
+    }
+}
+impl ProviderReply for () {
+    fn item(&self) -> Option<&revolution_drive_domain::DriveItem> {
+        None
+    }
+}
+
 impl Intent {
+    /// Keep a fixed-size commitment to both kind and content. For example
+    /// the digest of a binary file alone does not bind its length.
+    pub(crate) fn version_commitment(item: &revolution_drive_domain::DriveItem) -> String {
+        use sha2::{Digest, Sha256};
+        let revision = crate::streaming::staged_version(item);
+        let bytes = format!("{:?}/{revision}", item.kind);
+        format!("/moved-1/{:x}", Sha256::digest(bytes.as_bytes()))
+    }
+    pub(crate) fn bind_move_version(&mut self, item: &revolution_drive_domain::DriveItem) {
+        self.revision.push_str(&Self::version_commitment(item));
+    }
+    pub fn accepts_move_version(&self, item: &revolution_drive_domain::DriveItem) -> bool {
+        super::revision_evidence(item) && self.revision.ends_with(&Self::version_commitment(item))
+    }
     pub fn provider(
         account: &AccountId,
         action: &str,
@@ -385,7 +462,7 @@ impl Intent {
         Ok(())
     }
 
-    pub(crate) async fn send<T>(
+    pub(crate) async fn send<T: ProviderReply>(
         self,
         journal: Option<&dyn Journal>,
         changes: &[(MassFile, Change)],
@@ -410,11 +487,32 @@ impl Intent {
         journal: &dyn Journal,
         changes: &[(MassFile, Change)],
     ) -> Result<Operation, PortError> {
-        journal.observe(&self.account, changes)?;
-        journal.enqueue(self.clone())
+        let plan = crate::mass_changes::PlannedChange::intent(self);
+        let mut batch: Vec<_> = changes
+            .iter()
+            .cloned()
+            .map(|(mut file, kind)| {
+                if file.folder.is_none() {
+                    file.folder = plan.parent.clone();
+                }
+                (file, kind)
+            })
+            .collect();
+        let plan = std::sync::Arc::new(plan.with_members(&batch));
+        for (file, _) in &mut batch {
+            file.plan = Some(plan.clone());
+        }
+        journal.observe(&self.account, &batch)?;
+        if let Some(root) = plan.origin.as_deref() {
+            journal.enqueue_observed(self.clone(), root, &plan)
+        } else if !batch.is_empty() {
+            Err(PortError::isolation())
+        } else {
+            journal.enqueue(self.clone())
+        }
     }
 
-    pub(crate) async fn send_queued<T>(
+    pub(crate) async fn send_queued<T: ProviderReply>(
         &self,
         journal: Option<&dyn Journal>,
         queued: Option<Operation>,
@@ -436,19 +534,26 @@ impl Intent {
         }
     }
 
-    pub(crate) async fn execute<T>(
+    pub(crate) async fn execute<T: ProviderReply>(
         journal: &dyn Journal,
         operation: Operation,
         request: impl Future<Output = Result<T, PortError>> + Send,
         identify: impl FnOnce(&T) -> Result<DriveItemId, PortError> + Send,
     ) -> Result<T, PortError> {
         journal.dispatch(&operation)?;
+        // A claim is not permission to start a later transport.
+        journal.check()?;
         match request
             .await
             .and_then(|value| Ok((identify(&value)?, value)))
         {
             Ok((id, value)) => {
-                if let Err(error) = journal.confirm(&operation, &id, &[]) {
+                let confirmed = match value.item() {
+                    Some(item) if item.id == id => journal.confirm_provider(&operation, item),
+                    Some(_) => Err(PortError::isolation()),
+                    None => journal.confirm(&operation, &id, &[]),
+                };
+                if let Err(error) = confirmed {
                     journal.uncertain(&operation)?;
                     return Err(error);
                 }

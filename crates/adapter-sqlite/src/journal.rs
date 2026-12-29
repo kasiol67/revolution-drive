@@ -1,5 +1,9 @@
 //! State transitions use compare-and-set. Unknown outcomes never return to the retry queue.
-use super::{SqliteSyncState, profile, store_item};
+use super::{
+    SqliteSyncState,
+    mass::{Event, Outcome},
+    profile, store_item,
+};
 use revolution_drive_application::ports::{
     ConflictHold, Intent, Journal, Mapping, Operation, PortError, ShortcutTitles,
 };
@@ -226,7 +230,7 @@ pub(super) fn manual_ready(c: &Connection, op: &Operation, now: i64) -> rusqlite
     allow_operation(c, &op.intent)?;
     verified(c.prepare("SELECT 1 FROM operations JOIN upload_budget USING(operation_id) WHERE operation_id=? AND terminal=1 AND retry_at<=?")?.exists(params![op.id,now])?)
 }
-fn lookup(db: &Connection, op: &Operation) -> rusqlite::Result<Operation> {
+pub(super) fn lookup(db: &Connection, op: &Operation) -> rusqlite::Result<Operation> {
     let found = db.query_row(
         "SELECT * FROM operations WHERE operation_id=?1",
         [&op.id],
@@ -234,6 +238,150 @@ fn lookup(db: &Connection, op: &Operation) -> rusqlite::Result<Operation> {
     )?;
     verified(found.intent == op.intent && found.planned == op.planned)?;
     Ok(found)
+}
+
+/// Reuse the read-only half of a receipt for evidence after a stop.
+/// The late path may neither repair mappings nor advance the SQL journal.
+pub(super) fn receipt_baseline(
+    c: &Connection,
+    op: &Operation,
+    actual: &Operation,
+    result: &DriveItemId,
+    mappings: &[Mapping],
+) -> rusqlite::Result<Option<super::SyncedItem>> {
+    let account = &op.intent.account;
+    let moving = matches!(actual.intent.action.as_str(), "move" | "move-local");
+    if moving {
+        check_move_receipt(&actual.intent, result, mappings)?;
+    }
+    if matches!(
+        op.intent.action.as_str(),
+        "stream-create" | "stream-mkdir" | "create" | "mkdir"
+    ) {
+        verified(op.intent.item.is_none() && op.intent.parent.as_ref() != Some(result))?;
+        // Only a live Stream receipt checked against the prior ID snapshot
+        // can coincide with a matching name published by an early feed.
+        let live_create = actual.phase == "sending"
+            && matches!(op.intent.action.as_str(), "stream-create" | "stream-mkdir");
+        check_creation_claims(c, op, result, live_create)?;
+        verified(!c.prepare("SELECT 1 FROM synced_items WHERE account_id=?1 AND (item_id=?2 OR selection_id=?2)
+                    UNION ALL SELECT 1 FROM stream_names WHERE account_id=?1 AND folder_id=?2
+                    UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1 AND item_id=?2
+                    UNION ALL SELECT 1 FROM operations WHERE account_id=?1 AND operation_id!=?3
+                      AND (item_id=?2 OR replacement_id=?2 OR result_id=?2 OR parent_id=?2 OR drive_id=?2)")?
+                    .exists(params![account.as_str(),result.as_str(),op.id])?)?;
+    }
+    let mut original = None;
+    if !mappings.is_empty() {
+        original = c
+            .query_row(
+                "SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",
+                params![account.as_str(), result.as_str()],
+                super::row_to_item,
+            )
+            .optional()?;
+        if op.intent.action == "create"
+            && let Some(inode) = op.intent.local_source()
+        {
+            verified(
+                original.is_none()
+                    && matches!(mappings,[Mapping::Save(item)] if item.local_inode==inode && item.path==op.intent.path && item.remote_md5==op.intent.digest),
+            )?;
+        } else if op.intent.action == "mkdir" && op.planned.is_some() {
+            let inode = op
+                .intent
+                .revision
+                .strip_prefix("directory/1/")
+                .and_then(|v| v.split_once('/'))
+                .and_then(|(_, i)| i.parse::<u64>().ok())
+                .filter(|i| *i != 0)
+                .ok_or(Error::InvalidQuery)?;
+            verified(
+                original.is_none()
+                    && matches!(mappings,[Mapping::Save(item)] if item.kind==super::SyncedKind::Folder && item.local_inode==inode && item.path==op.intent.path),
+            )?;
+        } else {
+            verified(
+                original.as_ref().map(|s| s.revision()).unwrap_or_default() == op.intent.revision,
+            )?;
+        }
+        if op.intent.action == "mkdir-local" {
+            verified(
+                original
+                    .as_ref()
+                    .is_none_or(|previous| previous.kind == super::SyncedKind::Folder),
+            )?;
+        }
+    }
+    if moving {
+        check_move_scope(
+            c,
+            &actual.intent,
+            original.as_ref().ok_or(Error::InvalidQuery)?,
+            mappings,
+        )?;
+    }
+    if op.intent.action == "mkdir-local" {
+        verified(
+            matches!(mappings,[Mapping::Save(row)] if row.id==*result && row.path==op.intent.path
+                    && row.kind==super::SyncedKind::Folder && row.local_inode!=0 && op.intent.parent.as_ref()==Some(&row.selection)),
+        )?;
+    }
+    if op.intent.action == "trash" {
+        let members = trash_members(c, &op.intent)?;
+        allow_operation(c, &op.intent)?;
+        let holds = unresolved_rows(c, account)?;
+        verified(
+            !holds
+                .iter()
+                .any(|h| h.item.as_ref().is_some_and(|id| members.contains(id))),
+        )?;
+        verified(
+            members.len() == mappings.len()
+                && members
+                    .iter()
+                    .zip(mappings)
+                    .all(|(id, mapping)| matches!(mapping, Mapping::Remove(actual) if actual==id)),
+        )?;
+    }
+    for mapping in mappings {
+        match mapping {
+            Mapping::Save(item) => {
+                verified(&item.id == result || moving)?;
+                if moving {
+                    let prior = c.query_row(
+                        "SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",
+                        params![account.as_str(), item.id.as_str()],
+                        super::row_to_item,
+                    )?;
+                    verified(prior.kind == item.kind)?;
+                    if &item.id != result {
+                        let root = original.as_ref().ok_or(Error::InvalidQuery)?;
+                        let suffix = prior
+                            .path
+                            .strip_prefix(&root.path)
+                            .map_err(|_| Error::InvalidQuery)?;
+                        verified(
+                            root.kind == super::SyncedKind::Folder
+                                && !suffix.as_os_str().is_empty()
+                                && actual.intent.path.join(suffix).as_os_str()
+                                    == item.path.as_os_str(),
+                        )?;
+                        // Moving the parent grants no new evidence about a child.
+                        let mut expected = prior.clone();
+                        verified(prior.selection == root.selection)?;
+                        expected.path = item.path.clone();
+                        expected.selection = item.selection.clone();
+                        verified(expected == *item)?;
+                    }
+                }
+            }
+            Mapping::Remove(id) => verified(
+                op.intent.action == "trash" || (id == result && op.intent.action == "remove-local"),
+            )?,
+        }
+    }
+    Ok(original)
 }
 
 /// Validate the receipt against the stored step even on an idempotent retry.
@@ -703,7 +851,7 @@ impl SqliteSyncState {
         self.retry_at(op, clock()?)
     }
     fn retry_at(&self, op: &Operation, now: i64) -> Result<(), PortError> {
-        self.publish_checked(false,false,Some((op,now)),|c,_|{
+        self.publish_checked(false,false,None,Some((op,now)),|c,_|{
             verified(lookup(c,op)?==*op && op.budgeted() && matches!(op.phase.as_str(),"retry"|"uncertain"))?;
             allow_operation(c,&op.intent)?;
             verified(c.execute("UPDATE upload_budget SET rounds=3,terminal=0,reason='manual' WHERE operation_id=?1 AND terminal=1 AND EXISTS(SELECT 1 FROM operations WHERE operation_id=?1 AND retry_at<=?2)",params![op.id,now])?==1)
@@ -784,7 +932,7 @@ impl SqliteSyncState {
     ) -> Result<(), PortError> {
         let time = time.into();
         let now = time.now;
-        self.change(|c| {
+        self.outcome(op,if failure.before_send && op.phase!="uncertain"{Outcome::Deferred}else if failure.rejected && op.phase!="uncertain"{Outcome::Rejected}else{Outcome::Uncertain},|c| {
             let actual = lookup(c, op)?;
             verified(
                 op.budgeted()
@@ -823,7 +971,166 @@ impl SqliteSyncState {
         })
     }
 }
+impl SqliteSyncState {
+    fn outcome<T>(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
+        self.publish_checked(
+            false,
+            false,
+            Some(Event::Phase(op, outcome)),
+            None,
+            |c, _| f(c),
+        )
+    }
+    fn queue_bound(
+        &self,
+        intent: Intent,
+        binding: Option<(
+            &str,
+            &revolution_drive_application::mass_changes::PlannedChange,
+        )>,
+    ) -> Result<Operation, PortError> {
+        let id = profile::id().map_err(PortError::new)?;
+        // The reused SQL identity can differ from the speculative UUID.
+        let queued = std::cell::OnceCell::new();
+        let event = binding.map(|(drive, plan)| Event::Link(&queued, drive, plan));
+        self.publish_checked(false,false,event,None,|c,_|{
+            allow_operation(c,&intent)?;
+            let item=intent.item.as_ref().map(DriveItemId::as_str);
+            let replacement=intent.replacement.as_ref().map(DriveItemId::as_str);
+            let parent=intent.parent.as_ref().map(DriveItemId::as_str);
+            let account=intent.account.as_str();
+            let path=intent.path.to_str().ok_or(Error::InvalidQuery)?;
+            verified(!account.is_empty() && !intent.drive.is_empty() && !intent.action.is_empty() && !path.is_empty() && !intent.path.is_absolute()
+                && intent.path.components().all(|p|matches!(p,std::path::Component::Normal(_))) &&
+                (item.is_some_and(|s|!s.is_empty()) || parent.is_some_and(|s|!s.is_empty())))?;
+            // Confirmation can precede removal or retargeting of the staged data.
+            // A surviving create with that key is never permission to upload twice.
+            if let Some(stage)=&intent.stage{
+                verified(!stage.is_empty() && !c.prepare("SELECT 1 FROM operations WHERE account_id=?1 AND stage=?2
+                    AND phase='confirmed' AND (revision=?3 OR ?4='stream-create')")?.exists(params![account,stage,intent.revision,intent.action])?)?;
+            }
+            if let Some(stage)=&intent.stage{
+                let mut stmt=c.prepare("SELECT * FROM operations WHERE account_id=?1 AND phase='confirmed' AND stage=?2 AND revision LIKE 'drive-patch/%'")?;
+                for prior in stmt.query_map(params![account,stage],read)?{ verified(prior?.intent.revision!=intent.revision)?; }
+            }
+            let active=c.query_row("SELECT * FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
+                    AND (item_id=?2 OR path=?3 OR stage=?4 OR replacement_id=?2 OR item_id=?5 OR replacement_id=?5) LIMIT 1",params![account,item,path,intent.stage,replacement],read).optional()?;
+            if let Some(old)=active{
+                // A pre-upgrade in-place update must keep its original ID, evidence and budget.
+                let mut proposed=intent;
+                if old.intent.action=="update" && old.intent.source.is_none() && let Some(source)=proposed.source {
+                    let mapped=old.intent.item.as_ref().ok_or(Error::InvalidQuery)?;
+                    let saved=c.query_row("SELECT * FROM synced_items WHERE account_id=? AND item_id=?",params![old.intent.account.as_str(),mapped.as_str()],super::row_to_item)?;
+                    verified(saved.revision()==old.intent.revision && source.inode!=0 && saved.local_inode==source.inode)?;
+                    proposed.source=None;
+                }
+                verified(old.intent==proposed && matches!(old.phase.as_str(),"retry"|"queued"))?;
+                queued.set(old.id.clone()).map_err(|_|Error::InvalidQuery)?;
+                return Ok(old)
+            }
+            c.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,parent_id,intent,path,revision,stage,digest,version_id,replacement_id,provider_name,phase)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'queued')",
+                params![id,account,intent.drive,item,parent,intent.action,path,revision(&intent)?,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
+            if intent.is_upload(){c.execute("INSERT INTO upload_budget(operation_id) VALUES(?1)",[&id])?;}
+            queued.set(id.clone()).map_err(|_|Error::InvalidQuery)?;
+            Ok(Operation{patch:None,planned:None,id:id.clone(),intent,phase:"queued".into(),attempts:0})
+        })
+    }
+
+    fn confirm_result(
+        &self,
+        op: &Operation,
+        result: &DriveItemId,
+        mappings: &[Mapping],
+        local: Option<&revolution_drive_application::ports::LocalMetadata>,
+        provider: Option<&revolution_drive_domain::DriveItem>,
+    ) -> Result<(), PortError> {
+        self.publish_checked(false,false,Some(Event::Result(op,result,mappings,local,provider)),None,|c,addition|{
+            let actual=lookup(c,op)?;
+            let account=&op.intent.account;
+            verified(!result.as_str().is_empty() && op.intent.item.as_ref().or(op.planned.as_ref()).is_none_or(|id|id==result))?;
+            let moving=matches!(actual.intent.action.as_str(),"move"|"move-local");
+            if actual.phase=="confirmed"{
+                if moving { check_move_receipt(&actual.intent,result,mappings)?; }
+                return verified(c.prepare("SELECT 1 FROM operations WHERE operation_id=?1 AND result_id=?2")?.exists(params![op.id,result.as_str()])?)
+            }
+            verified((actual.phase=="sending" && actual.attempts==op.attempts+1)
+              || (actual.phase=="uncertain" && actual==*op))?;
+            let original=receipt_baseline(c,op,&actual,result,mappings)?;
+            for mapping in mappings{
+                match mapping {
+                    Mapping::Save(item)=>{
+                        if moving {
+                            let prior=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),item.id.as_str()],super::row_to_item)?;
+                            if prior!=*item {
+                                // A move changes the prompt's coordinate, never its decision.
+                                c.execute("UPDATE conflicts SET path=?5,revision=?6 WHERE account_id=?1 AND item_id=?2 AND path=?3
+                                    AND revision=?4 AND decision IS NULL AND reason IN ('deletion-unconfirmed','cannot-delete')",
+                                    params![account.as_str(),item.id.as_str(),prior.path.to_str(),prior.revision(),item.path.to_str(),item.revision()])?;
+                            }
+                        }
+                        store_item(c,account,item)?
+                    },
+                    Mapping::Remove(id)=>{
+                        if op.intent.action=="trash"{
+                            // The transaction has already matched every persisted member
+                            // and revision against the complete pre-dispatch manifest.
+                            let prior=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),id.as_str()],super::row_to_item)?;
+                            c.execute("UPDATE conflicts SET decision='confirmed' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason IN ('deletion-unconfirmed','cannot-delete') AND revision=?4 AND decision IS NULL",
+                                params![account.as_str(),id.as_str(),prior.path.to_str(),prior.revision()])?;
+                        }
+                        c.execute("DELETE FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),id.as_str()])?;
+                    }
+                }
+            }
+            // The previous revision names the prompt. The saved row must
+            // match the intended destination, which can have moved in Drive.
+            if let Some(prior)=original.map(|row| row.path) && mappings.iter().any(|entry|{
+                let Mapping::Save(row)=entry else{return false};
+                row.id==*result && row.path==op.intent.path && row.local_inode!=0 &&
+                    match op.intent.action.as_str(){
+                        "mkdir-local"=>row.kind==super::SyncedKind::Folder,
+                        "download"=>op.intent.digest.as_ref().is_some_and(|digest|!digest.is_empty() &&
+                            (row.remote_md5.as_ref()==Some(digest) ||
+                            (actual.phase=="sending" && row.kind==super::SyncedKind::File && row.remote_md5.is_none()))),
+                        "update"=>row.remote_md5.is_some() && row.remote_md5==op.intent.digest,
+                        _=>false,
+                    }
+            }){
+                retire_prompt(c,account,result,&prior,&op.intent.revision)?;
+            }
+            if matches!(op.intent.action.as_str(),"download"|"update"){
+                c.execute("UPDATE conflicts SET decision='applied' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='review' AND decision IN ('both','local','drive')",params![account.as_str(),result.as_str(),op.intent.path.to_str()])?;
+            }
+            c.execute("UPDATE conflicts SET decision='verified' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='unknown-outcome' AND revision=?4 AND decision IS NULL",
+                params![account.as_str(),result.as_str(),op.intent.path.to_str(),op.intent.revision])?;
+            if actual.budgeted() {
+                verified(c.execute("UPDATE upload_budget SET terminal=1,reason='confirmed' WHERE operation_id=?1",[&op.id])?==1)?;
+            }
+            verified(c.execute("UPDATE operations SET phase='confirmed',result_id=?2 WHERE operation_id=?1",params![op.id,result.as_str()])?==1)?;
+            *addition=revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(&actual.intent,result,local).map_err(|_|Error::InvalidQuery)?;
+            Ok(())
+        })
+    }
+}
 impl Journal for SqliteSyncState {
+    fn begin_download(
+        &self,
+        attempt: revolution_drive_application::ports::DownloadAttempt<'_>,
+    ) -> Result<Box<dyn revolution_drive_application::ports::DownloadReceipt + '_>, PortError> {
+        self.record_download(attempt).map_err(PortError::new)
+    }
+    fn begin_effect(&self) -> Result<Box<dyn Send + Sync>, PortError> {
+        self.enter_effect()
+    }
+    fn stop_transfer(&self) -> bool {
+        super::mass::cancel_active(&self.lease.root, &self.lease.owner).unwrap_or(true)
+    }
     fn prepare_patch(
         &self,
         op: &Operation,
@@ -979,7 +1286,7 @@ impl Journal for SqliteSyncState {
         super::segments::points::progress(&c, &self.lease.root, true).map_err(PortError::new)
     }
     fn abandoned(&self, op: &Operation) -> Result<(), PortError> {
-        self.change(|c|{
+        self.outcome(op,Outcome::Uncertain,|c|{
             verified(op.budgeted() && op.phase=="sending" && lookup(c,op)?==*op)?;
             verified(c.execute("UPDATE upload_budget SET terminal=rounds>=4,reason='unconfirmed' WHERE operation_id=?1",[&op.id])?==1)?;
             verified(c.execute("UPDATE operations SET phase='uncertain' WHERE operation_id=?1",[&op.id])?==1)
@@ -1002,7 +1309,7 @@ impl Journal for SqliteSyncState {
         let now = time.now;
         // This records a completed read. A concurrent quota hold prevents
         // new dispatches, but must not prevent accounting for its own cause.
-        self.change(|c|{
+        self.publish_checked(false,false,Some(Event::Pending(op)),None,|c,_|{
             verified(lookup(c,op)?==*op && op.budgeted() && matches!(op.intent.action.as_str(),"update"|"stream-update")
                 && matches!(op.phase.as_str(),"queued"|"retry") && failure.before_send && failure.rejected)?;
             allow_operation(c,&op.intent)?;
@@ -1085,12 +1392,12 @@ impl Journal for SqliteSyncState {
     ) -> Result<(std::path::PathBuf, bool), PortError> {
         use super::storage;
         use sha2::{Digest, Sha256};
-        self.check_dispatch()?;
         let root = &self.lease.root;
         // The parent of the attempted entry is the quota domain to
         // probe on retry. Create one directory component at a time.
         let mut attempted = root.join("recovery");
         let mut prepare = || -> Result<(std::path::PathBuf, bool), PortError> {
+            let _admission = self.begin_effect()?;
             storage::directory(&attempted, true).map_err(PortError::new)?;
             let dir = root.join("recovery/displaced");
             attempted = dir.clone();
@@ -1187,29 +1494,7 @@ impl Journal for SqliteSyncState {
             revolution_drive_application::ports::Change,
         )],
     ) -> Result<(), PortError> {
-        if changes.is_empty() {
-            return self.check();
-        }
-        let writer =
-            super::storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
-        writer.try_lock().map_err(PortError::new)?;
-        self.dispatch_locked()?;
-        let marker = self.lease.root.join("installation.json");
-        let mut record: profile::Installation =
-            super::storage::read(&marker).map_err(PortError::new)?;
-        let now = profile::now().map_err(PortError::new)?;
-        record
-            .observe(account, changes, now)
-            .inspect_err(|_| {
-                if record.mass_held() {
-                    self.lease.hold_failed_storage()
-                }
-            })
-            .map_err(PortError::new)?;
-        super::storage::json(&marker, &record, true)
-            .inspect_err(|_| self.lease.hold_failed_storage())
-            .map_err(PortError::new)?;
-        self.dispatch_locked()
+        self.observe_at(account, changes, None)
     }
     fn check(&self) -> Result<(), PortError> {
         self.check_dispatch()
@@ -1235,49 +1520,16 @@ impl Journal for SqliteSyncState {
     }
 
     fn enqueue(&self, intent: Intent) -> Result<Operation, PortError> {
-        let id = profile::id().map_err(PortError::new)?;
-        self.change(|c|{
-            allow_operation(c,&intent)?;
-            let item=intent.item.as_ref().map(DriveItemId::as_str);
-            let replacement=intent.replacement.as_ref().map(DriveItemId::as_str);
-            let parent=intent.parent.as_ref().map(DriveItemId::as_str);
-            let account=intent.account.as_str();
-            let path=intent.path.to_str().ok_or(Error::InvalidQuery)?;
-            verified(!account.is_empty() && !intent.drive.is_empty() && !intent.action.is_empty() && !path.is_empty() && !intent.path.is_absolute()
-                && intent.path.components().all(|p|matches!(p,std::path::Component::Normal(_))) &&
-                (item.is_some_and(|s|!s.is_empty()) || parent.is_some_and(|s|!s.is_empty())))?;
-            // Confirmation can precede removal or retargeting of the staged data.
-            // A surviving create with that key is never permission to upload twice.
-            if let Some(stage)=&intent.stage{
-                verified(!stage.is_empty() && !c.prepare("SELECT 1 FROM operations WHERE account_id=?1 AND stage=?2
-                    AND phase='confirmed' AND (revision=?3 OR ?4='stream-create')")?.exists(params![account,stage,intent.revision,intent.action])?)?;
-            }
-            if let Some(stage)=&intent.stage{
-                let mut stmt=c.prepare("SELECT * FROM operations WHERE account_id=?1 AND phase='confirmed' AND stage=?2 AND revision LIKE 'drive-patch/%'")?;
-                for prior in stmt.query_map(params![account,stage],read)?{ verified(prior?.intent.revision!=intent.revision)?; }
-            }
-            let active=c.query_row("SELECT * FROM operations WHERE account_id=?1 AND phase NOT IN ('confirmed','preserved')
-                    AND (item_id=?2 OR path=?3 OR stage=?4 OR replacement_id=?2 OR item_id=?5 OR replacement_id=?5) LIMIT 1",params![account,item,path,intent.stage,replacement],read).optional()?;
-            if let Some(old)=active{
-                // A pre-upgrade in-place update must keep its original ID, evidence and budget.
-                let mut proposed=intent;
-                if old.intent.action=="update" && old.intent.source.is_none() && let Some(source)=proposed.source {
-                    let mapped=old.intent.item.as_ref().ok_or(Error::InvalidQuery)?;
-                    let saved=c.query_row("SELECT * FROM synced_items WHERE account_id=? AND item_id=?",params![old.intent.account.as_str(),mapped.as_str()],super::row_to_item)?;
-                    verified(saved.revision()==old.intent.revision && source.inode!=0 && saved.local_inode==source.inode)?;
-                    proposed.source=None;
-                }
-                verified(old.intent==proposed && matches!(old.phase.as_str(),"retry"|"queued"))?;
-                return Ok(old)
-            }
-            c.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,parent_id,intent,path,revision,stage,digest,version_id,replacement_id,provider_name,phase)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'queued')",
-                params![id,account,intent.drive,item,parent,intent.action,path,revision(&intent)?,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
-            if intent.is_upload(){c.execute("INSERT INTO upload_budget(operation_id) VALUES(?1)",[&id])?;}
-            Ok(Operation{patch:None,planned:None,id,intent,phase:"queued".into(),attempts:0})
-        })
+        self.queue_bound(intent, None)
     }
-
+    fn enqueue_observed(
+        &self,
+        intent: Intent,
+        drive: &str,
+        plan: &revolution_drive_application::mass_changes::PlannedChange,
+    ) -> Result<Operation, PortError> {
+        self.queue_bound(intent, Some((drive, plan)))
+    }
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
         self.check_dispatch()?;
         if op.budgeted() {
@@ -1299,7 +1551,7 @@ impl Journal for SqliteSyncState {
         })
     }
     fn preserved(&self, op: &Operation) -> Result<(), PortError> {
-        self.change(|c| {
+        self.outcome(op, Outcome::Cancelled, |c| {
             let actual = lookup(c, op)?;
             verified(
                 actual.intent.action == "remove-local"
@@ -1318,7 +1570,7 @@ impl Journal for SqliteSyncState {
         if op.budgeted() {
             return self.upload_failed(op, PortError::isolation().upload_failure());
         }
-        self.change(|c| {
+        self.outcome(op, Outcome::Uncertain, |c| {
             let actual = lookup(c, op)?;
             verified(actual.attempts == op.attempts + 1 && actual.phase == "sending")?;
             c.execute(
@@ -1330,7 +1582,7 @@ impl Journal for SqliteSyncState {
     }
     fn defer(&self, op: &Operation) -> Result<(), PortError> {
         let RetryTime { now, start } = RetryTime::sample()?;
-        self.change(|c|{
+        self.publish_checked(false,false,Some(Event::Pending(op)),None,|c,_|{
             verified(lookup(c,op)?==*op && matches!(op.phase.as_str(),"queued"|"retry"))?;
             let next=start.checked_add(5<<op.attempts.min(7)).ok_or(Error::InvalidQuery)?;
             if op.budgeted(){
@@ -1404,131 +1656,14 @@ impl Journal for SqliteSyncState {
         mappings: &[Mapping],
         local: Option<&revolution_drive_application::ports::LocalMetadata>,
     ) -> Result<(), PortError> {
-        self.publish_checked(false,false,None,|c,addition|{
-            let actual=lookup(c,op)?;
-            let account=&op.intent.account;
-            verified(!result.as_str().is_empty() && op.intent.item.as_ref().or(op.planned.as_ref()).is_none_or(|id|id==result))?;
-            let moving=matches!(actual.intent.action.as_str(),"move"|"move-local");
-            if moving {
-                check_move_receipt(&actual.intent,result,mappings)?;
-            }
-            if actual.phase=="confirmed"{
-                return verified(c.prepare("SELECT 1 FROM operations WHERE operation_id=?1 AND result_id=?2")?.exists(params![op.id,result.as_str()])?)
-            }
-            verified((actual.phase=="sending" && actual.attempts==op.attempts+1)
-              || (actual.phase=="uncertain" && actual==*op))?;
-            if matches!(op.intent.action.as_str(),"stream-create"|"stream-mkdir"|"create"|"mkdir"){
-                verified(op.intent.item.is_none() && op.intent.parent.as_ref()!=Some(result))?;
-                // Only a live Stream receipt checked against the prior ID snapshot
-                // can coincide with a matching name published by an early feed.
-                let live_create=actual.phase=="sending" && matches!(op.intent.action.as_str(),"stream-create"|"stream-mkdir");
-                check_creation_claims(c,op,result,live_create)?;
-                verified(!c.prepare("SELECT 1 FROM synced_items WHERE account_id=?1 AND (item_id=?2 OR selection_id=?2)
-                    UNION ALL SELECT 1 FROM stream_names WHERE account_id=?1 AND folder_id=?2
-                    UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1 AND item_id=?2
-                    UNION ALL SELECT 1 FROM operations WHERE account_id=?1 AND operation_id!=?3
-                      AND (item_id=?2 OR replacement_id=?2 OR result_id=?2 OR parent_id=?2 OR drive_id=?2)")?
-                    .exists(params![account.as_str(),result.as_str(),op.id])?)?;
-            }
-            let mut original=None;
-            if !mappings.is_empty(){
-                original=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),result.as_str()],super::row_to_item).optional()?;
-                if op.intent.action=="create" && let Some(inode)=op.intent.local_source(){
-                verified(original.is_none() && matches!(mappings,[Mapping::Save(item)] if item.local_inode==inode && item.path==op.intent.path && item.remote_md5==op.intent.digest))?;
-            }else if op.intent.action=="mkdir" && op.planned.is_some(){
-                let inode=op.intent.revision.strip_prefix("directory/1/").and_then(|v|v.split_once('/')).and_then(|(_,i)|i.parse::<u64>().ok()).filter(|i|*i!=0).ok_or(Error::InvalidQuery)?;
-                verified(original.is_none() && matches!(mappings,[Mapping::Save(item)] if item.kind==super::SyncedKind::Folder && item.local_inode==inode && item.path==op.intent.path))?;
-            }else{
-                verified(original.as_ref().map(|s|s.revision()).unwrap_or_default()==op.intent.revision)?;
-            }
-                if op.intent.action=="mkdir-local"{
-                    verified(original.as_ref().is_none_or(|previous|previous.kind==super::SyncedKind::Folder))?;
-                }
-            }
-            if moving {
-                check_move_scope(c,&actual.intent,original.as_ref().ok_or(Error::InvalidQuery)?,mappings)?;
-            }
-            if op.intent.action=="mkdir-local" {
-                verified(matches!(mappings,[Mapping::Save(row)] if row.id==*result && row.path==op.intent.path
-                    && row.kind==super::SyncedKind::Folder && row.local_inode!=0 && op.intent.parent.as_ref()==Some(&row.selection)))?;
-            }
-            if op.intent.action=="trash" {
-                let members=trash_members(c,&op.intent)?;
-                allow_operation(c,&op.intent)?;
-                let holds=unresolved_rows(c,account)?;
-                verified(!holds.iter().any(|h|h.item.as_ref().is_some_and(|id|members.contains(id))))?;
-                verified(members.len()==mappings.len() && members.iter().zip(mappings)
-                    .all(|(id,mapping)|matches!(mapping, Mapping::Remove(actual) if actual==id)))?;
-            }
-            for mapping in mappings{
-                match mapping {
-                    Mapping::Save(item)=>{
-                        verified(&item.id==result || moving)?;
-                        if moving {
-                            let prior=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),item.id.as_str()],super::row_to_item)?;
-                            verified(prior.kind==item.kind)?;
-                            if &item.id!=result {
-                                let root=original.as_ref().ok_or(Error::InvalidQuery)?;
-                                let suffix=prior.path.strip_prefix(&root.path).map_err(|_|Error::InvalidQuery)?;
-                                verified(root.kind==super::SyncedKind::Folder && !suffix.as_os_str().is_empty()
-                                    && actual.intent.path.join(suffix).as_os_str()==item.path.as_os_str())?;
-                                // Moving the parent grants no new evidence about a child.
-                                let mut expected=prior.clone();
-                                verified(prior.selection==root.selection)?;
-                                expected.path=item.path.clone();
-                                expected.selection=item.selection.clone();
-                                verified(expected==*item)?;
-                            }
-                            if prior!=*item {
-                                // A move changes the prompt's coordinate, never its decision.
-                                c.execute("UPDATE conflicts SET path=?5,revision=?6 WHERE account_id=?1 AND item_id=?2 AND path=?3
-                                    AND revision=?4 AND decision IS NULL AND reason IN ('deletion-unconfirmed','cannot-delete')",
-                                    params![account.as_str(),item.id.as_str(),prior.path.to_str(),prior.revision(),item.path.to_str(),item.revision()])?;
-                            }
-                        }
-                        store_item(c,account,item)?
-                    },
-                    Mapping::Remove(id)=>{
-                        verified(op.intent.action=="trash" || (id==result && op.intent.action=="remove-local"))?;
-                        if op.intent.action=="trash"{
-                            // The transaction has already matched every persisted member
-                            // and revision against the complete pre-dispatch manifest.
-                            let prior=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),id.as_str()],super::row_to_item)?;
-                            c.execute("UPDATE conflicts SET decision='confirmed' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason IN ('deletion-unconfirmed','cannot-delete') AND revision=?4 AND decision IS NULL",
-                                params![account.as_str(),id.as_str(),prior.path.to_str(),prior.revision()])?;
-                        }
-                        c.execute("DELETE FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),id.as_str()])?;
-                    }
-                }
-            }
-            // The previous revision names the prompt. The saved row must
-            // match the intended destination, which can have moved in Drive.
-            if let Some(prior)=original.map(|row| row.path) && mappings.iter().any(|entry|{
-                let Mapping::Save(row)=entry else{return false};
-                row.id==*result && row.path==op.intent.path && row.local_inode!=0 &&
-                    match op.intent.action.as_str(){
-                        "mkdir-local"=>row.kind==super::SyncedKind::Folder,
-                        "download"=>op.intent.digest.as_ref().is_some_and(|digest|!digest.is_empty() &&
-                            (row.remote_md5.as_ref()==Some(digest) ||
-                            (actual.phase=="sending" && row.kind==super::SyncedKind::File && row.remote_md5.is_none()))),
-                        "update"=>row.remote_md5.is_some() && row.remote_md5==op.intent.digest,
-                        _=>false,
-                    }
-            }){
-                retire_prompt(c,account,result,&prior,&op.intent.revision)?;
-            }
-            if matches!(op.intent.action.as_str(),"download"|"update"){
-                c.execute("UPDATE conflicts SET decision='applied' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='review' AND decision IN ('both','local','drive')",params![account.as_str(),result.as_str(),op.intent.path.to_str()])?;
-            }
-            c.execute("UPDATE conflicts SET decision='verified' WHERE account_id=?1 AND item_id=?2 AND path=?3 AND reason='unknown-outcome' AND revision=?4 AND decision IS NULL",
-                params![account.as_str(),result.as_str(),op.intent.path.to_str(),op.intent.revision])?;
-            if actual.budgeted() {
-                verified(c.execute("UPDATE upload_budget SET terminal=1,reason='confirmed' WHERE operation_id=?1",[&op.id])?==1)?;
-            }
-            verified(c.execute("UPDATE operations SET phase='confirmed',result_id=?2 WHERE operation_id=?1",params![op.id,result.as_str()])?==1)?;
-            *addition=revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(&actual.intent,result,local).map_err(|_|Error::InvalidQuery)?;
-            Ok(())
-        })
+        self.confirm_result(op, result, mappings, local, None)
+    }
+    fn confirm_provider(
+        &self,
+        op: &Operation,
+        item: &revolution_drive_domain::DriveItem,
+    ) -> Result<(), PortError> {
+        self.confirm_result(op, &item.id, &[], None, Some(item))
     }
     fn conflict(
         &self,
@@ -2268,6 +2403,217 @@ mod retry_tests {
             state.check_dispatch().unwrap();
             assert!(state.pending(&owner).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn mass_preflight_retry_keeps_the_verified_root_and_recent_receipt() {
+        private_volume!();
+        use revolution_drive_application::mass_changes::{Change, MassFile, PlannedChange};
+        use std::{fs, sync::Arc};
+        for first in [None, Some(99), Some(40), Some(39)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let state = crate::Profile::initialize(root).unwrap().0;
+            let owner = AccountId::new("one");
+            let parent = DriveItemId::new("parent");
+            let id = DriveItemId::new("item");
+            let mut intent =
+                Intent::provider(&owner, "stream-update", Some(&id), Some(&parent), "file");
+            intent.revision = "base".into();
+            intent.digest = Some("digest".into());
+            let mut file = MassFile::item("physical-drive", &id).unwrap();
+            let plan = Arc::new(PlannedChange::intent(&intent));
+            file.plan = Some(plan.clone());
+            let input = [(file, Change::Replacement)];
+            let op = if let Some(at) = first {
+                state.observe_at(&owner, &input, Some(at)).unwrap();
+                state
+                    .enqueue_observed(intent.clone(), "physical-drive", &plan)
+                    .unwrap()
+            } else {
+                state.enqueue(intent.clone()).unwrap()
+            };
+            state
+                .preflight_failed(
+                    &op,
+                    UploadFailure {
+                        before_send: true,
+                        rejected: true,
+                        delay: 0,
+                        permanent: false,
+                    },
+                )
+                .unwrap();
+            state.observe_at(&owner, &input, Some(100)).unwrap();
+            let next = state
+                .enqueue_observed(intent, "physical-drive", &plan)
+                .unwrap();
+            assert_eq!(next.id, op.id);
+            assert_eq!(next.phase, "retry");
+            state
+                .claim_upload_at(&next, clock().unwrap() + 120, false)
+                .unwrap();
+            let result = revolution_drive_domain::DriveItem {
+                id: id.clone(),
+                parents: vec![parent.clone()],
+                name: "file".into(),
+                kind: revolution_drive_domain::ItemKind::File {
+                    size: 7,
+                    md5: Some("digest".into()),
+                },
+                modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(17),
+                capabilities: Default::default(),
+            };
+            state.confirm_provider(&next, &result).unwrap();
+            let burst = (0..50)
+                .map(|i| {
+                    (
+                        MassFile::item("d", &DriveItemId::new(i.to_string())).unwrap(),
+                        Change::Deletion,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(state.observe_at(&owner, &burst, Some(160)).is_err());
+            drop(state);
+            assert!(crate::Profile::open(root).is_err());
+            let data = fs::read_to_string(root.join("mass-activity/1-0.data")).unwrap();
+            let rows = data
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let event = rows
+                .iter()
+                .find(|r| r["Observed"]["identity"] == "item")
+                .unwrap();
+            let ops = rows
+                .iter()
+                .filter_map(|r| r.get("Operation"))
+                .collect::<Vec<_>>();
+            assert_eq!(ops.len(), 1);
+            let work = ops[0];
+            assert_eq!(work["id"], op.id);
+            assert_eq!(work["observed"], 100);
+            assert_eq!(work["plan"], event["Observed"]["plan"]);
+            assert_eq!(work["drive"], "physical-drive");
+            assert_eq!(work["coordinate"], "parent");
+            assert_eq!(work["result"], "item");
+            assert!(work["result_version"].as_str().unwrap().contains("digest"));
+            assert_eq!(work["outcome"], "Succeeded");
+            assert_eq!(work["attempt"], 2);
+        }
+    }
+
+    #[test]
+    fn mass_results_track_the_claimed_attempt_and_the_exact_plan() {
+        private_volume!();
+        use revolution_drive_application::mass_changes::{Change, MassFile, PlannedChange};
+        use std::{fs, sync::Arc};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let state = crate::Profile::initialize(root).unwrap().0;
+        let owner = AccountId::new("one");
+        let parent = DriveItemId::new("parent");
+        let item = DriveItemId::new("item");
+        let mut target =
+            Intent::provider(&owner, "stream-update", Some(&item), Some(&parent), "file");
+        target.revision = "base".into();
+        target.digest = Some("later".into());
+        let mut early = target.clone();
+        early.digest = Some("earlier".into());
+        let make = |intent: &Intent, drive: &str| {
+            let mut file = MassFile::item(drive, &item).unwrap();
+            file.plan = Some(Arc::new(PlannedChange::intent(intent)));
+            (file, Change::Replacement)
+        };
+        let input = [
+            make(&early, "root"),
+            make(&target, "other"),
+            make(&target, "root"),
+        ];
+        state.observe(&owner, &input).unwrap();
+        let plan = input[2].0.plan.as_deref().unwrap();
+        assert!(state.enqueue_observed(early.clone(), "root", plan).is_err());
+        assert!(
+            state
+                .enqueue_observed(target.clone(), "wrong", plan)
+                .is_err()
+        );
+        assert!(state.pending(&owner).unwrap().is_empty());
+        // A preflight can have created a queue row before discovering the
+        // physical drive. Reuse its identity, never the speculative UUID.
+        let prior = state.enqueue(target.clone()).unwrap();
+        let op = state
+            .enqueue_observed(target.clone(), "root", plan)
+            .unwrap();
+        assert_eq!(prior, op);
+        assert!(
+            state
+                .enqueue_observed(target.clone(), "other", plan)
+                .is_err()
+        );
+        assert_eq!(state.enqueue_observed(target, "root", plan).unwrap(), op);
+        state.claim_upload_at(&op, 100, false).unwrap();
+        let live = state.sending(&item).unwrap();
+        let patch = state
+            .prepare_patch(&live, &DriveItemId::new("root"), 17, &[])
+            .unwrap();
+        state
+            .failed_at(
+                &op,
+                UploadFailure {
+                    before_send: false,
+                    rejected: false,
+                    permanent: false,
+                    delay: 0,
+                },
+                100,
+            )
+            .unwrap();
+        let prior = state.pending(&owner).unwrap().remove(0);
+        assert_eq!((prior.attempts, prior.phase.as_str()), (1, "uncertain"));
+        state.claim_upload_at(&prior, 105, true).unwrap();
+        state.confirm(&prior, &item, &[]).unwrap();
+        state.confirm(&prior, &item, &[]).unwrap();
+        let read = || {
+            fs::read_to_string(root.join("mass-activity/1-0.data"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut candidates = 0;
+        let mut key = None;
+        let mut results = 0;
+        let data = read();
+        for row in &data {
+            if let Some(e) = row.get("Observed") {
+                candidates += 1;
+                if e["drive"] == "root" && e["step"]["source"].as_str().unwrap().contains("later") {
+                    key = Some(e["plan"].clone());
+                }
+            }
+        }
+        let key = key.unwrap();
+        for row in &data {
+            if let Some(work) = row.get("Operation") {
+                assert_eq!(work["id"], op.id);
+                assert_eq!(work["plan"], key);
+                assert_eq!(work["drive"], "root");
+                assert_eq!(work["coordinate"], "parent");
+                assert_eq!(work["outcome"], "Succeeded");
+                assert_eq!(work["attempt"], 2);
+                assert_eq!(work["patch"]["base"], 17);
+                assert_eq!(work["patch"]["attempt"], patch.attempt);
+                assert_eq!(work["patch"]["root"], "root");
+                assert_eq!(work["patch"]["marker_digest"].as_str().unwrap().len(), 64);
+                results += 1;
+            }
+        }
+        assert_eq!((candidates, results), (3, 1));
+        assert!(state.pending(&owner).unwrap().is_empty());
+        drop(state);
+        drop(crate::Profile::open(root).unwrap());
+        assert_eq!(data, read());
     }
 
     #[test]

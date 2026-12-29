@@ -174,6 +174,7 @@ impl Tray {
     }
     fn summary(&self) -> String {
         let current = match self.status.state.as_str() {
+            _ if self.badge.0 == Some(Category::Mass) => "mass-held",
             STATE_SYNCING => "tray-active",
             STATE_PAUSED => "status-paused",
             _ => "status-up-to-date",

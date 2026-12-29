@@ -11,8 +11,8 @@ mod error;
 mod journal;
 mod local_fs;
 pub use journal::{
-    ConflictHold, CopyBalance, CopyCapacity, GenerationLease, Intent, Journal, Mapping,
-    MirrorSource, Operation, PatchProof, Reviewed, ShortcutTitles,
+    ConflictHold, CopyBalance, CopyCapacity, DownloadAttempt, DownloadReceipt, GenerationLease,
+    Intent, Journal, Mapping, MirrorSource, Operation, PatchProof, Reviewed, ShortcutTitles,
 };
 mod settings;
 mod staging;
@@ -37,7 +37,9 @@ pub(crate) use drive::{
 };
 pub use drive_index::{DriveIndex, IndexStatus};
 pub use error::{PortError, SpaceDeferred, UploadFailure};
-pub use local_fs::{DirEntry, FileReader, FileWriter, LocalFileSystem, LocalMetadata};
+pub use local_fs::{
+    DirEntry, FileReader, FileWriter, LocalFileSystem, LocalMetadata, StagedWriter,
+};
 pub(crate) use local_fs::{ReviewedSource, reviewed_blocks};
 pub use settings::SettingsRepository;
 pub use staging::{StagedFile, StagedTarget, StagingArea};

@@ -15,6 +15,24 @@ use crate::ports::{
 use crate::ports::{Change, MassFile, observation_root};
 use crate::{AppError, TokenProvider};
 
+// A shortcut can change bytes without changing its provider timestamp.
+// Keep the full kind commitment, never the raw link, in member evidence.
+fn observed_member(root: &DriveItemId, item: &DriveItem) -> Result<MassFile, PortError> {
+    let mut file = MassFile::item(root.as_str(), &item.id)?;
+    file.folder = item.parents.first().map(ToString::to_string);
+    file.member = Some((
+        item.name.clone(),
+        format!(
+            "{:?}/{:?}/{}{}",
+            item.parents,
+            item.modified,
+            super::staged_version(item),
+            Intent::version_commitment(item)
+        ),
+    ));
+    Ok(file)
+}
+
 /// The whole Drive is listed again this often, a safety net for anything
 /// the change feed missed.
 pub const REBUILD_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -222,11 +240,11 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
             .await?
             .into_iter()
             .filter(|item| item.kind != revolution_drive_domain::ItemKind::Folder)
-            .map(|item| Ok((MassFile::item(root.as_str(), &item.id)?, Change::Move)))
+            .map(|item| Ok((observed_member(&root, &item)?, Change::Move)))
             .collect();
         }
         let change = Change::provider_movement(&source.name, name);
-        Ok(vec![(MassFile::item(root.as_str(), &source.id)?, change)])
+        Ok(vec![(observed_member(&root, source)?, change)])
     }
 
     async fn bind_create(
@@ -595,7 +613,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             self.publish_creation(observed, token, &item)
                 .await
                 .map_err(PortError::after_dispatch)?;
-            journal.confirm(op, id, &[])
+            journal.confirm_provider(op, &item)
         }
         .await;
         if let Err(e) = &result {
@@ -952,6 +970,7 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             original.modified,
             super::staged_version(original)
         );
+        intent.bind_move_version(original);
         let item = intent
             .send(
                 self.journal(),
@@ -996,18 +1015,21 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             intent.reserve_tree(std::slice::from_ref(&target.id))?;
         }
         intent.revision = format!(
-            "{from:?}:{:?}:{:?}:{}:{to:?}:{:?}:{:?}:{}",
+            "{from:?}:{:?}:{:?}:{}:{to:?}:{:?}:{:?}:{}{}",
             source.name,
             source.modified,
             super::staged_version(source),
             target.name,
             target.modified,
-            super::staged_version(target)
+            super::staged_version(target),
+            Intent::version_commitment(target)
         );
+        intent.bind_move_version(source);
         let mut changes = self.movement(token, source, from, name).await?;
         if self.journal().is_some() && target.kind != revolution_drive_domain::ItemKind::Folder {
             let root = observation_root(&self.drive, token, to).await?;
-            changes.push((MassFile::item(root.as_str(), &target.id)?, Change::Deletion));
+            let file = observed_member(&root, target)?;
+            changes.push((file, Change::Deletion));
         }
         let item = intent
             .send(
@@ -1060,16 +1082,18 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
             intent.reserve_tree(&members)?;
         }
         intent.revision = format!(
-            "{scope:?}:{:?}:{}",
+            "{scope:?}:{:?}:{}{}",
             item.modified,
-            super::staged_version(item)
+            super::staged_version(item),
+            Intent::version_commitment(item)
         );
         let mut changes = Vec::new();
         if self.journal().is_some() {
             let root = observation_root(&self.drive, token, parent).await?;
             for entry in &entries {
                 if entry.kind != revolution_drive_domain::ItemKind::Folder {
-                    changes.push((MassFile::item(root.as_str(), &entry.id)?, Change::Deletion));
+                    let file = observed_member(&root, entry)?;
+                    changes.push((file, Change::Deletion));
                 }
             }
         }

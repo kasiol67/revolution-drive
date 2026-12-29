@@ -176,7 +176,15 @@ where
                     .map_err(AppError::Storage)?;
             }
         }
-        self.settings.save(&settings).map_err(AppError::Storage)?;
+        {
+            let _admission = self
+                .state
+                .journal()
+                .map(|j| j.begin_effect())
+                .transpose()
+                .map_err(AppError::Storage)?;
+            self.settings.save(&settings).map_err(AppError::Storage)?;
+        }
         // Deepest first, so folders are empty by the time they are reached.
         synced.sort_by_key(|item| std::cmp::Reverse(item.path.components().count()));
 
@@ -201,7 +209,7 @@ where
             }
             if copies == LocalCopies::Remove {
                 let path = dir.join(&item.path);
-                match remove_local_copy(self.fs, &path, &item) {
+                match remove_local_copy(self.fs, &path, &item, self.state.journal()) {
                     Ok(Removal::Removed) => report.removed += 1,
                     Ok(Removal::KeptChanged) => {
                         report.kept.push(path);

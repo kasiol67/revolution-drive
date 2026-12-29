@@ -854,6 +854,7 @@ pub(crate) async fn restore_checked<D: DriveService + ?Sized>(
         revolution_drive_domain::ItemKind::NotDownloadable => "unavailable".to_owned(),
     };
     intent.revision = format!("{kind}:{:?}:{:?}", original.modified, expected.trashed_at);
+    intent.bind_move_version(original);
     let request = async {
         if drive.trash_entry(token, id).await? != *expected {
             return Err(PortError::isolation());

@@ -138,16 +138,52 @@ pub struct SyncHost {
 
 /// Shared with the D-Bus service and the loop.
 struct Control {
+    state: revolution_drive_adapter_sqlite::SqliteSyncState,
+    missing: String,
+    incident: String,
     commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<HostStatus>,
 }
 
+fn show_pause(status: &mut HostStatus, message: &str) {
+    status.state = STATE_PAUSED.into();
+    status.account.clear();
+    status
+        .errors
+        .retain(|(owner, error)| owner.is_empty() && error != message);
+    status.errors.insert(0, (String::new(), message.to_owned()));
+}
+
+async fn wait_for_alarm(state: &revolution_drive_adapter_sqlite::SqliteSyncState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let worker = state.clone();
+        if tokio::task::spawn_blocking(move || worker.mass_notice().is_some())
+            .await
+            .unwrap_or(true)
+        {
+            return;
+        }
+    }
+}
+
 impl HostControl for Control {
     fn status(&self) -> HostStatus {
-        self.status.borrow().clone()
+        let mut current = self.status.borrow().clone();
+        if let Some(notice) = self.state.mass_notice() {
+            let message = match notice.status {
+                revolution_drive_application::mass_changes::MassStatus::Alarm(_) => &self.incident,
+                _ => &self.missing,
+            };
+            show_pause(&mut current, message);
+        }
+        current
     }
 
     fn sync_now(&self) {
+        if self.state.mass_notice().is_some() {
+            return;
+        }
         let _ = self.commands.send(Command::SyncNow);
     }
 
@@ -160,10 +196,16 @@ impl HostControl for Control {
     }
 
     fn resume(&self) {
+        if self.state.mass_notice().is_some() {
+            return;
+        }
         let _ = self.commands.send(Command::Resume);
     }
 
     fn confirm_deletions(&self, email: &str) {
+        if self.state.mass_notice().is_some() {
+            return;
+        }
         let _ = self
             .commands
             .send(Command::ConfirmDeletions(email.to_owned()));
@@ -191,7 +233,18 @@ impl SyncHost {
             state: STATE_IDLE.into(),
             ..HostStatus::default()
         });
-        let control = Arc::new(Control { commands, status });
+        let incident = i18n.tr("mass-notification");
+        let state = services.local.state.clone();
+        if state.mass_notice().is_some() {
+            status_tx.send_modify(|s| show_pause(s, &i18n.tr("mass-held")));
+        }
+        let control = Arc::new(Control {
+            state,
+            missing: i18n.tr("mass-unavailable"),
+            incident,
+            commands,
+            status,
+        });
         let bus = revolution_drive_adapter_dbus::serve(control.clone())
             .await
             .map_err(|e| match e {
@@ -396,6 +449,8 @@ async fn run(
             }
         });
     };
+    let message = i18n.tr("mass-held");
+    let mut incident = false;
     let mut audit_notified = false;
     let mut checked_through = None;
     let mut reconcile_only = false;
@@ -415,10 +470,23 @@ async fn run(
         Some(services.local.accounts.find_by_email(&email).ok()??.id)
     };
     loop {
-        if !audit.failed() && maintenance.elapsed() >= Duration::from_secs(60) {
+        if !incident && services.local.state.mass_notice().is_some() {
+            incident = true;
+            paused = true;
+            retry_guard = false;
+            force = false;
+            local_changes = false;
+            confirmed.clear();
+            status.send_modify(|s| show_pause(s, &message));
+        }
+        if !incident && !audit.failed() && maintenance.elapsed() >= Duration::from_secs(60) {
             let state = services.local.state.clone();
             let retry = retry_guard;
             let tick = tokio::task::spawn_blocking(move || maintenance_tick(&state, retry)).await;
+            if services.local.state.mass_notice().is_some() {
+                status.send_modify(|s| show_pause(s, &message));
+                continue;
+            }
             if matches!(tick, Ok(Ok(true))) && !audit.failed() {
                 paused = false;
                 retry_guard = false;
@@ -489,6 +557,12 @@ async fn run(
             let errors = Mutex::new(Vec::new());
             let finished = {
                 let on_event = |event: SyncEvent<'_>| {
+                    if matches!(event, SyncEvent::Started(_))
+                        && services.local.state.mass_notice().is_some()
+                    {
+                        status.send_modify(|s| show_pause(s, &message));
+                        return;
+                    }
                     use crate::problems::Category;
                     let cause = |e: &AppError| match e {
                         AppError::Auth(_)
@@ -536,6 +610,13 @@ async fn run(
                     }
                     tokio::select! {
                         _ = audit.signal.changed() => break None,
+                        () = wait_for_alarm(&services.local.state), if !incident=>{
+                            incident=true;
+                            paused=true;
+                            retry_guard=false;
+                            confirmed.clear();
+                            status.send_modify(|s|show_pause(s,&message));
+                        }
                         result = &mut tick => break Some(result),
                         // Includes our own downloads: one extra, quiet check
                         // afterwards, so edits made during a sync are not missed.
@@ -566,8 +647,18 @@ async fn run(
             if let Some(Err(e)) = &finished {
                 errors.push((String::new(), i18n.app_error(e)));
             }
+            incident |= services.local.state.mass_notice().is_some();
+            if incident {
+                paused = true;
+                retry_guard = false;
+                force = false;
+                confirmed.clear();
+            }
             status.send_modify(|s| {
-                audit.finish_tick(s, paused, finished.is_some().then_some(errors))
+                audit.finish_tick(s, paused, finished.is_some().then_some(errors));
+                if incident {
+                    show_pause(s, &message);
+                }
             });
             if audit.failed() {
                 paused = true;
@@ -602,9 +693,10 @@ async fn run(
             continue;
         }
         tokio::select! {
+            () = wait_for_alarm(&services.local.state), if !incident=>{},
             _ = audit.signal.changed(), if !audit_notified => {},
             () = tokio::time::sleep(Duration::from_secs(interval)), if !paused => {}
-            () = tokio::time::sleep(Duration::from_secs(60).saturating_sub(maintenance.elapsed())), if paused && !audit.failed() => {}
+            () = tokio::time::sleep(Duration::from_secs(60).saturating_sub(maintenance.elapsed())), if paused && !audit.failed() && !incident => {}
             Some(()) = local_rx.recv() => {
                 audit.settle(&mut local_rx).await;
                 local_changes = true;
@@ -621,7 +713,7 @@ async fn run(
                     paused = true;
                     pause().await;
                 }
-                Some(Command::Resume) if audit.failed() => {},
+                Some(Command::Resume) if incident || audit.failed() || services.local.state.mass_notice().is_some() => {},
                 Some(Command::Resume) => {
                     let state=services.local.state.clone();
                     paused = !matches!(tokio::task::spawn_blocking(move||state.manual_pause(false)).await,Ok(Ok(())));
@@ -1407,6 +1499,40 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(local.state.check_dispatch().is_ok());
+        // A second client triggers a durable stop while D-Bus still has
+        // a completed idle status. Neither a command nor the idle poll
+        // may restore it or discard the pending local edit.
+        {
+            use revolution_drive_application::ports::{Change, Journal, MassFile};
+            let root = revolution_drive_adapter_config::data_dir().unwrap();
+            let peer = revolution_drive_adapter_sqlite::Profile::open(&root)
+                .unwrap()
+                .0;
+            let burst = (0..50)
+                .map(|i| {
+                    (
+                        MassFile::item("d", &DriveItemId::new(i.to_string())).unwrap(),
+                        Change::Deletion,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(peer.observe(&AccountId::new("other"), &burst).is_err());
+            assert!(peer.mass_notice().is_some());
+            assert_eq!(client.status().await.unwrap().state, STATE_PAUSED);
+            client.resume().await.unwrap();
+            client.sync_now().await.unwrap();
+            client.reconcile().await.unwrap();
+            tokio::time::timeout(timeout, status.wait_for(|s| s.state == STATE_PAUSED))
+                .await
+                .unwrap()
+                .unwrap();
+            let current = client.status().await.unwrap();
+            assert!(current.account.is_empty());
+            assert!(current.errors.iter().all(|(owner, _)| owner.is_empty()));
+            assert!(local.state.check_dispatch().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"pending");
+        }
+        assert!(local.state.check_dispatch().is_err());
         host.shutdown().await;
     }
 

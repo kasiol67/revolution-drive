@@ -256,6 +256,44 @@ impl Ledger {
     }
 }
 
+/// Only aggregate information may leave the private profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MassNotice {
+    pub key: String,
+    pub status: revolution_drive_application::mass_changes::MassStatus,
+    pub detected: Option<u64>,
+    pub accounts: usize,
+    pub incoming: bool,
+    pub outgoing: bool,
+    pub revision: u64,
+    pub folders: usize,
+    pub incomplete: bool,
+}
+impl MassNotice {
+    fn unavailable() -> Self {
+        Self {
+            key: hash("missing-evidence"),
+            status: revolution_drive_application::mass_changes::MassStatus::Unavailable,
+            detected: None,
+            accounts: 0,
+            incoming: false,
+            outgoing: false,
+            revision: 0,
+            folders: 0,
+            incomplete: true,
+        }
+    }
+    fn issue(&self) -> Issue {
+        Issue {
+            account: String::new(),
+            category: Category::Mass,
+            path: String::new(),
+            proof: self.key.clone(),
+            upload: None,
+        }
+    }
+}
+
 impl super::Profile {
     /// Validate and acknowledge only the current maintenance notice. No service,
     /// SQLite connection or provider access is needed under a protection hold.
@@ -293,27 +331,88 @@ impl super::Profile {
         root: &std::path::Path,
         target: Option<&str>,
     ) -> Option<revolution_drive_application::mass_changes::MassStatus> {
-        let record: profile::Installation = storage::read(&root.join("installation.json")).ok()?;
-        if !record.initialized || !record.mass_held() {
+        Self::mass_notice(root, target).map(|notice| notice.status)
+    }
+    pub fn mass_notice(root: &std::path::Path, target: Option<&str>) -> Option<MassNotice> {
+        let unavailable = || {
+            (target.is_none_or(|key| key == MassNotice::unavailable().key)
+                && (root.join("mass-activity").try_exists().unwrap_or(true)
+                    || root.join("locks/observe").try_exists().unwrap_or(true)))
+            .then(MassNotice::unavailable)
+        };
+        let marker = root.join("installation.json");
+        let Ok(mut record) = storage::read::<profile::Installation>(&marker) else {
+            return unavailable();
+        };
+        if !record.initialized {
             return None;
         }
-        if let Some(token) = target {
+        let mut guard = None;
+        if record.activity.is_some() {
+            let Ok(writer) = storage::existing_lock(&root.join("locks/authority")) else {
+                return unavailable();
+            };
+            match writer.try_lock_shared() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) if !record.mass_held() => return None,
+                // Never wait behind a writer in a status reader. A published
+                // alarm remains held while its revision is being updated.
+                Err(std::fs::TryLockError::WouldBlock) => return unavailable(),
+                Err(_) => return unavailable(),
+            }
+            guard = Some(writer);
+            let Ok(latest) = storage::read::<profile::Installation>(&marker) else {
+                return unavailable();
+            };
+            record = latest;
+        }
+        let broken = super::mass::check(root, &record, true).is_err();
+        if !record.mass_held() && (!broken || super::mass::publishing(root).unwrap_or(false)) {
+            return None;
+        }
+        drop(guard);
+        let seal = record.activity.as_ref();
+        let revision = seal.map_or(0, |s| s.revision);
+        let key = hash(&format!(
+            "{:?}",
+            (&record.id, &record.incident, revision, broken)
+        ));
+        if let Some(token) = target
+            && token != key
+        {
             let ledger: Ledger = storage::read(&root.join("notices.json")).ok()?;
             if ledger.profile != record.id
                 || !ledger.groups.iter().any(|g| {
                     g.category == Category::Mass
                         && g.owner.is_empty()
                         && g.target == token
-                        && g.proofs.contains(&hash(&format!("{:?}", record.incident)))
+                        && g.proofs.contains(&key)
                 })
             {
                 return None;
             }
         }
-        Some(record.mass_status())
+        Some(MassNotice {
+            key,
+            revision,
+            status: if broken {
+                revolution_drive_application::mass_changes::MassStatus::Unavailable
+            } else {
+                record.mass_status()
+            },
+            detected: seal.filter(|s| s.revision > 0).map(|s| s.at),
+            accounts: seal.map_or(0, |s| s.accounts),
+            incoming: seal.is_some_and(|s| s.incoming),
+            outgoing: seal.is_some_and(|s| s.outgoing),
+            folders: seal.map_or(0, |s| s.folders),
+            incomplete: broken || seal.is_none_or(|s| s.incomplete || s.revision == 0),
+        })
     }
 }
 impl SqliteSyncState {
+    pub fn mass_notice(&self) -> Option<MassNotice> {
+        super::Profile::mass_notice(&self.lease.root, None)
+    }
     fn ledger<T>(
         &self,
         apply: impl FnOnce(&mut Ledger) -> profile::Result<T>,
@@ -429,13 +528,15 @@ impl SqliteSyncState {
         let maintenance =
             storage::lock(&self.lock_dir.join("maintenance")).map_err(PortError::new)?;
         maintenance.try_lock_shared().map_err(PortError::new)?;
+        let mass = self.mass_notice();
         self.ledger(|ledger|{
             let active=|id:&str| id.is_empty() || accounts.iter().any(|a|a.as_str()==id);
             let record:profile::Installation=storage::read(&self.lease.root.join("installation.json"))?;
             let mut issues=Vec::new();
+            if let Some(notice)=mass{issues.push(notice.issue());}
             if storage::inspect(&self.lease.root.join("maintenance.json"))? {
                 // Do not infer the resolution of unrelated issues from an inaccessible database.
-                let (visible,hidden): (Vec<_>,Vec<_>)=std::mem::take(&mut ledger.groups).into_iter().partition(|g| g.owner.is_empty() && g.category==Category::Storage);
+                let (visible,hidden): (Vec<_>,Vec<_>)=std::mem::take(&mut ledger.groups).into_iter().partition(|g| g.owner.is_empty() && matches!(g.category,Category::Storage|Category::Mass));
                 ledger.groups=visible;
                 issues.push(Issue{account:String::new(),category:Category::Storage,path:String::new(),proof:hash("maintenance"),upload:None});
                 let prior=ledger.revision.clone();
@@ -479,9 +580,6 @@ impl SqliteSyncState {
                 let kind=if *kind==Category::Mass && !owner.is_empty(){&Category::Deletions}else{kind};
                 issues.push(Issue{account:owner.clone(),category:*kind,path:String::new(),proof:hash(&format!("signal{kind:?}")),upload:None});
             }
-            if record.mass_held(){
-                issues.push(Issue{account:String::new(),category:Category::Mass,path:String::new(),proof:hash(&format!("{:?}",record.incident)),upload:None});
-            }
             let (critical,low)=storage::pressure(&self.lease.root)?;
             if super::protection::warning(&self.lease.root)? || storage::inspect(&self.lease.root.join("maintenance.json"))?{
                 issues.push(Issue{account:String::new(),category:Category::Storage,path:String::new(),proof:hash("protection"),upload:None});
@@ -524,6 +622,71 @@ mod tests {
             assert!(crate::Profile::mass_status(dir.path(), None).is_none());
             state.check_dispatch().unwrap();
         }
+    }
+
+    #[test]
+    fn maintenance_and_failed_delivery_never_hide_or_release_the_incident() {
+        private_volume!();
+        use revolution_drive_application::ports::{Change, Journal, MassFile};
+        use revolution_drive_domain::DriveItemId;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = crate::Profile::initialize(root).unwrap().0;
+        let owner = AccountId::new("hidden");
+        let burst = (0..50)
+            .map(|id| {
+                (
+                    MassFile::item("redacted", &DriveItemId::new(id.to_string())).unwrap(),
+                    Change::Deletion,
+                )
+            })
+            .collect::<Vec<_>>();
+        let inspect = |request| {
+            state
+                .problems(std::slice::from_ref(&owner), "now", request)
+                .unwrap()
+        };
+        // A transient publication is not a permanent unavailable notice.
+        let writer = storage::existing_lock(&root.join("locks/authority")).unwrap();
+        writer.try_lock().unwrap();
+        let ready = root.join("mass-activity/1.json");
+        let saved = std::fs::read(&ready).unwrap();
+        std::fs::write(&ready, []).unwrap();
+        assert!(state.mass_notice().is_none());
+        std::fs::write(&ready, saved).unwrap();
+        drop(writer);
+        assert!(state.observe(&owner, &burst).is_err());
+        let first = state.mass_notice().unwrap();
+        assert_eq!(first.revision, 1);
+        for t in [1, u64::MAX] {
+            assert!(state.observe_at(&owner, &burst, Some(t)).is_err());
+            assert_eq!(state.mass_notice(), Some(first.clone()));
+        }
+        assert!(first.incomplete);
+        storage::json(&root.join("maintenance.json"), &state.lease.owner, false).unwrap();
+        let view = inspect(Request::Poll(true));
+        assert_eq!(view.issues[0].category, Category::Mass);
+        assert!(view.issues.iter().any(|i| i.category == Category::Storage));
+        let (_, token, _, _) = view
+            .notices
+            .iter()
+            .find(|row| row.2 == Category::Mass)
+            .unwrap();
+        // Simulate the notification service discarding the signal.
+        assert!(!token.contains("hidden") && !token.contains("redacted"));
+        assert!(state.check_dispatch().is_err());
+        assert_eq!(
+            crate::Profile::mass_notice(root, Some(token)),
+            Some(first.clone())
+        );
+        let _ = inspect(Request::Open(Some(token)));
+        let _ = inspect(Request::Poll(false));
+        assert_eq!(state.mass_notice(), Some(first.clone()));
+        assert!(state.manual_pause(false).is_err());
+        assert!(state.check_dispatch().is_err());
+        drop(state);
+        assert!(crate::Profile::open(root).is_err());
+        assert_eq!(crate::Profile::mass_notice(root, None), Some(first));
     }
 
     #[test]

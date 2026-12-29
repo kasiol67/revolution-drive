@@ -49,6 +49,8 @@ pub(crate) struct Installation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<super::segments::Book>,
     pub state_inode: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<super::mass::Seal>,
     pub mass_paused: bool,
     pub observations: Vec<mass_changes::Observation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,8 +60,8 @@ pub(crate) struct Installation {
     pub storage_paused: bool,
 }
 
-/// Only aggregate evidence for the existing hold. A complete operation
-/// inventory, incident revision and review protocol remain separate work.
+/// Compatible projection for existing clients. Complete evidence lives
+/// outside the installation marker and never grants dispatch permission.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MassSummary {
@@ -135,8 +137,8 @@ impl Installation {
         self.mass_paused = true;
         self.incident = Some(id()?);
         if let Ok(counts) = result {
-            // Bound the old detail list only after evaluating the entire batch.
-            // While held no later observation can replace the frozen totals.
+            // The compatibility view has a fixed budget. Snapshot publication
+            // independently consumes the original unabridged batch.
             self.observations.truncate(1000);
             self.mass_summary = Some(MassSummary {
                 version: 1,
@@ -154,6 +156,8 @@ pub(crate) struct Lease {
     pub root: PathBuf,
     pub owner: String,
     pub guard: storage::Guard,
+    pub observation: Mutex<storage::Guard>,
+    pub emergency: storage::Guard,
     files: [(u64, u64); 2],
     pins: [i64; 2],
     failed_pause: Mutex<Option<storage::Guard>>,
@@ -217,9 +221,10 @@ impl Lease {
         {
             return Err("profile.paused".into());
         }
+        super::mass::check(&self.root, &record, true)?;
         Ok(record)
     }
-    fn validate_files(&self, record: &Installation, effect: bool) -> Result<()> {
+    pub(crate) fn validate_files(&self, record: &Installation, effect: bool) -> Result<()> {
         for (kind, identity) in [Kind::State, Kind::Stream].into_iter().zip(self.files) {
             let path = self.root.join(kind.file());
             for suffix in &storage::SUFFIXES[1..] {
@@ -255,7 +260,8 @@ impl Lease {
         Ok(())
     }
     fn validate_for(&self, allow_manual: bool, effect: bool) -> Result<()> {
-        self.validate_files(&self.record(allow_manual)?, effect)?;
+        let record = self.record(allow_manual)?;
+        self.validate_files(&record, effect)?;
         if !allow_manual {
             // No SQLite probe while a shared manual lock is held.
             storage::directory(&self.root.join("locks"), false)?;
@@ -436,6 +442,7 @@ pub(crate) fn start(
             committing: None,
             journal: None,
             state_inode: None,
+            activity: None,
             mass_paused: false,
             observations: Vec::new(),
             mass_summary: None,
@@ -455,6 +462,13 @@ pub(crate) fn start(
             return Err("migration.source_lost".into());
         }
         fresh = installation.fresh && !has_state;
+    }
+    super::mass::check(root, &installation, true)?;
+    if exclusive {
+        super::mass::settle_interrupted(root, &mut installation)?;
+    }
+    if !exclusive && installation.activity.is_none() {
+        return Err("mass.upgrade".into());
     }
     let owner_id = installation.id.clone();
     let owner = &owner_id;
@@ -601,11 +615,24 @@ pub(crate) fn start(
     let locks = root.join("locks");
     storage::directory(&locks, true)?;
     drop(storage::lock(&locks.join("authority"))?);
+    if installation.activity.is_none() {
+        for name in ["observe", "executing"] {
+            let lock = storage::lock(&locks.join(name))?;
+            if name == "observe" {
+                lock.set_len(1)?;
+                lock.sync_all()?;
+            }
+        }
+        storage::directory(&locks, false)?.sync_all()?;
+    }
     if setup {
         installation.initialized = true;
         installation.state_inode = Some(storage::identity(&state_path)?.1);
         installation.generation = schema::generation(&state)?;
         storage::json(&marker, &installation, true)?;
+    }
+    if exclusive && installation.activity.is_none() {
+        super::mass::initialize(root, &mut installation)?;
     }
     super::segments::watch(&state)?;
     if exclusive {
@@ -638,6 +665,8 @@ pub(crate) fn start(
         root: root.into(),
         owner: owner.clone(),
         guard: dir,
+        observation: Mutex::new(storage::existing_lock(&locks.join("observe"))?),
+        emergency: storage::existing_lock(&locks.join("observe"))?,
         failed_pause: Mutex::new(None),
         storage_failed: std::sync::atomic::AtomicBool::new(false),
         pausing: std::sync::atomic::AtomicBool::new(false),
@@ -681,6 +710,13 @@ impl Profile {
             .try_exists()
             .map_err(PortError::new)?
         {
+            if root
+                .join("mass-activity")
+                .try_exists()
+                .map_err(PortError::new)?
+            {
+                return Ok(true);
+            }
             if root.try_exists().map_err(PortError::new)?
                 && storage::inspect(&root.join("manual-pause.json")).map_err(PortError::new)?
             {
@@ -693,6 +729,7 @@ impl Profile {
         Ok(
             storage::inspect(&root.join("recovery.json")).map_err(PortError::new)?
                 || record.mass_held()
+                || super::mass::check(root, &record, true).is_err()
                 || record.storage_paused
                 || storage::pressure(root).map_err(PortError::new)?.0
                 || record.manual_paused
@@ -793,8 +830,63 @@ impl SqliteSyncState {
         self.lease.pausing.store(false, Ordering::Release);
         Ok(())
     }
+    /// An observer announces itself before waiting for work already at
+    /// its linearization point. New admissions fail instead of queuing
+    /// behind the observer with permissions from a previous decision.
+    pub(crate) fn enter_effect(&self) -> std::result::Result<Box<dyn Send + Sync>, PortError> {
+        let observing =
+            storage::existing_lock(&self.lock_dir.join("observe")).map_err(PortError::new)?;
+        observing.try_lock_shared().map_err(PortError::new)?;
+        let executing =
+            storage::existing_lock(&self.lock_dir.join("executing")).map_err(PortError::new)?;
+        executing.try_lock_shared().map_err(PortError::new)?;
+        drop(observing);
+        self.check_dispatch()?;
+        let manual = storage::lock(&self.lock_dir.join("manual")).map_err(PortError::new)?;
+        manual.try_lock_shared().map_err(PortError::new)?;
+        if self
+            .lease
+            .pausing
+            .load(std::sync::atomic::Ordering::Acquire)
+            || manual_marker(&self.lease.root, &self.lease.owner).map_err(PortError::new)?
+        {
+            return Err(PortError::isolation());
+        }
+        #[cfg(test)]
+        if crate::segments::FAULT.get() == "interrupt-before-handoff" {
+            crate::checks::kill_at(&self.lease.root, "mass-waiting");
+        }
+        // Recheck priority after slow validation. A waiting alarm wins.
+        let priority =
+            storage::existing_lock(&self.lock_dir.join("observe")).map_err(PortError::new)?;
+        priority.try_lock_shared().map_err(PortError::new)?;
+        use std::os::unix::fs::MetadataExt;
+        let original = self.lease.emergency.metadata().map_err(PortError::new)?;
+        let current = priority.metadata().map_err(PortError::new)?;
+        if current.len() != 1 || (original.dev(), original.ino()) != (current.dev(), current.ino())
+        {
+            return Err(PortError::isolation());
+        }
+        // Exclude a concurrent witness rollover between validation and handoff.
+        let writer =
+            storage::existing_lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
+        writer.try_lock_shared().map_err(PortError::new)?;
+        self.lease.record(false).map_err(PortError::new)?;
+        // The digest check above can take time. A new request may have
+        // arrived while the observer lock was held, even if its owner died.
+        if priority.metadata().map_err(PortError::new)?.len() != 1
+            || std::fs::read_dir(self.lock_dir.join("detections"))
+                .map_err(PortError::new)?
+                .next()
+                .is_some()
+        {
+            return Err(PortError::isolation());
+        }
+        Ok(Box::new((executing, manual, priority)))
+    }
     pub fn check_dispatch(&self) -> std::result::Result<(), PortError> {
-        let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
+        let writer =
+            storage::existing_lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
         writer.try_lock().map_err(PortError::new)?;
         self.dispatch_locked()
     }
@@ -849,15 +941,28 @@ impl SqliteSyncState {
                     && (original.dev(), original.ino()) == (current.dev(), current.ino())
                     && storage::read::<String>(&marker)? == *owner)
             };
+            let pending = || super::mass::maintenance_pending(root, &record);
             let maintenance_pass = || -> Result<()> {
                 state.lease.validate_files(&record, true)?;
                 let c = storage::connect(&root.join(Kind::State.file()), false, true)?;
                 schema::validate(&c, Kind::State, owner)?;
                 existing(&root.join(Kind::Stream.file()), Kind::Stream, owner)?;
                 super::segments::audit(root)?;
+                if pending()? {
+                    return Ok(());
+                }
                 super::segments::points::progress(&c, root, false)?;
+                if pending()? {
+                    return Ok(());
+                }
                 backup::due(&c, root, owner, now()?)?;
+                if pending()? {
+                    return Ok(());
+                }
                 super::recovery::release_approved(root, owner)?;
+                if pending()? {
+                    return Ok(());
+                }
                 super::segments::retire(root, &c)?;
                 super::protection::record(root, &c)
             };
@@ -874,6 +979,7 @@ impl SqliteSyncState {
             if current.id != *owner || current.committing.is_some() {
                 return Err("maintenance.changed".into());
             }
+            super::mass::maintenance_pending(root, &current)?;
             state.lease.validate_files(&current, false)?;
             if result.is_err() {
                 super::segments::audit(root)?;
@@ -894,7 +1000,8 @@ impl SqliteSyncState {
             storage::lock(&self.lock_dir.join("maintenance")).map_err(PortError::new)?;
         maintenance.try_lock().map_err(PortError::new)?;
         let db = self.connection.lock().map_err(|_| PortError::isolation())?;
-        let writer = storage::lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
+        let writer =
+            storage::existing_lock(&self.lock_dir.join("authority")).map_err(PortError::new)?;
         writer.try_lock().map_err(PortError::new)?;
         self.dispatch_locked()?;
         backup::capture(

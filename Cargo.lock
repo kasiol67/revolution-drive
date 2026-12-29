@@ -2433,6 +2433,7 @@ dependencies = [
  "humantime",
  "jiff",
  "oauth2",
+ "revolution-drive-adapter-sqlite",
  "revolution-drive-application",
  "revolution-drive-domain",
  "rustix",

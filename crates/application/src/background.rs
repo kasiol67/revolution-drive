@@ -92,25 +92,29 @@ where
     /// Checks every account and syncs those that need it. `force` syncs all
     /// accounts with a selection, changed or not. Only fails if the accounts
     /// or settings cannot be read; per-account problems become events.
-    pub async fn tick(
-        &self,
-        options: &TickOptions,
-        on_event: &(dyn Fn(SyncEvent<'_>) + Sync),
-    ) -> Result<(), AppError> {
-        let settings = self.settings.load().map_err(AppError::Storage)?;
-        for account in self.accounts.list().map_err(AppError::Storage)? {
-            // Streamed accounts are kept up to date by their mount.
-            if settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream {
-                continue;
+    pub fn tick<'tick>(
+        &'tick self,
+        options: &'tick TickOptions,
+        on_event: &'tick (dyn Fn(SyncEvent<'_>) + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'tick>> {
+        // The host can cancel by dropping this single future. Keep the
+        // transport and callback lifetime inside the running tick.
+        Box::pin(async move {
+            let settings = self.settings.load().map_err(AppError::Storage)?;
+            for account in self.accounts.list().map_err(AppError::Storage)? {
+                // Streamed accounts are kept up to date by their mount.
+                if settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream {
+                    continue;
+                }
+                let selection: BTreeSet<_> = settings.selection(&account.id).cloned().collect();
+                if selection.is_empty() {
+                    continue;
+                }
+                self.check(&account, selection, &settings.temporary, options, on_event)
+                    .await;
             }
-            let selection: BTreeSet<_> = settings.selection(&account.id).cloned().collect();
-            if selection.is_empty() {
-                continue;
-            }
-            self.check(&account, selection, &settings.temporary, options, on_event)
-                .await;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     async fn check(

@@ -242,6 +242,8 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
         for id in [
             "mass-held",
             "problem-deletions",
+            "mass-detected",
+            "mass-limited",
             "mass-unavailable",
             "mass-all",
             "mass-content",
@@ -317,6 +319,8 @@ fn protection_messages_preserve_review_choices_and_private_notifications() {
             }
         }
         assert_eq!(signature["mass-breakdown"][&None].args.len(), 6);
+        assert_eq!(signature["mass-scope"][&None].args.len(), 2);
+        assert_eq!(signature["mass-revision"][&None].args.len(), 2);
         assert_eq!(signature["mass-total"][&None].args.len(), 2);
         let prompt = locale.tr("analysis-prompt");
         assert_eq!(prompt.matches("APPROVE").count(), 1);

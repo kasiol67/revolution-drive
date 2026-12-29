@@ -384,18 +384,8 @@ fn check_refreshed(f: &Fixture, prior: &ports::SyncedItem, title: &str, filename
 // Shift only the discovery time in this disposable, unpaused profile. Expire
 // even the combined window so the earlier literal extension cannot mask a miss.
 fn expire_first_title(f: &Fixture) {
-    use revolution_drive_application::mass_changes::{Observation, TOTAL_WINDOW};
-    let marker = f.tmp.path().join("profile/installation.json");
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
-    assert_eq!(record["mass_paused"], false);
-    assert!(record.get("mass_summary").is_none());
-    let mut events: Vec<Observation> =
-        serde_json::from_value(record["observations"].clone()).unwrap();
-    assert_eq!(events.len(), 1);
-    events[0].2 -= TOTAL_WINDOW + 1;
-    record["observations"] = serde_json::to_value(events).unwrap();
-    fs::write(marker, serde_json::to_vec(&record).unwrap()).unwrap();
+    revolution_drive_adapter_sqlite::Profile::age_title_fixture(&f.tmp.path().join("profile"))
+        .unwrap();
 }
 
 fn rename_peers(f: &Fixture) {
@@ -773,6 +763,40 @@ async fn fs03_folder_swap_preserves_children_and_new_upload_parent() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
+    let stream = fs::read_to_string(f.tmp.path().join("profile/mass-activity/1-0.data")).unwrap();
+    let mut endpoints = std::collections::BTreeSet::new();
+    for line in stream.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let event = &row["Observed"];
+        let step = &event["step"];
+        if step["action"] == "move-local" {
+            assert!(event["member"].is_array() && event["provider"].is_array());
+            assert_eq!(event["folder"], step["item"]);
+            endpoints.insert((
+                step["from"].as_str().unwrap().to_owned(),
+                step["to"].as_str().unwrap().to_owned(),
+            ));
+        } else if step["action"] == "create" {
+            assert_eq!(step["parent"], "sub");
+            assert_eq!(step["name"], "new");
+            assert_eq!(step["from"], "My Drive/Docs/Sub/new");
+            assert_eq!(step["to"], "My Drive/Docs/Other/new");
+            assert_eq!(step["complete"], true);
+        }
+    }
+    assert_eq!(
+        endpoints,
+        std::collections::BTreeSet::from([
+            (
+                "My Drive/Docs/Sub".to_owned(),
+                "My Drive/Docs/Other".to_owned()
+            ),
+            (
+                "My Drive/Docs/Other".to_owned(),
+                "My Drive/Docs/Sub".to_owned()
+            )
+        ])
+    );
     assert_eq!(steps, (3, 1));
 }
 
@@ -1906,6 +1930,113 @@ async fn fs03_incoming_move_uses_locally_moved_parent_without_counting_a_deletio
     }
 }
 
+fn discoveries(f: &Fixture) -> Vec<serde_json::Value> {
+    fs::read_to_string(f.tmp.path().join("profile/mass-activity/1-0.data"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap()
+                .get("Observed")
+                .cloned()
+        })
+        .collect()
+}
+
+fn download_endpoints(f: &Fixture, source: &str, destination: &str) {
+    let event = discoveries(f)
+        .into_iter()
+        .find(|e| e["identity"] == "child" && e["step"]["action"] == "download")
+        .unwrap();
+    let step = &event["step"];
+    assert_eq!(step["from"], source);
+    assert_eq!(step["to"], destination);
+    assert_eq!(event["member"][1], step["target"]);
+    assert_eq!(event["provider"][1], step["source"]);
+    assert_ne!(step["target"], step["source"]);
+}
+
+#[tokio::test]
+async fn mass_download_retains_physical_child_during_a_folder_swap() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "other", "Other")
+        .with_content("other", "second", "sibling", "two");
+    f.pass().await;
+    f.drive.rename("sub", "Other");
+    f.drive.rename("other", "Sub");
+    f.drive.set_content("child", "remote edit");
+    let r = f.pass().await;
+    assert_eq!((r.moved, r.downloaded), (2, 1));
+    f.check("child", "Other/inner", b"remote edit");
+    download_endpoints(&f, "My Drive/Docs/Sub/inner", "My Drive/Docs/Other/inner");
+    assert_move_only(&f.pass().await, 0);
+}
+
+#[tokio::test]
+async fn mass_mkdir_keeps_one_parent_across_receipt_stream_and_recreation() {
+    private_volume!();
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::IndexedDrive;
+    let f = Fixture::new();
+    f.pass().await;
+    let dir = f.root.join("Fresh");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("one"), b"1").unwrap();
+    f.pass().await;
+    let folder = f.drive.find("docs", "Fresh").unwrap().id;
+    let parent = folder.as_str();
+    fs::write(dir.join("two"), b"2").unwrap();
+    f.pass().await;
+    let profile = f.tmp.path().join("profile");
+    let folders = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(profile.join("installation.json")).unwrap(),
+        )
+        .unwrap()["activity"]["folders"]
+            .as_u64()
+            .unwrap()
+    };
+    let events = discoveries(&f);
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["folder"] == parent && e["drive"] == "root")
+    );
+    assert_eq!(folders(), 1);
+    {
+        let token = f.tokens().access_token(&f.owner).await.unwrap();
+        let (_, index) = Profile::open(&profile).unwrap();
+        let drive = IndexedDrive::new(
+            f.drive.reconnect(),
+            index,
+            f.owner.id.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        );
+        let item = f.drive.find(parent, "two").unwrap();
+        drive
+            .move_observed(&token, &item, &folder, &folder, "three")
+            .await
+            .unwrap();
+        assert_eq!(folders(), 1);
+    }
+    f.pass().await;
+    f.drive.rename(parent, "Former");
+    f.pass().await;
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("next"), b"other").unwrap();
+    f.pass().await;
+    let replacement = f.drive.find("docs", "Fresh").unwrap().id;
+    assert_ne!(replacement, folder);
+    assert_eq!(folders(), 2);
+    let events = discoveries(&f);
+    assert!(events.iter().any(|e| e["folder"] == parent));
+    assert!(events.iter().any(|e| e["folder"] == replacement.as_str()));
+}
+
 #[tokio::test]
 async fn fs03_outgoing_move_follows_incoming_parent() {
     private_volume!();
@@ -1944,6 +2075,13 @@ async fn inherited_parent(edit: bool) {
         assert_eq!(f.drive.requests(), [("A".into(), "move", "sub".into())]);
         assert_eq!(f.drive.find(parent, "Sub").unwrap().id.as_str(), "sub");
         assert_eq!(f.drive.find("other", "P").unwrap().id.as_str(), parent);
+        if edit {
+            download_endpoints(
+                &f,
+                "My Drive/Docs/P/Sub/inner",
+                "My Drive/Other/P/Sub/inner",
+            );
+        }
         assert_eq!(f.mapped("child"), f.mapped("other").join("P/Sub/inner"));
         assert_eq!(
             fs::read(f.mapped("child")).unwrap(),
@@ -5570,6 +5708,49 @@ async fn actual_move_source_trips_extension_rule_before_download() {
 }
 
 #[tokio::test]
+async fn mass_shortcut_rebuild_retains_both_receipts_for_one_rename() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("docs", "doc", "a.txt", native_kind());
+    f.pass().await;
+    let original = f.drive.find("docs", "a.txt").unwrap();
+    f.drive.rename("doc", "b.enc");
+    assert_eq!(
+        f.drive.find("docs", "b.enc").unwrap().modified,
+        original.modified
+    );
+    f.pass().await;
+    assert!(!f.root.join("a.txt.html").exists());
+    assert_eq!(
+        fs::read(f.root.join("b.enc.html")).unwrap(),
+        shortcut_bytes("b.enc")
+    );
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 1]);
+    let events = discoveries(&f);
+    let stream = fs::read_to_string(f.tmp.path().join("profile/mass-activity/1-0.data")).unwrap();
+    let rows = stream
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for (action, path) in [("remove-local", "a.txt.html"), ("download", "b.enc.html")] {
+        let change = events
+            .iter()
+            .find(|e| e["identity"] == "doc" && e["step"]["action"] == action)
+            .unwrap();
+        let proofs = rows
+            .iter()
+            .filter_map(|row| row.get("Operation"))
+            .filter(|w| w["plan"] == change["plan"])
+            .collect::<Vec<_>>();
+        assert_eq!(proofs.len(), 1, "{action}");
+        assert_eq!(proofs[0]["outcome"], "Succeeded");
+        assert_eq!(proofs[0]["result"], "doc");
+        assert_eq!(proofs[0]["step"]["to"], format!("My Drive/Docs/{path}"));
+    }
+    assert_move_only(&f.pass().await, 0);
+}
+
+#[tokio::test]
 async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
     private_volume!();
     for local in ["moved", "present", "missing"] {
@@ -5597,6 +5778,17 @@ async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
         let counts = blocked_mirror(&f).await;
         assert_eq!(counts.by_rule, [30, 0, 0, 30, 30], "{local}");
         assert_eq!(counts.categories, [0, 0, 0, 30, 30, 0], "{local}");
+        if local == "present" {
+            let events = discoveries(&f);
+            for action in ["remove-local", "download"] {
+                let members = events
+                    .iter()
+                    .filter(|e| e["step"]["action"] == action)
+                    .map(|e| e["identity"].as_str().unwrap())
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(members.len(), 30);
+            }
+        }
         for i in 0..30 {
             assert!(!f.root.join(format!("d{i}.enc.html")).exists());
             let folder = if local == "moved" {
@@ -7419,6 +7611,250 @@ async fn incomplete_digestless_download_preserves_the_previous_mapping_and_bytes
     }
 }
 
+fn mirror_activity(root: &std::path::Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(root.join("mass-activity/1-0.data"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::mass_changes::MassStatus;
+    use revolution_drive_domain::AccountId;
+    use std::{os::unix::fs::MetadataExt, sync::atomic::Ordering};
+    if let Ok(variant) = std::env::var("RD_MIRROR_CHUNK_ALARM") {
+        let root = std::env::current_dir().unwrap();
+        let other = Profile::open(&root).unwrap().0;
+        let account = AccountId::new("other");
+        let changes = (0..50)
+            .map(|i| {
+                (
+                    MassFile::item("team", &DriveItemId::new(i.to_string())).unwrap(),
+                    Change::Deletion,
+                )
+            })
+            .collect::<Vec<_>>();
+        let result = if variant == "expired" {
+            other.observe_after_window_fixture(&account, &changes)
+        } else {
+            other.observe(&account, &changes)
+        };
+        assert!(result.is_err());
+        let Some(MassStatus::Alarm(counts)) = Profile::mass_status(&root, None) else {
+            panic!()
+        };
+        assert_eq!(counts.categories[2], 50);
+        assert_eq!(counts.total(), if variant == "expired" { 50 } else { 51 });
+        return;
+    }
+    for variant in ["recent", "expired"] {
+        let f = Fixture::new();
+        f.pass().await;
+        let root = f.tmp.path().join("profile");
+        let path = f.root.join("résumé.txt");
+        let inode = path.metadata().unwrap().ino();
+        let state = f.state();
+        let mappings = state.items(&f.owner.id).unwrap();
+        let prior = mappings
+            .iter()
+            .find(|r| r.id.as_str() == "sample")
+            .unwrap()
+            .revision();
+        let calls = f.drive.download_calls.load(Ordering::SeqCst);
+        let requests = f.drive.requests();
+        f.drive.set_content("sample", "new remote content");
+        let profile = root.clone();
+        let partial = f.root.join(format!(
+            ".résumé.txt{}",
+            revolution_drive_adapter_localfs::PARTIAL_SUFFIX
+        ));
+        let capture = std::sync::Arc::new(std::sync::OnceLock::new());
+        let record = capture.clone();
+        *f.drive.after_download_chunk.lock().unwrap() = Some(Box::new(move || {
+            assert!(fs::read(partial).unwrap().starts_with(b"new"));
+            let rows = mirror_activity(&profile);
+            let reads: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row.get("Transfer"))
+                .filter(|t| t["outcome"] == "InFlight")
+                .collect();
+            assert_eq!(reads.len(), 1);
+            let t = reads[0];
+            assert_eq!(t["account"], "A");
+            assert_eq!(t["drive"], "root");
+            assert_eq!(t["item"], "sample");
+            assert_eq!(t["prior"], prior);
+            assert_eq!(t["path"], "My Drive/Docs/résumé.txt");
+            assert_eq!(t["step"]["action"], "download");
+            assert_eq!(t["source"], t["step"]["source"]);
+            assert!(t["plan"].is_string() && t["attempt"].is_string() && t["operation"].is_null());
+            assert!(rows.iter().any(|r| r["Observed"]["plan"] == t["plan"]));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mass_alarm_after_first_mirror_chunk_keeps_attempt_across_processes",
+                ])
+                .current_dir(&profile)
+                .env("RD_MIRROR_CHUNK_ALARM", variant)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            let marker: serde_json::Value =
+                serde_json::from_slice(&fs::read(profile.join("installation.json")).unwrap())
+                    .unwrap();
+            assert_eq!(marker["activity"]["revision"], 1);
+            let held = mirror_activity(&profile);
+            assert!(held.iter().any(|r| r["Transfer"] == *t));
+            assert_eq!(
+                held.iter().any(|r| r["Observed"]["plan"] == t["plan"]),
+                variant == "recent"
+            );
+            record.set((t.clone(), marker)).unwrap();
+        }));
+        let credentials = f.tokens();
+        let sync = SyncAccount::new(&credentials, &f.drive, &Filesystem, &f.settings, &state);
+        for _ in 0..2 {
+            let result = sync
+                .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                .await;
+            assert!(result.is_err() || !result.unwrap().failures.is_empty());
+            assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), calls + 1);
+            assert_eq!(f.drive.requests(), requests);
+            assert!(state.pending(&f.owner.id).unwrap().is_empty());
+            assert_eq!(state.items(&f.owner.id).unwrap(), mappings);
+            assert!(state.begin_effect().is_err());
+        }
+        let (attempt, alarm) = capture.get().unwrap();
+        drop(state);
+        for _ in 0..2 {
+            assert!(Profile::open(&root).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"first");
+            assert_eq!(path.metadata().unwrap().ino(), inode);
+            let marker: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("installation.json")).unwrap()).unwrap();
+            assert_eq!(marker["incident"], alarm["incident"]);
+            assert_eq!(marker["mass_summary"], alarm["mass_summary"]);
+            assert_eq!(marker["activity"]["revision"], 2);
+            let rows = mirror_activity(&root);
+            let result: Vec<_> = rows
+                .iter()
+                .filter_map(|r| r.get("Transfer"))
+                .filter(|t| t["attempt"] == attempt["attempt"])
+                .collect();
+            assert_eq!(result.len(), 1);
+            let mut expected = attempt.clone();
+            expected["outcome"] = "Uncertain".into();
+            expected["at_alarm"] = "InFlight".into();
+            assert!(result[0]["finished"].is_u64());
+            expected["finished"] = result[0]["finished"].clone();
+            assert_eq!(*result[0], expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mass_alarm_denies_open_allocation_following_chunk_and_displaced_metadata() {
+    private_volume!();
+    use ports::{Change, FileWriter, Journal, LocalFileSystem, MassFile};
+    use revolution_drive_adapter_sqlite::Profile;
+    let f = Fixture::new();
+    let root = f.tmp.path().join("profile");
+    let state = f.state();
+    let peer = Profile::open(&root).unwrap().0;
+    let current = f.tmp.path().join("current");
+    let next = f.tmp.path().join("next");
+    let pending = f.tmp.path().join("pending");
+    let scratch = |name: &str| {
+        f.tmp.path().join(format!(
+            ".{name}{}",
+            revolution_drive_adapter_localfs::PARTIAL_SUFFIX
+        ))
+    };
+    fs::write(&current, b"original").unwrap();
+    let before = Filesystem.metadata(&current).unwrap().unwrap();
+    let mut copy = Filesystem
+        .begin_staged(&current, Some(&state))
+        .await
+        .unwrap();
+    let mut empty = Filesystem
+        .begin_staged(&pending, Some(&state))
+        .await
+        .unwrap();
+    let block = vec![42u8; 65536];
+    copy.write(&block).await.unwrap();
+    assert_eq!(fs::read(scratch("current")).unwrap(), block);
+    drop(state.destination_capacity(&next, 65536).unwrap());
+    // Capacity and the first local write succeeded. An unrelated account
+    // publishes a stop before opening another file or writing any more.
+    let changes = (0..50)
+        .map(|i| {
+            (
+                MassFile::item("d", &DriveItemId::new(i.to_string())).unwrap(),
+                Change::Deletion,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        peer.observe(&revolution_drive_domain::AccountId::new("other"), &changes)
+            .is_err()
+    );
+    assert!(Profile::mass_status(&root, None).is_some());
+    assert!(Filesystem.begin_staged(&next, Some(&state)).await.is_err());
+    assert!(!scratch("next").exists());
+    let called = std::cell::Cell::new(false);
+    assert!(
+        empty
+            .allocate(
+                || {
+                    called.set(true);
+                    state.destination_capacity(&pending, 65536)
+                },
+                65536,
+                None
+            )
+            .is_err()
+    );
+    assert!(!called.get());
+    assert_eq!(fs::metadata(scratch("pending")).unwrap().len(), 0);
+    assert!(copy.write(&[1; 4096]).await.is_err());
+    assert_eq!(copy.written(), 65536);
+    assert_eq!(fs::read(scratch("current")).unwrap(), block);
+    assert!(
+        Filesystem
+            .publish_staged(copy, before.modified, || panic!(
+                "no final authorization after a refused flush"
+            ))
+            .await
+            .is_err()
+    );
+    let decision = ports::Reviewed {
+        id: DriveItemId::new("saved"),
+        path: "current".into(),
+        effect: "local".into(),
+        evidence: "reviewed".into(),
+    };
+    assert!(
+        state
+            .prepare_displaced(&f.owner.id, &decision, 65536, "digest", None)
+            .is_err()
+    );
+    assert!(!root.join("recovery/displaced-metadata").exists());
+    assert_eq!(Filesystem.metadata(&current).unwrap().unwrap(), before);
+    assert_eq!(fs::read(&current).unwrap(), b"original");
+    assert!(f.drive.requests().is_empty());
+    drop(empty);
+    drop((peer, state));
+    assert!(Profile::open(&root).is_err());
+}
+
 #[tokio::test]
 async fn final_mirror_publication_rechecks_pause_and_metadata_preserving_edits() {
     private_volume!();
@@ -7450,7 +7886,7 @@ async fn final_mirror_publication_rechecks_pause_and_metadata_preserving_edits()
                         .unwrap();
                     assert_eq!(Filesystem.metadata(&path).unwrap().unwrap(), initial);
                 }
-                state.check_dispatch()
+                state.check_dispatch().map(|()| None)
             })
             .await;
         assert!(reached.load(std::sync::atomic::Ordering::Relaxed));
@@ -8375,6 +8811,15 @@ async fn reviewed_files_survive_restart_and_only_current_decisions_activate() {
         }
         f.pass().await;
         let expected = if choice == Choice::Local {
+            let evidence = mirror_activity(&root);
+            let reads: Vec<_> = evidence
+                .iter()
+                .filter_map(|row| row.get("Transfer"))
+                .filter(|t| t["displaced"] == true && t["item"] == "sample")
+                .collect();
+            assert_eq!(reads.len(), 1);
+            assert!(reads[0]["outcome"]["Verified"].is_string());
+            assert!(reads[0]["review"].is_string());
             "other edit"
         } else {
             "cloud"
@@ -12603,4 +13048,1297 @@ async fn q03_mirror_checks_each_receipt_without_enumerating_roots_per_file() {
         assert_eq!(f.drive.requests().len(), count);
         assert_eq!(*f.drive.id_batches.lock().unwrap(), [count]);
     }
+}
+
+#[tokio::test]
+async fn incident_records_folder_before_enqueue_and_earlier_receipt() {
+    private_volume!();
+    use revolution_drive_adapter_sqlite::Profile;
+    use std::collections::BTreeSet;
+    let mut f = Fixture::new();
+    for i in 1..75 {
+        f.drive = f
+            .drive
+            .with_content("sub", &format!("child{i}"), &format!("extra{i}"), "bytes");
+    }
+    f.pass().await;
+    fs::write(f.root.join("first.txt"), "original").unwrap();
+    f.pass().await;
+    let attempts = f.drive.requests();
+    assert!(!attempts.is_empty());
+    let saved = f.evidence("sub");
+    let folder = f.mapped("sub");
+    let state = f.state();
+    let items = state.items(&f.owner.id).unwrap();
+    let added = items
+        .iter()
+        .find(|i| i.path.ends_with("first.txt"))
+        .unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute_confirmed(&f.owner, &SyncOptions::default(), &[saved], &|_| {})
+        .await;
+    assert!(result.is_err());
+    assert_eq!(f.drive.requests(), attempts);
+    assert!(
+        state
+            .journal()
+            .unwrap()
+            .pending(&f.owner.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.items(&f.owner.id).unwrap(), items);
+    assert_eq!(fs::read(f.root.join("first.txt")).unwrap(), b"original");
+    drop(state);
+    let root = f.tmp.path().join("profile");
+    assert!(Profile::open(&root).is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(counts)) =
+        Profile::mass_status(&root, None)
+    else {
+        panic!()
+    };
+    assert_eq!(counts.categories[2], 75);
+    let evidence = fs::read_to_string(root.join("mass-activity/1-0.data")).unwrap();
+    let mut members = BTreeSet::new();
+    let mut plans = BTreeSet::new();
+    let mut confirmed = None;
+    let mut addition = None;
+    for line in evidence.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let event = &row["Observed"];
+        if event["step"]["action"] == "trash" {
+            assert_eq!(event["step"]["item"], "sub");
+            assert!(event["member"].is_array());
+            assert!(members.insert(event["identity"].as_str().unwrap().to_owned()));
+            plans.insert(event["plan"].as_str().unwrap().to_owned());
+        } else if event["step"]["action"] == "create" {
+            assert_eq!(event["namespace"], "local");
+            addition = event["plan"].as_str().map(str::to_owned);
+        }
+        let work = &row["Operation"];
+        if work["result"] == added.id.as_str() {
+            assert_eq!(work["outcome"], "Succeeded");
+            assert!(confirmed.is_none());
+            confirmed = work["plan"].as_str().map(str::to_owned);
+        }
+    }
+    assert!(confirmed.is_some() && confirmed == addition);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(members.len(), 75);
+    assert!(members.contains("child"));
+    for i in 1..75 {
+        assert!(members.contains(&format!("child{i}")));
+    }
+}
+
+// The session check runs after the provider has answered, before an
+// IndexedDrive result can be published by the mounted filesystem.
+type ResponseAction = Box<dyn Fn() -> bool + Send>;
+#[derive(Default)]
+struct StreamResponse(std::sync::Mutex<Option<ResponseAction>>);
+
+impl Fixture {
+    fn stream_tokens(
+        &self,
+        response: std::sync::Arc<StreamResponse>,
+    ) -> TokenProvider<FakeAuth, InMemoryCredentials> {
+        let mut auth = FakeAuth::scoped(self.owner.id.as_str());
+        auth.session = Some(response);
+        TokenProvider::new(
+            auth,
+            InMemoryCredentials::with_token(self.owner.id.as_str(), FakeAuth::REFRESH_TOKEN),
+        )
+    }
+}
+
+impl ports::Session for StreamResponse {
+    fn check(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ports::PortError>> + Send + '_>> {
+        Box::pin(async {
+            let mut action = self.0.lock().unwrap();
+            if action.as_ref().is_some_and(|run| run()) {
+                *action = None;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn stream_alarm(profile: &std::path::Path) {
+    // Don't wait indefinitely for an observer if a future regression
+    // starts holding the publication grant across a network response.
+    for name in ["executing", "observe"] {
+        fs::File::open(profile.join("locks").join(name))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mass_alarm_orders_stream_list"])
+        .env("RD_STREAM_LIST_OBSERVER", "alarm")
+        .current_dir(profile)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn mass_alarm_orders_stream_list() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::mass_changes::MassStatus;
+    if std::env::var("RD_STREAM_LIST_OBSERVER").as_deref() == Ok("alarm") {
+        let root = std::env::current_dir().unwrap();
+        let other = Profile::open(&root).unwrap().0;
+        let changes = (0..50)
+            .map(|id| {
+                (
+                    MassFile::item("team", &DriveItemId::new(id.to_string())).unwrap(),
+                    Change::Deletion,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            other
+                .observe(&revolution_drive_domain::AccountId::new("other"), &changes)
+                .is_err()
+        );
+        let Some(MassStatus::Alarm(counts)) = Profile::mass_status(&root, None) else {
+            panic!()
+        };
+        assert!(counts.categories[2] >= 50);
+        return;
+    }
+    check_stream_listing(false).await;
+}
+
+#[tokio::test]
+async fn mass_alarm_orders_stream_refresh() {
+    private_volume!();
+    check_stream_listing(true).await;
+}
+
+async fn check_stream_listing(background: bool) {
+    use ports::{DriveIndex, Journal};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexUpdate, IndexedDrive, ROOT, StreamConfig, StreamState, StreamingDrive,
+    };
+    use revolution_drive_domain::{ItemKind, local_name::google_doc_shortcut};
+    use std::sync::{Arc, atomic::Ordering::SeqCst};
+
+    let old = "https://example.invalid/a";
+    let new = "https://example.invalid/longer";
+    for alarm_first in [true, false] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item(
+            "docs",
+            "native",
+            "Budget",
+            ItemKind::GoogleDoc { url: old.into() },
+        );
+        let profile = f.tmp.path().join("profile");
+        let (state, index) = Profile::initialize(&profile).unwrap();
+        assert_eq!(index.status(&f.owner.id).unwrap(), None);
+        let response = Arc::new(StreamResponse::default());
+        let tokens = f.stream_tokens(response.clone());
+        let remote = f.drive.reconnect();
+        let fresh = remote.fresh_reads.clone();
+        let lists = remote.children_calls.clone();
+        let gets = [
+            remote.item_calls.clone(),
+            remote.download_calls.clone(),
+            remote.range_calls.clone(),
+        ];
+        let mut accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = checks.clone();
+        let root = profile.clone();
+        accounts.before_change = Some(Box::new(move || {
+            // Alias writes must be inside the grant, not just preceded by a check.
+            for lock in ["observe", "executing"] {
+                let file = fs::File::open(root.join("locks").join(lock)).unwrap();
+                assert!(matches!(
+                    file.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+            }
+            seen.fetch_add(1, SeqCst);
+        }));
+        let drive = IndexedDrive::new(remote, index, f.owner.id.clone(), accounts);
+        let cache = fakes::InMemoryBlocks::default();
+        let staged = fakes::InMemoryStaging::default();
+        let mount = StreamState::new(StreamConfig {
+            listing_ttl: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+        let client = StreamingDrive::new(
+            &tokens,
+            &drive,
+            &cache,
+            &f.settings,
+            &staged,
+            &mount,
+            &f.owner,
+            "copy".into(),
+        );
+        let my = client
+            .lookup(ROOT, "My Drive")
+            .await
+            .unwrap()
+            .unwrap()
+            .attr
+            .id;
+        let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+        let listing = client.list(docs).await.unwrap();
+        let doc = listing.iter().find(|e| e.name == "Budget.html").unwrap();
+        let node = doc.attr.id;
+        let html = |url| google_doc_shortcut("Budget", url).into_bytes();
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), html(old));
+        let folder = DriveItemId::new("docs");
+        let aliases = drive.local_names(&folder).unwrap();
+        assert_eq!(aliases[&DriveItemId::new("native")], doc.name);
+        let before = fresh.load(SeqCst);
+        assert_eq!(checks.load(SeqCst), 2);
+        assert_eq!(lists.load(SeqCst), before);
+        let change = || {
+            mount.index_changed(&IndexUpdate {
+                folders: vec![folder.clone()],
+                ..Default::default()
+            })
+        };
+        let prior = f.drive.find("docs", "Budget").unwrap();
+        f.drive
+            .set_kind("native", ItemKind::GoogleDoc { url: new.into() });
+        let mut expected = prior;
+        expected.kind = ItemKind::GoogleDoc { url: new.into() };
+        assert_eq!(f.drive.find("docs", "Budget").unwrap(), expected);
+        if alarm_first {
+            let root = profile.clone();
+            let requests = fresh.clone();
+            *response.0.lock().unwrap() = Some(Box::new(move || {
+                assert_eq!(requests.load(SeqCst), before + 1);
+                stream_alarm(&root);
+                true
+            }));
+        }
+        let published = if background {
+            assert_eq!(client.list(docs).await.unwrap(), listing);
+            client.refresh_next().await
+        } else {
+            change();
+            client.list(docs).await.is_ok()
+        };
+        assert!(response.0.lock().unwrap().is_none());
+        assert_eq!(fresh.load(SeqCst), before + 1);
+        let bytes = html(if alarm_first { old } else { new });
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+        assert_eq!(published, !alarm_first);
+        if !alarm_first {
+            assert!(!state.stop_transfer());
+            stream_alarm(&profile);
+        }
+        assert!(state.stop_transfer());
+        let mut attr = doc.attr.clone();
+        attr.size = bytes.len() as u64;
+        assert_eq!(client.attr(node), Some(attr.clone()));
+        if background || published {
+            let mut visible = listing.clone();
+            visible.iter_mut().find(|e| e.attr.id == node).unwrap().attr = attr.clone();
+            assert_eq!(client.list(docs).await.unwrap(), visible);
+        }
+        assert_eq!(drive.local_names(&folder).unwrap(), aliases);
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+        assert_eq!(lists.load(SeqCst), before + 1);
+        // An already active hold must also refuse the next request
+        // without fetching a third version, even from a permissive fake.
+        f.drive.set_kind(
+            "native",
+            ItemKind::GoogleDoc {
+                url: "https://example.invalid/third".into(),
+            },
+        );
+        if background {
+            assert!(!client.refresh_next().await);
+        } else {
+            change();
+            assert!(client.list(docs).await.is_err());
+        }
+        assert_eq!(client.attr(node), Some(attr));
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+        assert_eq!(drive.local_names(&folder).unwrap(), aliases);
+        assert_eq!(fresh.load(SeqCst), before + 1);
+        assert_eq!(lists.load(SeqCst), before + 1);
+        assert_eq!(gets.map(|n| n.load(SeqCst)), [0; 3]);
+        assert_eq!(checks.load(SeqCst), 2);
+        assert!(f.drive.requests().is_empty());
+        assert!(drive.known_children(&folder).is_none());
+    }
+}
+
+#[tokio::test]
+async fn mass_alarm_preserves_stream_trash_view() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexedDrive, ROOT, StreamState, StreamingDrive,
+    };
+    use revolution_drive_domain::ItemKind;
+    use std::sync::Arc;
+    for restore in [true, false] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item(
+            "docs",
+            "native",
+            "Budget",
+            ItemKind::GoogleDoc {
+                url: "https://example.invalid/budget".into(),
+            },
+        );
+        let profile = f.tmp.path().join("profile");
+        let (state, index) = Profile::initialize(&profile).unwrap();
+        let response = Arc::new(StreamResponse::default());
+        let tokens = f.stream_tokens(response.clone());
+        let drive = IndexedDrive::new(
+            f.drive.reconnect(),
+            index,
+            f.owner.id.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        );
+        let cache = fakes::InMemoryBlocks::default();
+        let staged = fakes::InMemoryStaging::default();
+        let mount = StreamState::new(Default::default());
+        let client = StreamingDrive::new(
+            &tokens,
+            &drive,
+            &cache,
+            &f.settings,
+            &staged,
+            &mount,
+            &f.owner,
+            "copy".into(),
+        );
+        let my = client
+            .lookup(ROOT, "My Drive")
+            .await
+            .unwrap()
+            .unwrap()
+            .attr
+            .id;
+        let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+        let name = "Budget.html";
+        let node = client.lookup(docs, name).await.unwrap().unwrap().attr.id;
+        let bin = client.mkdir(ROOT, ".Trash-1000").await.unwrap().attr.id;
+        let files = client.mkdir(bin, "files").await.unwrap().attr.id;
+        let info = client.mkdir(bin, "info").await.unwrap().attr.id;
+        let note = client.create(info, "note").await.unwrap().attr.id;
+        client.write(note, 0, b"original").unwrap();
+        let mut expected = vec![("A".to_owned(), "trash", "native".to_owned())];
+        let (from, to) = if restore {
+            client.rename(docs, name, files, name).await.unwrap();
+            expected.push(("A".to_owned(), "restore", "native".to_owned()));
+            (files, docs)
+        } else {
+            (docs, files)
+        };
+        let prior = client.attr(node).unwrap();
+        let bytes = client.read(node, 0, 4096).await.unwrap();
+        assert_eq!(bytes.is_empty(), restore);
+        let entries = client.list(files).await.unwrap();
+        let log = f.drive.mutation_log();
+        let count = expected.len();
+        *response.0.lock().unwrap() = Some(Box::new(move || {
+            // IndexedDrive checks the session again after the receipt.
+            if log().len() != count {
+                return false;
+            }
+            stream_alarm(&profile);
+            true
+        }));
+        let result = client.rename(from, name, to, name).await;
+        assert!(response.0.lock().unwrap().is_none());
+        assert!(state.stop_transfer());
+        assert_eq!(f.drive.has("native"), restore);
+        assert_eq!(f.drive.requests(), expected);
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+        assert_eq!(client.attr(node), Some(prior));
+        assert_eq!(client.list(files).await.unwrap(), entries);
+        if !restore {
+            assert_eq!(
+                client.lookup(docs, name).await.unwrap().unwrap().attr.id,
+                node
+            );
+        }
+        assert!(result.is_err());
+        assert!(client.write(note, 0, b"bad").is_err());
+        assert!(client.set_len(note, 0).await.is_err());
+        assert!(client.rename(info, "note", info, "other").await.is_err());
+        assert!(client.unlink(info, "note").await.is_err());
+        assert!(client.create(info, "new").await.is_err());
+        assert_eq!(client.read(note, 0, 4096).await.unwrap(), b"original");
+        assert_eq!(
+            client.lookup(info, "note").await.unwrap().unwrap().attr.id,
+            note
+        );
+        assert_eq!(f.drive.requests(), expected);
+    }
+}
+
+#[tokio::test]
+async fn mass_alarm_preserves_both_stream_stages() {
+    private_volume!();
+    use ports::StagingArea;
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexedDrive, ROOT, StreamState, StreamingDrive,
+    };
+    let f = Fixture::new();
+    let profile = f.tmp.path().join("profile");
+    let (_state, index) = Profile::initialize(&profile).unwrap();
+    let drive = IndexedDrive::new(
+        f.drive.reconnect(),
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    let tokens = f.tokens();
+    let cache = fakes::InMemoryBlocks::default();
+    let staged = fakes::InMemoryStaging::default();
+    let mount = StreamState::new(Default::default());
+    let client = StreamingDrive::new(
+        &tokens,
+        &drive,
+        &cache,
+        &f.settings,
+        &staged,
+        &mount,
+        &f.owner,
+        "copy".into(),
+    );
+    let my = client
+        .lookup(ROOT, "My Drive")
+        .await
+        .unwrap()
+        .unwrap()
+        .attr
+        .id;
+    let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+    let original = client
+        .lookup(docs, "résumé.txt")
+        .await
+        .unwrap()
+        .unwrap()
+        .attr
+        .id;
+    client.open_write(original, false).await.unwrap();
+    let edit = client.create(docs, "new.txt").await.unwrap().attr.id;
+    client.write(edit, 0, b"edited").unwrap();
+    let entries = client.list(docs).await.unwrap();
+    assert_eq!(client.read(original, 0, 20).await.unwrap(), b"first");
+    assert_eq!(client.read(edit, 0, 20).await.unwrap(), b"edited");
+    let mut before = staged.snapshot();
+    before.sort_by_key(|s| s.key.clone());
+    assert_eq!(before.len(), 2);
+    assert_eq!(before.iter().filter(|s| s.pending).count(), 1);
+    let pending = staged.list().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "new.txt");
+    assert!(before.contains(&pending[0]));
+    stream_alarm(&profile);
+    assert!(
+        client
+            .rename(docs, "new.txt", docs, "résumé.txt")
+            .await
+            .is_err()
+    );
+    assert_eq!(staged.list().unwrap(), pending);
+    let mut after = staged.snapshot();
+    after.sort_by_key(|s| s.key.clone());
+    assert_eq!(after, before);
+    assert_eq!(client.list(docs).await.unwrap(), entries);
+    assert_eq!(client.read(original, 0, 20).await.unwrap(), b"first");
+    assert_eq!(client.read(edit, 0, 20).await.unwrap(), b"edited");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mass_alarm_keeps_replaced_handle_filtered() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexedDrive, ROOT, StreamState, StreamingDrive,
+    };
+    use revolution_drive_domain::{
+        ItemKind,
+        local_name::{TemporaryFiles, google_doc_shortcut},
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut f = Fixture::new();
+    for title in ["Source", "Budget"] {
+        f.drive = f.drive.with_item(
+            "docs",
+            title,
+            title,
+            ItemKind::GoogleDoc {
+                url: format!("https://example.invalid/{title}"),
+            },
+        );
+    }
+    let (state, index) = Profile::initialize(&f.tmp.path().join("profile")).unwrap();
+    let remote = f.drive.reconnect();
+    let gets = remote.item_calls.clone();
+    let lists = remote.children_calls.clone();
+    let drive = IndexedDrive::new(
+        remote,
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    let tokens = f.tokens();
+    let cache = fakes::InMemoryBlocks::default();
+    let staged = fakes::InMemoryStaging::default();
+    let mount = StreamState::new(Default::default());
+    let client = StreamingDrive::new(
+        &tokens,
+        &drive,
+        &cache,
+        &f.settings,
+        &staged,
+        &mount,
+        &f.owner,
+        "copy".into(),
+    );
+    let my = client
+        .lookup(ROOT, "My Drive")
+        .await
+        .unwrap()
+        .unwrap()
+        .attr
+        .id;
+    let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+    let entry = client.lookup(docs, "Budget.html").await.unwrap().unwrap();
+    let node = entry.attr.id;
+    let bytes = google_doc_shortcut("Budget", "https://example.invalid/Budget").into_bytes();
+    assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+    let folder = DriveItemId::new("docs");
+    let aliases = drive.local_names(&folder).unwrap();
+    let entries = client.list(docs).await.unwrap();
+    state.observe(&f.owner.id, &earlier_deletions(49)).unwrap();
+    assert!(
+        client
+            .rename(docs, "Source.html", docs, "Budget.html")
+            .await
+            .is_err()
+    );
+    assert!(state.stop_transfer());
+    assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    assert!(f.drive.requests().is_empty());
+    let before = (gets.load(SeqCst), lists.load(SeqCst));
+    assert_eq!(client.list(docs).await.unwrap(), entries);
+    let settings = f.settings.load().unwrap();
+    for pattern in ["Budget", "Budget.html"] {
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+        let mut filtered = settings.clone();
+        filtered.temporary = TemporaryFiles::new(false, vec![pattern.to_owned()]).unwrap();
+        f.settings.save(&filtered).unwrap();
+        assert!(client.read(node, 0, 4096).await.is_err());
+        assert!(client.lookup(docs, "Budget.html").await.unwrap().is_none());
+        f.settings.save(&settings).unwrap();
+    }
+    assert_eq!(client.read(node, 0, 4096).await.unwrap(), bytes);
+    assert_eq!(client.attr(node), Some(entry.attr));
+    assert_eq!(drive.local_names(&folder).unwrap(), aliases);
+    assert_eq!((gets.load(SeqCst), lists.load(SeqCst)), before);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn stream_listing_rechecks_its_own_generation() {
+    private_volume!();
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexUpdate, IndexedDrive, ROOT, StreamConfig, StreamState, StreamingDrive,
+    };
+    use revolution_drive_domain::{ItemKind, local_name::google_doc_shortcut};
+    use std::sync::{Arc, atomic::Ordering::SeqCst};
+
+    for (background, event) in [false, true]
+        .into_iter()
+        .flat_map(|b| ["same", "rebuild", "other"].map(|e| (b, e)))
+    {
+        let old = "https://example.invalid/a";
+        let stale = "https://example.invalid/delayed";
+        let latest = "https://example.invalid/current";
+        let mut f = Fixture::new();
+        let kind = |url: &str| ItemKind::GoogleDoc {
+            url: url.to_owned(),
+        };
+        let html = |url| google_doc_shortcut("Budget", url).into_bytes();
+        f.drive = f.drive.with_item("docs", "native", "Budget", kind(old));
+        let (_state, index) = Profile::initialize(&f.tmp.path().join("profile")).unwrap();
+        let remote = f.drive.reconnect();
+        let lists = remote.children_calls.clone();
+        let drive = IndexedDrive::new(
+            remote,
+            index,
+            f.owner.id.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        );
+        let response = Arc::new(StreamResponse::default());
+        let tokens = f.stream_tokens(response.clone());
+        let cache = fakes::InMemoryBlocks::default();
+        let staged = fakes::InMemoryStaging::default();
+        let mount = Arc::new(StreamState::new(StreamConfig {
+            listing_ttl: std::time::Duration::ZERO,
+            ..Default::default()
+        }));
+        let client = StreamingDrive::new(
+            &tokens,
+            &drive,
+            &cache,
+            &f.settings,
+            &staged,
+            &mount,
+            &f.owner,
+            "copy".into(),
+        );
+        let my = client
+            .lookup(ROOT, "My Drive")
+            .await
+            .unwrap()
+            .unwrap()
+            .attr
+            .id;
+        let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+        let entries = client.list(docs).await.unwrap();
+        let entry = entries.iter().find(|e| e.name == "Budget.html").unwrap();
+        let node = entry.attr.id;
+        let folder = DriveItemId::new("docs");
+        let aliases = drive.local_names(&folder).unwrap();
+        let change = IndexUpdate {
+            folders: vec![folder.clone()],
+            ..Default::default()
+        };
+        if background {
+            assert_eq!(client.list(docs).await.unwrap(), entries);
+        } else {
+            mount.index_changed(&change);
+        }
+        let before = lists.load(SeqCst);
+        let directory = mount.clone();
+        let calls = lists.clone();
+        let peer = f.drive.reconnect();
+        f.drive.set_kind("native", kind(stale));
+        *response.0.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(calls.load(SeqCst), before + 1);
+            peer.set_kind(
+                "native",
+                ItemKind::GoogleDoc {
+                    url: latest.to_owned(),
+                },
+            );
+            directory.index_changed(&IndexUpdate {
+                rebuilt: event == "rebuild",
+                folders: vec![DriveItemId::new(if event == "other" {
+                    "root"
+                } else {
+                    "docs"
+                })],
+                ..Default::default()
+            });
+            true
+        }));
+        let independent = event == "other";
+        if background {
+            assert!(client.refresh_next().await);
+        } else {
+            assert_eq!(client.list(docs).await.is_ok(), independent);
+        }
+        assert!(response.0.lock().unwrap().is_none());
+        let expected = html(if independent { stale } else { old });
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), expected);
+        let mut attr = entry.attr.clone();
+        attr.size = expected.len() as u64;
+        assert_eq!(client.attr(node), Some(attr));
+        assert_eq!(drive.local_names(&folder).unwrap(), aliases);
+        assert_eq!(lists.load(SeqCst), before + 1);
+        if independent {
+            mount.index_changed(&change);
+        }
+        let current = client.lookup(docs, "Budget.html").await.unwrap().unwrap();
+        assert_eq!(current.attr.id, node);
+        assert_eq!(client.read(node, 0, 4096).await.unwrap(), html(latest));
+        assert_eq!(lists.load(SeqCst), before + 2);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mass_alarm_retains_unsent_stream_bytes_and_vetoes_edits() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile, StagingArea};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::{
+        IndexedDrive, ROOT, StreamState, StreamingDrive,
+    };
+    let f = Fixture::new();
+    let tokens = f.tokens();
+    let cache = fakes::InMemoryBlocks::default();
+    let staged = fakes::InMemoryStaging::default();
+    let profile = f.tmp.path().join("profile");
+    let (state, index) = Profile::initialize(&profile).unwrap();
+    let drive = IndexedDrive::new(
+        f.drive.reconnect(),
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    let mount = StreamState::new(Default::default());
+    let client = StreamingDrive::new(
+        &tokens,
+        &drive,
+        &cache,
+        &f.settings,
+        &staged,
+        &mount,
+        &f.owner,
+        "copy".into(),
+    );
+    let my = client
+        .lookup(ROOT, "My Drive")
+        .await
+        .unwrap()
+        .unwrap()
+        .attr
+        .id;
+    let docs = client.lookup(my, "Docs").await.unwrap().unwrap().attr.id;
+    let node = client.create(docs, "urgent.txt").await.unwrap().attr.id;
+    assert_eq!(client.write(node, 0, b"unsent").unwrap(), 6);
+    let sibling = Profile::open(&profile).unwrap().1;
+    let original = staged.list().unwrap().pop().unwrap();
+    let alarm = (0..50)
+        .map(|id| {
+            (
+                MassFile::item("shared", &DriveItemId::new(id.to_string())).unwrap(),
+                Change::Deletion,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        state
+            .observe(&revolution_drive_domain::AccountId::new("other"), &alarm)
+            .is_err()
+    );
+    assert!(state.stop_transfer());
+    assert!(client.write(node, 0, b"bad").is_err());
+    assert!(client.set_len(node, 1).await.is_err());
+    assert!(client.create(docs, "extra.txt").await.is_err());
+    let _ = client.poll_pending().await;
+    let back = IndexedDrive::new(
+        f.drive.reconnect(),
+        sibling,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    let mounted = StreamState::new(revolution_drive_application::streaming::StreamConfig {
+        new_file_quiet: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let reconnected = StreamingDrive::new(
+        &tokens,
+        &back,
+        &cache,
+        &f.settings,
+        &staged,
+        &mounted,
+        &f.owner,
+        "copy".into(),
+    );
+    assert_eq!(reconnected.recover().unwrap(), 1);
+    let _ = reconnected.poll_pending().await;
+    assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    assert_eq!(staged.read_at(&original.key, 0, 6).unwrap(), b"unsent");
+    assert_eq!(staged.list().unwrap(), [original]);
+    assert!(f.drive.requests().is_empty());
+    assert!(Profile::open(&profile).is_err());
+}
+
+#[tokio::test]
+async fn stream_alarm_keeps_one_manifest_and_all_nested_members() {
+    private_volume!();
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::IndexedDrive;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut f = Fixture::new();
+    let mut expected = BTreeMap::from([("child".to_owned(), "sub"), ("sample".to_owned(), "docs")]);
+    for i in 0..4998 {
+        let id = format!("{i:032}");
+        let parent = if i % 2 == 0 { "docs" } else { "sub" };
+        f.drive = f.drive.with_content(parent, &id, &id, "known");
+        expected.insert(id, parent);
+    }
+    let profile = f.tmp.path().join("profile");
+    let (state, index) = Profile::initialize(&profile).unwrap();
+    let token = f.tokens().access_token(&f.owner).await.unwrap();
+    let folder = f
+        .drive
+        .item(&token, &DriveItemId::new("docs"))
+        .await
+        .unwrap();
+    let log = f.drive.mutation_log();
+    let drive = IndexedDrive::new(
+        f.drive,
+        index,
+        f.owner.id.clone(),
+        fakes::InMemoryAccounts::with([f.owner.clone()]),
+    );
+    assert!(
+        drive
+            .trash_observed(
+                &token,
+                &folder,
+                &DriveItemId::new("root"),
+                ports::TrashScope::Tree
+            )
+            .await
+            .is_err()
+    );
+    assert!(log().is_empty());
+    assert!(
+        state
+            .journal()
+            .unwrap()
+            .pending(&f.owner.id)
+            .unwrap()
+            .is_empty()
+    );
+    drop((state, drive));
+    assert!(Profile::open(&profile).is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(counts)) =
+        Profile::mass_status(&profile, None)
+    else {
+        panic!()
+    };
+    assert_eq!(counts.by_rule, [5000, 0, 5000, 0, 0]);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("installation.json")).unwrap()).unwrap();
+    assert_eq!(record["activity"]["folders"], 2);
+    assert_eq!(record["activity"]["revision"], 1);
+    let stream = fs::read_to_string(profile.join("mass-activity/1-0.data")).unwrap();
+    assert!(stream.len() > 1 << 20 && stream.len() < 16 << 20);
+    let mut tree = String::new();
+    let mut plans = BTreeSet::new();
+    let mut got = BTreeMap::new();
+    for line in stream.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(t) = row.get("Tree") {
+            plans.insert(t["plan"].as_str().unwrap().to_owned());
+            tree.push_str(t["ids"].as_str().unwrap());
+        } else {
+            let e = &row["Observed"];
+            assert_eq!(e["step"]["action"], "stream-trash");
+            assert_eq!(e["step"]["item"], "docs");
+            assert_eq!(e["drive"], "root");
+            assert_eq!(e["account"], f.owner.id.as_str());
+            assert!(
+                e["step"]["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tree-sha256/")
+            );
+            assert!(e["member"][1].as_str().is_some_and(|s| !s.is_empty()));
+            plans.insert(e["plan"].as_str().unwrap().to_owned());
+            assert!(
+                got.insert(
+                    e["identity"].as_str().unwrap().to_owned(),
+                    e["folder"].as_str().unwrap().to_owned()
+                )
+                .is_none()
+            );
+        }
+    }
+    assert_eq!(plans.len(), 1);
+    assert_eq!(got.len(), expected.len());
+    for (id, folder) in &expected {
+        assert_eq!(&got[id], folder);
+    }
+    let mut manifest = expected.into_keys().collect::<BTreeSet<_>>();
+    manifest.extend(["docs".to_owned(), "sub".to_owned()]);
+    assert_eq!(
+        tree,
+        format!(
+            "tree\n{}",
+            manifest.into_iter().collect::<Vec<_>>().join("\n")
+        )
+    );
+}
+
+#[tokio::test]
+async fn late_stream_move_updates_only_the_frozen_incident_once() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::IndexedDrive;
+    for lost in [false, true] {
+        let mut f = Fixture::new();
+        let reply = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let root = f.tmp.path().join("profile");
+        let (state, index) = Profile::initialize(&root).unwrap();
+        let account = &f.owner.id;
+        let token = f.tokens().access_token(&f.owner).await.unwrap();
+        let prior = f.drive.find("docs", "résumé.txt").unwrap();
+        let parent = DriveItemId::new("docs");
+        let peer = f.drive.reconnect();
+        f.drive.move_reply = Some(reply.clone());
+        f.drive
+            .lose_response
+            .store(lost, std::sync::atomic::Ordering::Release);
+        let drive = IndexedDrive::new(
+            f.drive,
+            index,
+            account.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        );
+        let snapshot = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(root.join("installation.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let work = || {
+            let rows = fs::read_to_string(root.join("mass-activity/1-0.data")).unwrap();
+            let ops = rows
+                .lines()
+                .filter_map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap()
+                        .get("Operation")
+                        .cloned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ops.len(), 1);
+            ops[0].clone()
+        };
+        let alarm = async {
+            reply.wait().await;
+            assert_eq!(peer.requests().len(), 1);
+            let files = (0..50)
+                .map(|i| {
+                    (
+                        MassFile::item("d", &DriveItemId::new(format!("item{i}"))).unwrap(),
+                        Change::Deletion,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                state
+                    .observe(&revolution_drive_domain::AccountId::new("other"), &files)
+                    .is_err()
+            );
+            let active = state.pending(account).unwrap().remove(0);
+            let mut original = active.clone();
+            original.attempts -= 1;
+            original.phase = "queued".into();
+            let before = snapshot();
+            assert_eq!(before["activity"]["revision"], 1);
+            assert_eq!(work()["outcome"], "InFlight");
+            let mut wrong = peer.find("docs", "after").unwrap();
+            wrong.name = "unrelated".into();
+            assert!(state.confirm_provider(&original, &wrong).is_err());
+            wrong.name = "after".into();
+            wrong.kind = revolution_drive_domain::ItemKind::File {
+                size: 5,
+                md5: Some("different-version".into()),
+            };
+            assert!(state.confirm_provider(&original, &wrong).is_err());
+            assert_eq!(snapshot(), before);
+            reply.wait().await;
+            (before, active, original)
+        };
+        let (done, (before, active, original)) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(
+                    drive.move_observed(&token, &prior, &parent, &parent, "after"),
+                    alarm
+                )
+            })
+            .await
+            .unwrap();
+        assert!(done.is_err());
+        let after = snapshot();
+        assert_eq!(after["mass_summary"], before["mass_summary"]);
+        assert_eq!(after["incident"], before["incident"]);
+        assert_eq!(after["activity"]["revision"], 2);
+        let evidence = work();
+        assert_eq!(evidence["id"], active.id);
+        assert_eq!(evidence["attempt"], 1);
+        assert_eq!(evidence["at_alarm"], "InFlight");
+        if lost {
+            assert_eq!(evidence["outcome"], "Uncertain");
+            assert!(evidence["result"].is_null());
+            assert!(state.uncertain(&original).is_err());
+        } else {
+            assert_eq!(evidence["outcome"], "Succeeded");
+            assert_eq!(evidence["result"], prior.id.as_str());
+            assert!(
+                evidence["result_version"]
+                    .as_str()
+                    .unwrap()
+                    .contains("after")
+            );
+            assert!(
+                state
+                    .confirm_provider(&original, &peer.find("docs", "after").unwrap())
+                    .is_err()
+            );
+        }
+        assert_eq!(snapshot(), after);
+        assert_eq!(state.pending(account).unwrap(), [active]);
+        assert!(state.dispatch(&original).is_err());
+        assert_eq!(peer.requests().len(), 1);
+        drop((drive, state));
+        assert!(Profile::open(&root).is_err());
+        assert_eq!(snapshot(), after);
+        assert_eq!(work(), evidence);
+        assert_eq!(peer.requests().len(), 1);
+    }
+}
+
+fn earlier_deletions(n: usize) -> Vec<(ports::MassFile, ports::Change)> {
+    (0..n)
+        .map(|i| {
+            (
+                ports::MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                ports::Change::Deletion,
+            )
+        })
+        .collect()
+}
+
+fn operation_evidence(f: &Fixture, action: &str) -> Vec<serde_json::Value> {
+    fs::read_to_string(f.tmp.path().join("profile/mass-activity/1-0.data"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|row| row.get("Operation").cloned())
+        .filter(|op| op["step"]["action"] == action)
+        .collect()
+}
+
+#[tokio::test]
+async fn mass_cross_drive_replacement_shares_a_plan_and_result() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::IndexedDrive;
+    for phase in ["blocked", "success", "interrupted"] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_folder("none", "shared", "Team")
+            .with_folder("shared", "dest", "Docs")
+            .with_content("dest", "other", "second", "other bytes");
+        f.drive.add_shared_drive("shared", "Team");
+        f.drive.set_parents("shared", &[]);
+        let account = &f.owner.id;
+        let token = f.tokens().access_token(&f.owner).await.unwrap();
+        let from = DriveItemId::new("docs");
+        let to = DriveItemId::new("dest");
+        let a = f.drive.find("docs", "résumé.txt").unwrap();
+        let b = f.drive.find("dest", "second").unwrap();
+        let path = f.tmp.path().join("profile");
+        let (state, index) = Profile::initialize(&path).unwrap();
+        let peer = f.drive.reconnect();
+        peer.lose_response
+            .store(phase == "interrupted", std::sync::atomic::Ordering::Release);
+        let drive = IndexedDrive::new(
+            peer,
+            index,
+            account.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        );
+        if phase == "blocked" {
+            state.observe(account, &earlier_deletions(49)).unwrap();
+        }
+        let result = drive
+            .replace_observed(&token, &a, &from, &to, &b.name, &b)
+            .await;
+        assert_eq!(result.is_ok(), phase == "success");
+        let mut expected = Vec::new();
+        if phase != "blocked" {
+            expected.push(("A".to_owned(), "trash", "other".to_owned()));
+            if phase == "success" {
+                expected.push(("A".into(), "move", "sample".into()));
+                assert_eq!(f.drive.find("dest", "second").unwrap().id, a.id);
+            } else {
+                assert_eq!(f.drive.find("docs", &a.name).unwrap(), a);
+                assert!(!f.drive.has("other"));
+            }
+            assert!(state.observe(account, &earlier_deletions(49)).is_err());
+        } else {
+            assert_eq!(f.drive.find("dest", "second").unwrap(), b);
+        }
+        assert_eq!(
+            state.pending(account).unwrap().len(),
+            usize::from(phase == "interrupted")
+        );
+        assert!(
+            drive
+                .replace_observed(&token, &a, &from, &to, &b.name, &b)
+                .await
+                .is_err()
+        );
+        drop((drive, state));
+        assert!(Profile::open(&path).is_err());
+        assert_eq!(f.drive.requests(), expected);
+        assert_eq!(observed_counts(&f).by_rule, [51, 0, 50, 1, 1]);
+        let members: Vec<_> = discoveries(&f)
+            .into_iter()
+            .filter(|e| e["step"]["action"] == "stream-replace")
+            .collect();
+        assert_eq!(members.len(), 2);
+        let plan = &members[0]["plan"];
+        assert!(plan.is_string());
+        for (id, root, folder, name) in [
+            ("sample", "root", "docs", &a.name),
+            ("other", "shared", "dest", &b.name),
+        ] {
+            let member = members.iter().find(|e| e["identity"] == id).unwrap();
+            assert_eq!(member["drive"], root);
+            assert_eq!(member["folder"], folder);
+            assert_eq!(member["member"][0], name.as_str());
+            assert!(member["member"][1].as_str().unwrap().contains("/moved-1/"));
+            assert_eq!(member["plan"], *plan);
+        }
+        let ops = operation_evidence(&f, "stream-replace");
+        if phase == "blocked" {
+            assert!(ops.is_empty());
+            continue;
+        }
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["drive"], "root");
+        assert_eq!(ops[0]["plan"], *plan);
+        assert_eq!(ops[0]["attempt"], 1);
+        if phase == "success" {
+            assert_eq!(ops[0]["outcome"], "Succeeded");
+            assert_eq!(ops[0]["result"], "sample");
+        } else {
+            assert_eq!(ops[0]["outcome"], "Uncertain");
+            assert!(ops[0]["result"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mass_folder_shortcut_link_alone_changes_the_observed_plan() {
+    private_volume!();
+    use ports::{Intent, Journal};
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::streaming::IndexedDrive;
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    let account = &f.owner.id;
+    let path = f.tmp.path().join("profile");
+    let (state, index) = Profile::initialize(&path).unwrap();
+    let token = f.tokens().access_token(&f.owner).await.unwrap();
+    let parent = DriveItemId::new("root");
+    let item = DriveItemId::new("native");
+    let folder_id = DriveItemId::new("folder");
+    let provider = |suffix: &str| {
+        FakeDrive::new(f.owner.clone())
+            .with_account_guard()
+            .with_folder("root", "folder", "Folder")
+            .with_item(
+                "folder",
+                "native",
+                "Document",
+                ItemKind::GoogleDoc {
+                    url: format!("https://example.invalid/fixture-{suffix}"),
+                },
+            )
+    };
+    let first = provider("one");
+    let second = provider("two");
+    let folder = first.find("root", "Folder").unwrap();
+    assert_eq!(second.find("root", "Folder").unwrap(), folder);
+    let mut child = first.find("folder", "Document").unwrap();
+    let changed = second.find("folder", "Document").unwrap();
+    assert_ne!(child.kind, changed.kind);
+    child.kind = changed.kind.clone();
+    assert_eq!(child, changed);
+    let indexed = |drive, index| {
+        IndexedDrive::new(
+            drive,
+            index,
+            account.clone(),
+            fakes::InMemoryAccounts::with([f.owner.clone()]),
+        )
+    };
+    // An independent local preservation claim prevents the first enqueue.
+    let blocker = state
+        .enqueue(Intent::provider(
+            account,
+            "remove-local",
+            Some(&item),
+            Some(&folder_id),
+            "",
+        ))
+        .unwrap();
+    state.dispatch(&blocker).unwrap();
+    let before = indexed(first.reconnect(), index);
+    assert!(
+        before
+            .trash_observed(&token, &folder, &parent, ports::TrashScope::Tree)
+            .await
+            .is_err()
+    );
+    assert!(first.requests().is_empty());
+    let old = discoveries(&f);
+    assert_eq!(old.len(), 1);
+    state.preserved(&blocker).unwrap();
+    drop(before);
+    let after = indexed(second.reconnect(), Profile::open(&path).unwrap().1);
+    after
+        .trash_observed(&token, &folder, &parent, ports::TrashScope::Tree)
+        .await
+        .unwrap();
+    assert_eq!(second.requests(), [("A".into(), "trash", "folder".into())]);
+    assert!(state.observe(account, &earlier_deletions(49)).is_err());
+    drop((after, state));
+    assert!(Profile::open(&path).is_err());
+    assert_eq!(observed_counts(&f).by_rule, [50, 0, 50, 0, 0]);
+    let children: Vec<_> = discoveries(&f)
+        .into_iter()
+        .filter(|e| e["identity"] == "native")
+        .collect();
+    assert_eq!(children.len(), 2);
+    let prior = children
+        .iter()
+        .find(|e| e["plan"] == old[0]["plan"])
+        .unwrap();
+    let current = children
+        .iter()
+        .find(|e| e["plan"] != old[0]["plan"])
+        .unwrap();
+    assert_eq!(prior["step"], current["step"]);
+    assert_ne!(prior["member"][1], current["member"][1]);
+    let ops = operation_evidence(&f, "stream-trash");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["plan"], current["plan"]);
+    assert_eq!(ops[0]["outcome"], "Succeeded");
+    assert_eq!(ops[0]["attempt"], 1);
+    assert!(
+        !fs::read_to_string(path.join("mass-activity/1-0.data"))
+            .unwrap()
+            .contains("example.invalid/fixture-")
+    );
 }
