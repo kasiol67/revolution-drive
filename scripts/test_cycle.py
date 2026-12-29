@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evidence
 import review_state as rs
 import task_ops as ops
+import checkpoint
 
 
 def _state(task_dir, writer):
@@ -255,6 +256,11 @@ def _bound_files(repo, before, side):
 
 
 def announce(task_dir, writer, run, paths, expected, manifest=None):
+    with checkpoint.exclusive(Path.cwd(), task_dir) as guard:
+        return _announce(task_dir, writer, run, paths, expected, manifest, guard)
+
+
+def _announce(task_dir, writer, run, paths, expected, manifest, guard):
     """The pre-edit operation has no authority to launch or change Git inputs."""
     ledger, review = _state(task_dir, writer)
     repo = Path.cwd()
@@ -275,7 +281,12 @@ def announce(task_dir, writer, run, paths, expected, manifest=None):
                             event_id=ops._auto_event(ledger, "intent-" + run), expected_generation=ledger["generation"])
     _evidence(task_dir, run + "-before.json", before)
     rs.require(_identity(repo, review) == digest, "drift during intent")
-    ops.save_ledger(task_dir, ledger, expected_on_disk_generation=expected, repo_root=repo)
+    checkpoint.claim(*guard)
+    try:
+        ops.save_ledger(task_dir, ledger, expected_on_disk_generation=expected, repo_root=repo)
+    except Exception:
+        checkpoint.reconcile_marker(task_dir, writer, guard)
+        raise
     return ledger["generation"]
 
 
@@ -329,16 +340,36 @@ def _resume_control(task_dir, repo, ledger, review, run):
 def resume_state(task_dir, writer, action):
     ledger, review = _state(task_dir, writer)
     repo = Path.cwd()
+    if ops.suspended_edit(ledger):
+        if ledger["paused"]:
+            return "BLOCKED_BEFORE_EDIT"
+        return checkpoint.reclaim(repo, task_dir, writer, ledger, review)
     control = next((e["detail"]["launch_id"] for e in reversed(ledger["events"]) if e["op"] == "launch"
                     and ledger["reservations"][e["detail"]["reservation_id"]]["purpose"] == "post_publication"), None)
     if control:
-        return _resume_control(task_dir, repo, ledger, review, control)
+        result = _resume_control(task_dir, repo, ledger, review, control)
+        if result == "READY":
+            with checkpoint.exclusive(repo, task_dir) as guard:
+                checkpoint.reconcile_marker(task_dir, writer, guard)
+        return result
+    for run in ops.outstanding(ledger):
+        if ops.transfer_wait(ledger) or ops.transfer_event(ledger, run):
+            if ledger["paused"]:
+                return "OWNER_STOP"
+            pending = checkpoint.transfer_status(task_dir, ledger, run, repo)
+            if pending:
+                return pending
     digest = _identity(repo, review)
     for run in ops.outstanding(ledger):
         if run not in ledger["candidates"]:
             before = _check_edit(task_dir, run, ledger["write_intents"][run], repo, digest)
             if before == "AWAIT_EDIT" and (ledger["paused"] or not ops._write_funded(ledger, run)):
                 return "BLOCKED_BEFORE_EDIT"
+            if before == "AWAIT_EDIT":
+                with checkpoint.exclusive(repo, task_dir) as guard:
+                    rs.require(_state(task_dir, writer) == (ledger, review)
+                               and _identity(repo, review) == digest, "resume drift")
+                    checkpoint.claim(*guard)
             return before
         related = [e["detail"]["reservation_id"] for e in ledger["events"] if e["op"] == "reserve"
                    and e["detail"].get("for_edit", e["detail"]["reservation_id"]) == run
@@ -354,6 +385,9 @@ def resume_state(task_dir, writer, action):
         last = next(e["detail"] for e in reversed(ledger["events"]) if e["op"] == "freeze")
         rs.require(digest == last["candidate_digest"] and
                    rs.current_index_tree_matches(repo, last["tree_oid"], review["object_format"]), "input drift")
+    if not ops.outstanding(ledger):
+        with checkpoint.exclusive(repo, task_dir) as guard:
+            checkpoint.reconcile_marker(task_dir, writer, guard)
     return action
 
 
@@ -591,6 +625,7 @@ def _iterate(repo, task_dir, writer, run, digest, ledger, review):
     plan = rd / (key + "-plan.json")
     report = rd / (key + "-report.json")
     if key not in ledger["launches"]:
+        rs.require(not ops.owner_stopped(ledger), "owner STOP")
         rs.require(entry["status"] == "reserved", "reconcile reduced worker identity")
         expected = _repair_plan(repo, task_dir, ledger, review, run)
         if not expected:
@@ -668,21 +703,34 @@ def _control_plan(binding, run):
 
 
 def run_cycle(task_dir, writer, run, *, publication=None):
+    with checkpoint.exclusive(Path.cwd(), task_dir) as guard:
+        result = _cycle(task_dir, writer, run, publication=publication)
+        if not ops.outstanding(ops.load_ledger(task_dir)):
+            checkpoint.settle(*guard)
+        return result
+
+
+def _cycle(task_dir, writer, run, *, publication):
     rs.validate_id(run, "reservation")
     ledger, review = _state(task_dir, writer)
     repo = Path.cwd()
     reservation = ledger["reservations"][run]
+    rs.require(not ops.suspended_edit(ledger), "resume suspended edit first")
     rs.require("pilot" not in reservation, "archived executions are read-only")
     edit = reservation.get("for_edit", run)
     post = reservation["purpose"] == "post_publication"
     rs.require(post == (publication is not None), "control requires a protected reservation and publication evidence")
     if post:
+        if run in ledger["launches"]:
+            _wait(task_dir, run)
+            ledger, review = _state(task_dir, writer)
         binding = rs.publication_control(task_dir, repo, ledger, run, **publication)
         digest = binding["digest"]
         candidate = dict(tree_oid=binding["tree"])
         head = binding["head"]
     else:
         head = review["base_commit"]
+        rs.require(not checkpoint.transfer_status(task_dir, ledger, edit, repo), "reconcile transfer first")
         if edit not in ledger["candidates"]:
             rs.require(edit == run, "missing original frozen input")
             before = _identity(repo, review)
@@ -705,7 +753,9 @@ def run_cycle(task_dir, writer, run, *, publication=None):
     if not post and edit == run and run not in ledger["launches"] and _iterate(repo, task_dir, writer, run, digest, ledger, review):
         return 1
     plan_name = run + "-plan.json"
+    ledger, review = _state(task_dir, writer)
     if run not in ledger["launches"]:
+        rs.require(not ops.owner_stopped(ledger), "owner STOP")
         rs.require(reservation["status"] == "reserved" and (post or edit in ops.outstanding(ledger)),
                    "reservation unavailable")
         plan = _control_plan(binding, run) if post else _select(repo, task_dir, run)
@@ -717,7 +767,7 @@ def run_cycle(task_dir, writer, run, *, publication=None):
                                   argv=["bash", "scripts/test-regression.sh"], cwd=repo,
                                   extra_env=env, report_path=report, timeout_s=3660, publication=publication,
                                   cycle_plan=plan)
-    else:
+    elif not post:
         _wait(task_dir, run)
     ledger, review = _state(task_dir, writer)
     launch = ledger["launches"][run]
@@ -962,7 +1012,7 @@ def self_test():
     assert not ops.terminal_full_pending(facts)
 
     # Diagnostics may use an alias, but cannot take a current or future cycle ID.
-    diag = ops.new_ledger(task_id="alias", size="SMALL", risk="MEDIUM", client="codex",
+    diag = ops.new_ledger(binding=True, task_id="alias", size="SMALL", risk="MEDIUM", client="codex",
                           writer_id="first", base_commit="a"*64, base_tree="b"*64)
     def step(fn, **fields):
         return fn(diag, event_id="step-" + str(diag["generation"]), expected_generation=diag["generation"], **fields)
@@ -994,7 +1044,7 @@ def self_test():
     assert not _iterate(None, None, None, "booked", "d"*64, diag, {})
 
     # Reserve both levels, consume only the failed probe, persist the next FULL obligation.
-    child = ops.new_ledger(task_id="series", size="SMALL", risk="MEDIUM", client="codex",
+    child = ops.new_ledger(binding=True, task_id="series", size="SMALL", risk="MEDIUM", client="codex",
                            writer_id="first", base_commit="a"*64, base_tree="b"*64)
     def event(fn, **fields):
         return fn(child, event_id="step-" + str(child["generation"]),
@@ -1059,7 +1109,7 @@ def self_test():
     ops._expect_fail(ops._validate_ledger, drift)
 
     # Finish a real obligation in the accounting model even after a duration overrun.
-    ledger = ops.new_ledger(task_id="overrun", size="SMALL", risk="HIGH", client="codex",
+    ledger = ops.new_ledger(binding=True, task_id="overrun", size="SMALL", risk="HIGH", client="codex",
                             protected_reserve=dict(active_seconds=300, local_test_seconds=120, local_starts=2, full_starts=2),
                             writer_id="first", base_commit="a"*64, base_tree="b"*64)
     ops.reserve_validation(ledger, reservation_id="owed", event_id="reserve", expected_generation=1,

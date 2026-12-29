@@ -164,7 +164,20 @@ Keep release numbers, milestones, branch tips, PRs, run results, short-lived res
 
 ### Work limits
 
-Follow [shared limits, reservations and interruption recovery](test-operations.md) for all tasks. Owner-approved project size, task allocations, execution counters and time survive transfers. The default is SMALL. Never start new work at a limit. Complete safe owed checks and preserve progress. For any resource decision follow the [mandatory owner procedure](../AGENTS.md#owner-decisions-on-budget-extensions) through pause, choice, accounting and safe resumption.
+Apply [continuous repair and owner control](../AGENTS.md#continuous-repair-and-owner-control) across sessions. Follow [shared reservations and recovery](test-operations.md). Size and run estimates guide planning. Use the [mandatory owner procedure](../AGENTS.md#owner-decisions-on-budget-extensions) only after eligible reallocation under an actual binding cap. Honor a valid prior decision automatically in its scope. For example, “Wznawiam pracę na podstawie udzielonej zgody. Zachowałem poprzednie wyniki i rozliczenia.” For a denial, “Środowisko odmówiło zapisu z powodu braku uprawnień. Zachowałem stan i kontynuuję analizę.”
+
+### Chat and STOP
+
+Use bounded waits through tests and reviews. Keep the current chat active without requiring a response. Start with current X and zero Y and Z. Repeat every 15 minutes including idle intervals. Use these four lines in Polish.
+
+> Ogólna liczba otwartych błędów — X\
+> Nowe błędy od poprzedniego raportu — Y\
+> Potwierdzone naprawy od poprzedniego raportu — Z\
+> Aktualnie pracuję nad …
+
+Count distinct root causes across reviewers once. Count new and verified fixes only since the last delivered message. Use zeros on no change. Explain reopenings and reclassifications separately. Keep process obstacles and pre-existing coverage gaps separate. For difficult problems give cause, next step, elapsed time, starts, FULL and a credible estimate if known. Send significant changes immediately. Record stable IDs, last delivery and the next deadline privately across compression and handoff. Preview with task_ops chat-status using --opened, --verified and --activity. Record --delivered ID with --expected-generation only after actual delivery. The script cannot send chat. Report any interruption and catch up on return. No tests, agents, service or background process solely for reporting.
+
+STOP takes precedence over previous decisions. Notify every active agent immediately and block all new operations, including owed checks. Account for in-flight work once and preserve the previous good point. Save RAPORT-PL.md, WZNOWIENIE-PL.md and one private archive with a verified SHA-256 manifest. Exclude secrets. Include Git status, changes, running processes, results, findings, roles, decisions, consumed permissions, counters, outstanding obligations and the first unfinished step. Confirm the pause in chat. Recheck actual ownership, checkout, workers and results on explicit resume. Never replay a completed charge, consent or launch.
 
 Use the same [private task directory](agent-reviews.md#private-state-and-handoff) in both clients. The coordinator owns decisions. The runner persists its own launch and result. Regenerate `POSTEP-PL.md` from verified records. Keep review receipts bound to their actual inputs. Review decisions, test levels and publication authority are separate.
 

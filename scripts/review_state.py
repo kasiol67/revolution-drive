@@ -58,7 +58,7 @@ MAX_HANDOFF_BYTES = 4 * MAX_JSON_BYTES
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_DIFF_BYTES = 2 * 1024 * 1024
 DEFAULT_LOCAL_RUN_LIMIT = 5
-DEFAULT_ATTEMPT_LIMIT = 3
+DEFAULT_ATTEMPT_LIMIT = 0  # Legacy counter field, no repair ceiling.
 DEFAULT_TIME_LIMIT_MINUTES = 60
 
 FORBIDDEN_GIT_ENV_PREFIXES = (
@@ -647,8 +647,10 @@ def _check_budget_continuity(fd):
     require(not names.intersection({PAIR_FILE, HANDOFF_TX, "runs"}), "missing paired budget ledger")
     if PROGRESS_FILE in names:
         summary = _read_private_file_dirfd(fd, PROGRESS_FILE)
-        require(not (summary.startswith("# POSTEP-PL · ".encode()) and b"- FULL starts:" in summary
-                     and b"- Generation / Seq:" in summary), "missing budget behind progress record")
+        signatures = ((b"- FULL starts:", b"- Generation / Seq:"),
+                      (b"- Starty FULL:", b"- Generacja / sekwencja:"))
+        require(not (summary.startswith("# POSTEP-PL · ".encode()) and
+                     any(a in summary and b in summary for a, b in signatures)), "missing budget behind progress record")
     if EVIDENCE_DIR in names:
         evidence_fd = _open_sub_dir_nofollow(fd, EVIDENCE_DIR)
         try:
@@ -1314,6 +1316,8 @@ def validate_state_schema(doc: object) -> None:
             require(isinstance(ev, dict), "invalid candidate.evidence")
             validate_rel_evidence_path(ev.get("report_rel"))
             validate_oid(ev.get("report_sha256"), "sha256", "candidate.evidence.report_sha256")
+            if "cycle_receipt_sha256" in ev:
+                validate_oid(ev["cycle_receipt_sha256"], "sha256", "candidate cycle receipt")
             validate_int(ev.get("exit_code"), "candidate.evidence.exit_code", minimum=0)
             validate_bool(ev.get("verified"), "candidate.evidence.verified")
             require(ev.get("regression_verdict") in ("PASS", "FAIL", "BLOCKED"), "invalid regression_verdict")
@@ -1379,7 +1383,10 @@ def validate_state_schema(doc: object) -> None:
         "recorded_at", "generation", "receipt_rel", "receipt_sha256",
     }
     for rc in doc["receipts"]:
-        require(isinstance(rc, dict) and set(rc) == req_rc_keys, "invalid receipt schema")
+        require(isinstance(rc, dict) and set(rc) in (req_rc_keys, req_rc_keys | {"cycle_receipt_sha256"}),
+                "invalid receipt schema")
+        if "cycle_receipt_sha256" in rc:
+            validate_oid(rc["cycle_receipt_sha256"], "sha256", "reviewed cycle receipt")
         rid = validate_receipt_id(rc["receipt_id"])
         require(rid not in seen_receipts, f"duplicate receipt_id in state: {rid}")
         seen_receipts.add(rid)
@@ -1579,6 +1586,7 @@ def _get_matching_receipt(state: dict, receipt_id: str | None, role: str, cand_t
                 and rc["verdict_eligible"] is True
                 and rc["evidence_rel"] == ev["report_rel"]
                 and rc["evidence_sha256"] == ev["report_sha256"]
+                and rc.get("cycle_receipt_sha256") == ev.get("cycle_receipt_sha256")
                 and (risk != "HIGH" or (rc["scope"] == "FULL" and rc["session_mode"] == "FRESH"))
             ):
                 return rc
@@ -1762,7 +1770,10 @@ def cmd_init(args) -> dict:
     policy_id = validate_id(args.policy_id, "policy_id")
     risk_reason = validate_nonempty_str(args.risk_reason, "risk_reason", 1024)
     scope_desc = validate_nonempty_str(args.scope, "scope", 1024)
-    verify_index_matches_worktree(Path(repo_info["checkout_path"]), Path(repo_info["git_dir"]), repo_info["object_format"])
+    # Opening private state must permit a checkpoint of partial staging. Frozen
+    # candidates still require a complete, matching index at every evidence gate.
+    check_no_unfinished_ops(Path(repo_info["git_dir"]))
+    require(not git_bytes(Path(repo_info["checkout_path"]), "ls-files", "-u", "-z"), "unmerged paths in index")
     now = utc_now()
     with open_task_context(state_root, task_id, write=True, create_task=True) as (task_fd, task_path):
         try:
@@ -1927,10 +1938,11 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
         allow_blocked = validate_bool(payload.get("record_blocked_evidence", False), "record_blocked_evidence")
         try:
             ver = verify_regression_report(repo, report_bytes, repo_info["head"], digest, exit_code)
+            worker = None
             if ver["regression_passed"]:
-                _require_settled(task_fd, state, dict(head=repo_info["head"], tree=tree, digest=digest,
-                                 policy_id=new_policy, evidence=dict(report_sha256=sha256_bytes(report_bytes),
-                                                                   exit_code=exit_code)), ver)
+                pending = dict(head=repo_info["head"], tree=tree, digest=digest, policy_id=new_policy,
+                               evidence=dict(report_sha256=sha256_bytes(report_bytes), exit_code=exit_code))
+                worker = _require_settled(task_fd, state, pending, ver, capturing=True)
             ev_name = f"report-g{state['generation'] + 1}-{sha256_bytes(report_bytes)[:12]}.json"
             rel, rsha = store_evidence_file(task_fd, ev_name, report_bytes)
             ev_record = {
@@ -1942,6 +1954,8 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
                 "release_readiness": ver["release_readiness"],
                 "reason": ver["reason"],
             }
+            if worker:
+                ev_record["cycle_receipt_sha256"] = worker["receipt"]
         except ReviewError:
             if not allow_blocked:
                 raise
@@ -1969,7 +1983,7 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
             state["risk_reason"] = validate_nonempty_str(payload["risk_reason"], "risk_reason", 1024)
     if policy_changed:
         state["policy_id"] = new_policy
-    if correction or risk_escalated or policy_changed:
+    if correction or risk_escalated or policy_changed or (prev_cand and ev_record != prev_cand["evidence"]):
         state["active_round"] = None
         state["published"] = None
     state["candidate"] = {
@@ -2100,6 +2114,14 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
         session_ref = validate_nonempty_str(session_ref, "session_ref", 128)
     cand_tree = validate_oid(payload.get("candidate_tree"), state["object_format"], "candidate_tree")
     require(cand_tree == cand["tree"], "receipt candidate_tree does not match current candidate")
+    # Never substitute current evidence for a late reviewer response.
+    evidence = cand["evidence"] or {}
+    identity = dict(base_commit=state["base_commit"], candidate_digest=cand["digest"],
+                    report_sha256=evidence.get("report_sha256"),
+                    cycle_receipt_sha256=evidence.get("cycle_receipt_sha256"))
+    positive = verdict in ("APPROVE", "VERIFIED")
+    require((not positive or evidence) and all(payload.get(k) == v for k, v in identity.items()
+            if positive or k in payload), "reviewer must confirm this exact base, candidate and report")
     historical_writers = {w["id"] for w in state["writer_history"]}
     require(
         reviewer_id != state["writer"]["id"]
@@ -2305,6 +2327,8 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
         "recorded_at": now,
         "generation": state["generation"] + 1,
     }
+    if ev and "cycle_receipt_sha256" in ev:
+        receipt_record["cycle_receipt_sha256"] = ev["cycle_receipt_sha256"]
     rc_bytes = canonical_json_bytes(receipt_record)
     rc_rel, rc_sha = store_evidence_file(task_fd, f"receipt-{receipt_id}.json", rc_bytes)
     receipt_record["receipt_rel"] = rc_rel
@@ -2396,12 +2420,12 @@ def cmd_diff(args) -> dict:
         return result
 
 
-def _require_settled(task_fd, state, cand, verified, *, published_commit=None):
+def _require_settled(task_fd, state, cand, verified, *, published_commit=None, capturing=False):
     if _ops().LEDGER_FILE not in os.listdir(task_fd):
         return
     try:
-        _source_process(task_fd, dict(state, candidate=cand, policy_id=cand["policy_id"]), None,
-                        verified=verified, published_commit=published_commit)
+        return _source_process(task_fd, dict(state, candidate=cand, policy_id=cand["policy_id"]), None,
+                               verified=verified, published_commit=published_commit, capturing=capturing)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         raise ReviewError(f"unverified test cycle: {exc}") from None
 
@@ -2440,18 +2464,22 @@ def _cycle_summary(task_fd, cycle):
     return strict_json_loads(raw)
 
 
-def _source_process(task_fd, state, tools, *, verified=None, published_commit=None, closing_ledger=None):
+def _source_process(task_fd, state, tools, *, verified=None, published_commit=None, closing_ledger=None, capturing=False):
     """Legacy review-only records can model a comparison but never prove an actual worker."""
     ops = _ops()
     if ops.LEDGER_FILE not in os.listdir(task_fd):
         return {"source": "review-only", "process_verified": False}
     ledger = closing_ledger if closing_ledger is not None else _linked(task_fd, state, published_commit=published_commit)
+    require(published_commit is not None or not ops.owner_stopped(ledger), "owner STOP precludes acceptance")
     cand = state["candidate"]
     ev = cand["evidence"]
     require(not ops.outstanding(ledger) and not ops.terminal_full_pending(ledger), "unsettled test obligations")
     cycle = next((e["detail"] for e in reversed(ledger["events"]) if e["op"] == "verified_cycle"), None)
     require(cycle is not None and cycle["regression"] == "PASS"
             and cycle["report_sha256"] == ev["report_sha256"], "missing current verified FULL")
+    # A -> B -> A can reproduce the report bytes. Only capture can bind a new process.
+    require(capturing or ev.get("cycle_receipt_sha256") == cycle["receipt_sha256"],
+            "candidate belongs to another FULL cycle")
     run = cycle["launch"]
     launch = ledger["launches"][run]
     original = ledger["reservations"][launch["reservation_id"]].get("for_edit") or run
@@ -2497,9 +2525,56 @@ def _source_process(task_fd, state, tools, *, verified=None, published_commit=No
         require(len(rows) == 1 and rows[0]["engine"] == "classic" and rows[0]["workload_kind"] == "FULL"
                 and rows[0]["profile"] == "local" and rows[0]["policy_id"] == state["policy_id"]
                 and (tools is None or tools["rustc"].split()[1] == rows[0]["toolchain"]), "wrong original toolchain or policy")
+        require(receipt["execution"].get("environment_digest") == validation_environment(Path(state["checkout_path"])),
+                "validation environment changed")
+        if tools is not None:
+            require(not ledger["paused"] and not ledger["closed"] and not ledger["pending_handoff"]
+                    and ledger["writer"]["active"] and not any(l["status"] == "running" for l in ledger["launches"].values()),
+                    "paused or busy task")
         return dict(source=run, process_verified=True, receipt=cycle["receipt_sha256"], environment=rows[0])
     finally:
         os.close(fd)
+
+
+def validation_environment(repo):
+    """Sample material local inputs independently at launch and at each reuse gate."""
+    import platform
+    import shutil
+    binaries = {}
+    system = "/usr/bin:/bin"
+    rust = ("rustc", "rustdoc", "cargo", "rustfmt", "clippy-driver", "cargo-fmt", "cargo-clippy")
+    isolated = ("git", "python3", "bash", "sh", "gdbus", "dbus-run-session", "dbus-daemon", "xvfb-run", "Xvfb",
+                "xauth", "desktop-file-validate", "appstreamcli", "glib-compile-resources",
+                "pkg-config", "cc", "gcc", "ld", "ar", "as", "awk", "xargs", "chmod", "mkdir",
+                "getopt", "mktemp", "mcookie", "sed", "grep", "head", "tr", "cat", "cp", "rm",
+                "env", "touch", "stty", "sleep", "which", "dirname", "readlink", "true")
+    search = system
+    settings = {k: os.environ[k] for k in ("RD_TARGET", "RD_LOCAL_INCREMENTAL", "CARGO_HOME",
+                                            "RD_LOCAL_NESTED_WORKERS") if k in os.environ}
+    child = _ops()._scrub_child_env(dict(settings, GIT_OPTIONAL_LOCKS="0"))
+    if shutil.which("rustup") and shutil.which("rustc") and not str(Path(shutil.which("rustc")).resolve()).startswith("/usr/"):
+        root = sp.check_output(["rustc", "--print", "sysroot"], cwd=repo, env=child,
+                               timeout=10, text=True).strip()
+        search = str(Path(root) / "bin") + ":" + system
+    sampled = {}
+    for scope, tools, paths in (("host", ("git", "python3", "bwrap", "bash", "rustup", *rust), child["PATH"]),
+                                ("sandbox", (*rust, *isolated), search)):
+        for tool in tools:
+            path = shutil.which(tool, path=paths)
+            key = scope + "/" + tool
+            if not path:
+                binaries[key] = None
+                continue
+            resolved = Path(path).resolve()
+            if resolved not in sampled:
+                sampled[resolved] = [str(resolved), stat.S_IMODE(resolved.stat().st_mode),
+                                     sha256_bytes(resolved.read_bytes())]
+            binaries[key] = sampled[resolved]
+    options = {k: os.environ.get(k) for k in ("RD_TARGET", "RD_LOCAL_INCREMENTAL", "CARGO_HOME",
+                                               "RD_LOCAL_NESTED_WORKERS", "RUSTUP_TOOLCHAIN")}
+    modes = {os.fsdecode(p): stat.S_IMODE((repo / os.fsdecode(p)).lstat().st_mode)
+             for p in git_bytes(repo, "ls-files", "-z").split(b"\0") if p}
+    return sha256_bytes(canonical_json_bytes([binaries, options, modes, platform.release(), platform.machine()]))
 
 
 def _publication_context(task_fd, repo, state, *, published_commit=None):
@@ -3053,7 +3128,10 @@ def cmd_close(args) -> dict:
         state["generation"] += 1
         state["updated_at"] = state["closed_at"]
         if ledger is not None:
-            return _commit_handoff(task_fd, args, state, ledger)
+            import checkpoint
+            with checkpoint.exclusive(repo, _task_path) as (directory, _):
+                require(checkpoint.OWNER not in os.listdir(directory), "resume to reconcile checkout before close")
+                return _commit_handoff(task_fd, args, state, ledger)
         bounded_state_bytes(state)
         update_refs_transaction(repo, [], deletes, state["object_format"])
         write_state_file(task_fd, state)

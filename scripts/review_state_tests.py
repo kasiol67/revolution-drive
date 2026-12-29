@@ -274,6 +274,12 @@ class Harness:
         )
 
     def review(self, task: str, gen: int, payload: dict, *, client: str = "antigravity", writer: str = "writer-1") -> tuple[int, dict]:
+        if payload.get("verdict") in ("APPROVE", "VERIFIED"):
+            state = json.loads((self.state_dir(task) / "review-state.json").read_text())
+            cand = state.get("candidate") or {}
+            payload = dict({"base_commit": state["base_commit"], "candidate_digest": cand.get("digest"),
+                            "report_sha256": (cand.get("evidence") or {}).get("report_sha256"),
+                            "cycle_receipt_sha256": (cand.get("evidence") or {}).get("cycle_receipt_sha256")}, **payload)
         return _run_cli(
             self.env, "checkpoint",
             "--task=" + task,
@@ -534,6 +540,13 @@ def _check_a06_a07_a08_a09_high_lifecycle(tmp: Path) -> None:
     _stage_change(h.repo, h.git_env, "app.txt", b"h1\n")
     rc, cap1 = h.capture("task-one", 1)
     t1, gen = cap1["candidate_tree"], cap1["generation"]
+
+    for field in ("candidate_digest", "report_sha256", "base_commit"):
+        stale = dict(receipt_id="old", role="security", scope="FULL", session_mode="FRESH",
+                     verdict="APPROVE", client="codex", reviewer_id="previous", candidate_tree=t1)
+        stale[field] = "d"*64
+        code, result = h.review("task-one", gen, stale)
+        assert code == 1 and "exact base" in str(result), result
 
     # Pre-edit consultation cannot count
     rc_c, _ = h.review("task-one", gen, {
@@ -919,7 +932,7 @@ def _check_joint_handoff(tmp):
     assert h.init(risk="HIGH", client="codex", writer="c1")[0] == 0
     td = h.state_dir()
     review = json.loads((td / rs.STATE_FILE).read_bytes())
-    doc = op.new_ledger(task_id="task-one", size="SMALL", risk="HIGH", client="codex", writer_id="c1",
+    doc = op.new_ledger(binding=True, task_id="task-one", size="SMALL", risk="HIGH", client="codex", writer_id="c1",
                         base_commit=review["base_commit"], base_tree=review["base_tree"])
     op.save_ledger(td, doc)
     # Missing ledger after initial pairing must stop both APIs before mutation.
@@ -1292,7 +1305,7 @@ def _measured_pause(tmp):
     from unittest.mock import patch
     tmp.mkdir(mode=0o700)
     with patch.object(op, "time", types.SimpleNamespace(monotonic=lambda: 10)):
-        doc = op.new_ledger(task_id="clock", size="SMALL", risk="HIGH", client="codex", writer_id="first",
+        doc = op.new_ledger(binding=True, task_id="clock", size="SMALL", risk="HIGH", client="codex", writer_id="first",
                             base_commit="a"*64, base_tree="b"*64, start_clock=True)
         op.save_ledger(tmp, doc)
 
@@ -1328,7 +1341,7 @@ def _expired_intent(tmp, start):
     actor = "test-coordinator"
     assert h.init(risk="HIGH", client="codex", writer=actor)[0] == 0
     with _temp_cwd(h.repo), patch.object(op, "time", types.SimpleNamespace(monotonic=lambda: start)):
-        ledger = op.new_ledger(task_id="task-one", size="SMALL", risk="HIGH", client="codex", writer_id=actor,
+        ledger = op.new_ledger(binding=True, task_id="task-one", size="SMALL", risk="HIGH", client="codex", writer_id=actor,
                                base_commit=h.base_commit, base_tree=h.base_tree, start_clock=True)
         op.allocate_units(ledger, event_id="units", expected_generation=1, units=[dict(
             id="work", active_seconds=120, local_test_seconds=90, local_starts=1, full_starts=1,
@@ -1436,6 +1449,81 @@ def _expired_intent(tmp, start):
     assert restored["reservations"] == original["reservations"] and not restored["launches"]
 
 
+def _repeated_report(tmp, plan, supervisor, risk):
+    """Two deterministic A runs around a failed B. No review checkpoint for B."""
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+    import io
+    import task_ops as op
+    import test_cycle as cycle
+    import test_plan
+    h = Harness(tmp)
+    task, td = "task-one", h.state_dir()
+    actor = dict(writer="test-coordinator", client="codex")
+    assert h.init(risk=risk, **actor)[0] == 0
+    op.save_ledger(td, op.new_ledger(task_id=task, size="SMALL", risk=risk, client="codex",
+                   writer_id=actor["writer"], base_commit=h.base_commit, base_tree=h.base_tree))
+    script = supervisor + b'case "$RD_REPORT" in */bad-report.json) exit 1 ;; esac\n'
+
+    def execute(key, value):
+        ledger = op.load_ledger(td)
+        op.reserve_validation(ledger, reservation_id=key, event_id="reserve-" + key, level="FULL",
+                              cause_id="fixture", active_seconds=100, test_seconds=90,
+                              expected_generation=ledger["generation"])
+        op.save_ledger(td, ledger)
+        paths = ["app.txt"] + (["scripts/test-regression.sh"] if key == "first" else [])
+        cycle.announce(td, actor["writer"], key, paths, ledger["generation"])
+        if key == "first":
+            _stage_change(h.repo, h.git_env, paths[1], script)
+        _stage_change(h.repo, h.git_env, "app.txt", value)
+        raw, code = _make_report(h.repo, h.git_env, head=h.base_commit, digest=_current_digest(h.repo),
+                                 mode="fail" if key == "bad" else "pass")
+        file = td / "evidence" / (key + "-report.json.fixture")
+        file.write_bytes(raw)
+        file.chmod(0o600)
+        current = dict(plan, risk=risk, base_commit=h.base_commit, flags=dict(purpose="discretionary", reservation=key),
+                       changed_paths=paths, delta_since_full=paths)
+        current.pop("plan_id")
+        current["material_digest"] = test_plan.plan_material_digest(current)
+        current["plan_id"] = rs.sha256_bytes(test_plan._canonical_bytes(current))
+        with patch.object(cycle, "_select", return_value=current), redirect_stdout(io.StringIO()):
+            assert cycle.run_cycle(td, actor["writer"], key) == code
+
+    def approve(gen, name, role, **extra):
+        data = dict(receipt_id=name, role=role, scope="FULL", session_mode="FRESH", verdict="APPROVE",
+                    client="codex", reviewer_id=name, candidate_tree=first["candidate_tree"], **extra)
+        return h.review(task, gen, data, **actor)
+
+    def approve_round(gen, suffix):
+        if risk == "HIGH":
+            rc, sec = approve(gen, "security-" + suffix, "security")
+            assert not rc and not _run_cli(h.env, "verify", "--task", task)[1]["accepted"], sec
+            gen = sec["generation"]
+        rc, result = approve(gen, "contract-" + suffix, "contract_review")
+        assert not rc and _run_cli(h.env, "verify", "--task", task)[1]["accepted"], result
+        return result["generation"]
+
+    with _temp_cwd(h.repo), patch.dict(os.environ, h.env, clear=True):
+        execute("first", b"A")
+        rc, first = h.capture(task, 1, **actor)
+        assert not rc, first
+        gen = approve_round(first["generation"], "1")
+        execute("bad", b"B")
+        execute("again", b"A")
+        rc, result = _run_cli(h.env, "verify", "--task", task)
+        assert rc and not result.get("accepted") and "another FULL cycle" in str(result), result
+        rc, last = h.capture(task, gen, **actor)
+        assert not rc and last["next_review"]["required"], last
+        old, new = first["evidence"], last["evidence"]
+        assert old["report_sha256"] == new["report_sha256"]
+        assert old["cycle_receipt_sha256"] != new["cycle_receipt_sha256"]
+        gen = last["generation"]
+        for stale in (None, old["cycle_receipt_sha256"]):
+            rc, rejected = approve(gen, "late", "contract_review", cycle_receipt_sha256=stale)
+            assert rc == 1 and "exact base" in str(rejected), rejected
+        approve_round(gen, "2")
+
+
 def _paired_control(tmp):
     """Run both real supervisors on deterministic reports in a disposable repository."""
     import task_ops as op
@@ -1447,7 +1535,7 @@ def _paired_control(tmp):
     td = h.state_dir()
     actor = dict(writer="test-coordinator", client="codex")
     assert h.init(risk="MEDIUM", **actor)[0] == 0
-    ledger = op.new_ledger(task_id=task, size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
+    ledger = op.new_ledger(binding=True, task_id=task, size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
                            base_commit=h.base_commit, base_tree=h.base_tree, protected_reserve=dict(
                                local_starts=2, full_starts=2, active_seconds=400, local_test_seconds=200))
     op.reserve_validation(ledger, reservation_id="prior", level="FULL", event_id="verified-prior", expected_generation=1,
@@ -1475,7 +1563,7 @@ def _paired_control(tmp):
     # Same frozen bytes and canonical FULL command, but a separate optional reservation.
     held_dir = tmp / "held"
     held_dir.mkdir(mode=0o700)
-    held = op.new_ledger(task_id="held", size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
+    held = op.new_ledger(binding=True, task_id="held", size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
                          base_commit=h.base_commit, base_tree=h.base_tree)
     op.reserve_validation(held, reservation_id="optional", level="FULL", event_id="reserve", expected_generation=1,
                           active_seconds=100, test_seconds=90)
@@ -1506,7 +1594,7 @@ def _paired_control(tmp):
         directory = tmp / name
         directory.mkdir(mode=0o700)
         with patch.object(op, "time", types.SimpleNamespace(monotonic=lambda: 10)):
-            timed = op.new_ledger(task_id=name, size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
+            timed = op.new_ledger(binding=True, task_id=name, size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
                                   base_commit=h.base_commit, base_tree=h.base_tree, start_clock=True)
             if name == "unit":
                 op.allocate_units(timed, event_id="allocate", expected_generation=1, units=[dict(
@@ -1533,7 +1621,7 @@ def _paired_control(tmp):
     # The same restriction applies to an ordinary edit with no saved plan.
     other = tmp / "ordinary"
     other.mkdir(mode=0o700)
-    doc = op.new_ledger(task_id="ordinary", size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
+    doc = op.new_ledger(binding=True, task_id="ordinary", size="SMALL", risk="MEDIUM", client="codex", writer_id=actor["writer"],
                         base_commit=h.base_commit, base_tree=h.base_tree)
     op.reserve_validation(doc, reservation_id="prior", level="FULL", event_id="reserve", expected_generation=1,
                           cause_id="fixture", active_seconds=100, test_seconds=90)
@@ -1570,6 +1658,8 @@ def _paired_control(tmp):
                            reason_codes=["high_requires_full", "missing_or_ambiguous_metadata"], cargo_graph=None))
     import io
     from contextlib import redirect_stdout
+    for risk in ("HIGH", "MEDIUM"):
+        _repeated_report(tmp / ("repeated-" + risk), plan, script.encode(), risk)
     original_launch = op.run_supervised_launch
     saved_plan = td / "evidence/prior-plan.json"
     changed = {k: v for k, v in plan.items() if k != "plan_id"}
@@ -1611,7 +1701,7 @@ def _paired_control(tmp):
     op._expect_fail(cycle._evidence, td, saved_plan.name, dict(retry, plan_id="9"*64), replay_full=True)
     op._expect_fail(cycle._evidence, td, saved_plan.name, retry)
     assert saved_plan.read_bytes() == initial and op.load_ledger(td) == ledger and not (td / op.RUNS_DIR).exists()
-    with _temp_cwd(h.repo), patch.object(cycle, "_select", return_value=retry), redirect_stdout(io.StringIO()):
+    with _temp_cwd(h.repo), patch.dict(os.environ, h.env, clear=True), patch.object(cycle, "_select", return_value=retry), redirect_stdout(io.StringIO()):
         with patch.object(op, "run_supervised_launch", side_effect=substitute):
             op._expect_fail(cycle.run_cycle, td, actor["writer"], "prior")
         completed = op.load_ledger(td)
@@ -1631,14 +1721,42 @@ def _paired_control(tmp):
     assert op.load_ledger(td)["usage"]["full_starts"] == 1
     rc, cap = h.capture(task, 1, **actor)
     assert rc == 0, cap
-    rc, approved = h.review(task, cap["generation"], dict(receipt_id="original", role="contract_review", scope="FULL",
-        session_mode="FRESH", verdict="APPROVE", client="codex", reviewer_id="other", candidate_tree=tree), **actor)
+    approval = dict(receipt_id="original", role="contract_review", scope="FULL", session_mode="FRESH",
+                    verdict="APPROVE", client="codex", reviewer_id="other", candidate_tree=tree)
+    for field in ("base_commit", "candidate_digest", "report_sha256", "cycle_receipt_sha256"):
+        for stale in (None, "d"*64):
+            rc, rejected = h.review(task, cap["generation"], {**approval, field: stale}, **actor)
+            assert rc == 1 and "exact base" in str(rejected), rejected
+    rc, approved = h.review(task, cap["generation"], approval, **actor)
     assert rc == 0, approved
     _git(h.repo, h.git_env, "remote", "add", "origin", "https://github.com/kasiol67/revolution-drive.git")
     rc, verified = _run_cli(h.env, "verify", "--task", task, "--publication-context")
     assert rc == 0 and verified["accepted"], verified
     before = verified["before"]
     assert before["worker"]["process_verified"]
+    stopped = op.load_ledger(td)
+    op.begin_owner_pause(stopped, reason="STOP", event_id="stop-accept", expected_generation=stopped["generation"])
+    op.save_ledger(td, stopped)
+    rc, check = _run_cli(h.env, "verify", "--task", task)
+    assert rc != 0 and not check.get("accepted")
+    op.end_owner_pause(stopped, event_id="resume-accept", expected_generation=stopped["generation"])
+    op.save_ledger(td, stopped)
+    app = h.repo / "app.txt"
+    original_mode = app.stat().st_mode & 0o777
+    app.chmod(original_mode ^ 0o044)
+    for options in ([], ["--publication-context"]):
+        rc, check = _run_cli(h.env, "verify", "--task", task, *options)
+        assert rc != 0 and not check.get("accepted")
+    app.chmod(original_mode)
+    import shutil
+    locate = shutil.which
+    def changed_tool(name, **kw):
+        return str(app) if name == changed else locate(name, **kw)
+    with patch.dict(os.environ, h.env, clear=True):
+        expected_env = rs.validation_environment(h.repo)
+        for changed in ("appstreamcli", "gdbus", "rustdoc"):
+            with patch.object(shutil, "which", side_effect=changed_tool):
+                assert rs.validation_environment(h.repo) != expected_env
     # Preserve the approved candidate and all charges even with a pre-marker layout.
     stored = td / op.LEDGER_FILE
     stored.rename(td / "held-budget")
@@ -1767,10 +1885,24 @@ def _paired_control(tmp):
     assert invoke().returncode == 2 and not resume(1)["ok"]
     extra.unlink()
     assert (td / op.LEDGER_FILE).read_bytes() == original
+    # Simulate interruption after the real worker receipt and before settlement.
+    worker_script = ("import os,sys; sys.path.insert(0,sys.argv.pop(1)); import task_ops,test_cycle; "
+                     "task_ops.complete_launch=lambda *a,**kw: os._exit(73); sys.exit(test_cycle.main())")
+    control_args = ["--task", task, "--writer", actor["writer"], "--reservation-id", "control:2",
+                    "--published-commit", published, "--publication-proof", proof, "--expected-pr", "17"]
+    interrupted = sp.run([sys.executable, "-IB", "-c", worker_script, str(SCRIPTS_DIR), *control_args],
+                         cwd=h.repo, env=h.env, capture_output=True, timeout=30)
+    assert interrupted.returncode == 73, interrupted.stderr
+    assert op.load_ledger(td)["launches"]["control:2"]["status"] == "running"
+    assert (td / op.RUNS_DIR / "control:2.receipt.json").is_file()
     result = invoke()
     assert result.returncode == 0, result.stderr
     recorded = op.load_ledger(td)
+    import checkpoint
+    with checkpoint.exclusive(h.repo, td) as guard:
+        checkpoint.claim(*guard)
     assert resume()["action"] == "READY" and op.load_ledger(td) == recorded
+    assert not (h.repo / ".git" / checkpoint.OWNER).exists()
     assert invoke().returncode == 0 and op.load_ledger(td) == recorded
     assert recorded["usage"]["full_starts"] == 3 and recorded["base_commit"] == h.base_commit
     assert recorded["launches"]["lost"] == worker and recorded["events"][:len(lost["events"])] == lost["events"]

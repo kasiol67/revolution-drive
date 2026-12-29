@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Continue authorized repairs across sessions with private Git checkpoints, explicit owner stops, regular Polish chat updates, reusable parent capacity under binding limits and fresh final review evidence.
+
 - Reject outdated folder responses after an index change. Keep read filters active on Stream handles that lost write access, including clean copies left open after a Trash operation.
 
 - Keep already displayed Stream content readable when an installation alarm blocks a directory refresh, a desktop Trash move or a restore. Require fresh admission before changing the mounted view.

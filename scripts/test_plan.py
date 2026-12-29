@@ -1253,7 +1253,7 @@ def _map_cli_test(repo, cli, env, policy, *, valid_metadata):
                 "--risk", "MEDIUM", "--risk-reason", "synthetic input", "--scope", "selection",
                 "--policy-id", policy]))
             info = rs.inspect_repo(str(repo))
-            doc = ops.new_ledger(task_id="fixture", size="SMALL", risk="MEDIUM", client="codex",
+            doc = ops.new_ledger(binding=True, task_id="fixture", size="SMALL", risk="MEDIUM", client="codex",
                                  writer_id="owner", base_commit=info["head"], base_tree=info["head_tree"])
             for i in range(3):
                 ops.reserve_validation(doc, reservation_id=f"held-{i}", event_id=f"reserve-{i}",
@@ -1677,6 +1677,8 @@ def self_test() -> None:
 
 
 def _capacity(budget, *, active, tests):
+    if not budget.get("binding", True):
+        return True
     usable = budget["usable"]
     return (usable["full_starts"] >= 1 and usable["local_starts"] >= 1
             and usable["active_seconds"] >= active >= tests > 0
@@ -1806,6 +1808,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, sort_keys=True))
         return 0 if res["ok"] else 1
     import review_state as rs
+    if args.task_dir:
+        import task_ops
+        rs.require(not task_ops.owner_stopped(task_ops.load_ledger(Path(args.task_dir))), "owner STOP")
     repo = Path(args.repo).absolute()
     rs.inspect_repo(str(repo))
     rules_data = load_impact_rules(repo)
@@ -1860,7 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
                        and frozen["candidate_digest"] == rs.verify_index_matches_worktree(
                            repo, Path(review["git_dir"]), review["object_format"]), "unmatched reserved FULL")
             purpose = res["purpose"]
-            mandatory_full_cap = True
+            mandatory_full_cap = not task_ops.owner_stopped(led)
         elif purpose != "discretionary":
             private = task_ops._protection(led, purpose)
             for k in task_ops.GRANT_DELTA_KEYS:

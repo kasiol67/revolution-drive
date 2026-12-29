@@ -1,5 +1,7 @@
 # Product safeguards for agents
 
+[Continuous repair and owner control](../AGENTS.md#continuous-repair-and-owner-control) governs development work. Preserve every product retry, consent, hold, recovery and Trash guarantee below. A task checkpoint contains synthetic development inputs only. Never copy user files, secrets or developer sessions into it.
+
 These requirements remain mandatory for the corresponding work under [AGENTS.md](../AGENTS.md). Apply the relevant sections to all callers, all clients and all reviewers. Read the matching domain sources as well. A reference to Codex in a safety requirement applies equally to Antigravity.
 
 ## Product rules

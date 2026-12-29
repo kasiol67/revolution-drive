@@ -427,6 +427,21 @@ def _check_publication_authority(rules, roles, workflow, gemini=None, review_gui
                 raise ValueError(f"{role} missing publication authority clause: {needle}")
 
 
+def _check_continuity(sources):
+    rules = sources["AGENTS.md"]
+    if rules.count("### Continuous repair and owner control") != 1 or not all(
+            text in rules for text in ("every 15 minutes", "third failure", "third request", "explicit STOP",
+                                       "forecasts by default", "original checkout", "single-use authority")):
+        raise ValueError("missing standing owner policy")
+    for path in ("GEMINI.md", "docs/agent-workflow.md", "docs/agent-safeguards.md", "docs/agent-reviews.md",
+                 "docs/test-selection.md", "docs/test-operations.md", "docs/test-publication.md"):
+        if "AGENTS.md#continuous-repair-and-owner-control" not in sources[path]:
+            raise ValueError(f"missing continuous repair reference in {path}")
+    for source in sources.values():
+        if re.search(r"third unsuccessful fix|three consecutive failures block|within the attempt limit", source, re.I):
+            raise ValueError("obsolete automatic attempt limit")
+
+
 def _check_budget_policy(sources):
     import task_ops
     rules = sources["AGENTS.md"]
@@ -565,6 +580,18 @@ def protection_sources():
     }
     for path in ("docs/test-operations.md", "docs/localization.md", "docs/agent-safeguards.md"):
         policy[path] = Path(path).read_text()
+    for guide in ("test-publication", "agent-reviews"):
+        path = f"docs/{guide}.md"
+        policy[path] = Path(path).read_text()
+    _check_continuity(policy)
+    for path, broken in (("AGENTS.md", rules.replace("every 15 minutes", "occasionally")),
+                         ("GEMINI.md", gemini.replace("#continuous-repair-and-owner-control", "")),
+                         ("docs/test-operations.md", policy["docs/test-operations.md"] + "Three consecutive failures block another fix")):
+        try:
+            _check_continuity({**policy, path: broken})
+        except ValueError:
+            continue
+        raise AssertionError(f"obsolete repair policy accepted in {path}")
     _check_budget_policy(policy)
     ops = policy["docs/test-operations.md"]
     for path, altered in (
@@ -665,7 +692,7 @@ def docs():
                  "docs/test-performance.md", "docs/test-selection.md", "docs/test-operations.md", "docs/test-publication.md",
                  "scripts/test-regression.sh", "scripts/review_state.py", "scripts/runtime_env.py",
                  "scripts/test_plan.py",
-                 "scripts/test-impact.json", "scripts/task_ops.py", "scripts/test_cycle.py", "scripts/ci_wait.py", "scripts/dependency_cache.py"):
+                 "scripts/test-impact.json", "scripts/checkpoint.py", "scripts/t3_tests.py", "scripts/task_ops.py", "scripts/test_cycle.py", "scripts/ci_wait.py", "scripts/dependency_cache.py"):
         assert Path(path).stat().st_size
     # Keep test module import local so standalone packaging checks stay decoupled.
     import test_plan

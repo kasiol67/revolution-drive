@@ -30,7 +30,7 @@ RUNS_DIR = "runs"
 LEDGER_SCHEMA = 1
 WARN_75 = 0.75
 WARN_90 = 0.90
-MAX_CAUSE_ATTEMPTS = 3
+LEGACY_ATTEMPT_LIMIT = 3
 NORMAL_CI_CEILING_S = 1200.0
 FLATPAK_CI_CEILING_S = 2700.0
 MAX_LOG_BYTES = 4 * 1024 * 1024
@@ -63,10 +63,11 @@ FORBIDDEN_CHILD_ENV_KEYS = frozenset({
 })
 SECRET_ENV_SUBSTRINGS = ("TOKEN", "SECRET", "KEY", "PASSWD", "PASSWORD", "OAUTH", "CREDENTIAL", "COOKIE", "SESSION", "AUTH")
 RUN_EVENT_OPS = frozenset({
-    "open", "upgrade_t2", "reserve", "cancel_reservation", "write_intent", "freeze",
+    "open", "upgrade_t2", "reserve", "cancel_reservation", "write_intent", "freeze", "suspend_edit", "reclaim_edit",
     "launch", "launch_pid", "complete", "cause_attempt", "transfer", "release", "claim",
     "extension_request", "owner_grant", "pause_begin", "pause_end", "passive_ci_wait",
     "recover_partial", "close", "reconcile_extension", "account_time", "allocate", "verified_cycle", "verified_pilot", "redistribute", "repair_failed", "assign_grant", "publication_control",
+    "assign_free", "owner_stop", "resume_wait", "chat_delivery", "transfer_consent", "transfer_revoke", "transfer_start", "transfer_done",
 })
 
 
@@ -236,9 +237,47 @@ def _check_opening(ledger):
              and events[0].get("op") == "open", "missing opening event")
     initial = events[0].get("detail")
     size = ledger.get("size")
-    _require(isinstance(initial, dict) and isinstance(size, str) and size in SIZE_LIMITS
+    _require(isinstance(initial, dict) and type(initial.get("binding", True)) is bool
+             and isinstance(size, str) and size in SIZE_LIMITS
              and initial.get("size") == size and initial.get("risk") == ledger.get("risk")
              and ledger.get("limits") == SIZE_LIMITS[size], "size, risk or limits differ from opening")
+
+
+def binding_limit(ledger):
+    """Old openings retain their approved limits. New ones opt in explicitly."""
+    return ledger["events"][0]["detail"].get("binding", True)
+
+
+def suspended_edit(ledger):
+    last = next((e for e in reversed(ledger["events"]) if e["op"] in ("suspend_edit", "reclaim_edit")), None)
+    return last["detail"] if last and last["op"] == "suspend_edit" else None
+
+
+def transfer_event(ledger, edit):
+    latest = next((e for e in reversed(ledger["events"]) if e["op"].startswith("transfer_")
+                   and e["detail"]["edit"] == edit), None)
+    return None if latest and latest["op"] == "transfer_revoke" else latest
+
+
+def transfer_wait(ledger):
+    pause = next((e for e in reversed(ledger["events"]) if e["op"] in ("pause_begin", "pause_end")), None)
+    if pause and pause["op"] == "pause_begin":
+        return pause["detail"].get("transfer")
+    return None
+
+
+def owner_stopped(ledger):
+    if not ledger["paused"]:
+        return False
+    for event in reversed(ledger["events"]):
+        if event["op"] == "owner_grant" and event["detail"]["decision"] == "PAUSE_ONLY":
+            return True
+        if event["op"] in ("pause_begin", "owner_stop"):
+            return True
+        if event["op"] == "pause_end":
+            break
+    request = ledger.get("pending_extension_request")
+    return not request or request["resolved"]
 
 
 def effective_limits(ledger: dict) -> dict[str, float | int]:
@@ -462,7 +501,7 @@ def _account_time(ledger, *, pending=None):
         ledger["usage"]["active_seconds"] = _ms_to_s(accounted)
 
 
-def _protection(ledger, consume=None):
+def _protection(ledger, consume=None, *, estimate=None):
     """Allocate each outstanding gate once, including while its reservation is live."""
     original = ledger.get("protected_reserve") or _zero_reserve()
     reserve = dict(original)
@@ -470,7 +509,7 @@ def _protection(ledger, consume=None):
     if not count:
         return reserve
     order = ("post_publication", "final_candidate")[:count]
-    used = set()
+    used = {}
     for ev in ledger["events"]:
         if ev["op"] == "reconcile_extension":
             used.clear()  # a new candidate obligation was explicitly funded
@@ -478,17 +517,24 @@ def _protection(ledger, consume=None):
             continue
         entry = ledger["reservations"].get(ev["detail"]["reservation_id"])
         if entry and entry["status"] != "cancelled" and entry["purpose"] in order:
-            used.add(entry["purpose"])
+            used.setdefault(entry["purpose"], entry)
     if consume in order:
         _require(consume not in used, "protected gate already allocated")
-        used.add(consume)
-    for purpose in used:
+        used[consume] = dict(estimate, status="reserved") if estimate else None
+    for entry in used.values():
+        # A legacy, cancellable unit-funded gate already reduces the unit balance.
+        # Its protection must not become available for a second allocation.
+        if entry and entry["status"] == "reserved" and entry.get("unit_id") is not None:
+            continue
         reserve["local_starts"] -= 1
         reserve["full_starts"] -= 1
         # The post-publication gate retains handoff and CI time in addition to its test.
         seconds = _ms_to_s(_s_to_ms(original["local_test_seconds"]) // count)
-        reserve["local_test_seconds"] = _sub_s_clamped(reserve["local_test_seconds"], seconds)
-        reserve["active_seconds"] = _sub_s_clamped(reserve["active_seconds"], seconds)
+        for key, held in (("local_test_seconds", "test_seconds"), ("active_seconds", "active_seconds")):
+            covered = seconds
+            if entry and entry["status"] in ("reserved", "launched"):
+                covered = min(seconds, entry[held])
+            reserve[key] = _sub_s_clamped(reserve[key], covered)
     return reserve
 
 
@@ -538,6 +584,17 @@ def evaluate_budget(ledger: dict) -> dict:
         "local_starts": usable_s["local_starts"],
         "full_starts": usable_s["full_starts"],
     }
+    if not binding_limit(ledger):
+        warnings.clear()
+    allocated = {key: 0 for key in GRANT_DELTA_KEYS}
+    for uid, unit in ledger["units"].items():
+        if not unit["closed"]:
+            for key, value in unit_balance(ledger, uid, sampled=True).items():
+                allocated[key] += _metric_units(key, value)
+    free = {k: max(0, _metric_units(k, max(0, usable[k])) - v) for k, v in allocated.items()}
+    for amounts in (allocated, free):
+        for k in ("active_seconds", "local_test_seconds"):
+            amounts[k] = _ms_to_s(amounts[k])
     at_ceiling = any(w.endswith(":ceiling_reached") for w in warnings)
     reserve_invaded = any(w.endswith(":protected_reserve_invaded") for w in warnings)
     return {
@@ -563,6 +620,10 @@ def evaluate_budget(ledger: dict) -> dict:
         },
         "remaining": remaining,
         "usable": usable,
+        "binding": binding_limit(ledger),
+        "allocated": allocated,
+        "free": free if binding_limit(ledger) else None,
+        "owner_stop": owner_stopped(ledger),
         "warnings": warnings,
         "at_ceiling": at_ceiling,
         "reserve_invaded": reserve_invaded,
@@ -607,6 +668,7 @@ def new_ledger(
     protected_reserve: dict | None = None,
     now: str | None = None,
     start_clock: bool = False,
+    binding: bool = False,
 ) -> dict:
     task_id = rs.validate_task_id(task_id)
     _require(size in SIZE_LIMITS, f"invalid size: {size}")
@@ -619,6 +681,7 @@ def new_ledger(
     ts = now or rs.utc_now()
     unit_map: dict[str, dict] = {}
     if units:
+        _require(binding, "unit caps require an explicit limit")
         _require(len(units) <= limits["max_units"], "too many units for task size")
         for u in units:
             uid = rs.validate_id(u["id"], "unit id")
@@ -640,14 +703,18 @@ def new_ledger(
                 "returned": False,
                 "closed": False,
             }
-    for key in GRANT_DELTA_KEYS:
-        _require(sum(u[key + "_alloc"] for u in unit_map.values()) <= _base_limits_sec(size)[key],
-                 "unit allocations exceed parent budget")
     if protected_reserve is None:
         # Two conservative 390 s FULL estimates, plus 510 s for handoff and CI.
         protected_reserve = dict(local_starts=2, full_starts=2, active_seconds=1290, local_test_seconds=780)
     protected = _gate_reserve(protected_reserve)
-    opening = dict(size=size, risk=risk, protected_reserve=copy.deepcopy(protected))
+    if units:
+        for key in GRANT_DELTA_KEYS:
+            _require(sum(_metric_units(key, u[key + "_alloc"]) for u in unit_map.values())
+                     + _metric_units(key, protected[key]) <= _metric_units(key, _base_limits_sec(size)[key]),
+                     "unit allocations overlap protected capacity")
+    opening = dict(size=size, risk=risk, binding=binding, protected_reserve=copy.deepcopy(protected))
+    if units:
+        opening["initial_units"] = copy.deepcopy(unit_map)
     if start_clock:
         opening["clock"] = dict(boot_id=current_boot_id(), monotonic=round(time.monotonic(), 3),
                                 active_ms=0, excluded_ms=0)
@@ -726,6 +793,9 @@ def _verify_projection(doc):
     aliases = {}
     allocated = None
     credits = {}
+    suspended = None
+    transfers = {}
+    consent_ids = set()
     protected = origin = None
     expected_gen = len(doc["events"])
     prior_ids = set()
@@ -735,11 +805,30 @@ def _verify_projection(doc):
             _require(event["seq"] == 1, "unexpected opening event")
             protected = d.get("protected_reserve")
             origin = d.get("clock")
+            allocated = copy.deepcopy(d.get("initial_units"))
         elif op == "allocate":
             _require(allocated is None, "duplicate allocation")
             allocated = copy.deepcopy(d)
         elif op == "owner_grant" and allocated is not None and d["decision"] in ("GRANTED", "CUSTOM"):
             credits[d["grant_id"]] = d
+        elif op == "assign_free":
+            _require(allocated and not paused and binding_limit(doc), "unexpected parent allocation")
+            prefix = doc["events"][:event["seq"]-1]
+            held_now = _zero_reserve()
+            for item in reservations.values():
+                if item["status"] in ("reserved", "launched"):
+                    for k, source in (("active_seconds", "active_seconds"), ("local_test_seconds", "test_seconds")):
+                        held_now[k] = _add_s(held_now[k], item[source])
+                if item["status"] == "reserved":
+                    held_now["local_starts"] += 1
+                    held_now["full_starts"] += item["full_inc"]
+            prior = dict(doc, events=prefix, usage=spent, reserved=held_now, reservations=reservations,
+                         protected_reserve=protected, units=allocated, paused=False,
+                         grants=[e["detail"] for e in prefix if e["op"] == "owner_grant"],
+                         launches={k: doc["launches"][k] for k in launched})
+            _require(evaluate_budget(prior)["free"] == d["free"], "changed parent headroom")
+            _increase_allocations(allocated, d["amounts"], d["free"])
+            _check_pairs(prior, d["amounts"])
         elif op == "assign_grant":
             grant = credits.pop(d["grant_id"], None)
             _require(allocated and grant, "grant already distributed or unavailable at allocation")
@@ -755,7 +844,7 @@ def _verify_projection(doc):
             expected_gen += d["legacy_generation"] - 1
             origin = d.get("clock", origin)
             for cid, attempts in d.get("attempt_streaks", {}).items():
-                causes[cid] = dict(attempts=attempts, resolved=False, stop_required=attempts >= MAX_CAUSE_ATTEMPTS)
+                causes[cid] = dict(attempts=attempts, resolved=False, stop_required=attempts >= LEGACY_ATTEMPT_LIMIT)
             for key, source in zip(GRANT_DELTA_KEYS, ("active_seconds", "test_seconds", "local_starts", "full_starts")):
                 spent[key] += d["imported_" + source]
         elif op == "reserve":
@@ -778,8 +867,40 @@ def _verify_projection(doc):
                      and reservations[key]["level"] == "FULL", "invalid intent history")
             _check_booking(reservations[key], reservations, doc["events"][event["seq"] - 2], d.get("repair_id"))
             intents[key] = dict(d, status="open")
+        elif op in ("suspend_edit", "reclaim_edit"):
+            key = d["edit"]
+            rs.validate_oid(d["image"], "sha256", "suspended checkout")
+            _require(key in intents and key not in frozen and key not in transfers
+                     and reservations[key]["status"] == "reserved", "invalid suspension")
+            if op == "suspend_edit":
+                _require(paused and suspended is None, "invalid release")
+                suspended = d
+            else:
+                _require(not paused and suspended == d, "wrong reclaimed checkout")
+                suspended = None
+        elif op.startswith("transfer_"):
+            _require(suspended is None, "reclaim original before transfer")
+            edit = d["edit"]
+            _require(edit in intents and edit not in frozen and not paused and d["task"] == doc["task_id"]
+                     and d["cause"] == intents[edit]["cause_id"] and d["base"] == doc["base_commit"],
+                     "unbound transfer history")
+            if op == "transfer_consent":
+                _require(edit not in transfers and d["approval"] not in consent_ids, "duplicate permission")
+                consent_ids.add(d["approval"])
+            elif op == "transfer_revoke":
+                _require(transfers.pop(edit, None) == ("transfer_consent", d), "cannot revoke a started transfer")
+            else:
+                previous = "transfer_consent" if op == "transfer_start" else "transfer_start"
+                _require(transfers.get(edit) == (previous, d), "wrong transfer sequence")
+            if op != "transfer_revoke":
+                transfers[edit] = (op, d)
         elif op == "freeze":
+            _require(suspended is None, "freeze while suspended")
             key = d["candidate_id"]
+            if key in transfers:
+                stage, terms = transfers[key]
+                _require(stage == "transfer_done" and terms["digest"] == d["candidate_digest"],
+                         "unsettled transfer or wrong digest")
             _require(key not in frozen and key in intents and key == d["reservation_id"]
                      and reservations[key]["status"] == "reserved", "invalid freeze history")
             frozen[key] = d
@@ -887,6 +1008,11 @@ def _verify_projection(doc):
             paused = True
             if op == "extension_request":
                 request = d
+        elif op == "owner_stop":
+            _require(paused and (request or (pause_clock and pause_clock.get("transfer"))) and (not pause_clock or
+                     all(d["stop_anchor"][k] == pause_clock[k] for k in ("monotonic_s", "boot_id"))),
+                     "unbound owner stop")
+            pause_clock = dict(pause_clock or {}, **d["stop_anchor"])
         elif op == "pause_end":
             _require(paused, "orphan pause end")
             if "legacy_clock" in d:
@@ -927,8 +1053,13 @@ def _verify_projection(doc):
                 _require(alias != cid and alias not in causes and aliases.get(alias, cid) == cid,
                          "conflicting cause identity")
                 aliases[alias] = cid
-            attempts = 0 if d["resolved"] else causes.get(cid, {}).get("attempts", 0) + 1
-            causes[cid] = dict(attempts=attempts, resolved=d["resolved"], stop_required=attempts >= MAX_CAUSE_ATTEMPTS)
+            attempts = causes.get(cid, {}).get("attempts", 0) + int(not d["resolved"])
+            legacy = "continuous" not in d
+            _require(legacy or d["continuous"] is True, "unknown attempt policy")
+            if legacy and d["resolved"]:
+                attempts = 0
+            causes[cid] = dict(attempts=attempts, resolved=d["resolved"],
+                               stop_required=legacy and attempts >= LEGACY_ATTEMPT_LIMIT)
         elif op == "reconcile_extension":
             workers, offset = [], 0
             for k, v in d["charges"].items():
@@ -1059,8 +1190,6 @@ def _validate_ledger(doc: dict, *, durable=True) -> None:
         att = _require_nonneg_int(cinfo.get("attempts"), f"causes.{cid}.attempts")
         _require(isinstance(cinfo.get("resolved"), bool), f"invalid causes.{cid}.resolved")
         _require(isinstance(cinfo.get("stop_required"), bool), f"invalid causes.{cid}.stop_required")
-        if att >= MAX_CAUSE_ATTEMPTS and not cinfo["resolved"]:
-            _require(cinfo["stop_required"] is True, f"cause {cid} reached {att} attempts without stop_required")
 
 
     if durable:
@@ -1131,7 +1260,7 @@ def unit_balance(ledger, uid, *, sampled=False, omit=None):
 def allocate_units(ledger, *, units, event_id, expected_generation):
     """Allocate the remaining parent pool once, preserving all prior charges."""
     _require_active_writer(ledger)
-    _require(not ledger["units"] and not any(ledger["reserved"].values()) and not ledger["closed"]
+    _require(binding_limit(ledger) and not ledger["units"] and not any(ledger["reserved"].values()) and not ledger["closed"]
              and not ledger["paused"] and units, "allocation unavailable")
     allocations = {}
     for u in units:
@@ -1171,6 +1300,11 @@ def _assign_resources(units, grant, starts):
     _check_distribution(starts)
     _require(grant["approved_by"] == "owner"
              and grant["decision"] in ("GRANTED", "CUSTOM"), "invalid assignment")
+    _increase_allocations(units, starts, grant["deltas"])
+
+
+def _increase_allocations(units, starts, available):
+    _check_distribution(starts)
     totals = dict.fromkeys(GRANT_DELTA_KEYS, 0)
     for uid, amounts in starts.items():
         unit = units.get(uid)
@@ -1180,8 +1314,35 @@ def _assign_resources(units, grant, starts):
             attr = key + "_alloc"
             unit[attr] = _add_s(unit[attr], value) if key.endswith("_seconds") else unit[attr] + value
         _normalize_reserve({key: unit[key + "_alloc"] for key in totals})
-    _require(any(totals.values()) and all(total <= _metric_units(k, grant["deltas"].get(k, 0))
+    _require(any(totals.values()) and all(total <= _metric_units(k, available.get(k, 0))
                                          for k, total in totals.items()), "assignment exceeds approved resources")
+
+
+def _check_pairs(trial, amounts):
+    for uid, added in amounts.items():
+        balance = unit_balance(trial, uid, sampled=True)
+        for key, parent in (("full_starts", "local_starts"), ("local_test_seconds", "active_seconds")):
+            _require(not added.get(key) or balance[key] <= balance[parent], "insufficient paired resource")
+
+
+def assign_free(ledger, *, amounts, event_id, expected_generation):
+    """Move uncommitted parent headroom once, without a grant or return credit."""
+    _require_active_writer(ledger)
+    for event in ledger["events"]:
+        if event["event_id"] == event_id:
+            _require(event["op"] == "assign_free" and event["detail"]["amounts"] == amounts,
+                     "conflicting allocation")
+            return
+    _require(binding_limit(ledger) and not ledger["paused"] and not ledger["closed"]
+             and ledger["generation"] == expected_generation, "allocation unavailable")
+    trial = _clock_view(ledger, pending=event_id)
+    free = evaluate_budget(trial)["free"]
+    _increase_allocations(trial["units"], amounts, free)
+    _check_pairs(trial, amounts)
+    _append_event(trial, op="assign_free", event_id=event_id, expected_generation=trial["generation"],
+                  detail=dict(amounts=amounts, free=free))
+    _validate_ledger(trial)
+    ledger.update(trial)
 
 
 def _fundable_units(ledger, *, context=None, moving=False):
@@ -1331,15 +1492,6 @@ def _admission_history(ledger):
             break
 
 
-def _allow_fix(ledger, cause_id):
-    if not cause_id:
-        _require(not any(c["stop_required"] for c in ledger["causes"].values()),
-                 "identify an unrelated cause before proceeding")
-    else:
-        _require(not ledger["causes"].get(_cause(ledger, cause_id), {}).get("stop_required"),
-                 "three failed corrections for this cause")
-
-
 def _replacement_ready(ledger, edit):
     """Only a terminal, incomplete attempt permits a new start for the same edit."""
     _require(edit in outstanding(ledger) and edit in ledger["candidates"], "no frozen obligation")
@@ -1414,6 +1566,11 @@ def _check_archived_execution(ledger, entry, job):
                  "pilot launch identity mismatch")
 
 
+def _unit_required(ledger, purpose, unit_id):
+    return unit_id is not None or (purpose == "discretionary" and
+                                  any(not u["closed"] and not u["returned"] for u in ledger["units"].values()))
+
+
 def reserve_validation(
     ledger: dict,
     *,
@@ -1434,7 +1591,7 @@ def reserve_validation(
     _require(level in ("QUICK", "TARGETED", "FULL"), "invalid validation level")
     _require(purpose in RESERVE_PURPOSES, f"invalid reservation purpose: {purpose}")
     _require(not ledger["closed"], "task is closed")
-    _require(not ledger.get("paused") or purpose == "owed_verification", "task is paused awaiting owner decision")
+    _require(not ledger.get("paused") or (purpose == "owed_verification" and not owner_stopped(ledger)), "task is paused awaiting owner decision")
     _require_active_writer(ledger)
     rs.validate_id(reservation_id, "reservation_id")
     a_s = _check_sec_or_min(active_seconds, active_minutes, "active")
@@ -1472,15 +1629,13 @@ def reserve_validation(
     _admission_history(ledger)
     _require(reservation_id not in ledger["reservations"], f"duplicate reservation_id: {reservation_id}")
     _require(reservation_id not in ledger["launches"], "reservation ID already used by a worker")
-    if purpose in ("discretionary", "final_candidate"):
-        _allow_fix(ledger, cause_id)
     if for_edit is not None:
         _replacement_ready(ledger, for_edit)
     _require(expected_generation == ledger["generation"], "stale task generation")
     # Account the interval to the previous unit before switching reservations.
     # A rejected request leaves both the in-memory and saved ledger untouched.
     current = _clock_view(ledger, pending=event_id)
-    if ledger["units"] and (purpose == "discretionary" or (for_edit and unit_id is not None)):
+    if _unit_required(ledger, purpose, unit_id):
         unit = ledger["units"].get(unit_id)
         _require(unit and not unit["closed"] and not unit["returned"], "active unit required")
         bal = unit_balance(current, unit_id, sampled=True)
@@ -1490,22 +1645,18 @@ def reserve_validation(
     usage = current["usage"]
     res = current["reserved"]
     if purpose in ("final_candidate", "post_publication"):
-        _require(level == "FULL", "protected validations must be FULL")
+        _require(level == "FULL" and unit_id is None, "reserve protected FULL at task level without a unit")
     if for_control is not None:
         _control_retry(ledger["reservations"], ledger["launches"], detail)
     # The first attempt already consumed this gate. Charge each retry in full
     # against unprotected capacity and leave the other obligations intact.
-    prot = _protection(ledger, None if for_control is not None else purpose)
-    apply_prot = True
-    lim_ls = int(eff["local_starts"]) - (int(prot["local_starts"]) if apply_prot else 0)
-    lim_fs = int(eff["full_starts"]) - (int(prot["full_starts"]) if apply_prot else 0)
-    lim_a_ms = _s_to_ms(eff["active_seconds"]) - (_s_to_ms(prot["active_seconds"]) if apply_prot else 0)
-    lim_t_ms = _s_to_ms(eff["local_test_seconds"]) - (_s_to_ms(prot["local_test_seconds"]) if apply_prot else 0)
-    tag = "protected_reserve_invaded" if apply_prot else "ceiling_exceeded"
-    _require(usage["local_starts"] + res["local_starts"] + 1 <= lim_ls, f"local_starts {tag}")
-    _require(usage["full_starts"] + res["full_starts"] + full_inc <= lim_fs, f"full_starts {tag}")
-    _require(_s_to_ms(usage["active_seconds"]) + _s_to_ms(res["active_seconds"]) + _s_to_ms(a_s) <= lim_a_ms, f"active_seconds {tag}")
-    _require(_s_to_ms(usage["local_test_seconds"]) + _s_to_ms(res["local_test_seconds"]) + _s_to_ms(t_s) <= lim_t_ms, f"local_test_seconds {tag}")
+    prot = _protection(ledger, None if for_control is not None else purpose, estimate=detail)
+    if binding_limit(ledger):
+        cost = dict(local_starts=1, full_starts=full_inc, active_seconds=a_s, local_test_seconds=t_s)
+        assigned = _zero_reserve() if unit_id is not None else evaluate_budget(current)["allocated"]
+        for key in cost:
+            _require(sum(_metric_units(key, x[key]) for x in (usage, res, prot, cost, assigned))
+                     <= _metric_units(key, eff[key]), f"{key} protected_reserve_invaded")
     if _append_event(current, event_id=event_id, op="reserve", detail=detail, expected_generation=current["generation"]):
         current["reservations"][reservation_id] = {**detail, "status": "reserved"}
         res["local_starts"] += 1
@@ -1592,13 +1743,15 @@ def _write_funded(ledger, reservation_id):
     _require(entry["active_seconds"] >= entry["test_seconds"] >= 0
              and (entry["level"] != "FULL" or _s_to_ms(entry["test_seconds"]) > 0),
              "invalid reservation estimate")
+    if not binding_limit(current):
+        return True
     usable = evaluate_budget(current)["usable"]
     if any(usable[k] < 0 for k in GRANT_DELTA_KEYS):
         return False
     if any(entry[held] == 0 and usable[key] == 0
            for held, key in (("active_seconds", "active_seconds"), ("test_seconds", "local_test_seconds"))):
         return False
-    if current["units"] and (entry["purpose"] == "discretionary" or entry.get("unit_id") is not None):
+    if _unit_required(current, entry["purpose"], entry.get("unit_id")):
         uid = entry["unit_id"]
         if uid not in current["units"]:
             return False
@@ -1648,7 +1801,6 @@ def record_write_intent(
     _require(intent_id == reservation_id and intent_id not in ledger["write_intents"] and backup_sha256,
              "expected fresh intent and backup for reservation")
     _require(entry.get("cause_id"), "a stable cause id is required before editing")
-    _allow_fix(ledger, entry["cause_id"])
     _require(isinstance(paths, list) and paths, "write intent requires affected paths")
     for p in paths:
         _validate_manifest_rel_path(p)
@@ -1672,6 +1824,11 @@ def record_frozen_candidate(
     candidate_digest: str,
     reservation_id: str | None = None,
 ) -> dict:
+    _require(not owner_stopped(ledger), "owner STOP")
+    _require(not suspended_edit(ledger), "reclaim original before freeze")
+    transfer = transfer_event(ledger, candidate_id)
+    _require(not transfer or (transfer["op"] == "transfer_done"
+             and transfer["detail"]["digest"] == candidate_digest), "unsettled or changed transfer")
     rs.validate_id(candidate_id, "candidate_id")
     _require_active_writer(ledger)
     _require(candidate_id not in ledger["candidates"] and candidate_id == reservation_id
@@ -1728,6 +1885,7 @@ def start_launch(
              "worker ID belongs to another reservation")
     _require_active_writer(ledger)
     _require(not ledger["closed"] and not ledger["pending_handoff"], "task unavailable")
+    _require(not owner_stopped(ledger), "task is paused by owner")
     edit = entry.get("for_edit", reservation_id)
     _require(all("pilot" not in row for row in (entry, execution or {}, cycle_plan or {})),
              "archived measurements cannot start workers")
@@ -1910,7 +2068,7 @@ def record_cause_attempt(
     alias: str | None = None,
     proof_launch: str | None = None,
 ) -> dict:
-    """Track same-cause failure streak across sessions/relabels/grants; stop at 3 consecutive failures."""
+    """Retain cumulative failures and resolution evidence across sessions and aliases."""
     _require_active_writer(ledger)
     cid = _cause(ledger, cause_id)
     if alias:
@@ -1939,20 +2097,14 @@ def record_cause_attempt(
     detail = {"cause_id": cid, "resolved": bool(resolved), "note": note}
     if alias:
         detail["alias"] = alias
+    detail["continuous"] = True
     if proof_launch:
         detail["proof_launch"] = proof_launch
     if _append_event(ledger, event_id=event_id, op="cause_attempt", detail=detail, expected_generation=expected_generation):
         if alias:
             ledger.setdefault("aliases", {})[alias] = cid
         cause = ledger["causes"].setdefault(cid, {"attempts": 0, "resolved": False, "stop_required": False})
-        if resolved:
-            cause["attempts"] = 0
-            cause["resolved"] = True
-            cause["stop_required"] = False
-        else:
-            cause["attempts"] += 1
-            cause["resolved"] = False
-            cause["stop_required"] = cause["attempts"] >= MAX_CAUSE_ATTEMPTS
+        cause.update(attempts=cause["attempts"] + int(not resolved), resolved=resolved, stop_required=False)
     return copy.deepcopy(ledger["causes"][cid])
 
 
@@ -1971,6 +2123,7 @@ def transfer_unused_allocation(
     unused_full_starts: int = 0,
 ) -> dict:
     """Return a unit's unused allocation to the common pool at most once without changing parent caps."""
+    _require(not ledger["paused"] and not ledger["closed"], "unit return unavailable")
     rs.validate_id(transfer_id, "transfer_id")
     _require(transfer_id not in ledger["transfers"], f"duplicate transfer rejected: {transfer_id}")
     unit = ledger["units"].get(from_unit)
@@ -2049,11 +2202,28 @@ def _proposal(raw, threshold):
     return result
 
 
+def _offer_origin(ledger):
+    # A chat receipt changes only event history. Retain the exact offered terms and generation.
+    if ledger["events"][-1]["op"] != "chat_delivery":
+        return ledger
+    origin = copy.deepcopy(ledger)
+    while origin["events"][-1]["op"] == "chat_delivery":
+        origin["events"].pop()
+        origin["generation"] -= 1
+        origin["seq"] -= 1
+    return origin
+
+
 def _owner_offer(ledger):
+    ledger = _offer_origin(ledger)
     req = ledger.get("pending_extension_request")
     _require(ledger["paused"] and req and not req["resolved"] and "proposal" in req, "no pending offer")
     proposal = _proposal(req["proposal"], req["minimum_deltas"])
     budget = evaluate_budget(ledger)
+    if "binding" not in ledger["events"][0]["detail"]:
+        # Preserve the exact bytes of offers already shown under the earlier format.
+        for key in ("owner_stop", "allocated", "free", "binding"):
+            budget.pop(key)
     keys = GRANT_DELTA_KEYS
     prior = [g["deltas"] for g in ledger["grants"] if g["request_id"] == req["request_id"]
              and g["decision"] in ("GRANTED", "CUSTOM")]
@@ -2104,6 +2274,9 @@ def owner_message(offer):
         used, cap, reserved, protected = [_amount(k, b[field][k]) for field in
                                           ("usage", "limits", "reserved", "protected_reserve")]
         lines.append(f"| {name} | {used} / {cap} | {reserved} | {protected} | {_amount(k, options[2]['deltas'][k])} |")
+    if b.get("free") is not None:
+        for label, field in (("Przypisano", "allocated"), ("Wolne", "free")):
+            lines.append(label + " · " + " · ".join(_amount(k, b[field][k]) for k in keys))
     if any(options[0]["deltas"][k] < offer["next_step"][k] for k in keys):
         lines.append("Opcja 1 nie wystarczy do wznowienia pracy. Zadanie pozostanie w pauzie.")
     elif any(options[0]["deltas"][k] < options[2]["deltas"][k] for k in keys):
@@ -2119,7 +2292,7 @@ def owner_message(offer):
 def _offer_receipt(fd, doc, *, create=False):
     """Publish choices only from a persisted, verified checkpoint under the task lock."""
     offer = _owner_offer(doc)
-    name = f"budget-offer-{doc['generation']}.json"
+    name = f"budget-offer-{_offer_origin(doc)['generation']}.json"
     raw = rs.canonical_json_bytes(offer)
     if create and name not in os.listdir(fd):
         rs._atomic_write_dirfd(fd, name, raw, allow_replace=False)
@@ -2199,6 +2372,8 @@ def request_extension(
     """Prepare a pause. Only the durable transaction may expose the saved offer."""
     _require_active_writer(ledger)
     _require(not ledger["closed"], "closed task")
+    _require(binding_limit(ledger),
+             "no extension for estimates")
     rs.validate_id(request_id, "request_id")
     _require_text(reason, "extension reason", max_len=512)
     comp = _validate_id_list(completed_ids, "completed_ids")
@@ -2238,7 +2413,18 @@ def request_extension(
         req["pause_clock"] = dict(monotonic_s=round(time.monotonic(), 3), boot_id=current_boot_id())
         _require(req["pause_clock"]["boot_id"], "missing owner pause clock")
     if proposal is not None:
-        _fundable_units(ledger, context=context)
+        owed = _fundable_units(ledger, context=context)
+        if ledger["units"] and opening is None:
+            view = _clock_view(ledger)
+            available = evaluate_budget(view)["free"]
+            targets = [unit_balance(view, uid, sampled=True) for uid in (owed or ledger["units"])
+                       if not ledger["units"][uid]["closed"] and not ledger["units"][uid]["returned"]]
+            for child, parent in (("full_starts", "local_starts"), ("local_test_seconds", "active_seconds")):
+                if not any(_metric_units(parent, b[parent]) + _metric_units(parent, available[parent])
+                           > _metric_units(child, b[child]) for b in targets):
+                    available[child] = 0
+            _require(not targets or not any(value and available[k] for k, value in norm_min.items()),
+                     "apply free parent capacity first and recalculate the remaining shortfall")
         req["proposal"] = _proposal(proposal, norm_min)
     if _append_event(ledger, event_id=event_id, op="extension_request", detail=req, expected_generation=expected_generation, at=ts):
         ledger["pending_extension_request"] = req
@@ -2273,7 +2459,8 @@ def apply_owner_grant(
                 return evaluate_budget(ledger)
             raise LedgerError(f"conflicting duplicate event_id: {event_id}")
     _validate_grant_entry(grant, task_id=ledger["task_id"], max_generation=expected_generation)
-    _require(grant["issued_at_generation"] == expected_generation, "stale or mismatched grant generation")
+    offered = _offer_origin(ledger)["generation"] if "choice" in grant else expected_generation
+    _require(grant["issued_at_generation"] == offered, "stale or mismatched grant generation")
     existing_ids = {g["grant_id"] for g in ledger.get("grants") or []}
     _require(grant["grant_id"] not in existing_ids, f"duplicate grant_id rejected: {grant['grant_id']}")
     pending = ledger.get("pending_extension_request")
@@ -2290,8 +2477,8 @@ def apply_owner_grant(
                and all(paid[k] >= _s_to_ms(v) for k, v in minimum.items()))
     # A request can share the active pause clock with an independent hold.
     # Older ledgers have no separate hold field. Read the actual transition.
-    manual = next((e["op"] == "pause_begin" for e in reversed(ledger["events"])
-                   if e["op"] in ("pause_begin", "pause_end")), False)
+    manual = next((e["op"] != "pause_end" for e in reversed(ledger["events"])
+                   if e["op"] in ("pause_begin", "owner_stop", "pause_end")), False)
     if covered and not manual:
         measurement = _measure_pause(ledger, None, None)
         if "pause_clock" not in pending:
@@ -2331,7 +2518,18 @@ def begin_owner_pause(ledger: dict, *, event_id: str, expected_generation: int, 
     _require_active_writer(ledger)
     _require(not ledger["pending_handoff"] and not ledger["closed"], "pause requires active ownership")
     _require_text(reason, "pause reason", max_len=256)
-    _require(not ledger.get("paused"), "task is already paused")
+    if ledger["paused"]:
+        last = next((e for e in reversed(ledger["events"]) if e["op"] in ("pause_begin", "owner_stop", "resume_wait", "pause_end")), None)
+        if last and last["op"] in ("pause_begin", "resume_wait") and last["detail"].get("transfer"):
+            _append_event(ledger, event_id=event_id, op="owner_stop", detail=dict(reason=reason, stop_anchor=dict(
+                boot_id=ledger["active_pause_boot_id"], monotonic_s=ledger["active_pause_monotonic"])),
+                expected_generation=expected_generation, at=at)
+            return
+        _require(last is None or last["op"] == "pause_end", "task is already paused")
+        _append_event(ledger, event_id=event_id, op="owner_stop", detail=dict(reason=reason, stop_anchor=dict(boot_id=ledger["active_pause_boot_id"],
+                      monotonic_s=ledger["active_pause_monotonic"])),
+                      expected_generation=expected_generation, at=at)
+        return
     ts = at or rs.utc_now()
     mono = round(time.monotonic() if monotonic_s is None else float(monotonic_s), 3)
     bid = current_boot_id()
@@ -2344,10 +2542,11 @@ def begin_owner_pause(ledger: dict, *, event_id: str, expected_generation: int, 
         ledger["active_pause_boot_id"] = bid
 
 
-def end_owner_pause(ledger: dict, *, event_id: str, expected_generation: int, at: str | None = None, monotonic_s: float | None = None, duration_seconds: float | None = None) -> float:
+def end_owner_pause(ledger: dict, *, transfer=None, event_id: str, expected_generation: int, at: str | None = None, monotonic_s: float | None = None, duration_seconds: float | None = None) -> float:
     _require_active_writer(ledger)
     _require(not ledger["pending_handoff"] and not ledger["closed"], "pause requires active ownership")
     _require(bool(ledger.get("paused")), "task is not paused")
+    _require(transfer_wait(ledger) == transfer, "specific transfer decision required")
     pending = ledger.get("pending_extension_request")
     _require(not (pending and not pending.get("resolved")),
              "cannot unpause while an extension request is unresolved")
@@ -2720,6 +2919,7 @@ def _inspect_repo_file_nofollow(repo_root: Path, rel_path: str, index_map: dict[
                       index_oid=idx_oid, index_mode=idx_mode)
         if capture:
             result["data_hex"] = data.hex()
+            result["permissions"] = stat.S_IMODE(st.st_mode)
         return result
     finally:
         os.close(dir_fd)
@@ -2774,7 +2974,13 @@ def _reconstruct(repo, manifest, payloads, original, index_map, observed):
     return snapshot
 
 
-def execute_partial_patch_recovery(
+def execute_partial_patch_recovery(task_dir, repo_root, manifest, **kwargs):
+    import checkpoint
+    with checkpoint.exclusive(Path(repo_root).absolute(), Path(task_dir)):
+        return _recover(task_dir, repo_root, manifest, **kwargs)
+
+
+def _recover(
     task_dir: Path,
     repo_root: Path,
     manifest: list[dict],
@@ -2827,6 +3033,8 @@ def execute_partial_patch_recovery(
         intent = ledger["write_intents"].get(reservation_id)
         has_res = bool(res_entry and res_entry.get("status") == "reserved" and res_entry["level"] == "FULL"
                        and intent and reservation_id not in ledger["candidates"])
+        _require(not suspended_edit(ledger), "reclaim original before recovery")
+        _require(not transfer_event(ledger, reservation_id), "use transfer recovery")
         _require(has_res and has_backup and intent["backup_sha256"] == expected_backup_sha256,
                  "missing pre-edit recovery proof")
         original = rs.strict_json_loads(backup_bytes)
@@ -2877,78 +3085,32 @@ def execute_partial_patch_recovery(
             if not applied:
                 # The verified backup and second reconstruction may have consumed the remaining time.
                 require_first_write()
-            target_new = entry["new"]
-            if all(cur[k] == target_new[k] for k in ("exists", "mode", "sha256")):
-                if target_new["exists"]:
-                    oid = rs.git_bytes(repo_root, "hash-object", "-w", "--stdin", input_bytes=payloads[rel]).decode().strip()
-                    _require(oid == target_new["index_oid"], "blob drift")
-                    index_records.append(f"{target_new['mode']} {oid}\t{rel}".encode() + b"\0")
-                else:
-                    index_records.append(f"0 {'0' * len(entry['old']['index_oid'])}\t{rel}".encode() + b"\0")
-                applied.append(rel)
-                continue
-            if target_new["exists"]:
-                _require(rel in payloads, f"missing payload for {rel}")
-                data = payloads[rel]
-                _require(hashlib.sha256(data).hexdigest() == target_new["sha256"], f"payload digest mismatch for {rel}")
-                # Compute and verify Git OID BEFORE mutating the working tree.
-                oid_res = sp.run(["git", "-C", str(repo_root), "hash-object", "-w", "--stdin"],
-                                 input=data, env=_clean_git_env(), capture_output=True, check=True)
-                oid = oid_res.stdout.decode("ascii").strip()
-                _require(oid == target_new["index_oid"], f"computed Git OID mismatch for {rel}")
-                mode_int = 0o755 if target_new["mode"] == "100755" else 0o644
-                parts = rel.split("/")
-                dir_fd = os.open(repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-                try:
-                    for seg in parts[:-1]:
-                        try:
-                            os.mkdir(seg, mode=0o755, dir_fd=dir_fd)
-                        except FileExistsError:
-                            pass
-                        nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
-                        os.close(dir_fd)
-                        dir_fd = nxt
-                    leaf = parts[-1]
-                    tmp_name = f".{leaf}.{os.urandom(8).hex()}.rdtmp"
-                    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode=mode_int, dir_fd=dir_fd)
-                    try:
-                        os.fchmod(fd, mode_int)
-                        mv = memoryview(data)
-                        off = 0
-                        while off < len(mv):
-                            n = os.write(fd, mv[off:])
-                            _require(n > 0, "short write")
-                            off += n
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    rs._fsync_dir(dir_fd)
-                finally:
-                    os.close(dir_fd)
-                index_records.append(f"{target_new['mode']} {oid}\t{rel}".encode("utf-8") + b"\0")
+            import checkpoint
+            target = entry["new"]
+            old = [snapshot[rel]["permissions"], cur["sha256"]] if cur["exists"] else None
+            new = None
+            if target["exists"]:
+                content = payloads[rel]
+                oid = rs.git_bytes(repo_root, "hash-object", "-w", "--stdin", input_bytes=content).decode().strip()
+                _require(oid == target["index_oid"], "blob drift")
+                index_records.append(f"{target['mode']} {oid}\t{rel}".encode() + b"\0")
+                permissions = old[0] if old else 0o600
+                if target["mode"] == "100644":
+                    permissions &= ~0o111
+                elif not permissions & 0o111:
+                    permissions |= 0o100
+                new = [permissions, checkpoint._put(task_fd, content)]
             else:
-                old_oid = entry["old"].get("index_oid")
-                _require(isinstance(old_oid, str) and bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", old_oid)),
-                         f"missing or invalid old index_oid for deletion of {rel}")
-                parts = rel.split("/")
-                dir_fd = os.open(repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-                try:
-                    for seg in parts[:-1]:
-                        nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
-                        os.close(dir_fd)
-                        dir_fd = nxt
-                    os.unlink(parts[-1], dir_fd=dir_fd)
-                    rs._fsync_dir(dir_fd)
-                finally:
-                    os.close(dir_fd)
-                index_records.append(f"0 {'0' * len(old_oid)}\t{rel}".encode("utf-8") + b"\0")
+                index_records.append(f"0 {'0' * len(entry['old']['index_oid'])}\t{rel}".encode() + b"\0")
+            if old != new:
+                checkpoint._replace(repo_root, rel, old, new, task_fd)
             applied.append(rel)
         confirm_checkout()
         _require(_git_index_map(repo_root) == (index_map, []), "concurrent index change")
         if index_records:
-            sp.run(["git", "-C", str(repo_root), "update-index", "-z", "--index-info"],
-                   input=b"".join(index_records), env=_clean_git_env(), capture_output=True, check=True)
+            import checkpoint
+            checkpoint.verify_exchanges(task_fd)
+            checkpoint.update_index(repo_root, index_map, b"".join(index_records), confirm_checkout, task_dir)
         rs.verify_index_matches_worktree(repo_root, Path(info["git_dir"]), info["object_format"])
         final_map = _git_index_map(repo_root)[0]
         for path, entry in by_path.items():
@@ -3012,7 +3174,7 @@ def upgrade_from_t2_state(
     legacy_gen = _require_nonneg_int(t2_state.get("generation", 1), "legacy generation")
     _require(legacy_gen >= 1, "invalid legacy generation")
 
-    ledger = new_ledger(
+    ledger = new_ledger(binding=True,
         task_id=t2_state["task_id"],
         size=size,
         risk=t2_state["highest_risk"],
@@ -3061,7 +3223,7 @@ def upgrade_from_t2_state(
         ledger["causes"][cid] = {
             "attempts": att,
             "resolved": False,
-            "stop_required": att >= MAX_CAUSE_ATTEMPTS,
+            "stop_required": att >= LEGACY_ATTEMPT_LIMIT,
         }
     _append_event(
         ledger,
@@ -3264,6 +3426,7 @@ def run_supervised_launch(
     planned = (post or entry["purpose"] == "final_candidate"
                or entry.get("for_edit", reservation_id) in ledger["write_intents"])
     if planned:
+        execution["environment_digest"] = rs.validation_environment(cwd_abs)
         evidence = task_dir / rs.EVIDENCE_DIR
         _require(cycle_plan and full and rp_abs == evidence / (reservation_id + "-report.json"),
                  "frozen FULL or protected final requires the candidate cycle and its report")
@@ -3327,41 +3490,36 @@ def run_supervised_launch(
         runs_fd = rs._open_sub_dir_nofollow(task_fd, RUNS_DIR, create=False)
         out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode=0o600, dir_fd=runs_fd)
         err_fd = os.open(err_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode=0o600, dir_fd=runs_fd)
+        started_ms = _s_to_ms(time.monotonic())
+        timed_out = False
+        rc = None
+        boot_id = current_boot_id()
+        pid = None
+        try:
+            proc = sp.Popen(argv, shell=False, cwd=str(cwd_abs), env=child_env, stdin=sp.DEVNULL,
+                            stdout=out_fd, stderr=err_fd, close_fds=True, start_new_session=True)
+            pid = proc.pid
+            starttime = read_process_starttime(pid)
+            gen_pid = ledger["generation"]
+            record_launch_pid(ledger, launch_id=launch_id, event_id=_worker_event(ledger, "launch_pid", launch_id),
+                              expected_generation=gen_pid, worker_pid=pid, worker_starttime=starttime, worker_boot_id=boot_id)
+            _save_ledger_locked(task_fd, ledger, expected_on_disk_generation=gen_pid)
+        except OSError as exc:
+            if pid is not None:
+                raise
+            spawn_error = exc
+        else:
+            spawn_error = None
     except Exception:
         for fd in (err_fd, out_fd, runs_fd):
             if fd >= 0:
                 os.close(fd)
         raise
     finally:
-        if lock_fd >= 0:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(lock_fd)
+        os.close(lock_fd)
         os.close(task_fd)
-
-    started_ms = _s_to_ms(time.monotonic())
-    timed_out = False
-    rc: int | None = None
-    boot_id = current_boot_id()
-    pid: int | None = None
-    starttime: int | None = None
-    try:
-        proc = sp.Popen(
-            argv,
-            shell=False,
-            cwd=str(cwd_abs),
-            env=child_env,
-            stdin=sp.DEVNULL,
-            stdout=out_fd,
-            stderr=err_fd,
-            close_fds=True,
-            start_new_session=True,
-        )
-        pid = proc.pid
-        starttime = read_process_starttime(pid)
-    except OSError as exc:
+    if spawn_error:
+        exc = spawn_error
         os.close(out_fd)
         os.close(err_fd)
         os.close(runs_fd)
@@ -3379,15 +3537,6 @@ def run_supervised_launch(
     os.close(out_fd)
     os.close(err_fd)
     try:
-        # 2. Persist live process incarnation.
-        ledger = load_ledger(task_dir)
-        gen_pid = ledger["generation"]
-        record_launch_pid(
-            ledger, launch_id=launch_id, event_id=_worker_event(ledger, "launch_pid", launch_id),
-            expected_generation=gen_pid, worker_pid=pid, worker_starttime=starttime, worker_boot_id=boot_id,
-        )
-        save_ledger(task_dir, ledger, expected_on_disk_generation=gen_pid)
-
         # 3. Wait for child safely; on timeout verify incarnation before killing process group.
         try:
             rc = proc.wait(timeout=timeout_s)
@@ -3656,6 +3805,28 @@ def close_task(ledger: dict, *, event_id: str, expected_generation: int) -> None
         ledger["writer"]["active"] = False
 
 
+def chat_status(ledger, *, now, opened, verified, activity):
+    """Compute a preview. Append chat_delivery only after the client actually delivered it."""
+    last = next((e["detail"] for e in reversed(ledger["events"]) if e["op"] == "chat_delivery"), None)
+    old = set(last["open"]) if last else set()
+    seen = set(last["seen"]) if last else set()
+    opened, verified = ({rs.validate_id(x, "defect") for x in group} for group in (opened, verified))
+    _require(not verified - (old | opened) and (not last or now >= last["at"]), "invalid reporting interval")
+    active = (old | opened) - verified
+    due = last["next"] if last else now
+    reopened = (opened & seen) - old
+    delta = [len(active), len(opened - seen) if last else 0, len(verified) if last else 0]
+    message = [f"Ogólna liczba otwartych błędów — {delta[0]}",
+               f"Nowe błędy od poprzedniego raportu — {delta[1]}",
+               f"Potwierdzone naprawy od poprzedniego raportu — {delta[2]}",
+               "Aktualnie pracuję nad " + _require_text(activity, "activity", max_len=280)]
+    if reopened:
+        message.append("Ponownie otwarte — " + ", ".join(sorted(reopened)))
+    return dict(at=now, due=now >= due, next=due + max(0, (now-due)//900+1)*900,
+                opened=sorted(opened), verified=sorted(verified), activity=activity,
+                open=sorted(active), seen=sorted(seen | opened), counts=delta, message="\n".join(message))
+
+
 def render_progress_md(ledger: dict) -> str:
     """Deterministically generate private POSTEP-PL.md from authoritative ledger state."""
     b = evaluate_budget(ledger)
@@ -3663,28 +3834,29 @@ def render_progress_md(ledger: dict) -> str:
     lines = [
         f"# POSTEP-PL · {ledger['task_id']}",
         "",
-        f"- Terminal FULL outstanding after failure: {terminal_full_pending(ledger)}",
-        f"- Size / Risk: `{ledger['size']}` / `{ledger['risk']}`",
-        f"- Generation / Seq: `{ledger['generation']}` / `{ledger['seq']}`",
-        f"- Base Commit: `{ledger['base_commit']}`",
-        f"- Writer: `{ledger['writer']['client']}` / `{ledger['writer']['id']}` (active=`{ledger['writer']['active']}`)",
-        f"- Paused: `{b['paused']}`",
-        f"- Last Event: `{last_ev['event_id']}` (`{last_ev['op']}` @ `{last_ev['at']}`)",
-        f"- Active s: `{b['usage']['active_seconds']}` used, `{b['reserved']['active_seconds']}` reserved, `{b['protected_reserve']['active_seconds']}` protected, `{b['usable']['active_seconds']}` usable / `{b['limits']['active_seconds']}`",
-        f"- Test s: `{b['usage']['local_test_seconds']}` used, `{b['reserved']['local_test_seconds']}` reserved, `{b['protected_reserve']['local_test_seconds']}` protected, `{b['usable']['local_test_seconds']}` usable / `{b['limits']['local_test_seconds']}`",
-        f"- Local starts: `{b['usage']['local_starts']}` used, `{b['reserved']['local_starts']}` reserved, `{b['protected_reserve']['local_starts']}` protected, `{b['usable']['local_starts']}` usable / `{b['limits']['local_starts']}`",
-        f"- FULL starts: `{b['usage']['full_starts']}` used, `{b['reserved']['full_starts']}` reserved, `{b['protected_reserve']['full_starts']}` protected, `{b['usable']['full_starts']}` usable / `{b['limits']['full_starts']}`",
-        f"- Grants: `{b['grants_count']}` (base limits immutable: `{SIZE_LIMITS[ledger['size']]}`)",
-        f"- Warnings: `{', '.join(b['warnings']) if b['warnings'] else 'none'}`",
-        "- Authority: `publication_authority=false` (local state only).",
+        f"- Zaległy FULL po błędzie: {terminal_full_pending(ledger)}",
+        f"- Rozmiar / ryzyko: `{ledger['size']}` / `{ledger['risk']}`",
+        f"- Generacja / sekwencja: `{ledger['generation']}` / `{ledger['seq']}`",
+        f"- Baza: `{ledger['base_commit']}`",
+        f"- Koordynator: `{ledger['writer']['client']}` / `{ledger['writer']['id']}` (aktywny=`{ledger['writer']['active']}`)",
+        f"- Pauza: `{b['paused']}`",
+        f"- Ostatnie zdarzenie: `{last_ev['event_id']}` (`{last_ev['op']}` @ `{last_ev['at']}`)",
+        f"- Czas aktywny w s: `{b['usage']['active_seconds']}` zużyte, `{b['reserved']['active_seconds']}` zarezerwowane, `{b['protected_reserve']['active_seconds']}` chronione, `{b['usable']['active_seconds']}` dostępne / `{b['limits']['active_seconds']}`",
+        f"- Testy w s: `{b['usage']['local_test_seconds']}` zużyte, `{b['reserved']['local_test_seconds']}` zarezerwowane, `{b['protected_reserve']['local_test_seconds']}` chronione, `{b['usable']['local_test_seconds']}` dostępne / `{b['limits']['local_test_seconds']}`",
+        f"- Starty lokalne: `{b['usage']['local_starts']}` zużyte, `{b['reserved']['local_starts']}` zarezerwowane, `{b['protected_reserve']['local_starts']}` chronione, `{b['usable']['local_starts']}` dostępne / `{b['limits']['local_starts']}`",
+        f"- Starty FULL: `{b['usage']['full_starts']}` zużyte, `{b['reserved']['full_starts']}` zarezerwowane, `{b['protected_reserve']['full_starts']}` chronione, `{b['usable']['full_starts']}` dostępne / `{b['limits']['full_starts']}`",
+        f"- Zgody: `{b['grants_count']}` (pierwotne wartości: `{SIZE_LIMITS[ledger['size']]}`)",
+        f"- Ostrzeżenia: `{', '.join(b['warnings']) if b['warnings'] else 'brak'}`",
+        "- Uprawnienia: `publication_authority=false` (tylko stan lokalny).",
     ]
+    lines.append(f"- Wiążący limit — {b['binding']}. Przydzielono {b['allocated']}. Wolne {b['free']}.")
     pending = outstanding(ledger)
     lines.append(f"- Zaległe operacje zapisu i testy: {pending or 'brak'}")
     last = next((e["detail"] for e in reversed(ledger["events"]) if e["op"] == "verified_cycle"), None)
     if last:
         lines.append(f"- Ostatni zweryfikowany wynik w evidence/{last['launch']}-verified.json")
     if b.get("pending_extension_request") and not b["pending_extension_request"].get("resolved"):
-        lines.append(f"- Pending Extension Request: `{b['pending_extension_request']['request_id']}`")
+        lines.append(f"- Wniosek o zwiększenie przydziału: `{b['pending_extension_request']['request_id']}`")
     return "\n".join(lines) + "\n"
 
 
@@ -3904,7 +4076,7 @@ def _final_fixture(doc, key, *, outcome="PASS", active=0, tests=0):
     complete_launch(doc, launch_id=key, event_id="end-" + key, expected_generation=doc["generation"],
                     outcome=outcome, active_seconds_spent=active, test_seconds_spent=tests, report_sha256="d"*64)
     _expect_fail(settle_cycle, doc, "verified_pilot", dict(launch=key, plan_id=plan["plan_id"]), doc["generation"])
-    settle_cycle(doc, "verified_cycle", dict(launch=key, regression="PASS", report_sha256="d"*64,
+    settle_cycle(doc, "verified_cycle", dict(launch=key, regression="FAIL" if outcome == "FAIL" else "PASS", report_sha256="d"*64,
                  receipt_sha256="e"*64, summary_sha256="f"*64, plan_id=plan["plan_id"]), doc["generation"])
 
 
@@ -3925,7 +4097,7 @@ def _owner_choice_tests():
                     deltas=amounts, choice=choice, offer_sha256=rs.sha256_bytes(rs.canonical_json_bytes(offer)))
 
     for size, fixed in expected.items():
-        doc = new_ledger(size=size, **base)
+        doc = new_ledger(binding=True, size=size, **base)
         assert default_extension(size) == dict(zip(GRANT_DELTA_KEYS, fixed))
         for i in range(2):
             request_extension(doc, request_id=f"need-{i}", event_id=f"ask-{i}",
@@ -3937,10 +4109,54 @@ def _owner_choice_tests():
             assert not doc["paused"] and not doc["publication_authority"] and doc["limits"] == SIZE_LIMITS[size]
             _validate_ledger(doc)
 
+    held = new_ledger(binding=True, size="SMALL", **base)
+    request_extension(held, request_id="offer", event_id="ask", expected_generation=1, **request)
+    apply_owner_grant(held, grant=grant_for(_owner_offer(held), 4, 1), event_id="defer",
+                      expected_generation=held["generation"])
+    begin_owner_pause(held, event_id="independent", expected_generation=held["generation"], reason="STOP")
+    apply_owner_grant(held, grant=grant_for(_owner_offer(held), 2, 2), event_id="finance",
+                      expected_generation=held["generation"])
+    _validate_ledger(held)
+    assert held["pending_extension_request"]["resolved"] and owner_stopped(held)
+    end_owner_pause(held, event_id="release", expected_generation=held["generation"])
+
+    closed = new_ledger(binding=True, size="SMALL", units=[dict(id="ended", local_starts=1)], **base)
+    transfer_unused_allocation(closed, from_unit="ended", transfer_id="close", event_id="close",
+                               unused_local_starts=1, expected_generation=closed["generation"])
+    needed = dict(active_seconds=60, local_starts=1)
+    request_extension(closed, request_id="final", event_id="ask-final", expected_generation=closed["generation"],
+                      **dict(request, minimum_deltas=needed, proposal=dict(plan, minimum=needed, recommended=needed)))
+    apply_owner_grant(closed, grant=grant_for(_owner_offer(closed), 3, 1), event_id="fund-final",
+                      expected_generation=closed["generation"])
+    for run, purpose, outcome in (("closing", "final_candidate", "FAIL"), ("correction", "discretionary", "PASS")):
+        reserve_validation(closed, reservation_id=run, level="FULL", event_id="reserve-" + run,
+                           purpose=purpose, cause_id="continued", expected_generation=closed["generation"],
+                           active_seconds=100, test_seconds=90)
+        assert _write_funded(closed, run)
+        _final_fixture(closed, run, outcome=outcome, active=90, tests=80)
+    assert closed["causes"]["continued"]["attempts"] == 1 and not terminal_full_pending(closed)
+    _validate_ledger(closed)
+
+    # No extra FULL can be assigned while all local slots have been spent.
+    wanted = dict(local_starts=4, full_starts=1)
+    held = new_ledger(binding=True, size="SMALL", units=[dict(id="unit", local_starts=10, active_seconds=100, local_test_seconds=100)], **base)
+    for i in range(10):
+        run = f"quick-{i}"
+        reserve_validation(held, reservation_id=run, level="QUICK", unit_id="unit", event_id="r-" + run,
+                           expected_generation=held["generation"], active_seconds=2, test_seconds=1)
+        start_launch(held, launch_id=run, reservation_id=run, event_id="l-" + run, candidate_digest="a"*64,
+                     expected_generation=held["generation"])
+        complete_launch(held, launch_id=run, outcome="PASS", report_sha256="b"*64, event_id="c-" + run,
+                        expected_generation=held["generation"], active_seconds_spent=1, test_seconds_spent=1)
+    assert evaluate_budget(held)["free"]["full_starts"] == 3
+    request_extension(held, request_id="paired", event_id="unpaired", expected_generation=held["generation"],
+                      **dict(request, minimum_deltas=wanted, proposal=dict(plan, minimum=wanted, recommended=wanted)))
+    _validate_ledger(held)
+
     # A separate owner hold spans a budget decision, restart and replay.
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
-        held = new_ledger(size="SMALL", **base)
+        held = new_ledger(binding=True, size="SMALL", **base)
         begin_owner_pause(held, event_id="hold", expected_generation=held["generation"], reason="owner hold")
         start = held["active_pause_monotonic"]
         request_extension(held, request_id="fund", event_id="ask-held", expected_generation=held["generation"], **request)
@@ -3972,7 +4188,7 @@ def _owner_choice_tests():
 
     # Reach each boundary independently, then all four using isolated accounting only.
     for exhausted in [(key,) for key in GRANT_DELTA_KEYS] + [GRANT_DELTA_KEYS]:
-        doc = new_ledger(size="SMALL", **base)
+        doc = new_ledger(binding=True, size="SMALL", **base)
         full = "full_starts" in exhausted
         count = 12 if "local_starts" in exhausted else 5 if full else 1
         for i in range(count):
@@ -4010,7 +4226,7 @@ def _owner_choice_tests():
     for use_offer in (False, True):
         with tempfile.TemporaryDirectory() as tmp, patch.object(time, "monotonic", return_value=100) as clock:
             folder = Path(tmp)
-            doc = new_ledger(size="SMALL", start_clock=True, **base)
+            doc = new_ledger(binding=True, size="SMALL", start_clock=True, **base)
             clock.return_value = 110
             options = dict(request, proposal=plan if use_offer else None)
             request_extension(doc, request_id="legacy", event_id="ask", expected_generation=doc["generation"], **options)
@@ -4055,7 +4271,7 @@ def _owner_choice_tests():
     for selection in (1, 2, 3, 4, "custom"):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            doc = new_ledger(size="MEDIUM" if selection == 3 else "SMALL", start_clock=True, **base)
+            doc = new_ledger(binding=True, size="MEDIUM" if selection == 3 else "SMALL", start_clock=True, **base)
             if selection in (2, 3):
                 def advance(fn, **fields):
                     return fn(doc, event_id="step-" + str(doc["generation"]),
@@ -4144,6 +4360,12 @@ def _owner_choice_tests():
                             dict(grant, deltas=dict(full_starts=9)), dict(grant, issued_at_generation=gen-1)):
                     invoke("apply-grant", event, gen, bad, 1)
                     assert load_ledger(directory) == saved
+            if selection == 3:
+                state = chat_status(saved, now=900, opened=[], verified=[], activity="testem")
+                _append_event(saved, event_id="delivery", op="chat_delivery", detail=state, expected_generation=gen)
+                save_ledger(directory, saved, expected_on_disk_generation=gen)
+                gen = saved["generation"]
+                assert _owner_offer(saved) == answer["offer"]
             result = invoke("apply-grant", event, gen, grant, 0)
             after = load_ledger(directory)
             assert result["generation"] == after["generation"] and result["budget"] == evaluate_budget(after)
@@ -4196,7 +4418,7 @@ def _worker_pause_tests():
     ]:
         with tempfile.TemporaryDirectory() as tmp, patch.object(time, "monotonic", return_value=10) as clock:
             folder = Path(tmp)
-            doc = new_ledger(task_id="clock-hold", size="SMALL", risk="HIGH", client="codex",
+            doc = new_ledger(binding=True, task_id="clock-hold", size="SMALL", risk="HIGH", client="codex",
                              writer_id="first", base_commit="a"*64, base_tree="b"*64, start_clock=True)
             boot = doc["clock"]["boot_id"]
 
@@ -4218,14 +4440,11 @@ def _worker_pause_tests():
                 step(start_launch, reservation_id=key, launch_id=key, candidate_digest="d"*64, worker_boot_id=boot, **fields)
 
             inside = len(intervals) == 1 and intervals[0][0] >= 100
-            if not inside:
-                for index in range(len(intervals)):
-                    launch("task-" + str(index))
+            for index in range(len(intervals)):
+                launch("task-" + str(index))
             clock.return_value = 110
             step(begin_owner_pause, reason="wait")
             _account_time(doc)
-            if inside:
-                launch("task-0")
             for index, (start, end, observed) in enumerate(intervals):
                 if observed > 220 and doc["paused"]:
                     clock.return_value = 230
@@ -4263,7 +4482,7 @@ def _worker_pause_tests():
 
 def _partial_spend_tests():
     for level in ("QUICK", "TARGETED"):
-        doc = new_ledger(task_id="time-grant", size="MEDIUM", risk="HIGH", client="codex",
+        doc = new_ledger(binding=True, task_id="time-grant", size="MEDIUM", risk="HIGH", client="codex",
                          writer_id="first", base_commit="a"*64, base_tree="b"*64)
 
         def step(fn, **fields):
@@ -4351,7 +4570,7 @@ def _partial_spend_tests():
 def _live_allocation_tests():
     from unittest.mock import patch
     with patch.object(time, "monotonic", return_value=100) as clock:
-        doc = new_ledger(task_id="clock-units", size="MEDIUM", risk="HIGH", client="codex",
+        doc = new_ledger(binding=True, task_id="clock-units", size="MEDIUM", risk="HIGH", client="codex",
                          writer_id="first", base_commit="a"*64, base_tree="b"*64, start_clock=True)
 
         def step(fn, **fields):
@@ -4420,11 +4639,13 @@ def self_test() -> None:
     _live_allocation_tests()
     _partial_spend_tests()
     _worker_pause_tests()
+    import t3_tests
+    t3_tests.run()
     # B01 + G02: all three sizes, 75%, 90%, exact ceiling, and protected reserve enforcement
     assert SIZE_LIMITS["SMALL"]["local_starts"] == 12 and SIZE_LIMITS["SMALL"]["full_starts"] == 5
     assert SIZE_LIMITS["MEDIUM"]["local_starts"] == 24 and SIZE_LIMITS["MEDIUM"]["full_starts"] == 8
     assert SIZE_LIMITS["LARGE"]["local_starts"] == 36 and SIZE_LIMITS["LARGE"]["full_starts"] == 12
-    led = new_ledger(
+    led = new_ledger(binding=True,
         task_id="rd-sim", size="SMALL", risk="HIGH",
         base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="w1",
         protected_reserve=dict(active_seconds=300, local_test_seconds=120, local_starts=2, full_starts=2),
@@ -4480,7 +4701,7 @@ def self_test() -> None:
     claim_writer(led, client="codex", writer_id="w2", event_id="ev-cl2", expected_generation=led["generation"])
     assert led["writer"]["client"] == "codex" and led["writer"]["id"] == "w2"
 
-    movable = new_ledger(task_id="units", size="MEDIUM", risk="HIGH", client="codex",
+    movable = new_ledger(binding=True, task_id="units", size="MEDIUM", risk="HIGH", client="codex",
                          writer_id="first", base_commit="a"*64, base_tree="b"*64)
     cap = dict(active_seconds=500, local_test_seconds=300, local_starts=2, full_starts=1)
     allocate_units(movable, event_id="allocate", expected_generation=1, units=[
@@ -4561,7 +4782,10 @@ def self_test() -> None:
         (td / rs.PROGRESS_FILE).write_text("stale after a durable ledger update")
         sp.run(cmd, check=True, capture_output=True, timeout=30)
         assert load_ledger(td) == charged and (td / rs.PROGRESS_FILE).read_text() == render_progress_md(charged)
-        assert charged["events"][:-1] == times["events"] and evaluate_budget(charged) == evaluate_budget(times)
+        prior, current = evaluate_budget(times), evaluate_budget(charged)
+        assert charged["events"][:-1] == times["events"] and prior["allocated"] != current["allocated"]
+        assert all(current[k] == prior[k] for k in prior if k not in ("allocated", "free"))
+        assert all(current["free"][k] <= prior["free"][k] for k in GRANT_DELTA_KEYS)
         assert unit_balance(charged, "left") == payload["starts"]["left"]
         assert unit_balance(charged, "right")["local_test_seconds"] == 607.135
         _expect_fail(assign_grant, charged, event_id="mix2", expected_generation=charged["generation"], **payload)
@@ -4576,7 +4800,7 @@ def self_test() -> None:
     movable["units"]["left"]["full_starts_alloc"] = 1
     _expect_fail(_validate_ledger, movable)
 
-    tmp_edit = new_ledger(task_id="test-edit", size="SMALL", risk="HIGH", client="codex",
+    tmp_edit = new_ledger(binding=True, task_id="test-edit", size="SMALL", risk="HIGH", client="codex",
                           writer_id="new", base_commit="a"*64, base_tree="b"*64)
     reserve_validation(tmp_edit, reservation_id="edit", event_id="allocate", expected_generation=1,
                        level="FULL", active_seconds=20, test_seconds=10, cause_id="edit")
@@ -4612,17 +4836,19 @@ def self_test() -> None:
     # A frozen obligation may still finish once. Its existence cannot fund another reservation.
     held = copy.deepcopy(tmp_edit)
     begin_owner_pause(held, event_id="hold", expected_generation=4, reason="owner hold")
-    reserve_validation(held, reservation_id="other", event_id="label", expected_generation=5,
-                       level="FULL", purpose="owed_verification", active_seconds=1, test_seconds=1)
-    args = dict(event_id="launch", expected_generation=6, candidate_digest="d"*64,
+    _expect_fail(reserve_validation, held, reservation_id="other", event_id="label", expected_generation=5,
+                 level="FULL", purpose="owed_verification", active_seconds=1, test_seconds=1)
+    args = dict(event_id="launch", expected_generation=5, candidate_digest="d"*64,
                 **_fixture_cycle_fields(held, "edit"))
-    _expect_fail(start_launch, held, reservation_id="other", launch_id="other", **args)
-    assert held["generation"] == 6 and not held["launches"]
+    _expect_fail(start_launch, held, reservation_id="edit", launch_id="edit", **args)
+    assert held["generation"] == 5 and not held["launches"]
+    held = copy.deepcopy(tmp_edit)
     for _ in range(2):
-        start_launch(held, reservation_id="edit", launch_id="edit", **args)
+        start_launch(held, reservation_id="edit", launch_id="edit", **dict(args, expected_generation=4))
+    begin_owner_pause(held, event_id="hold", expected_generation=5, reason="owner hold")
     assert held["usage"]["local_starts"] == held["usage"]["full_starts"] == 1
     complete_launch(held, launch_id="edit", event_id="done", outcome="PASS", report_sha256="b"*64,
-                    active_seconds_spent=1, test_seconds_spent=1, expected_generation=7)
+                    active_seconds_spent=1, test_seconds_spent=1, expected_generation=6)
     assert held["paused"] and held["usage"]["local_test_seconds"] == 1
     _validate_ledger(held)
     failed = copy.deepcopy(tmp_edit)
@@ -4909,7 +5135,7 @@ def self_test() -> None:
 
     # Historical mismatch: a valid FULL-only decision did not cover the
     # incorrectly recorded time recommendation. Replay against immutable events.
-    legacy = new_ledger(task_id="migration", size="LARGE", risk="HIGH", base_commit="a"*64,
+    legacy = new_ledger(binding=True, task_id="migration", size="LARGE", risk="HIGH", base_commit="a"*64,
                         base_tree="b"*64, client="codex", writer_id="writer")
     request_extension(legacy, request_id="first", event_id="ask", expected_generation=1,
                       completed_ids=["baseline"], remaining_ids=["repair"],
@@ -4935,7 +5161,7 @@ def self_test() -> None:
                  pause_seconds=5, anchor_monotonic=105, charges={"active_seconds": 20}, consumed_final="fin",
                  protected_reserve=dict(legacy["protected_reserve"]))
     migrated = _reconciled_copy(legacy, proof, "1"*64)
-    opened = new_ledger(task_id="time", size="SMALL", risk="HIGH", client="codex", writer_id="first",
+    opened = new_ledger(binding=True, task_id="time", size="SMALL", risk="HIGH", client="codex", writer_id="first",
                         base_commit="a"*64, base_tree="b"*64, start_clock=True, protected_reserve=proof["protected_reserve"])
     for snapshot in (opened, up_def, migrated):
         _validate_ledger(snapshot)
@@ -4973,11 +5199,11 @@ def self_test() -> None:
         _expect_fail(_reconciled_copy, legacy, wrong, "1"*64)
     assert legacy["paused"] and legacy["grants"] == [first]
 
-    # G06 + B08: 3 consecutive failures stop cause even after grant; resolution alone clears it
+    # G06 + B08: preserve the count across grants and verified resolution.
     assert not record_cause_attempt(led, cause_id="cause-x", event_id="cx-1", expected_generation=led["generation"], resolved=False)["stop_required"]
     assert not record_cause_attempt(led, cause_id="cause-x", event_id="cx-2", expected_generation=led["generation"], resolved=False)["stop_required"]
     c3 = record_cause_attempt(led, cause_id="cause-x", event_id="cx-3", expected_generation=led["generation"], resolved=False)
-    assert c3["attempts"] == 3 and c3["stop_required"] is True
+    assert c3["attempts"] == 3 and not c3["stop_required"]
     _validate_ledger(led)
     dropped = copy.deepcopy(led)
     dropped["causes"] = {}
@@ -4992,12 +5218,12 @@ def self_test() -> None:
                     outcome="PASS", active_seconds_spent=1, test_seconds_spent=1, report_sha256="b" * 64)
     c4 = record_cause_attempt(led, cause_id="cause-x", event_id="cx-4", expected_generation=led["generation"],
                               resolved=True, proof_launch="proved", note="reproduced case now passes")
-    assert c4["attempts"] == 0 and c4["stop_required"] is False
+    assert c4["attempts"] == 3 and c4["stop_required"] is False
 
     # B04. Exercise both orders, including replay against old launch-pid-X.
     for order in (("x", "pid-x"), ("pid-x", "x")):
         for legacy in (False, True):
-            history = new_ledger(task_id="names", size="SMALL", risk="HIGH", client="codex",
+            history = new_ledger(binding=True, task_id="names", size="SMALL", risk="HIGH", client="codex",
                                  writer_id="writer", base_commit="a"*64, base_tree="b"*64)
             for i, name in enumerate(order):
                 def worker_step(kind, fn, **kw):
@@ -5022,7 +5248,7 @@ def self_test() -> None:
         td.mkdir(mode=0o700)
         cwd_dir = Path(tmp) / "work"
         cwd_dir.mkdir(mode=0o700)
-        l_sup = new_ledger(task_id="rd-sup", size="SMALL", risk="HIGH",
+        l_sup = new_ledger(binding=True, task_id="rd-sup", size="SMALL", risk="HIGH",
                            base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="w-sup")
         reserve_validation(l_sup, reservation_id="rs-1", event_id="ev-rs-1", expected_generation=l_sup["generation"],
                            level="QUICK", active_seconds=30, test_seconds=30)
@@ -5201,7 +5427,7 @@ def self_test() -> None:
         paths = sorted(m["path"] for m in manifest)
         import test_cycle
         backup = td / "evidence" / "rp-1-before.json"
-        l_rec = new_ledger(task_id="rd-rec", size="SMALL", risk="HIGH", client="codex", writer_id="wr-1",
+        l_rec = new_ledger(binding=True, task_id="rd-rec", size="SMALL", risk="HIGH", client="codex", writer_id="wr-1",
                            base_commit=rs.git_line(repo, "rev-parse", "HEAD"), base_tree=rs.git_line(repo, "rev-parse", "HEAD^{tree}"))
         reserve_validation(l_rec, reservation_id="rp-1", event_id="ev-rp-1", expected_generation=l_rec["generation"],
                            level="FULL", active_seconds=30, test_seconds=30, cause_id="B06")
@@ -5264,7 +5490,9 @@ def self_test() -> None:
         sp.run(["git", "-C", str(repo), "update-index", "--chmod=-x", "a.txt"], env=env, check=True)
         _expect_fail(recover, dict(payload, **{"sub/c.txt": b"wrong"}))
         assert not (repo / "new").exists() and (repo / "remove").read_bytes() == b"obsolete"
+        (sub_dir / "c.txt").chmod(0o600)
         res_comp = recover()
+        assert stat.S_IMODE((sub_dir / "c.txt").stat().st_mode) == 0o600
         assert res_comp["action"] == "completed_owned_fragments" and res_comp["paths"] == ["b.txt", "new", "remove", "sub/c.txt"]
         assert (sub_dir / "c.txt").read_bytes() == c_new and (repo / "new").read_bytes() == b"added"
         assert not (repo / "remove").exists() and _git_index_map(repo)[0]["b.txt"][1] == b_new_oid
@@ -5313,7 +5541,7 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         td.chmod(0o700)
-        l_imm = new_ledger(task_id="rd-imm", size="SMALL", risk="HIGH",
+        l_imm = new_ledger(binding=True, task_id="rd-imm", size="SMALL", risk="HIGH",
                            base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="wi-1")
         save_ledger(td, l_imm)
         bad_size = copy.deepcopy(l_imm)
@@ -5331,7 +5559,7 @@ def self_test() -> None:
     # B01/G02: the ordinary CLI must protect both validations even without a reserve file.
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
-        args = [sys.executable, "-IB", str(Path(__file__).resolve()), "open", "--task-dir", tmp,
+        args = [sys.executable, "-IB", str(Path(__file__).resolve()), "open", "--binding-limit", "--task-dir", tmp,
                 "--task-id", "gates", "--client", "codex", "--writer", "owner",
                 "--base-commit", "a"*64, "--base-tree", "b"*64]
         bad = td / "insufficient.json"
@@ -5362,14 +5590,14 @@ def self_test() -> None:
         _expect_fail(_admission_history, gates)
 
     # SEC-T34-05 + CR-T34-01/03/04: INSUFFICIENT/REFUSED/PAUSE_ONLY/HANDOFF_NO_PUBLICATION,
-    # unpause blocked during unresolved extension, Polish prompt completeness, stopped cause surviving grant
-    l_g = new_ledger(task_id="rd-gr", size="SMALL", risk="HIGH",
+    # unpause blocked during unresolved extension, Polish prompt completeness, cause history surviving grant
+    l_g = new_ledger(binding=True, task_id="rd-gr", size="SMALL", risk="HIGH",
                      base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="wg-1",
                      protected_reserve={"active_seconds": 60, "local_test_seconds": 30, "local_starts": 2, "full_starts": 2})
     for idx_c in range(3):
         record_cause_attempt(l_g, cause_id="stuck-cause", event_id=f"sc-{idx_c}", expected_generation=l_g["generation"],
                              resolved=False, alias="relabeled" if not idx_c else None)
-    assert l_g["causes"]["stuck-cause"]["stop_required"] is True
+    assert not l_g["causes"]["stuck-cause"]["stop_required"]
     req_g = request_extension(
         l_g, request_id="req-g1", event_id="ev-req-g1", expected_generation=l_g["generation"],
         completed_ids=["T3.4"], remaining_ids=["T3.3"], minimum_deltas={"full_starts": 2},
@@ -5401,23 +5629,24 @@ def self_test() -> None:
         "grant_id": "g-br", "task_id": "rd-gr", "request_id": "other-req", "issued_at_generation": l_g["generation"],
         "deltas": {"full_starts": 2}, "decision": "GRANTED", "approved_by": "owner", "reason": "bad", "at": rs.utc_now(),
     })
-    # Valid grant unlocks pause but NEVER clears attempts==3 stopped cause
+    # A grant preserves the same cause and its alias.
     apply_owner_grant(l_g, event_id="g-final-ok", expected_generation=l_g["generation"], grant={
         "grant_id": "g-fo", "task_id": "rd-gr", "request_id": "req-g1", "issued_at_generation": l_g["generation"],
         "deltas": {"full_starts": 2}, "decision": "GRANTED", "approved_by": "owner", "reason": "ok", "at": rs.utc_now(),
     })
-    assert l_g["paused"] is False and l_g["causes"]["stuck-cause"]["attempts"] == 3 and l_g["causes"]["stuck-cause"]["stop_required"] is True
-    for cause in (None, "stuck-cause", "relabeled"):
-        _expect_fail(reserve_validation, l_g, reservation_id="renamed", event_id="next", expected_generation=l_g["generation"],
-                     cause_id=cause, unit_id="different", level="FULL", active_seconds=10, test_seconds=10)
+    assert l_g["paused"] is False and l_g["causes"]["stuck-cause"]["attempts"] == 3 and not l_g["causes"]["stuck-cause"]["stop_required"]
+    reserve_validation(l_g, reservation_id="renamed", event_id="next", expected_generation=l_g["generation"],
+                       cause_id="relabeled", level="FULL", active_seconds=10, test_seconds=10)
+    assert l_g["reservations"]["renamed"]["cause_id"] == "stuck-cause"
     reserve_validation(l_g, reservation_id="other", event_id="new", expected_generation=l_g["generation"],
                        cause_id="separate", level="FULL", active_seconds=10, test_seconds=10)
     for i in range(3):
         record_cause_attempt(l_g, cause_id="separate", event_id=f"other-{i}", expected_generation=l_g["generation"],
                              resolved=False)
-    for rid in ("other", "owed-1"):
-        _expect_fail(record_write_intent, l_g, intent_id=rid, event_id="late", expected_generation=l_g["generation"],
-                     reservation_id=rid, paths=["README.md"])
+    _expect_fail(record_write_intent, l_g, intent_id="owed-1", event_id="late", expected_generation=l_g["generation"],
+                 reservation_id="owed-1", paths=["README.md"], backup_sha256="b"*64)
+    record_write_intent(l_g, intent_id="other", event_id="late", expected_generation=l_g["generation"],
+                        reservation_id="other", paths=["README.md"], backup_sha256="b"*64)
     reserve_validation(l_g, reservation_id="ho-1", event_id="ev-ho-1", expected_generation=l_g["generation"],
                        level="QUICK", active_seconds=10, test_seconds=10, purpose="handoff")
 
@@ -5425,7 +5654,7 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp) / "task"
         td.mkdir(mode=0o700)
-        l_d = new_ledger(task_id="rd-dead", size="SMALL", risk="HIGH",
+        l_d = new_ledger(binding=True, task_id="rd-dead", size="SMALL", risk="HIGH",
                          base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="wd-1")
         reserve_validation(l_d, reservation_id="rd-r1", event_id="ev-rd-r1", expected_generation=l_d["generation"],
                            level="QUICK", active_seconds=45.0, test_seconds=20.0)
@@ -5440,7 +5669,7 @@ def self_test() -> None:
         # Unknown liveness -> CLI resume returns BLOCKED_RECONCILE
         td2 = Path(tmp) / "task-unk"
         td2.mkdir(mode=0o700)
-        l_u = new_ledger(task_id="rd-unk", size="SMALL", risk="HIGH",
+        l_u = new_ledger(binding=True, task_id="rd-unk", size="SMALL", risk="HIGH",
                          base_commit="a" * 64, base_tree="b" * 64, client="antigravity", writer_id="wu-1")
         reserve_validation(l_u, reservation_id="ru-1", event_id="ev-ru-1", expected_generation=l_u["generation"],
                            level="QUICK", active_seconds=30.0, test_seconds=15.0)
@@ -5597,6 +5826,7 @@ def main(argv: list[str] | None = None) -> int:
     p_open.add_argument("--client", choices=("codex", "antigravity"), required=True)
     p_open.add_argument("--writer", required=True)
     p_open.add_argument("--reserve-json")
+    p_open.add_argument("--binding-limit", action="store_true", help="Enforce an explicit owner cap for this size.")
 
     intent = sub.add_parser("write-intent", help="Capture a private before-image and register an edit")
     intent.add_argument("--task-dir", required=True)
@@ -5619,7 +5849,7 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--for-edit", help="Original frozen edit after an incomplete FULL")
     p_res.add_argument("--for-control", help="Previous reconciled incomplete post-publication control")
 
-    for command in ("allocate", "transfer", "redistribute", "assign-grant"):
+    for command in ("allocate", "transfer", "redistribute", "assign-grant", "assign-free"):
         child = sub.add_parser(command)
         child.add_argument("--task-dir", required=True)
         child.add_argument("--event-id", required=True)
@@ -5683,6 +5913,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pb.add_argument("--event-id", required=True)
     p_pb.add_argument("--expected-generation", type=int, required=True)
     p_pb.add_argument("--reason", required=True)
+    p_pb.add_argument("--for-transfer", help="Await specific permission for this edit")
 
     p_pe = sub.add_parser("unpause", help="End an owner pause interval (excluded from active time).")
     p_pe.add_argument("--task-dir", required=True)
@@ -5730,8 +5961,42 @@ def main(argv: list[str] | None = None) -> int:
     p_cls.add_argument("--event-id", required=True)
     p_cls.add_argument("--expected-generation", type=int, required=True)
 
+    import checkpoint
+    checkpoint.arguments(sub)
+    chat = sub.add_parser("chat-status", help="Preview a status or record confirmed in-chat delivery")
+    chat.add_argument("--task-dir", required=True)
+    chat.add_argument("--writer", required=True)
+    chat.add_argument("--opened", nargs="*", default=[])
+    chat.add_argument("--verified", nargs="*", default=[])
+    chat.add_argument("--activity", required=True)
+    chat.add_argument("--delivered", help="Unique delivery ID, only after sending")
+    chat.add_argument("--expected-generation", type=int)
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "chat-status":
+            td = Path(args.task_dir)
+            doc = load_ledger(td)
+            _require_active_writer(doc)
+            _require(args.writer == doc["writer"]["id"], "wrong writer")
+            prior = next((e for e in doc["events"] if e["event_id"] == args.delivered), None)
+            if prior:
+                _require(prior["op"] == "chat_delivery", "delivery ID conflict")
+                summary = prior["detail"]
+                replay = chat_status(dict(doc, events=doc["events"][:prior["seq"]-1]), now=summary["at"],
+                                     opened=args.opened, verified=args.verified, activity=args.activity)
+                _require(all(replay.get(k) == v for k, v in summary.items()), "conflicting chat delivery")
+            else:
+                summary = chat_status(doc, now=int(time.time()), opened=args.opened,
+                                      verified=args.verified, activity=args.activity)
+                if args.delivered:
+                    _append_event(doc, event_id=args.delivered, op="chat_delivery", detail=summary,
+                                  expected_generation=args.expected_generation)
+                    save_ledger(td, doc, expected_on_disk_generation=args.expected_generation)
+            print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.cmd in checkpoint.COMMANDS:
+            print(json.dumps(checkpoint.execute(args), sort_keys=True))
+            return 0
         if args.cmd == "self-test":
             self_test()
             print(json.dumps({"ok": True, "command": "self-test"}))
@@ -5750,7 +6015,7 @@ def main(argv: list[str] | None = None) -> int:
             res_spec = _read_json_arg(args.reserve_json) if args.reserve_json else None
             doc = new_ledger(task_id=args.task_id, size=args.size, risk=args.risk,
                              base_commit=args.base_commit, base_tree=args.base_tree,
-                             client=args.client, writer_id=args.writer, protected_reserve=res_spec, start_clock=True)
+                             client=args.client, writer_id=args.writer, protected_reserve=res_spec, start_clock=True, binding=args.binding_limit)
             save_ledger(td, doc)
             print(json.dumps({"ok": True, "command": "open", "generation": doc["generation"], "budget": evaluate_budget(doc)}, sort_keys=True))
             return 0
@@ -5778,12 +6043,12 @@ def main(argv: list[str] | None = None) -> int:
                 save_ledger(td, doc, expected_on_disk_generation=loaded)
             print(json.dumps({"ok": True, "command": "reserve", "generation": doc["generation"], "budget": b}, sort_keys=True))
             return 0
-        if args.cmd in ("allocate", "transfer", "redistribute", "assign-grant"):
+        if args.cmd in ("allocate", "transfer", "redistribute", "assign-grant", "assign-free"):
             td = Path(args.task_dir)
             inputs = _read_json_arg(args.input_json)
             _require("context" not in inputs, "private operation context")
             function = {"allocate": allocate_units, "transfer": transfer_unused_allocation,
-                        "redistribute": redistribute, "assign-grant": assign_grant}[args.cmd]
+                        "redistribute": redistribute, "assign-grant": assign_grant, "assign-free": assign_free}[args.cmd]
             fd, lock = _open_checked_task_dir(td, write=True)
             try:
                 doc = rs.strict_json_loads(rs._read_private_file_dirfd(fd, LEDGER_FILE))
@@ -5795,7 +6060,7 @@ def main(argv: list[str] | None = None) -> int:
                 function(doc, event_id=args.event_id, expected_generation=args.expected_generation, **inputs)
                 # Exact assignment or transfer replay may predate the completed write.
                 _save_ledger_locked(fd, doc, expected_on_disk_generation=loaded if args.cmd in
-                                    ("assign-grant", "redistribute") else args.expected_generation)
+                                    ("assign-grant", "redistribute", "assign-free") else args.expected_generation)
             finally:
                 os.close(lock)
                 os.close(fd)
@@ -5860,6 +6125,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.writer == w["id"] and w["active"] and not running and (td / rs.STATE_FILE).exists():
                 import test_cycle
                 action = test_cycle.resume_state(td, args.writer, action)
+                if suspended_edit(doc):
+                    doc = load_ledger(td)
+            if owner_stopped(doc) and action == "RECORD_INTERRUPTED_RESERVE_FRESH":
+                action = "RECONCILE_ONLY_OWNER_STOP"
+            elif owner_stopped(doc) and not running and action != "BLOCKED_BEFORE_EDIT":
+                action = "OWNER_STOP"
             out = {"task_id": doc["task_id"], "generation": doc["generation"], "action": action,
                    "obligations": waiting, "budget": evaluate_budget(_clock_view(doc))}
             pending = doc.get("pending_extension_request")
@@ -5869,7 +6140,7 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         _require(rs._read_private_file_dirfd(fd, LEDGER_FILE) == rs.bounded_state_bytes(doc, ledger=True),
                                  "owner checkpoint changed")
-                        name = f"budget-offer-{doc['generation']}.json"
+                        name = f"budget-offer-{_offer_origin(doc)['generation']}.json"
                         if name in os.listdir(fd):
                             receipt = _offer_receipt(fd, doc)
                             out.update(receipt, pending_question_pl=receipt["message_pl"])
@@ -5904,12 +6175,26 @@ def main(argv: list[str] | None = None) -> int:
             td = Path(args.task_dir)
             doc = load_ledger(td)
             begin_owner_pause(doc, event_id=args.event_id, expected_generation=args.expected_generation, reason=args.reason)
+            if args.for_transfer:
+                _require(not suspended_edit(doc) and args.for_transfer in doc["write_intents"] and args.for_transfer not in doc["candidates"]
+                         and not transfer_event(doc, args.for_transfer) and doc["events"][-1]["op"] == "pause_begin",
+                         "no transfer intent")
+                doc["events"][-1]["detail"]["transfer"] = args.for_transfer
             save_ledger(td, doc, expected_on_disk_generation=args.expected_generation)
             print(json.dumps({"ok": True, "paused": True, "generation": doc["generation"]}, sort_keys=True))
             return 0
         if args.cmd == "unpause":
             td = Path(args.task_dir)
             doc = load_ledger(td)
+            waiting = transfer_wait(doc)
+            if waiting:
+                last = next(e for e in reversed(doc["events"]) if e["op"] in ("pause_begin", "owner_stop", "resume_wait"))
+                _require(last["op"] == "owner_stop", "await specific transfer consent")
+                _append_event(doc, op="resume_wait", detail=dict(transfer=waiting), event_id=args.event_id,
+                              expected_generation=args.expected_generation)
+                save_ledger(td, doc, expected_on_disk_generation=args.expected_generation)
+                print(json.dumps({"ok": True, "paused": True, "awaiting_transfer": waiting}))
+                return 0
             dur = end_owner_pause(doc, event_id=args.event_id, expected_generation=args.expected_generation,
                                   duration_seconds=args.duration_seconds)
             save_ledger(td, doc, expected_on_disk_generation=args.expected_generation)
@@ -5967,7 +6252,7 @@ def main(argv: list[str] | None = None) -> int:
             save_ledger(td, doc, expected_on_disk_generation=args.expected_generation)
             print(json.dumps({"ok": True, "closed": True, "generation": doc["generation"]}, sort_keys=True))
             return 0
-    except (LedgerError, rs.ReviewError, OSError, ValueError) as exc:
+    except (LedgerError, rs.ReviewError, OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
     return 1
