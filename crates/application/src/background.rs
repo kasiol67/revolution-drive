@@ -45,6 +45,7 @@ pub struct TickOptions {
 
 /// What was true at an account's last successful sync.
 struct Memory {
+    temporary: revolution_drive_domain::local_name::TemporaryFiles,
     selection: BTreeSet<DriveItemId>,
     synced_at: Instant,
 }
@@ -91,34 +92,109 @@ where
     /// Checks every account and syncs those that need it. `force` syncs all
     /// accounts with a selection, changed or not. Only fails if the accounts
     /// or settings cannot be read; per-account problems become events.
-    pub async fn tick(
-        &self,
-        options: &TickOptions,
-        on_event: &(dyn Fn(SyncEvent<'_>) + Sync),
-    ) -> Result<(), AppError> {
-        let settings = self.settings.load().map_err(AppError::Storage)?;
-        for account in self.accounts.list().map_err(AppError::Storage)? {
-            // Streamed accounts are kept up to date by their mount.
-            if settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream {
-                continue;
+    pub fn tick<'tick>(
+        &'tick self,
+        options: &'tick TickOptions,
+        on_event: &'tick (dyn Fn(SyncEvent<'_>) + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'tick>> {
+        // The host can cancel by dropping this single future. Keep the
+        // transport and callback lifetime inside the running tick.
+        Box::pin(async move {
+            let settings = self.settings.load().map_err(AppError::Storage)?;
+            let mut candidates = Vec::new();
+            for account in self.accounts.list().map_err(AppError::Storage)? {
+                if settings.mode(&account.id) == revolution_drive_domain::SyncMode::Stream {
+                    continue;
+                }
+                let selection: BTreeSet<_> = settings.selection(&account.id).cloned().collect();
+                if selection.is_empty() {
+                    continue;
+                }
+                match self
+                    .check(&account, &selection, &settings.temporary, options)
+                    .await
+                {
+                    Ok((cursor, needed)) => candidates.push((account, selection, cursor, needed)),
+                    Err(e) => on_event(SyncEvent::CheckFailed(&account, &e)),
+                }
             }
-            let selection: BTreeSet<_> = settings.selection(&account.id).cloned().collect();
-            if selection.is_empty() {
-                continue;
+            // Observation of a quiet peer never authorizes its dispatch.
+            candidates.retain(|(account, _, _, needed)| {
+                if !needed {
+                    on_event(SyncEvent::UpToDate(account))
+                }
+                *needed
+            });
+            if candidates.is_empty() {
+                return Ok(());
             }
-            self.check(&account, selection, options, on_event).await;
-        }
-        Ok(())
+            let requests: Vec<_> = candidates
+                .iter()
+                .map(|(account, ..)| {
+                    on_event(SyncEvent::Started(account));
+                    (
+                        account.clone(),
+                        SyncOptions {
+                            conflict_label: options.conflict_label.clone(),
+                            deletions: if options.confirmed_deletions.contains(&account.id) {
+                                Deletions::Trash
+                            } else {
+                                Deletions::Ask
+                            },
+                        },
+                    )
+                })
+                .collect();
+            let sync =
+                SyncAccount::new(self.tokens, self.drive, self.fs, self.settings, self.state)
+                    .with_accounts(self.accounts);
+            let results = match sync
+                .run_batch(&requests, &[], &|account, p| {
+                    on_event(SyncEvent::Progress(account, p))
+                })
+                .await
+            {
+                Ok(results) => results,
+                Err(e @ AppError::SyncInProgress(_)) => {
+                    // None of the reservations was consumed. Report
+                    // contention without advancing any candidate cursor.
+                    let result = Err(e);
+                    for (account, ..) in &candidates {
+                        on_event(SyncEvent::Finished(account, &result));
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            for ((account, selection, cursor, _), result) in candidates.into_iter().zip(results) {
+                let result=result.and_then(|report|{
+                    if report.delayed>0 || !report.failures.is_empty() || !report.conflicts.is_empty()
+                        || matches!(self.state.journal(),Some(j) if !j.pending(&account.id).map_err(AppError::Storage)?.is_empty()){
+                        return Ok(report)
+                    }
+                    self.state.set_cursor(&account.id,&cursor).map_err(AppError::Storage)?;
+                    self.lock_memory().insert(account.id.clone(),Memory{temporary:settings.temporary.clone(),selection,synced_at:Instant::now()});
+                    Ok(report)
+                });
+                on_event(SyncEvent::Finished(&account, &result));
+            }
+            Ok(())
+        })
     }
 
     async fn check(
         &self,
         account: &Account,
-        selection: BTreeSet<DriveItemId>,
+        selection: &BTreeSet<DriveItemId>,
+        temporary: &revolution_drive_domain::local_name::TemporaryFiles,
         options: &TickOptions,
-        on_event: &(dyn Fn(SyncEvent<'_>) + Sync),
-    ) {
+    ) -> Result<(String, bool), AppError> {
         let changes = async {
+            if let Some(journal) = self.state.journal() {
+                journal
+                    .check_request(&account.id)
+                    .map_err(AppError::Drive)?;
+            }
             let cursor = self.state.cursor(&account.id).map_err(AppError::Storage)?;
             let token = self.tokens.access_token(account).await?;
             self.drive
@@ -126,52 +202,54 @@ where
                 .await
                 .map_err(AppError::Drive)
         }
-        .await;
-        let changes = match changes {
-            Ok(changes) => changes,
-            Err(e) => return on_event(SyncEvent::CheckFailed(account, &e)),
-        };
-
+        .await?;
+        if changes.cursor.trim().is_empty() {
+            return Err(AppError::Drive(crate::ports::PortError::isolation()));
+        }
+        let timer = self
+            .state
+            .journal()
+            .map(|j| j.mirror_wait(&account.id))
+            .transpose()
+            .map_err(AppError::Storage)?
+            .flatten();
         let stale = self.lock_memory().get(&account.id).is_none_or(|m| {
-            m.selection != selection || m.synced_at.elapsed() >= FULL_SYNC_INTERVAL
+            m.temporary != *temporary
+                || m.selection != *selection
+                || m.synced_at.elapsed() >= FULL_SYNC_INTERVAL
         });
         let confirmed = options.confirmed_deletions.contains(&account.id);
-        if !(options.force || options.local_changes || confirmed || changes.any || stale) {
-            return on_event(SyncEvent::UpToDate(account));
-        }
-
-        on_event(SyncEvent::Started(account));
-        let on_progress = |p: &SyncProgress| on_event(SyncEvent::Progress(account, p));
-        let result = SyncAccount::new(self.tokens, self.drive, self.fs, self.settings, self.state)
-            .execute(
-                account,
-                &SyncOptions {
-                    conflict_label: options.conflict_label.clone(),
-                    deletions: if confirmed {
-                        Deletions::Trash
-                    } else {
-                        Deletions::Ask
-                    },
-                },
-                &on_progress,
-            )
-            .await;
-        // Advance in the change feed only once everything up to it is synced;
-        // otherwise the next tick tries again.
-        let result = result.and_then(|report| {
-            self.state
-                .set_cursor(&account.id, &changes.cursor)
-                .map_err(AppError::Storage)?;
-            self.lock_memory().insert(
-                account.id.clone(),
-                Memory {
-                    selection,
-                    synced_at: Instant::now(),
-                },
-            );
-            Ok(report)
+        let retry = self.state.journal().is_some_and(|j| {
+            j.pending(&account.id).is_ok_and(|ops| {
+                ops.iter().any(|op| {
+                    op.intent.mirror_transfer()
+                        && matches!(
+                            op.phase.as_str(),
+                            "queued" | "retry" | "uncertain" | "sending"
+                        )
+                        && (op.planned.is_some()
+                            || !matches!(op.intent.action.as_str(), "create" | "mkdir")
+                            || (j.allocation_ready(&account.id).is_ok()
+                                && op
+                                    .intent
+                                    .parent
+                                    .as_ref()
+                                    .is_some_and(|p| j.parent_ready(&account.id, p).is_ok())))
+                        && (op.phase == "queued" && op.intent.action == "mkdir" && op.attempts == 0
+                            || j.due(op).unwrap_or(false))
+                })
+            })
         });
-        on_event(SyncEvent::Finished(account, &result));
+        Ok((
+            changes.cursor,
+            options.force
+                || options.local_changes
+                || confirmed
+                || changes.any
+                || stale
+                || retry
+                || timer.is_some_and(|t| t.is_zero()),
+        ))
     }
 
     fn lock_memory(&self) -> std::sync::MutexGuard<'_, HashMap<AccountId, Memory>> {
@@ -302,6 +380,7 @@ mod tests {
             w.ana.id.clone(),
             Memory {
                 selection: [DriveItemId::new("docs")].into(),
+                temporary: Default::default(),
                 synced_at: Instant::now(),
             },
         );

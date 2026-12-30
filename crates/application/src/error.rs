@@ -23,7 +23,7 @@ pub enum AppError {
     LocalFolderMissing(PathBuf),
     /// Many files were deleted locally at once; waiting for the user to confirm.
     #[error("{count} files were deleted on this computer; confirm to move them to the Drive trash")]
-    MassDeletion { count: usize },
+    MassDeletion { count: usize, scope: [u8; 32] },
     #[error("sync folder must be an absolute path: {0}")]
     InvalidSyncRoot(PathBuf),
     #[error("not a folder: {0}")]

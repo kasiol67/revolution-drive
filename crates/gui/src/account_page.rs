@@ -5,6 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use revolution_drive_application::AppError;
+use revolution_drive_application::ports::{AccountRepository, AccountRevision};
 use revolution_drive_application::use_cases::{
     Deletions, SkipReason, SyncOptions, SyncProgress, SyncReport,
 };
@@ -243,6 +244,11 @@ impl AccountPage {
     /// Explains what switching does to the account's folder, then switches.
     fn confirm_mode(self: &Rc<Self>, mode: SyncMode) {
         let i18n = &self.ctx.i18n;
+        let Ok(revision) = self.ctx.services.local.accounts.revision() else {
+            self.ctx.toast(&i18n.tr("error-isolation"));
+            self.refresh_selection();
+            return;
+        };
         let (title, body, action) = match mode {
             SyncMode::Stream => (
                 "gui-mode-stream-title",
@@ -267,7 +273,7 @@ impl AccountPage {
         dialog.connect_response(None, move |_, response| {
             let Some(state) = weak.upgrade() else { return };
             if response == "switch" {
-                state.switch_mode(mode);
+                state.switch_mode(mode, revision.clone());
             } else {
                 state.refresh_selection();
             }
@@ -275,7 +281,7 @@ impl AccountPage {
         dialog.present(self.ctx.window().as_ref());
     }
 
-    fn switch_mode(self: &Rc<Self>, mode: SyncMode) {
+    fn switch_mode(self: &Rc<Self>, mode: SyncMode, revision: AccountRevision) {
         self.mode_row.set_sensitive(false);
         let services = self.ctx.services.clone();
         let (account, i18n) = (self.account.clone(), self.ctx.i18n.clone());
@@ -286,11 +292,11 @@ impl AccountPage {
                 let change = services
                     .local
                     .set_sync_mode(&staging)
-                    .execute(&account, mode, &i18n.tr("kept-files-label"))
+                    .execute(&account, mode, &i18n.tr("kept-files-label"), &revision)
                     .map_err(|e| i18n.app_error(&e))?;
                 // The background process mounts or unmounts on its next round.
                 if let Some(client) = revolution_drive_adapter_dbus::Client::connect().await {
-                    let _ = client.sync_now().await;
+                    let _ = client.reconcile().await;
                 }
                 Ok::<_, String>(change)
             },
@@ -381,10 +387,15 @@ impl AccountPage {
                 let on_progress = move |p: &SyncProgress| {
                     let _ = sender.send(p.clone());
                 };
-                services
+                let result = services
                     .sync_account()
                     .execute(&account, &options, &on_progress)
-                    .await
+                    .await;
+                // Even a refused or idle request may have armed a peer's timer.
+                if let Some(client) = revolution_drive_adapter_dbus::Client::connect().await {
+                    let _ = client.reconcile().await;
+                }
+                result
             },
             move |result| {
                 ctx.end_sync(&id);
@@ -393,7 +404,9 @@ impl AccountPage {
                 state.refresh_selection();
                 match result {
                     Ok(report) => state.show_report(&report),
-                    Err(AppError::MassDeletion { count }) => state.ask_about_deletions(count),
+                    Err(AppError::MassDeletion { count, scope }) => {
+                        state.ask_about_deletions(count, scope)
+                    }
                     Err(e) => {
                         let message = state.ctx.i18n.app_error(&e);
                         state.sync_row.set_subtitle(&message);
@@ -405,7 +418,7 @@ impl AccountPage {
     }
 
     /// Many files were deleted here at once: trash them in Drive, or bring them back?
-    fn ask_about_deletions(self: &Rc<Self>, count: usize) {
+    fn ask_about_deletions(self: &Rc<Self>, count: usize, scope: [u8; 32]) {
         let i18n = &self.ctx.i18n;
         let dialog = adw::AlertDialog::new(
             Some(&i18n.tr_args("gui-deletions-title", [("count", FluentValue::from(count))])),
@@ -425,7 +438,7 @@ impl AccountPage {
             let Some(state) = weak.upgrade() else { return };
             match response {
                 "trash" => state.sync_with(Deletions::Trash),
-                "restore" => state.sync_with(Deletions::Restore),
+                "restore" => state.sync_with(Deletions::RestoreBatch(scope)),
                 _ => state.sync_row.set_subtitle(
                     &state
                         .ctx

@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+tempfile = "3.27.0"
 revolution-drive-application = { path = "../application" }
 revolution-drive-domain = { path = "../domain" }
 serde = { version = "1.0.229", features = ["derive"] }

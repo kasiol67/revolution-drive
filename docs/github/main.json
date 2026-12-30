@@ -1,0 +1,18 @@
+{
+  "fixture": "Expected branch safeguards for offline regression",
+  "branch": "main",
+  "protected": true,
+  "public_bypass_actor_visibility": "unknown",
+  "automation_may_bypass": false,
+  "require_pull_request": true,
+  "require_resolved_conversations": true,
+  "restrict_deletions": true,
+  "block_force_pushes": true,
+  "require_up_to_date": true,
+  "required_check": {
+    "context": "Full regression",
+    "integration_id": 15368
+  },
+  "restrict_updates": true,
+  "promotion_owner": "kasiol67"
+}

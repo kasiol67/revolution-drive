@@ -15,3 +15,6 @@ jiff = "1.1.1"
 revolution-drive-application = { path = "../application" }
 revolution-drive-domain = { path = "../domain" }
 sys-locale = "0.3.2"
+
+[dev-dependencies]
+fluent-syntax = "0.12.0"

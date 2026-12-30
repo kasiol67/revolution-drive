@@ -1,7 +1,7 @@
 # Revolution Drive defaults for local Codex sessions.
 model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
-
+project_doc_max_bytes = 65536
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 3

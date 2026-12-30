@@ -17,6 +17,7 @@ pub enum SyncMode {
 /// User preferences for syncing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    pub temporary: crate::local_name::TemporaryFiles,
     /// Folder holding one subfolder per account. Always absolute.
     pub sync_root: PathBuf,
     /// Names of the folders, inside each account folder, for My Drive and for
@@ -90,8 +91,8 @@ impl Settings {
         }
     }
 
-    /// Local folder of an account: `<sync root>/<email>`.
+    /// Local folder of an account: `<sync root>/account-<encoded id>`.
     pub fn account_dir(&self, account: &crate::Account) -> PathBuf {
-        self.sync_root.join(account.folder_name())
+        self.sync_root.join(account.storage_name())
     }
 }

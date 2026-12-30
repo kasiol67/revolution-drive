@@ -10,6 +10,8 @@ use zbus::zvariant::Type;
 pub const BUS_NAME: &str = "io.github.kasiol67.RevolutionDrive.Sync";
 pub const OBJECT_PATH: &str = "/io/github/kasiol67/RevolutionDrive/Sync";
 
+/// files_total reports the number of deferred Mirror operations.
+pub const STATE_WAITING: &str = "waiting";
 pub const STATE_IDLE: &str = "idle";
 pub const STATE_SYNCING: &str = "syncing";
 pub const STATE_PAUSED: &str = "paused";
@@ -36,6 +38,7 @@ pub struct HostStatus {
 pub trait HostControl: Send + Sync + 'static {
     fn status(&self) -> HostStatus;
     fn sync_now(&self);
+    fn reconcile(&self);
     fn pause(&self);
     fn resume(&self);
     /// Many files of this account were deleted locally: trash them in Drive.
@@ -52,6 +55,10 @@ impl Service {
 
     fn sync_now(&self) {
         self.0.sync_now();
+    }
+
+    fn reconcile(&self) {
+        self.0.reconcile();
     }
 
     fn pause(&self) {
@@ -102,6 +109,7 @@ pub async fn serve(control: Arc<dyn HostControl>) -> Result<zbus::Connection, Se
 trait Sync1 {
     fn status(&self) -> zbus::Result<HostStatus>;
     fn sync_now(&self) -> zbus::Result<()>;
+    fn reconcile(&self) -> zbus::Result<()>;
     fn pause(&self) -> zbus::Result<()>;
     fn resume(&self) -> zbus::Result<()>;
     fn confirm_deletions(&self, email: &str) -> zbus::Result<()>;
@@ -128,6 +136,10 @@ impl Client {
 
     pub async fn sync_now(&self) -> zbus::Result<()> {
         self.0.sync_now().await
+    }
+
+    pub async fn reconcile(&self) -> zbus::Result<()> {
+        self.0.reconcile().await
     }
 
     pub async fn pause(&self) -> zbus::Result<()> {
@@ -166,6 +178,9 @@ mod tests {
         fn sync_now(&self) {
             self.0.lock().unwrap().push("sync_now");
         }
+        fn reconcile(&self) {
+            self.0.lock().unwrap().push("reconcile");
+        }
         fn pause(&self) {
             self.0.lock().unwrap().push("pause");
         }
@@ -193,7 +208,11 @@ mod tests {
         assert_eq!(client.status().await.unwrap(), recorder.status());
         client.sync_now().await.unwrap();
         client.pause().await.unwrap();
+        client.reconcile().await.unwrap();
         client.resume().await.unwrap();
-        assert_eq!(*recorder.0.lock().unwrap(), ["sync_now", "pause", "resume"]);
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            ["sync_now", "pause", "reconcile", "resume"]
+        );
     }
 }

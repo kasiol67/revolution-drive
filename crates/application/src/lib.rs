@@ -3,6 +3,7 @@
 
 pub mod background;
 mod error;
+pub mod mass_changes;
 pub mod ports;
 pub mod streaming;
 mod tokens;

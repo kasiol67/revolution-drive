@@ -3,21 +3,22 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use revolution_drive_domain::local_name::is_ignored;
+use revolution_drive_domain::local_name::TemporaryFiles;
 
 use super::remote::Root;
 use crate::AppError;
 use crate::ports::{LocalFileSystem, LocalMetadata};
 
 /// Everything under each root (roots included), keyed by path relative to the
-/// account folder. Ignored names, and whatever is inside ignored folders, are
-/// left out. A missing root just contributes nothing.
+/// account folder. Retain regular files for move detection even if filtered.
+/// Never descend into protected or ignored directories.
 pub(super) fn scan<F: LocalFileSystem>(
     fs: &F,
     account_dir: &Path,
     roots: &[Root],
 ) -> Result<BTreeMap<PathBuf, LocalMetadata>, AppError> {
     let mut found = BTreeMap::new();
+    let policy = TemporaryFiles::default();
     for root in roots {
         let Some(meta) = fs
             .metadata(&account_dir.join(&root.path))
@@ -35,11 +36,10 @@ pub(super) fn scan<F: LocalFileSystem>(
                 .list_dir(&account_dir.join(&dir))
                 .map_err(AppError::Storage)?
             {
-                if is_ignored(&entry.name) {
-                    continue;
-                }
+                // Keep the directory inode as evidence of a rename. Do not
+                // enter an excluded directory or inspect any of its children.
                 let path = dir.join(&entry.name);
-                if entry.metadata.is_dir {
+                if entry.metadata.is_dir && policy.permits(&entry.name, true) {
                     pending.push(path.clone());
                 }
                 found.insert(path, entry.metadata);

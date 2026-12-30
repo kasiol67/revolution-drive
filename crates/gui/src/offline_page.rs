@@ -6,7 +6,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use revolution_drive_application::use_cases::OfflineItem;
-use revolution_drive_domain::{Account, DriveItemId, ItemKind};
+use revolution_drive_domain::{Account, ItemKind};
 
 use crate::ctx::{Ctx, keep_alive, navigation_page, spawn, wake_host};
 
@@ -176,10 +176,10 @@ impl OfflinePage {
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
-        let (weak, id) = (Rc::downgrade(self), item.item.id.clone());
+        let (weak, row_item) = (Rc::downgrade(self), item.clone());
         remove.connect_clicked(move |_| {
             if let Some(state) = weak.upgrade() {
-                state.remove(&id);
+                state.remove(&row_item);
             }
         });
         row.add_suffix(&remove);
@@ -261,9 +261,9 @@ impl OfflinePage {
         );
     }
 
-    fn remove(self: &Rc<Self>, id: &DriveItemId) {
+    fn remove(self: &Rc<Self>, item: &OfflineItem) {
         let services = self.ctx.services.clone();
-        let (account, id, i18n) = (self.account.clone(), id.clone(), self.ctx.i18n.clone());
+        let (account, item, i18n) = (self.account.clone(), item.clone(), self.ctx.i18n.clone());
         let weak = Rc::downgrade(self);
         spawn(
             async move {
@@ -276,7 +276,8 @@ impl OfflinePage {
                 let cache = revolution_drive_composition::stream::open_cache(&i18n, limit)?;
                 services
                     .offline(&cache)
-                    .remove(&account, &id)
+                    .remove(&account, &item)
+                    .await
                     .map_err(|e| i18n.app_error(&e))?;
                 wake_host().await;
                 Ok::<_, String>(())

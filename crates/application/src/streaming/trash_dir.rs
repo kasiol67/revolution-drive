@@ -59,7 +59,7 @@ where
             (_, Some(_)) => return Some(Err(StreamError::NotPermitted)),
             _ => return None,
         };
-        Some(Ok(self.add_local(dir, name, Content::Local(kind))))
+        Some(self.add_local(dir, name, Content::Local(kind)))
     }
 
     /// A `.trashinfo` description, held in memory, or an empty placeholder
@@ -71,51 +71,62 @@ where
         name: &str,
     ) -> Option<Result<Entry, StreamError>> {
         match self.local_dir(dir)? {
-            LocalDir::TrashInfo | LocalDir::TrashFiles => Some(Ok(self.add_local(
-                dir,
-                name,
-                Content::TrashInfo(Vec::new()),
-            ))),
+            LocalDir::TrashInfo | LocalDir::TrashFiles => {
+                Some(self.add_local(dir, name, Content::TrashInfo(Vec::new())))
+            }
             _ => Some(Err(StreamError::NotPermitted)),
         }
     }
 
     /// Writes into a `.trashinfo`; `None` if the node is not one.
-    pub(super) fn write_local(&self, node: NodeId, offset: u64, data: &[u8]) -> Option<u32> {
+    pub(super) fn write_local(
+        &self,
+        node: NodeId,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Option<u32>, StreamError> {
+        let _admission;
         let mut table = self.state.table();
         let Some(Content::TrashInfo(bytes)) = table.nodes.get_mut(&node).map(|n| &mut n.content)
         else {
-            return None;
+            return Ok(None);
         };
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if bytes.len() < start + data.len() {
-            bytes.resize(start + data.len(), 0);
+        _admission = self.admit_effect()?;
+        let start = usize::try_from(offset).map_err(|_| StreamError::NotPermitted)?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(StreamError::NotPermitted)?;
+        if bytes.len() < end {
+            bytes.resize(end, 0);
         }
-        bytes[start..start + data.len()].copy_from_slice(data);
-        Some(u32::try_from(data.len()).unwrap_or(u32::MAX))
+        bytes[start..end].copy_from_slice(data);
+        Ok(Some(u32::try_from(data.len()).unwrap_or(u32::MAX)))
     }
 
     /// Resizes a `.trashinfo` (`u64::MAX`: leave as is); `false` if the
     /// node is not one.
-    pub(super) fn resize_local(&self, node: NodeId, len: u64) -> bool {
+    pub(super) fn resize_local(&self, node: NodeId, len: u64) -> Result<bool, StreamError> {
+        let _admission;
         let mut table = self.state.table();
         match table.nodes.get_mut(&node).map(|n| &mut n.content) {
             Some(Content::TrashInfo(bytes)) => {
                 if len != u64::MAX {
+                    _admission = self.admit_effect()?;
                     bytes.resize(usize::try_from(len).unwrap_or(usize::MAX), 0);
                 }
-                true
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
     /// Removes an entry of the desktop trash (emptying it, or a deleted
     /// description). Never deletes anything in Drive.
-    pub(super) fn remove_local(&self, dir: NodeId, name: &str) -> bool {
-        let mut table = self.state.table();
+    pub(super) fn remove_local(&self, dir: NodeId, name: &str) -> Result<bool, StreamError> {
+        let mut update = self.begin_view_update()?;
+        let table = &mut *update.table;
         let Some(children) = table.local_children.get_mut(&dir) else {
-            return false;
+            return Ok(false);
         };
         let before = children.len();
         let mut removed = Vec::new();
@@ -132,9 +143,10 @@ where
             if let Some(inner) = table.local_children.remove(&id) {
                 removed.extend(inner.into_iter().map(|(_, id)| id));
             }
+            table.withdrawn.remove(&id);
             table.nodes.remove(&id);
         }
-        found
+        Ok(found)
     }
 
     /// Moving something into the desktop trash's `files/`: to the Drive trash.
@@ -152,6 +164,7 @@ where
             .content(source.attr.id)
             .ok_or(StreamError::NotFound)?;
         let parent = self.folder_of(dir)?;
+        let mut clean_stage = None;
         let (id, is_dir) = match content {
             Content::File { id, .. } | Content::Shortcut { id, .. } => (id, false),
             Content::Folder(id) => (id, true),
@@ -162,11 +175,13 @@ where
                     .staged
                     .get(&key)
                     .map(|s| s.file.target.clone());
-                self.drop_staged(&key)?;
+                self.protect_stage(&key)?;
+                clean_stage = Some(key.clone());
                 match target {
                     Some(StagedTarget::Existing { id, .. }) => (id, false),
                     // Never uploaded: nothing in Drive to trash.
                     _ => {
+                        self.drop_staged(&key)?;
                         self.state.table().invalidate(dir);
                         return Ok(());
                     }
@@ -174,16 +189,61 @@ where
             }
             _ => return Err(StreamError::NotPermitted),
         };
-        self.trash_item(&id, &parent).await?;
-        let mut table = self.state.table();
+        let original = self
+            .state
+            .table()
+            .observed
+            .get(&source.attr.id)
+            .cloned()
+            .ok_or(StreamError::NotPermitted)?;
+        let _retiring = self
+            .trash_item(source.attr.id, &id, &parent, crate::ports::TrashScope::Tree)
+            .await?;
+        if self.drive.journal().is_some_and(|j| j.stop_transfer()) {
+            return Err(StreamError::NotPermitted);
+        }
+        let token = self.tokens.access_token(self.account).await?;
+        let selected = self
+            .drive
+            .trash_entry(&token, &id)
+            .await
+            .map_err(AppError::Drive)?;
+        if selected.item.id != original.id
+            || selected.item.parents != original.parents
+            || selected.item.name != original.name
+            || !crate::ports::same_move_content(&original, &selected.item)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        let mut update = self.begin_view_update()?;
+        if !matches!(
+            update.table.content(trash_files),
+            Some(Content::Local(LocalDir::TrashFiles))
+        ) || update.table.by_key.get(&(dir, id.to_string())) != Some(&source.attr.id)
+            || update.table.withdrawn.get(&source.attr.id) != Some(&original)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        if let Some(key) = clean_stage {
+            if !matches!(update.table.content(source.attr.id), Some(Content::Staged(current)) if current == key)
+            {
+                return Err(StreamError::NotPermitted);
+            }
+            self.discard_stage(&mut update, &key)?;
+        }
+        let table = &mut *update.table;
+        table.invalidate(source.attr.id);
         table.invalidate(dir);
         // Same node: the kernel keeps the moved file's inode under its new name.
         put_local(
-            &mut table,
+            table,
             trash_files,
             new_name,
             source.attr.id,
-            Content::Trashed { id, dir: is_dir },
+            Content::Trashed {
+                selected: Box::new(selected),
+                dir: is_dir,
+            },
         );
         Ok(())
     }
@@ -205,14 +265,40 @@ where
                 .and_then(|c| c.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
                 .and_then(|node| Some((node, table.content(node)?)))
         };
-        let Some((node, Content::Trashed { id, dir: is_dir })) = entry else {
+        let Some((
+            node,
+            Content::Trashed {
+                selected,
+                dir: is_dir,
+            },
+        )) = entry
+        else {
             return Err(StreamError::NotPermitted);
         };
         let new_parent = self.folder_of(new_dir)?;
         let token = self.tokens.access_token(self.account).await?;
+        self.check_folders(&token, &new_parent).await?;
+        let [prior] = selected.item.parents.as_slice() else {
+            return Err(StreamError::NotPermitted);
+        };
+        if prior != &new_parent {
+            self.check_folders(&token, prior).await?;
+        }
+        if !self
+            .policy()?
+            .permits_provider(&selected.item.name, &selected.item.kind)
+            || !self.policy()?.permits_provider(
+                &drive_name(new_name, &selected.item.kind),
+                &selected.item.kind,
+            )
+            || !self.policy()?.permits(new_name, is_dir)
+        {
+            return Err(StreamError::NotPermitted);
+        }
+        let id = selected.item.id.clone();
         let item = self
             .drive
-            .restore(&token, &id)
+            .restore_observed(&token, &self.account.id, &selected)
             .await
             .map_err(AppError::Drive)?;
         let kind = if is_dir {
@@ -225,16 +311,28 @@ where
         let item = if old_parent.as_ref() != Some(&new_parent) || item.name != wanted_name {
             let from = old_parent.unwrap_or_else(|| new_parent.clone());
             self.drive
-                .move_item(&token, &id, &from, &new_parent, &wanted_name)
+                .move_observed(&token, &item, &from, &new_parent, &wanted_name)
                 .await
                 .map_err(AppError::Drive)?
         } else {
             item
         };
-        let mut table = self.state.table();
-        if let Some(children) = table.local_children.get_mut(&dir) {
-            children.retain(|(n, _)| n != name);
+        let mut update = self.begin_view_update()?;
+        let table = &mut *update.table;
+        if !matches!(table.content(node), Some(Content::Trashed { selected: current, .. }) if current == selected)
+            || !matches!(table.content(new_dir), Some(Content::Folder(parent)) if parent == new_parent)
+        {
+            return Err(StreamError::NotPermitted);
         }
+        let children = table
+            .local_children
+            .get_mut(&dir)
+            .ok_or(StreamError::NotFound)?;
+        let slot = children
+            .iter()
+            .position(|(n, id)| n == name && *id == node)
+            .ok_or(StreamError::NotFound)?;
+        children.remove(slot);
         // Same node again, now the restored item.
         if let Some(content) = super::content_of(&item) {
             table.nodes.insert(
@@ -245,6 +343,9 @@ where
                 },
             );
         }
+        table.invalidate(node);
+        table.withdrawn.remove(&node);
+        table.observed.insert(node, item);
         table.by_key.insert((new_dir, id.to_string()), node);
         table.invalidate(new_dir);
         Ok(())
@@ -258,7 +359,8 @@ where
         new_dir: NodeId,
         new_name: &str,
     ) -> Result<(), StreamError> {
-        let mut table = self.state.table();
+        let mut update = self.begin_view_update()?;
+        let table = &mut *update.table;
         let children = table
             .local_children
             .get_mut(&dir)
@@ -274,16 +376,17 @@ where
         Ok(())
     }
 
-    fn add_local(&self, dir: NodeId, name: &str, content: Content) -> Entry {
-        let mut table = self.state.table();
+    fn add_local(&self, dir: NodeId, name: &str, content: Content) -> Result<Entry, StreamError> {
+        let mut update = self.begin_view_update()?;
+        let table = &mut *update.table;
         let id = table.next;
         table.next += 1;
-        put_local(&mut table, dir, name, id, content);
+        put_local(table, dir, name, id, content);
         let attr = table.attr(id).expect("just added");
-        Entry {
+        Ok(Entry {
             name: name.to_owned(),
             attr,
-        }
+        })
     }
 }
 
