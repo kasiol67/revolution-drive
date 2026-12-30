@@ -2,6 +2,8 @@
 
 The first public release includes the full agreed functionality. Internal builds may arrive incrementally on `dev`. Verify each requirement against the Revolution Drive commit under review. Record the test and result for each area, including any gaps. Do not silently drop a feature to meet a milestone. The owner decides when to promote the tested build.
 
+The Mirror implementation of [the safety delay](synchronization.md#waiting-mirror-operations) uses the 30-second default. The release still requires Stream protection, settings and incident review.
+
 ## Acceptance checklist
 
 | Area | Verify before release |

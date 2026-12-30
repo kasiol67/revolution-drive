@@ -28,6 +28,8 @@ The [project instructions](../AGENTS.md) and [test selection procedure](test-sel
 | Privacy | Store original file bytes and archive metadata without application-level encryption. Explain this before opt-in. Existing OAuth and keyring protections remain mandatory. |
 | Compatibility | Use Revolution Drive's own format. Google Drive Sync and Google Drive Sync Timeline have independent formats. No compatibility requirement, import or migration. |
 
+Mirror waits for the safety delay before preparing a displaced copy for a reviewed overwrite. Recheck the reviewed version before publishing that copy. This does not implement archive retention or automatic publication.
+
 Versioning is optional. [Mass change protection](mass-change-protection.md) and [database recovery](sqlite-recovery.md) suspend publication and pruning. Revalidate each pending version after the applicable reviews. Follow [queue and space limits](storage-management.md#pending-versions) before staging. A capacity failure holds the dependent mutation. Crash recovery, protection of unsent edits, account isolation and the Google Drive Trash rule apply even when history is disabled. Local retention must never generate a Google Drive operation.
 
 ## Local application data

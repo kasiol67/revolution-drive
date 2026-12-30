@@ -2286,6 +2286,7 @@ fn recovered_create<'a>(
             item.kind!=super::SyncedKind::Folder || !survey.verified_sources.get(id).is_some_and(|m|m.is_dir && item.local_inode==m.inode && intent.revision==format!("directory/1/{}/{}",m.device,m.inode))
         }else{
             item.kind!=super::SyncedKind::File || intent.revision!=format!("source:{}:{}:{:?}",item.local_inode,item.local_size,item.local_modified)
+            || intent.source.is_some_and(|s| !survey.verified_sources.get(id).is_some_and(|m|!m.is_dir && s==m.into()))
             || intent.digest.as_ref().is_none_or(|d|d.is_empty() || item.remote_md5.as_ref()!=Some(d))
         }
         || intent.path.file_name().and_then(|n|n.to_str())!=Some(name)

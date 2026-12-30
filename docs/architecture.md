@@ -31,6 +31,8 @@ Every package below has the prefix `revolution-drive-`. The [workspace manifest]
 
 ## One Mirror operation
 
+The [coordinator](../crates/application/src/use_cases/sync/mod.rs) gathers one [inventory](../crates/application/src/use_cases/sync/discovery.rs) per account and passes it through [reconciliation](../crates/application/src/use_cases/sync/recovery.rs) and [assessment](../crates/application/src/use_cases/sync/assessment.rs). [Identity](../crates/application/src/use_cases/sync/identity.rs) and [fingerprints](../crates/application/src/use_cases/sync/fingerprint.rs) bind evidence to a source. [History](../crates/application/src/use_cases/sync/history.rs) compares each raw title and parent against the preceding scan separately from the confirmed mapping. The planner and [observation](../crates/application/src/use_cases/sync/observation.rs) share those facts. The latter covers both executable and withheld work. [Counter keys](../crates/application/src/use_cases/sync/protection.rs), [version delays](../crates/application/src/use_cases/sync/delay.rs) and [conflict holds](../crates/application/src/use_cases/sync/conflicts.rs) gate execution independently. Every effect still requires a current check in the executor.
+
 The following trace describes the wired path, conditional on services being available. The [runtime authenticator](../crates/composition/src/profiles.rs) resolves a protected client at authorization and refresh time. Automated tests inject simulated services at the ports.
 
 1. CLI `sync run` with default deletion handling and no email requests `Client::sync_now` if a daemon is present. Otherwise it calls `Services::sync_account` for selected accounts. A running host calls [BackgroundSync::tick](../crates/application/src/background.rs) on relevant events.
@@ -69,6 +71,8 @@ The application module `mass_changes` owns observation identities, categories, r
 ## Approved responsibilities for 0.1.0
 
 The application layer must serialize authorization with [mass change detection](mass-change-protection.md) across Mirror plans, Stream writes, Trash, D-Bus, the host and retries. Check independent pauses before dispatch, continuation, commit and cleanup. The adapters supply stable identities, staged bytes and verified outcomes. GUI and CLI present decisions. A hidden GUI cannot enable writes.
+
+Mirror planners keep their account leases while the coordinator collects available plans. The SQLite adapter seals one observation for all of them before any executor runs. A request for one account restricts dispatch to that account. The application removes waiting steps and dependent paths from this pass. It rebuilds the plan on the next pass. The host uses the earlier of its normal poll, provider deadlines and the nearest pending Mirror delay. No installation lock spans a network wait.
 
 Keep counting independent of the effective protection policy. For [temporary deactivation](mass-change-protection.md#temporary-deactivation-stage-45) the application must validate one installation-wide decision before protected work across processes, including on restart and wake. Keep all other authorization gates independent. This is an approved stage 4.5 requirement, still pending.
 

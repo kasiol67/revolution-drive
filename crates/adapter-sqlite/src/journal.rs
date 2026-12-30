@@ -1,7 +1,7 @@
 //! State transitions use compare-and-set. Unknown outcomes never return to the retry queue.
 use super::{
     SqliteSyncState,
-    mass::{Event, Outcome},
+    mass::{Event, Outcome, ReceiptEffect},
     profile, store_item,
 };
 use revolution_drive_application::ports::{
@@ -19,13 +19,13 @@ fn verified(condition: bool) -> rusqlite::Result<()> {
     }
 }
 
-// Only Mirror updates use this envelope. Keep the v4 table layout and
+// Mirror uploads can carry source evidence. Keep the v4 table layout and
 // segment preimages intact. Never infer an absent source during replay.
 fn revision(intent: &Intent) -> rusqlite::Result<String> {
     if !intent.route.is_empty() {
         verified(
             matches!(intent.action.as_str(), "create" | "mkdir")
-                && intent.source.is_none()
+                && (intent.source.is_none() || intent.action == "create")
                 && intent.route.len() <= 256
                 && intent.route.first() == intent.parent.as_ref()
                 && intent
@@ -41,12 +41,21 @@ fn revision(intent: &Intent) -> rusqlite::Result<String> {
                 .map(DriveItemId::as_str)
                 .collect::<Vec<_>>()
                 .join(","),
-            intent.revision
+            source_revision(intent)?
         ));
     }
+    source_revision(intent)
+}
+
+fn source_revision(intent: &Intent) -> rusqlite::Result<String> {
     if let Some(s) = intent.source {
         verified(
-            intent.action == "update"
+            (intent.action == "update"
+                || (intent.action == "create"
+                    && !intent.route.is_empty()
+                    && intent
+                        .revision
+                        .starts_with(&format!("source:{}:{}:", s.inode, s.size))))
                 && s.inode != 0
                 && !intent.revision.is_empty()
                 && intent.digest.is_some(),
@@ -66,7 +75,7 @@ fn decode(
     String,
     Option<revolution_drive_application::ports::MirrorSource>,
 )> {
-    if action != "update" || !stored.starts_with("mirror-source") {
+    if !matches!(action, "update" | "create") || !stored.starts_with("mirror-source") {
         return Ok((stored, None));
     }
     let mut fields = stored
@@ -86,6 +95,9 @@ fn decode(
     };
     let prior = fields.next().ok_or(Error::InvalidQuery)?;
     verified(source.inode != 0 && !prior.is_empty() && !prior.starts_with("mirror-source"))?;
+    if action == "create" {
+        verified(prior.starts_with(&format!("source:{}:{}:", source.inode, source.size)))?;
+    }
     Ok((prior.to_owned(), Some(source)))
 }
 
@@ -191,6 +203,9 @@ pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Operation> {
         (Vec::new(), original)
     };
     let (revision, source) = decode(&action, original)?;
+    if action == "create" && source.is_some() {
+        verified(!route.is_empty() && row.get::<_, Option<String>>("digest")?.is_some())?;
+    }
     Ok(Operation {
         patch,
         planned,
@@ -392,9 +407,7 @@ fn check_move_receipt(
     mappings: &[Mapping],
 ) -> rusqlite::Result<()> {
     verified(intent.item.as_ref() == Some(result))?;
-    if intent.action == "move-local"
-        && let Some(digest) = &intent.digest
-    {
+    if let Some(digest) = &intent.digest {
         verified(
             !digest.is_empty()
                 && intent.provider_name.is_some()
@@ -443,7 +456,9 @@ fn check_move_scope(
             _ => None,
         })
         .ok_or(Error::InvalidQuery)?;
-    if intent.action == "move-local" && root.kind == super::SyncedKind::GoogleDoc {
+    if matches!(intent.action.as_str(), "move-local" | "move")
+        && root.kind == super::SyncedKind::GoogleDoc
+    {
         if intent.digest.is_some() {
             // Checked replacement publishes a separate, verified inode.
             // Retagging the moved source cannot stand in for that write.
@@ -452,7 +467,7 @@ fn check_move_scope(
             // A path-only step cannot establish a different shortcut baseline.
             let mut expected = root.clone();
             expected.path = intent.path.clone();
-            verified(&expected == next)?;
+            verified(mappings.len() == 1 && &expected == next)?;
         }
     }
     let parent = intent.parent.as_ref();
@@ -698,6 +713,68 @@ pub(super) fn guard_prompt(
     )
 }
 
+// Only a verified move of a whole mapped folder can carry the unresolved
+// local copy. No file operation can use this exception. Recheck the same
+// proof for dispatch and for the atomic mapping and conflict transition.
+fn carried_conflicts(
+    c: &Connection,
+    intent: &Intent,
+    holds: &[ConflictHold],
+) -> rusqlite::Result<Vec<(usize, String)>> {
+    let mut carried = Vec::new();
+    if holds.is_empty() || !matches!(intent.action.as_str(), "move" | "move-local") {
+        return Ok(carried);
+    }
+    let Some(id) = &intent.item else {
+        return Ok(carried);
+    };
+    let saved = |key: &DriveItemId| {
+        c.query_row(
+            "SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",
+            params![intent.account.as_str(), key.as_str()],
+            super::row_to_item,
+        )
+        .optional()
+    };
+    let Some(root) = saved(id)? else {
+        return Ok(carried);
+    };
+    if root.kind != super::SyncedKind::Folder
+        || root.local_inode == 0
+        || root.revision() != intent.revision
+    {
+        return Ok(carried);
+    }
+    for (index, h) in holds.iter().enumerate() {
+        let Some(child) = h.item.as_ref() else {
+            continue;
+        };
+        let Some(row) = saved(child)? else { continue };
+        let Ok(suffix) = row.path.strip_prefix(&root.path) else {
+            continue;
+        };
+        if suffix.as_os_str().is_empty() {
+            continue;
+        }
+        let physical = if intent.action == "move" {
+            intent.path.join(suffix)
+        } else {
+            row.path.clone()
+        };
+        let digest = h.digest.as_ref().ok_or(Error::InvalidQuery)?;
+        let revision = format!("inode={}:digest={digest}:carry:{}", h.inode, row.revision());
+        verified(row.kind==super::SyncedKind::File && row.selection==root.selection
+            && h.reason=="remote-deletion" && h.inode!=0 && h.inode==row.local_inode && h.path==physical
+            && holds.iter().filter(|other|other.item==h.item).count()==1
+            && !c.prepare_cached("SELECT 1 FROM synced_items WHERE account_id=? AND local_inode=? AND item_id!=?")?
+                .exists(params![intent.account.as_str(),h.inode as i64,child.as_str()])?
+            && c.prepare_cached("SELECT 1 FROM conflicts WHERE account_id=? AND item_id=? AND path=? AND reason='remote-deletion' AND revision=? AND decision IS NULL")?
+                .exists(params![intent.account.as_str(),child.as_str(),h.path.to_str(),revision])?)?;
+        carried.push((index, revision));
+    }
+    Ok(carried)
+}
+
 fn allow_operation(c: &Connection, intent: &Intent) -> rusqlite::Result<()> {
     if intent.action == "remove-local" {
         guard_prompt(
@@ -706,7 +783,10 @@ fn allow_operation(c: &Connection, intent: &Intent) -> rusqlite::Result<()> {
             intent.item.as_ref().ok_or(Error::InvalidQuery)?,
         )?;
     }
-    let holds = unresolved_rows(c, &intent.account)?;
+    let mut holds = unresolved_rows(c, &intent.account)?;
+    for (index, _) in carried_conflicts(c, intent, &holds)?.into_iter().rev() {
+        holds.remove(index);
+    }
     let members = tree(intent)?;
     verified(!holds.iter().any(|h| {
         h.item
@@ -999,7 +1079,6 @@ impl SqliteSyncState {
         let queued = std::cell::OnceCell::new();
         let event = binding.map(|(drive, plan)| Event::Link(&queued, drive, plan));
         self.publish_checked(false,false,event,None,|c,_|{
-            allow_operation(c,&intent)?;
             let item=intent.item.as_ref().map(DriveItemId::as_str);
             let replacement=intent.replacement.as_ref().map(DriveItemId::as_str);
             let parent=intent.parent.as_ref().map(DriveItemId::as_str);
@@ -1029,10 +1108,19 @@ impl SqliteSyncState {
                     verified(saved.revision()==old.intent.revision && source.inode!=0 && saved.local_inode==source.inode)?;
                     proposed.source=None;
                 }
+                // Keep the original operation and its exact legacy revision.
+                // A later scan cannot bind a device retroactively.
+                if old.intent.action=="create" && old.intent.source.is_none() {
+                    proposed.source=None;
+                }
                 verified(old.intent==proposed && matches!(old.phase.as_str(),"retry"|"queued"))?;
+                // Check collisions with the exact existing operation. Checking
+                // the new encoding against its legacy self rejects the retry.
+                allow_operation(c,&proposed)?;
                 queued.set(old.id.clone()).map_err(|_|Error::InvalidQuery)?;
                 return Ok(old)
             }
+            allow_operation(c,&intent)?;
             c.execute("INSERT INTO operations(operation_id,account_id,drive_id,item_id,parent_id,intent,path,revision,stage,digest,version_id,replacement_id,provider_name,phase)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'queued')",
                 params![id,account,intent.drive,item,parent,intent.action,path,revision(&intent)?,intent.stage,intent.digest,intent.version,replacement,intent.provider_name])?;
@@ -1050,7 +1138,8 @@ impl SqliteSyncState {
         local: Option<&revolution_drive_application::ports::LocalMetadata>,
         provider: Option<&revolution_drive_domain::DriveItem>,
     ) -> Result<(), PortError> {
-        self.publish_checked(false,false,Some(Event::Result(op,result,mappings,local,provider)),None,|c,addition|{
+        let effect = std::cell::Cell::new(ReceiptEffect::Replay);
+        self.publish_checked(false,false,Some(Event::Result(op,result,mappings,local,provider,&effect)),None,|c,addition|{
             let actual=lookup(c,op)?;
             let account=&op.intent.account;
             verified(!result.as_str().is_empty() && op.intent.item.as_ref().or(op.planned.as_ref()).is_none_or(|id|id==result))?;
@@ -1061,7 +1150,35 @@ impl SqliteSyncState {
             }
             verified((actual.phase=="sending" && actual.attempts==op.attempts+1)
               || (actual.phase=="uncertain" && actual==*op))?;
+            // The first receipt for a routed Mirror creation must install
+            // this result in the selection authorized by the original route.
+            if !actual.intent.route.is_empty() && matches!(actual.intent.action.as_str(),"create"|"mkdir"){
+                verified(actual.planned.as_ref()==Some(result)
+                    && matches!(mappings,[Mapping::Save(row)] if Some(&row.selection)==actual.intent.route.last()
+                        && row.path==actual.intent.path && row.local_inode!=0
+                        && matches!((actual.intent.action.as_str(),row.kind),
+                            ("create",super::SyncedKind::File)|("mkdir",super::SyncedKind::Folder))))?;
+            }
+            if actual.intent.action=="create" && !actual.intent.route.is_empty() {
+                verified(matches!(mappings,[Mapping::Save(row)] if local.is_some_and(|m|actual.intent.matches_creation_mapping(m,row))))?;
+            }
             let original=receipt_baseline(c,op,&actual,result,mappings)?;
+            effect.set(ReceiptEffect::First);
+            if moving {
+                let holds=unresolved_rows(c,account)?;
+                for (index,prior) in carried_conflicts(c,&actual.intent,&holds)?{
+                    let hold=&holds[index];
+                    let child=hold.item.as_ref().ok_or(Error::InvalidQuery)?;
+                    let next=mappings.iter().find_map(|m|match m{
+                        Mapping::Save(item) if &item.id==child=>Some(item),
+                        _=>None,
+                    }).ok_or(Error::InvalidQuery)?;
+                    let digest=hold.digest.as_ref().ok_or(Error::InvalidQuery)?;
+                    let revision=format!("inode={}:digest={digest}:{}",hold.inode,next.revision());
+                    verified(c.execute("UPDATE conflicts SET path=?5,revision=?6 WHERE account_id=?1 AND item_id=?2 AND path=?3 AND revision=?4 AND reason='remote-deletion' AND decision IS NULL",
+                        params![account.as_str(),child.as_str(),hold.path.to_str(),prior,next.path.to_str(),revision])?==1)?;
+                }
+            }
             for mapping in mappings{
                 match mapping {
                     Mapping::Save(item)=>{
@@ -1102,6 +1219,11 @@ impl SqliteSyncState {
                         _=>false,
                     }
             }){
+                // Only this first validated receipt can end an absence.
+                // Replaying it must not clear a later removal of the same ID.
+                if matches!(op.intent.action.as_str(),"download"|"mkdir-local"){
+                    effect.set(ReceiptEffect::Restored);
+                }
                 retire_prompt(c,account,result,&prior,&op.intent.revision)?;
             }
             if matches!(op.intent.action.as_str(),"download"|"update"){
@@ -1113,7 +1235,7 @@ impl SqliteSyncState {
                 verified(c.execute("UPDATE upload_budget SET terminal=1,reason='confirmed' WHERE operation_id=?1",[&op.id])?==1)?;
             }
             verified(c.execute("UPDATE operations SET phase='confirmed',result_id=?2 WHERE operation_id=?1",params![op.id,result.as_str()])?==1)?;
-            *addition=revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(&actual.intent,result,local).map_err(|_|Error::InvalidQuery)?;
+            *addition=revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(&actual.intent,result,local,mappings).map_err(|_|Error::InvalidQuery)?;
             Ok(())
         })
     }
@@ -1456,13 +1578,19 @@ impl Journal for SqliteSyncState {
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError> {
         self.with(|c| unresolved_rows(c, account))
     }
+    fn mirror_titles(
+        &self,
+        account: &AccountId,
+    ) -> Result<revolution_drive_application::mass_changes::MirrorTitles, PortError> {
+        self.observed_titles(account).map_err(PortError::new)
+    }
     fn shortcut_titles(&self, account: &AccountId) -> Result<ShortcutTitles, PortError> {
         self.with(|c| {
             let mut query = c.prepare(
                 "SELECT DISTINCT o.drive_id, o.item_id, o.digest, o.provider_name
                  FROM operations o JOIN synced_items s
                    ON s.account_id=o.account_id AND s.item_id=o.item_id AND s.remote_md5=o.digest
-                 WHERE o.account_id=?1 AND o.phase='confirmed' AND o.intent IN ('download','move-local')
+                 WHERE o.account_id=?1 AND o.phase='confirmed' AND o.intent IN ('download','move-local','move')
                    AND o.result_id=o.item_id AND s.kind='google_doc' AND o.digest!=''
                    AND o.provider_name IS NOT NULL",
             )?;
@@ -1495,6 +1623,30 @@ impl Journal for SqliteSyncState {
         )],
     ) -> Result<(), PortError> {
         self.observe_at(account, changes, None)
+    }
+    fn initial_population(&self, account: &AccountId) -> Result<bool, PortError> {
+        if !self.lease.record(false).map_err(PortError::new)?.fresh {
+            return Ok(false);
+        }
+        self.with(|c| {
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM operations WHERE account_id=?1
+            UNION ALL SELECT 1 FROM cursors WHERE account_id=?1
+            UNION ALL SELECT 1 FROM synced_items WHERE account_id=?1
+            UNION ALL SELECT 1 FROM conflicts WHERE account_id=?1)",
+                [account.as_str()],
+                |r| r.get(0),
+            )
+        })
+    }
+    fn observe_mirror(
+        &self,
+        batches: &[&revolution_drive_application::mass_changes::MirrorBatch],
+    ) -> Result<Vec<revolution_drive_application::mass_changes::Waiting>, PortError> {
+        self.mirror_scan(batches)
+    }
+    fn mirror_wait(&self, account: &AccountId) -> Result<Option<std::time::Duration>, PortError> {
+        self.remaining_delay(account).map_err(PortError::new)
     }
     fn check(&self) -> Result<(), PortError> {
         self.check_dispatch()
@@ -1554,7 +1706,8 @@ impl Journal for SqliteSyncState {
         self.outcome(op, Outcome::Cancelled, |c| {
             let actual = lookup(c, op)?;
             verified(
-                actual.intent.action == "remove-local"
+                matches!(actual.intent.action.as_str(), "remove-local" | "move-local")
+                    && actual.intent == op.intent
                     && actual.attempts == op.attempts + 1
                     && actual.phase == "sending",
             )?;
@@ -1566,6 +1719,30 @@ impl Journal for SqliteSyncState {
             )
         })
     }
+    fn refused_request(&self, op: &Operation, refusal: &PortError) -> Result<(), PortError> {
+        if !refusal.mutation_refused() {
+            return Err(PortError::isolation());
+        }
+        self.outcome(op, Outcome::Cancelled, |c| {
+            let actual = lookup(c, op)?;
+            verified(
+                (matches!(actual.intent.action.as_str(), "move" | "trash")
+                    || actual.intent.action == "download"
+                        && op.phase == "queued"
+                        && op.attempts == 0)
+                    && actual.intent == op.intent
+                    && actual.attempts == op.attempts + 1
+                    && actual.phase == "sending",
+            )?;
+            verified(
+                c.execute(
+                    "UPDATE operations SET phase='preserved' WHERE operation_id=?1",
+                    [&op.id],
+                )? == 1,
+            )
+        })
+    }
+
     fn uncertain(&self, op: &Operation) -> Result<(), PortError> {
         if op.budgeted() {
             return self.upload_failed(op, PortError::isolation().upload_failure());
@@ -1674,6 +1851,14 @@ impl Journal for SqliteSyncState {
         revision: &str,
     ) -> Result<(), PortError> {
         self.change(|c|{
+            if reason=="remote-deletion" && let Some(id)=item
+                && let Some((prefix,source))=revision.split_once(":carry:")
+                && let Some(saved)=c.query_row("SELECT * FROM synced_items WHERE account_id=?1 AND item_id=?2",params![account.as_str(),id.as_str()],super::row_to_item).optional()?
+                && saved.path!=path && saved.revision()==source
+            {
+                c.execute("UPDATE conflicts SET path=?5,revision=?6 WHERE account_id=?1 AND item_id=?2 AND path=?3 AND revision=?4 AND reason='remote-deletion' AND decision IS NULL",
+                    params![account.as_str(),id.as_str(),saved.path.to_str(),format!("{prefix}:{source}"),path.to_str(),revision])?;
+            }
             c.execute("INSERT INTO conflicts(account_id,item_id,path,reason,revision) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(account_id,item_id,path,reason) WHERE decision IS NULL DO UPDATE SET revision=excluded.revision WHERE revision!=excluded.revision",
             params![account.as_str(),item.map_or("",DriveItemId::as_str),path.to_str().ok_or(Error::InvalidQuery)?,reason,revision])?;
@@ -2769,6 +2954,7 @@ fn mirror_source_envelopes_fail_closed() {
         "mirror-source/1/3/04/2/r",
     ] {
         assert!(decode("update", malformed.into()).is_err());
+        assert!(decode("create", malformed.into()).is_err());
     }
     assert_eq!(
         decode("update", "legacy".into()).unwrap(),
@@ -2777,4 +2963,15 @@ fn mirror_source_envelopes_fail_closed() {
     let (prior, source) = decode("update", "mirror-source/1/5/6/0/old/path".into()).unwrap();
     assert_eq!(prior, "old/path");
     assert_eq!(source.unwrap().inode, 6);
+    let prior = "source:6:8:old";
+    assert_eq!(
+        decode("create", prior.into()).unwrap(),
+        (prior.into(), None)
+    );
+    for raw in ["mirror-source/1/5/7/8/", "mirror-source/1/5/6/9/"] {
+        assert!(decode("create", format!("{raw}{prior}")).is_err());
+    }
+    let (original, source) = decode("create", format!("mirror-source/1/5/6/8/{prior}")).unwrap();
+    assert_eq!(original, prior);
+    assert_eq!(source.unwrap().device, 5);
 }

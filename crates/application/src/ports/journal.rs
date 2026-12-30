@@ -106,6 +106,35 @@ impl Intent {
                 .map_or(now.inode == saved.local_inode, |bound| bound == now.into())
     }
 
+    /// Only a creation with a recorded device may identify an unconfirmed
+    /// provider echo with an already counted physical file.
+    pub fn matches_creation(&self, now: &super::LocalMetadata) -> bool {
+        self.action == "create"
+            && !now.is_dir
+            && self.local_source() == Some(now.inode)
+            && self.source == Some(now.into())
+    }
+
+    /// Reopening a retry budget or acknowledging a write requires the
+    /// exact queued revision, even though a touch adds no detector event.
+    pub fn matches_creation_revision(&self, now: &super::LocalMetadata) -> bool {
+        self.action == "create"
+            && !now.is_dir
+            && now.inode != 0
+            && self.source.is_none_or(|s| s == now.into())
+            && self.revision == format!("source:{}:{}:{:?}", now.inode, now.size, now.modified)
+    }
+    /// A late result must describe the same mapping as an ordinary receipt.
+    pub fn matches_creation_mapping(&self, now: &super::LocalMetadata, next: &SyncedItem) -> bool {
+        self.matches_creation_revision(now)
+            && next.kind == super::SyncedKind::File
+            && self.route.last() == Some(&next.selection)
+            && self.path == next.path
+            && self.digest == next.remote_md5
+            && now.inode == next.local_inode
+            && now.size == next.local_size
+            && now.modified == next.local_modified
+    }
     pub fn local_source(&self) -> Option<u64> {
         self.revision
             .strip_prefix("source:")?
@@ -299,9 +328,22 @@ pub trait Journal: Send + Sync {
     }
 
     fn unresolved(&self, account: &AccountId) -> Result<Vec<ConflictHold>, PortError>;
+    fn mirror_titles(
+        &self,
+        account: &AccountId,
+    ) -> Result<crate::mass_changes::MirrorTitles, PortError>;
     fn shortcut_titles(&self, account: &AccountId) -> Result<ShortcutTitles, PortError>;
     fn observe(&self, account: &AccountId, changes: &[(MassFile, Change)])
     -> Result<(), PortError>;
+    /// Require positive evidence that this account has no synchronization history.
+    fn initial_population(&self, account: &AccountId) -> Result<bool, PortError>;
+    /// Evaluate every available Mirror plan at one instant before dispatch.
+    fn observe_mirror(
+        &self,
+        batches: &[&crate::mass_changes::MirrorBatch],
+    ) -> Result<Vec<crate::mass_changes::Waiting>, PortError>;
+    /// Remaining delay of the nearest step that was held on the last scan.
+    fn mirror_wait(&self, account: &AccountId) -> Result<Option<std::time::Duration>, PortError>;
     /// Confirmation and removal of a Stream stage use different stores.
     fn completed_stage(
         &self,
@@ -326,6 +368,9 @@ pub trait Journal: Send + Sync {
     fn dispatch(&self, operation: &Operation) -> Result<(), PortError>;
     /// The local filesystem positively reported that the entry was kept intact.
     fn preserved(&self, op: &Operation) -> Result<(), PortError>;
+    /// A final Mirror guard rejected a provider request or local publication
+    /// before the mutation began. It cannot settle an earlier possible effect.
+    fn refused_request(&self, operation: &Operation, refusal: &PortError) -> Result<(), PortError>;
     fn uncertain(&self, operation: &Operation) -> Result<(), PortError>;
     /// Only for a proven pre-dispatch failure.
     fn defer(&self, operation: &Operation) -> Result<(), PortError>;

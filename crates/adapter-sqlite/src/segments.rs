@@ -820,10 +820,45 @@ pub(super) fn start(c: &Connection, root: &Path, p: &mut Installation) -> Result
         *p = checked;
         backup::migration_complete(&saved, &p.id)?;
     }
+    // Finish recovered Mirror receipts before the existing attestation.
+    // Even the final slot in a full journal suffices for activation.
+    for id in recovered_creations(root, p)? {
+        super::mass::recovered_creation(root, p, c, &id)?;
+    }
     points::activate(p, profile::now()?)?;
     points::attest(root, p.journal.as_ref().unwrap())?;
     storage::json(&marker, p, true)
 }
+/// Only the exact approved activation may still have the preceding
+/// head as its witness. Extract its confirmed creations, never historical
+/// successes from an earlier activation or a previous use of an inode.
+pub(super) fn recovered_creations(root: &Path, p: &Installation) -> Result<Vec<String>> {
+    let b = p.journal.as_ref().ok_or("journal.required")?;
+    if b.cut.group()?.is_none() || points::witness(root, &b.cut)? {
+        return Ok(Vec::new());
+    }
+    points::verify_head(root, b)?;
+    let (steps, branch) = records(root, &p.id, &b.cut, p.generation, true)?;
+    let [activation] = steps.as_slice() else {
+        return Err("journal.activation".into());
+    };
+    if !branch {
+        return Err("journal.activation".into());
+    }
+    let mut ids = Vec::new();
+    for change in &activation.changes {
+        if change.table == 3
+            && let (Some(old), Some(new)) = (&change.before, &change.after)
+            && matches!(field(new, 5), "create" | "mkdir")
+            && field(new, 13) == "confirmed"
+            && matches!(field(old, 13), "uncertain" | "sending")
+        {
+            ids.push(field(new, 0).to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 // Activation has already begun a private, page-limited transaction.
 // Its device lock must survive through the journal and SQLite commit.
 pub(super) struct Activation<'a> {

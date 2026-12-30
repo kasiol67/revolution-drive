@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use revolution_drive_adapter_dbus::{
-    HostControl, HostStatus, STATE_IDLE, STATE_PAUSED, STATE_SYNCING, ServeError,
+    HostControl, HostStatus, STATE_IDLE, STATE_PAUSED, STATE_SYNCING, STATE_WAITING, ServeError,
 };
 use revolution_drive_application::AppError;
 use std::collections::HashSet;
@@ -453,6 +453,8 @@ async fn run(
     let mut incident = false;
     let mut audit_notified = false;
     let mut checked_through = None;
+    let delayed = Mutex::new(HashMap::new());
+    let mut overdue = std::collections::HashSet::new();
     let mut reconcile_only = false;
     let mut force = false;
     let mut confirmed: HashSet<AccountId> = HashSet::new();
@@ -576,6 +578,9 @@ async fn run(
                     let signal = match &event {
                         SyncEvent::UpToDate(a) => Some((a, None)),
                         SyncEvent::Finished(a, Ok(report)) => {
+                            if let Ok(mut counts) = delayed.lock() {
+                                counts.insert(a.id.clone(), report.delayed);
+                            }
                             let saved = services
                                 .local
                                 .state
@@ -684,6 +689,49 @@ async fn run(
                 .mirror_retry_deadlines()
                 .unwrap_or_default(),
         );
+        let mut sleep = Duration::from_secs(interval);
+        let mut mature = Vec::new();
+        if !paused
+            && let Ok(settings) = services.local.get_settings().execute()
+            && let Ok(accounts) = services.local.accounts.list()
+        {
+            use revolution_drive_application::ports::Journal;
+            let mut count = 0;
+            for a in accounts {
+                if settings.mode(&a.id) != SyncMode::Mirror
+                    || settings.selection(&a.id).next().is_none()
+                {
+                    continue;
+                }
+                if let Ok(Some(wait)) = services.local.state.mirror_wait(&a.id) {
+                    // If the deadline elapsed while another transfer ran,
+                    // request one immediate rescan. Do not spin on failure.
+                    if !wait.is_zero() {
+                        overdue.remove(&a.id);
+                        sleep = sleep.min(wait);
+                    } else if !overdue.contains(&a.id) {
+                        mature.push(a.id.clone());
+                        sleep = Duration::ZERO;
+                    }
+                    count += delayed
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get(&a.id).copied())
+                        .unwrap_or(0);
+                } else {
+                    overdue.remove(&a.id);
+                }
+            }
+            if count != 0 {
+                status.send_modify(|s| {
+                    if s.state == STATE_IDLE {
+                        s.state = STATE_WAITING.into();
+                        (s.files_done, s.files_total, s.bytes_done, s.bytes_total) =
+                            (0, count as u64, 0, 0);
+                    }
+                });
+            }
+        }
         // A forced sync requested during the last one runs right away.
         if reconcile_only {
             continue;
@@ -695,7 +743,10 @@ async fn run(
         tokio::select! {
             () = wait_for_alarm(&services.local.state), if !incident=>{},
             _ = audit.signal.changed(), if !audit_notified => {},
-            () = tokio::time::sleep(Duration::from_secs(interval)), if !paused => {}
+            () = tokio::time::sleep(sleep), if !paused => {
+            // Only a completed wakeup consumes the immediate retry.
+            overdue.extend(mature);
+        }
             () = tokio::time::sleep(Duration::from_secs(60).saturating_sub(maintenance.elapsed())), if paused && !audit.failed() && !incident => {}
             Some(()) = local_rx.recv() => {
                 audit.settle(&mut local_rx).await;
@@ -1009,7 +1060,8 @@ fn on_event(
                 [("email", account.email.to_string().into())],
             ));
         }
-        SyncEvent::Progress(_, p) => status.send_modify(|s| {
+        SyncEvent::Progress(account, p) => status.send_modify(|s| {
+            s.account = account.email.to_string();
             s.files_done = p.files_done as u64;
             s.files_total = p.files_total as u64;
             s.bytes_done = p.bytes_done;
@@ -1135,6 +1187,10 @@ fn file_list(i18n: &Localizer, paths: &[&std::path::Path]) -> String {
 /// `revolution-drive status`.
 pub fn describe(i18n: &Localizer, status: &HostStatus) -> String {
     let line = match status.state.as_str() {
+        STATE_WAITING => i18n.tr_args(
+            "sync-part-delayed",
+            [("count", FluentValue::from(status.files_total))],
+        ),
         STATE_PAUSED => i18n.tr("status-paused"),
         STATE_SYNCING if status.files_total == 0 => i18n.tr_args(
             "status-checking",

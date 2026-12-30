@@ -4,8 +4,11 @@ use thiserror::Error;
 
 /// Failure of an adapter behind a port. Opaque to the application layer.
 #[derive(Debug, Error)]
-#[error(transparent)]
-pub struct PortError(Box<dyn Error + Send + Sync>);
+#[error("{source}")]
+pub struct PortError {
+    source: Box<dyn Error + Send + Sync>,
+    mutation_refused: bool,
+}
 
 /// A capacity check declined an allocation before creating its destination.
 /// Retry only after all dispatch guards have been checked again.
@@ -21,10 +24,10 @@ impl PortError {
         Self::new(Cooldown(seconds))
     }
     pub fn deferred_request(&self) -> bool {
-        self.0.is::<Cooldown>()
+        self.source.is::<Cooldown>()
     }
     pub fn allocation_error(&self) -> Option<std::io::ErrorKind> {
-        match self.0.downcast_ref::<std::io::Error>()?.kind() {
+        match self.source.downcast_ref::<std::io::Error>()?.kind() {
             cause @ (std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => {
                 Some(cause)
             }
@@ -32,16 +35,28 @@ impl PortError {
         }
     }
     pub fn space_deferred(&self) -> bool {
-        self.0.is::<SpaceDeferred>()
+        self.source.is::<SpaceDeferred>()
     }
     pub fn contended(&self) -> bool {
         matches!(
-            self.0.downcast_ref::<std::fs::TryLockError>(),
+            self.source.downcast_ref::<std::fs::TryLockError>(),
             Some(std::fs::TryLockError::WouldBlock)
         )
     }
     pub fn new(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
-        Self(source.into())
+        Self {
+            source: source.into(),
+            mutation_refused: false,
+        }
+    }
+    /// Affirmative evidence for this mutation only. A failed preflight
+    /// read may itself have reached Drive, but the mutation never started.
+    pub fn before_mutation(mut self) -> Self {
+        self.mutation_refused = true;
+        self
+    }
+    pub fn mutation_refused(&self) -> bool {
+        self.mutation_refused
     }
 }
 
@@ -53,7 +68,7 @@ impl PortError {
         Self::new(Revoked)
     }
     pub fn is_revoked(&self) -> bool {
-        self.0.is::<Revoked>()
+        self.source.is::<Revoked>()
     }
 }
 
@@ -65,13 +80,24 @@ impl PortError {
         Self::new(Unavailable)
     }
     pub fn is_locked(&self) -> bool {
-        self.0.is::<Unavailable>()
+        self.source.is::<Unavailable>()
     }
 }
 
 #[derive(Debug, Error)]
 #[error("storage.isolation")]
 struct Isolation;
+
+#[derive(Debug, Error)]
+#[error("storage.isolation")]
+struct RouteChanged;
+
+// Preserve the reason for a refused upload when classifying its retry
+// budget. A changed provider observation requires re-planning before
+// any independent request, even if no session was opened.
+#[derive(Debug, Error)]
+#[error("upload.request")]
+struct Refused(UploadFailure);
 
 #[derive(Debug, Error)]
 #[error("storage.durability")]
@@ -82,7 +108,15 @@ impl PortError {
         Self::new(Isolation)
     }
     pub fn is_isolation(&self) -> bool {
-        self.0.is::<Isolation>()
+        self.source.is::<Isolation>() || self.source.is::<Refused>() || self.is_route_changed()
+    }
+    // A successful live read disproved the planned route. A failed
+    // request still uses the provider retry budget and its deadline.
+    pub(crate) fn route_changed() -> Self {
+        Self::new(RouteChanged)
+    }
+    pub fn is_route_changed(&self) -> bool {
+        self.source.is::<RouteChanged>()
     }
 
     /// The new file is live after rename. Only crash durability is uncertain.
@@ -90,7 +124,7 @@ impl PortError {
         Self::new(Durability)
     }
     pub fn is_committed(&self) -> bool {
-        self.0.is::<Durability>()
+        self.source.is::<Durability>()
     }
 }
 
@@ -106,32 +140,46 @@ pub struct UploadFailure {
 impl PortError {
     /// The provider adapter has not tried to open a session or send content.
     pub fn before_upload(self) -> Self {
-        Self::new(UploadFailure {
+        let failure = UploadFailure {
             before_send: true,
             rejected: true,
             ..self.upload_failure()
-        })
+        };
+        if self.is_isolation() {
+            Self::new(Refused(failure))
+        } else {
+            Self::new(failure)
+        }
     }
     /// A later verification failure cannot erase an earlier possible effect.
-    pub fn after_dispatch(self) -> Self {
+    pub fn after_dispatch(mut self) -> Self {
+        self.mutation_refused = false;
         let f = self.upload_failure();
         if !f.before_send && !f.rejected {
             return self;
         }
-        Self::new(UploadFailure {
+        let failure = UploadFailure {
             before_send: false,
             rejected: false,
             ..f
-        })
+        };
+        if self.is_isolation() {
+            Self::new(Refused(failure))
+        } else {
+            Self::new(failure)
+        }
     }
     pub fn project_limited(self) -> Self {
         Self::new(Project(self.upload_failure()))
     }
     pub fn is_project_limit(&self) -> bool {
-        self.0.is::<Project>()
+        self.source.is::<Project>()
     }
     pub fn upload_failure(&self) -> UploadFailure {
-        if let Some(wait) = self.0.downcast_ref::<Cooldown>() {
+        if let Some(refusal) = self.source.downcast_ref::<Refused>() {
+            return refusal.0;
+        }
+        if let Some(wait) = self.source.downcast_ref::<Cooldown>() {
             return UploadFailure {
                 delay: wait.0,
                 permanent: false,
@@ -139,10 +187,10 @@ impl PortError {
                 rejected: false,
             };
         }
-        if let Some(project) = self.0.downcast_ref::<Project>() {
+        if let Some(project) = self.source.downcast_ref::<Project>() {
             return project.0;
         }
-        self.0
+        self.source
             .downcast_ref::<UploadFailure>()
             .copied()
             .unwrap_or(UploadFailure {

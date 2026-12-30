@@ -411,6 +411,32 @@ fn detects_nested_and_escaped_mountpoints() {
     assert!(contains_mount(Path::new("/mnt/custom/sub"), legacy).unwrap());
 }
 
+fn entries(path: &Path, strict: bool) -> Result<Vec<DirEntry>, PortError> {
+    let mut entries = Vec::new();
+    let parent = directory(path, false).map_err(|e| error(path, e))?;
+    for entry in fs::read_dir(pinned(&parent)).map_err(|e| error(path, e))? {
+        let entry = entry.map_err(|e| error(path, e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            if strict {
+                return Err(PortError::isolation());
+            }
+            continue; // Not valid UTF-8: Drive names cannot represent it.
+        };
+        // Symbolic links are not followed: they could point outside the
+        // synced folder, or loop.
+        let meta = entry.metadata().map_err(|e| error(&entry.path(), e))?;
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+            if strict {
+                return Err(PortError::isolation());
+            }
+            continue;
+        }
+        let metadata = to_metadata(&meta).map_err(|e| error(&entry.path(), e))?;
+        entries.push(DirEntry { name, metadata });
+    }
+    Ok(entries)
+}
+
 impl LocalFileSystem for Filesystem {
     fn inspect_stages(
         &self,
@@ -431,25 +457,11 @@ impl LocalFileSystem for Filesystem {
     type Reader = Reader;
 
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, PortError> {
-        let mut entries = Vec::new();
-        let parent = directory(path, false).map_err(|e| error(path, e))?;
-        for entry in fs::read_dir(pinned(&parent)).map_err(|e| error(path, e))? {
-            let entry = entry.map_err(|e| error(path, e))?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue; // Not valid UTF-8: Drive names cannot represent it.
-            };
-            // Symbolic links are not followed: they could point outside the
-            // synced folder, or loop.
-            let meta = entry.metadata().map_err(|e| error(&entry.path(), e))?;
-            if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
-                continue;
-            }
-            let metadata = to_metadata(&meta).map_err(|e| error(&entry.path(), e))?;
-            entries.push(DirEntry { name, metadata });
-        }
-        Ok(entries)
+        entries(path, false)
     }
-
+    fn move_entries(&self, path: &Path) -> Result<Vec<DirEntry>, PortError> {
+        entries(path, true)
+    }
     async fn open_read(&self, path: &Path) -> Result<Reader, PortError> {
         let file = tokio::fs::File::from_std(open_input(path).map_err(|e| error(path, e))?);
         let meta = file.metadata().await.map_err(PortError::new)?;
@@ -516,11 +528,14 @@ impl LocalFileSystem for Filesystem {
         mut writer: Writer,
         modified: SystemTime,
         journal: Option<&dyn revolution_drive_application::ports::Journal>,
+        refresh: impl std::future::Future<Output = Result<(), PortError>> + Send,
         check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> Result<LocalMetadata, PortError> {
         let staging = journal.map(|j| j.begin_effect()).transpose()?;
         let file = writer.file.take().expect("writer committed twice");
         let partial = writer.partial.clone();
+        let mut entered = false;
+        let mut refusal = None;
         let result = async {
             use tokio::io::AsyncSeekExt;
             scratch_io(|| {
@@ -552,7 +567,10 @@ impl LocalFileSystem for Filesystem {
             }
             let file = file.into_std().await;
             let prepared = initial;
-            let _admission = check().map_err(|_| io::Error::other("local.commit_blocked"))?;
+            let _admission = refresh.await.and_then(|()| check()).map_err(|e| {
+                refusal = Some(e);
+                io::Error::other("local.commit_blocked")
+            })?;
             let final_meta = file.metadata()?;
             let (now, dest) = entry(&writer.target)?;
             let a = now.metadata()?;
@@ -568,12 +586,21 @@ impl LocalFileSystem for Filesystem {
             {
                 return Err(io::Error::other("local.replaced"));
             }
+            // From this point even a failed rename may have taken effect.
+            entered = true;
             writer.publish(&dest)?;
             fs::File::open(pinned(&writer.parent))?.sync_all()?;
             to_metadata(&file.metadata()?)
         }
         .await;
-        result.map_err(|e| error(&writer.target, e))
+        result.map_err(|e| {
+            let error = refusal.unwrap_or_else(|| error(&writer.target, e));
+            if entered {
+                error
+            } else {
+                error.before_mutation()
+            }
+        })
     }
 
     fn cleanup_digest(&self, path: &Path) -> Result<String, PortError> {

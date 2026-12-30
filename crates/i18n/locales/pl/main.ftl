@@ -47,6 +47,7 @@ sync-part-copies = { $count ->
     [few] { $count } kopie z powodu konfliktu
    *[many] { $count } kopii z powodu konfliktu
 }
+sync-part-delayed = Operacje oczekujące na upływ opóźnienia bezpieczeństwa: { $count }
 sync-part-nothing = bez zmian
 sync-conflict-copy = Zmieniono plik na komputerze i na Dysku Google. Twoją wersję zapisano jako { $path }
 conflict-type-clash = Pozostawiono bez zmian, bo plik i folder mają tę samą nazwę
@@ -170,6 +171,7 @@ cli-daemon-started = Revolution Drive działa i sprawdza Dysk Google co { $secs 
 cli-daemon-stopped = Zatrzymano Revolution Drive.
 cli-status-about = Pokaż, co Revolution Drive robi w tle
 cli-status-not-running = Revolution Drive nie działa w tle. Otwórz aplikację lub uruchom „revolution-drive daemon”.
+cli-sync-rerun = Jeśli usługa w tle nie działa, po upływie opóźnienia bezpieczeństwa ponownie uruchom to samo polecenie synchronizacji.
 cli-sync-requested = Wysłano do działającej w tle aplikacji Revolution Drive żądanie natychmiastowej synchronizacji.
 cli-daemon-already-running = Revolution Drive już działa w tle jako aplikacja w zasobniku systemowym lub inny proces „revolution-drive daemon”.
 cli-sync-confirm-deletions = Przenieś do kosza na Dysku Google pliki usunięte z komputera, nawet jeśli jest ich wiele

@@ -23,6 +23,10 @@ struct AtDispatch<'a> {
     state: SqliteSyncState,
     drive: &'a FakeDrive,
     alarm: Option<&'a Path>,
+    edit: Option<&'a Path>,
+    reparent: Option<(&'a str, &'a str)>,
+    download_change: Option<(&'a str, &'a str)>,
+    at_capacity: Option<(&'a Path, &'a Path)>,
 }
 
 // Keep the real SQLite implementation on both sides of the test boundary.
@@ -50,6 +54,19 @@ impl SyncStateStore for AtDispatch<'_> {
 }
 
 impl Journal for AtDispatch<'_> {
+    fn destination_capacity(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<Box<dyn ports::CopyCapacity>, PortError> {
+        if let Some((from, to)) = self.at_capacity
+            && from.exists()
+        {
+            assert!(path == from || path == to);
+            fs::rename(from, to).unwrap();
+        }
+        self.state.destination_capacity(path, bytes)
+    }
     fn begin_download(
         &self,
         attempt: ports::DownloadAttempt<'_>,
@@ -73,6 +90,25 @@ impl Journal for AtDispatch<'_> {
         self.state.bind(op, id)
     }
     fn dispatch(&self, op: &Operation) -> Result<(), PortError> {
+        if let Some((id, content)) = self.download_change {
+            assert_eq!(op.intent.action, "download");
+            assert_eq!(op.intent.item.as_ref().unwrap().as_str(), id);
+            self.state.dispatch(op)?;
+            self.drive.set_content(id, content);
+            return Ok(());
+        }
+        if let Some((id, parent)) = self.reparent {
+            assert_eq!(op.intent.action, "move");
+            self.state.dispatch(op)?;
+            self.drive.move_to(id, parent);
+            return Ok(());
+        }
+        if let Some(edit) = self.edit {
+            assert_eq!(op.intent.action, "move-local");
+            self.state.dispatch(op)?;
+            rewrite_in_place(edit, b"edited");
+            return Ok(());
+        }
         if let Some(root) = self.alarm {
             assert_eq!(op.intent.action, "trash");
             self.state.dispatch(op)?;
@@ -103,16 +139,22 @@ impl Journal for AtDispatch<'_> {
     }
     delegate! {
         fn enqueue(intent: Intent) -> Operation;
+        fn enqueue_observed(intent: Intent,drive:&str,plan:&revolution_drive_application::mass_changes::PlannedChange) -> Operation;
         fn abandoned(op: &Operation) -> ();
         fn due(op: &Operation) -> bool;
         fn verify_upload(op: &Operation) -> ();
         fn upload_failed(op: &Operation, error: ports::UploadFailure) -> ();
         fn reviewed(owner: &AccountId) -> Vec<ports::Reviewed>;
         fn unresolved(owner: &AccountId) -> Vec<ConflictHold>;
+        fn mirror_titles(owner:&AccountId) -> revolution_drive_application::mass_changes::MirrorTitles;
         fn shortcut_titles(owner: &AccountId) -> ports::ShortcutTitles;
         fn observe(owner: &AccountId, changes: &[(revolution_drive_application::ports::MassFile, Change)]) -> ();
+        fn initial_population(account:&AccountId)->bool;
+        fn observe_mirror(batches: &[&revolution_drive_application::mass_changes::MirrorBatch]) -> Vec<revolution_drive_application::mass_changes::Waiting>;
+        fn mirror_wait(owner: &AccountId) -> Option<std::time::Duration>;
         fn pending(owner: &AccountId) -> Vec<Operation>;
         fn preserved(op: &Operation) -> ();
+        fn refused_request(op:&Operation,refusal:&PortError)->();
         fn uncertain(op: &Operation) -> ();
         fn defer(op: &Operation) -> ();
         fn deletion_prompts(owner: &AccountId) -> Vec<DriveItemId>;
@@ -122,6 +164,222 @@ impl Journal for AtDispatch<'_> {
         fn conflict(owner: &AccountId, item: Option<&DriveItemId>, path: &Path, reason: &str, revision: &str) -> ();
         fn check() -> ();
         fn begin_effect() -> Box<dyn Send+Sync>;
+    }
+}
+
+#[tokio::test]
+async fn mirror_download_cannot_switch_between_creation_and_replacement() {
+    private_volume!();
+    use revolution_drive_application::use_cases::Deletions;
+    use std::os::unix::fs::MetadataExt;
+    for restore in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("sample");
+        let ino = fs::metadata(&path).unwrap().ino();
+        let parked = f.tmp.path().join("parked");
+        let mut options = SyncOptions::default();
+        if restore {
+            fs::rename(&path, &parked).unwrap();
+            options.deletions = Deletions::Restore;
+        } else {
+            f.drive.set_content("sample", "next");
+            assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        }
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let (from, to) = if restore {
+            (&parked, &path)
+        } else {
+            (&path, &parked)
+        };
+        let state = AtDispatch {
+            state,
+            drive: &f.drive,
+            alarm: None,
+            edit: None,
+            reparent: None,
+            download_change: None,
+            at_capacity: Some((from, to)),
+        };
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &options, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!((r.downloaded, r.trashed), (0, 0));
+        assert!(!from.exists());
+        assert_eq!(fs::metadata(to).unwrap().ino(), ino);
+        assert_eq!(fs::read(to).unwrap(), b"first");
+        assert!(state.pending(&f.owner.id).unwrap().is_empty());
+        assert!(f.drive.requests().is_empty());
+        at_tick(&f, 61 * SECOND, &[]).await.unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::metadata(to).unwrap().ino(), ino);
+    }
+}
+
+#[tokio::test]
+async fn mirror_last_get_refuses_publication_without_pinning_the_account() {
+    private_volume!();
+    let mut f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.set_content("sample", "first change");
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let state = AtDispatch {
+        state,
+        drive: &f.drive,
+        alarm: None,
+        edit: None,
+        reparent: None,
+        download_change: Some(("sample", "latest bytes")),
+        at_capacity: None,
+    };
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(r.downloaded, 0);
+    assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+    assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+    assert_eq!(f.drive.raw("sample"), b"latest bytes");
+    drop(state);
+    f.drive = f.drive.with_content("docs", "free", "free", "new");
+    assert_eq!(
+        at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap().downloaded,
+        1
+    );
+    f.check("free", "free", b"new");
+    assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+    assert_eq!(at_tick(&f, 60 * SECOND, &[]).await.unwrap().downloaded, 1);
+    f.check("sample", "résumé.txt", b"latest bytes");
+    assert_move_only(&at_tick(&f, 61 * SECOND, &[]).await.unwrap(), 0);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_provider_move_rechecks_both_routes_and_members_after_claim() {
+    private_volume!();
+    for folder in [true, false] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let (from, to, change) = if folder {
+            (
+                f.root.join("Sub"),
+                f.root.join("Renamed"),
+                ("sample", "sub"),
+            )
+        } else {
+            (
+                f.mapped("sample"),
+                f.root.join("Sub/résumé.txt"),
+                ("sub", "root"),
+            )
+        };
+        fs::rename(&from, &to).unwrap();
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let state = AtDispatch {
+            state,
+            drive: &f.drive,
+            edit: None,
+            alarm: None,
+            reparent: Some(change),
+            download_change: None,
+            at_capacity: None,
+        };
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(report.moved_in_drive, 0);
+        assert!(
+            f.drive
+                .find(change.1, if folder { "résumé.txt" } else { "Sub" })
+                .is_some()
+        );
+        assert!(f.drive.requests().is_empty());
+        assert!(
+            state
+                .pending(&f.owner.id)
+                .unwrap()
+                .iter()
+                .all(|op| op.intent.action != "move")
+        );
+        assert!(!from.exists() && to.exists());
+        assert_eq!(f.drive.raw("child"), b"nested");
+    }
+}
+
+#[tokio::test]
+async fn mirror_final_move_grant_recounts_edits_after_the_durable_claim() {
+    private_volume!();
+    for folder in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("child");
+        let prior = f.evidence("child");
+        if folder {
+            f.drive.rename("sub", "Moved");
+        } else {
+            f.drive.rename("child", "latest");
+        }
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 0, 30);
+        let events: Vec<_> = (0..99)
+            .map(|i| {
+                (
+                    ports::MassFile::item("root", &DriveItemId::new(format!("earlier{i}")))
+                        .unwrap(),
+                    Change::Replacement,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &events).unwrap();
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let state = AtDispatch {
+            state,
+            drive: &f.drive,
+            edit: Some(&path),
+            reparent: None,
+            download_change: None,
+            at_capacity: None,
+            alarm: None,
+        };
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await;
+        assert!(r.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert!(!f.root.join("Moved").exists() && !f.root.join("Sub/latest").exists());
+        assert!(f.drive.requests().is_empty());
+        drop(state);
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            Profile::mass_status(&f.tmp.path().join("profile"), None)
+        else {
+            panic!()
+        };
+        assert_eq!(c.by_rule[1], 100);
+        let db = rusqlite::Connection::open_with_flags(
+            f.tmp.path().join("profile/state.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let saved: String = db
+            .query_row(
+                "SELECT path FROM synced_items WHERE account_id=?1 AND item_id=?2",
+                [f.owner.id.as_str(), "child"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(Path::new(&saved), prior.1.path);
+        let phase:String=db.query_row("SELECT phase FROM operations WHERE intent='move-local' ORDER BY rowid DESC LIMIT 1",[],|row|row.get(0)).unwrap();
+        assert_eq!(phase, "preserved");
     }
 }
 
@@ -148,7 +406,11 @@ async fn worker() {
     assert_eq!(settings.load().unwrap().sync_root, dir.join("mirror"));
     let state = AtDispatch {
         alarm: None,
-        state: Profile::open(&dir.join("profile")).unwrap().0,
+        edit: None,
+        reparent: None,
+        download_change: None,
+        at_capacity: None,
+        state: super::immediate(Profile::open(&dir.join("profile")).unwrap().0),
         drive: &f.drive,
     };
     SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &settings, &state)
@@ -2672,6 +2934,10 @@ async fn process_alarm_between_claim_and_effect() {
         state: f.state(),
         drive: &f.drive,
         alarm: Some(&root),
+        edit: None,
+        reparent: None,
+        download_change: None,
+        at_capacity: None,
     };
     let saved = state.items(&f.owner.id).unwrap();
     let peer = f.state();

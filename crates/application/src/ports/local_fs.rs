@@ -110,6 +110,10 @@ pub trait LocalFileSystem: Sync {
     /// Files and directories directly inside `path`. Symbolic links and names
     /// that are not valid UTF-8 are left out: they cannot be synced.
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, PortError>;
+    /// Fail when any entry that would travel with a rename cannot be surveyed.
+    fn move_entries(&self, path: &Path) -> Result<Vec<DirEntry>, PortError> {
+        self.list_dir(path)
+    }
 
     fn open_read(
         &self,
@@ -149,7 +153,19 @@ pub trait LocalFileSystem: Sync {
         modified: SystemTime,
         check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
-        self.finish_write(writer.inner, modified, writer.journal, check)
+        self.publish_refreshed(writer, modified, std::future::ready(Ok(())), check)
+    }
+
+    /// Refresh the provider after the potentially slow scratch read and
+    /// before the synchronous target and admission checks.
+    fn publish_refreshed(
+        &self,
+        writer: StagedWriter<'_, Self::Writer>,
+        modified: SystemTime,
+        refresh: impl std::future::Future<Output = Result<(), PortError>> + Send,
+        check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
+    ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
+        self.finish_write(writer.inner, modified, writer.journal, refresh, check)
     }
 
     /// Moves the written content into place (replacing any file there) and
@@ -170,13 +186,14 @@ pub trait LocalFileSystem: Sync {
         modified: SystemTime,
         check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send {
-        self.finish_write(writer, modified, None, check)
+        self.finish_write(writer, modified, None, std::future::ready(Ok(())), check)
     }
     fn finish_write(
         &self,
         writer: Self::Writer,
         modified: SystemTime,
         journal: Option<&dyn super::Journal>,
+        refresh: impl std::future::Future<Output = Result<(), PortError>> + Send,
         check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> impl Future<Output = Result<LocalMetadata, PortError>> + Send;
 

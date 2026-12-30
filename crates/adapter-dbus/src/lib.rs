@@ -10,6 +10,8 @@ use zbus::zvariant::Type;
 pub const BUS_NAME: &str = "io.github.kasiol67.RevolutionDrive.Sync";
 pub const OBJECT_PATH: &str = "/io/github/kasiol67/RevolutionDrive/Sync";
 
+/// files_total reports the number of deferred Mirror operations.
+pub const STATE_WAITING: &str = "waiting";
 pub const STATE_IDLE: &str = "idle";
 pub const STATE_SYNCING: &str = "syncing";
 pub const STATE_PAUSED: &str = "paused";

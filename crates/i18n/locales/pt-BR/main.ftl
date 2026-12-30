@@ -41,6 +41,7 @@ sync-part-copies = { $count ->
     [one] 1 cópia em conflito
    *[other] { $count } cópias em conflito
 }
+sync-part-delayed = Operações aguardando o fim do atraso de segurança: { $count }
 sync-part-nothing = nada mudou
 sync-conflict-copy = Alterado aqui e no Google Drive; a sua versão foi mantida como { $path }
 conflict-type-clash = Mantido como está: um arquivo e uma pasta têm o mesmo nome
@@ -158,6 +159,7 @@ cli-daemon-started = O Revolution Drive está rodando e verifica o Google Drive 
 cli-daemon-stopped = Revolution Drive encerrado.
 cli-status-about = Mostrar o que o Revolution Drive está fazendo em segundo plano
 cli-status-not-running = O Revolution Drive não está rodando em segundo plano. Abra o aplicativo ou execute "revolution-drive daemon".
+cli-sync-rerun = Se o serviço em segundo plano estiver inativo, execute o mesmo comando de sincronização após o atraso de segurança.
 cli-sync-requested = Pedido enviado ao Revolution Drive em segundo plano para sincronizar agora.
 cli-daemon-already-running = O Revolution Drive já está rodando em segundo plano (o aplicativo na bandeja do sistema, ou outro "revolution-drive daemon").
 cli-sync-confirm-deletions = Enviar para a lixeira do Google Drive os arquivos apagados neste computador, mesmo que sejam muitos

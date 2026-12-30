@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn j7_shared_join_and_dispatch_latch_a_damaged_tip_or_coverage_before_poll() {
         private_volume!();
-        for damage in ["tip", "json", "sqlite3"] {
+        for damage in ["tip", "head", "json", "sqlite3"] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let first = Profile::initialize(root).unwrap().0;
@@ -864,7 +864,9 @@ mod tests {
             let p: Installation = storage::read(&root.join("installation.json")).unwrap();
             let b = p.journal.unwrap();
             let image = b.policy.coverage.unwrap().snapshot;
-            let file = if damage == "tip" {
+            let file = if damage == "head" {
+                root.join("journal-head.json")
+            } else if damage == "tip" {
                 b.cut.path(root).unwrap()
             } else {
                 root.join("backups/technical")
@@ -878,7 +880,7 @@ mod tests {
                 bad[22] ^= 1;
                 fs::write(&file, bad).unwrap();
             }
-            if damage == "tip" {
+            if matches!(damage, "tip" | "head") {
                 assert!(Profile::open(root).is_err());
             } else {
                 assert!(first.check_dispatch().is_err());

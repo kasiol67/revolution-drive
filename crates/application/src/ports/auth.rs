@@ -69,6 +69,8 @@ pub(crate) type StreamRoots = Arc<StreamInventory>;
 
 #[derive(Clone)]
 pub struct AccessToken {
+    mirror_folders: Option<Arc<[revolution_drive_domain::DriveItem]>>,
+    mirror_target: Option<Arc<revolution_drive_domain::DriveItemId>>,
     pub(crate) stream_roots: Option<StreamRoots>,
     pub(crate) owner: Option<revolution_drive_domain::AccountId>,
     pub(super) ids: Arc<tokio::sync::Mutex<super::allocation::Available>>,
@@ -84,6 +86,8 @@ impl AccessToken {
             owner: None,
             ids: Arc::default(),
             stream_roots: None,
+            mirror_folders: None,
+            mirror_target: None,
             secret: Arc::new(Zeroizing::new(token.into())),
             invalidated: Arc::default(),
             rejected: Arc::default(),
@@ -96,6 +100,74 @@ impl AccessToken {
     }
     pub fn owner(&self) -> Option<&revolution_drive_domain::AccountId> {
         self.owner.as_ref()
+    }
+    /// Bind one Mirror request and its retries to this inventory. The
+    /// credential, session and ID allocation remain shared with the caller.
+    pub fn with_mirror_route(&self, folders: Vec<revolution_drive_domain::DriveItem>) -> Self {
+        Self {
+            mirror_folders: Some(folders.into()),
+            ..self.clone()
+        }
+    }
+    pub fn has_mirror_route(&self, route: &[revolution_drive_domain::DriveItemId]) -> bool {
+        !route.is_empty()
+            && self
+                .mirror_folders
+                .as_ref()
+                .is_some_and(|folders| folders.iter().map(|f| &f.id).eq(route.iter()))
+    }
+    /// Bind one observed upload target independently of the parent route.
+    /// This grants no authority to open a session or change the item.
+    pub fn with_mirror_target(mut self, id: &revolution_drive_domain::DriveItemId) -> Self {
+        self.mirror_target = Some(Arc::new(id.clone()));
+        self
+    }
+    /// Only a positive Trash observation of a bound item proves that
+    /// the current Mirror inventory has changed. Missing access cannot.
+    pub fn check_trashed_item(&self, id: &str) -> Result<(), PortError> {
+        if !id.is_empty()
+            && (self
+                .mirror_target
+                .as_ref()
+                .is_some_and(|item| item.as_str() == id)
+                || self
+                    .mirror_folders
+                    .as_ref()
+                    .is_some_and(|folders| folders.iter().any(|folder| folder.id.as_str() == id)))
+        {
+            return Err(PortError::route_changed());
+        }
+        Ok(())
+    }
+    /// A permission GET also observes the folder's current coordinates.
+    /// Include the selection itself even when it is the only route entry.
+    pub fn check_mirror_item(
+        &self,
+        item: &revolution_drive_domain::DriveItem,
+    ) -> Result<(), PortError> {
+        if self.mirror_folders.as_ref().is_some_and(|folders| {
+            folders.iter().any(|f| {
+                f.id == item.id
+                    && (f.name != item.name || f.parents != item.parents || f.kind != item.kind)
+            })
+        }) {
+            return Err(PortError::route_changed());
+        }
+        Ok(())
+    }
+    pub fn check_mirror_folder(
+        &self,
+        id: &revolution_drive_domain::DriveItemId,
+        name: &str,
+    ) -> Result<(), PortError> {
+        if self
+            .mirror_folders
+            .as_ref()
+            .is_some_and(|folders| folders.iter().any(|f| &f.id == id && f.name != name))
+        {
+            return Err(PortError::route_changed());
+        }
+        Ok(())
     }
     pub fn bind_session(&mut self, session: Arc<dyn Session>) {
         self.session = Some(session);

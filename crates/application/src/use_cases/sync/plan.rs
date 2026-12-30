@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use revolution_drive_domain::{DriveItem, DriveItemId, ItemKind};
+use super::fingerprint::{remote_changed, shortcut_refresh};
+use revolution_drive_domain::{DriveItemId, ItemKind};
 
 use super::ConflictReason;
 use super::remote::{Root, Wanted};
@@ -118,6 +119,19 @@ pub(super) enum MissingFiles {
     Restore,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bytes {
+    Edited,
+    Touched,
+    /// The physical bytes agree with the latest comparable observation.
+    /// A checksum gap at that same size and time grants no new rights.
+    Matched,
+    /// Neither current side can establish which changed from the mapping.
+    Diverged {
+        provider_changed: bool,
+    },
+}
+
 pub(super) fn plan(
     mut remote: BTreeMap<DriveItemId, Wanted>,
     roots: &[Root],
@@ -125,10 +139,19 @@ pub(super) fn plan(
     state: &HashMap<DriveItemId, SyncedItem>,
     is_selected: &dyn Fn(&DriveItemId) -> bool,
     missing: MissingFiles,
-    observations: (&HashMap<DriveItemId, PathBuf>, &HashSet<DriveItemId>),
+    observations: (
+        &HashMap<DriveItemId, PathBuf>,
+        &HashMap<DriveItemId, Bytes>,
+        &HashSet<DriveItemId>,
+    ),
 ) -> Plan {
-    let (held_moves, changed) = observations;
-    let mut planner = Planner::default();
+    let (held_moves, bytes, renamed) = observations;
+    // Projection can hide a provider rename. Decide direction and Trash
+    // eligibility from the mapped provider title before rewriting paths.
+    let mut planner = Planner {
+        renamed: renamed.clone(),
+        ..Default::default()
+    };
     let mut base: BTreeMap<DriveItemId, SyncedItem> = BTreeMap::new();
     for item in state.values() {
         // A parent or a narrower root can bring a retained file back into
@@ -211,7 +234,8 @@ pub(super) fn plan(
     for b in base.values().filter(|b| !handled.contains(&b.id)) {
         let r = remote.get(&b.id);
         if ambiguous.contains(&b.id) {
-            planner.keep(
+            planner.keep_for(
+                Some(b.id.clone()),
                 &b.path,
                 if r.is_none() {
                     ConflictReason::RemoteDeletion
@@ -242,7 +266,7 @@ pub(super) fn plan(
                 } else {
                     ConflictReason::LocalVersion
                 };
-                planner.keep(&b.path, reason);
+                planner.keep_for(Some(b.id.clone()), &b.path, reason);
                 for path in unassigned.drain(..) {
                     planner.keep(path, reason);
                 }
@@ -254,7 +278,8 @@ pub(super) fn plan(
             {
                 // An empty scan cannot disprove a rename out of a narrower
                 // selection. Never forget a retained row on absence alone.
-                planner.keep(
+                planner.keep_for(
+                    Some(b.id.clone()),
                     &b.path,
                     if r.is_none() {
                         ConflictReason::RemoteDeletion
@@ -268,7 +293,7 @@ pub(super) fn plan(
                 && b.local_inode != 0
                 && current.is_some_and(|meta| uncertain_destination(b, meta))
             {
-                planner.keep(&b.path, ConflictReason::LocalVersion);
+                planner.keep_for(Some(b.id.clone()), &b.path, ConflictReason::LocalVersion);
                 continue;
             }
             if !local.contains_key(&b.path)
@@ -296,7 +321,7 @@ pub(super) fn plan(
                 local.get(&b.path),
                 alternatives.first(),
                 missing,
-                changed.contains(&b.id),
+                bytes.get(&b.id).copied(),
             );
         }
     }
@@ -442,6 +467,7 @@ pub(super) fn is_aside(path: &Path) -> bool {
 
 #[derive(Default)]
 struct Planner {
+    renamed: HashSet<DriveItemId>,
     folder_clashes: HashMap<DriveItemId, PathBuf>,
     /// Phases, run in this order.
     delete: Vec<Op>,
@@ -481,7 +507,7 @@ impl Planner {
                 if w.path != b.path {
                     // Drive moved it but the local move was not possible.
                     self.folder_clashes.insert(b.id.clone(), b.path.clone());
-                    self.keep(&b.path, ConflictReason::TypeClash);
+                    self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::TypeClash);
                 } else if w.selection != b.selection || b.local_inode == 0 {
                     self.files.push(Op::Record(b.id.clone(), *meta));
                 }
@@ -496,7 +522,7 @@ impl Planner {
                     },
                 ));
             }
-            (Some(_), _) => self.keep(&b.path, ConflictReason::TypeClash),
+            (Some(_), _) => self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::TypeClash),
             (None, None) => self.delete.push(Op::Forget(b.id.clone())),
             // Deleted locally but not trashed (see `trash_deleted_folders`): recreate.
             (None, Some(_)) => self.dirs.push(Op::MakeLocalDir(b.id.clone())),
@@ -510,22 +536,25 @@ impl Planner {
         local: Option<&LocalMetadata>,
         moved_to: Option<&PathBuf>,
         missing: MissingFiles,
-        verified_edit: bool,
+        bytes: Option<Bytes>,
     ) {
         let doc = b.kind == SyncedKind::GoogleDoc;
         let id = || b.id.clone();
         match local {
-            Some(meta) if meta.is_dir => self.keep(&b.path, ConflictReason::TypeClash),
+            Some(meta) if meta.is_dir => {
+                self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::TypeClash)
+            }
             Some(meta) => {
                 self.claimed.insert(b.path.clone());
                 // An editor can preserve both the size and timestamp while
                 // replacing the inode. The executor compares the bytes before
                 // recording the new identity or publishing an edit.
-                let changed_locally =
-                    verified_edit || b.local_inode != meta.inode || !unchanged(b, meta);
+                let changed_locally = bytes == Some(Bytes::Edited)
+                    || b.local_inode != meta.inode
+                    || !unchanged(b, meta);
                 let Some(w) = r else {
                     if changed_locally && !doc {
-                        self.keep(&b.path, ConflictReason::RemoteDeletion);
+                        self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::RemoteDeletion);
                     } else {
                         self.delete.push(Op::RemoveLocal {
                             id: id(),
@@ -536,6 +565,18 @@ impl Planner {
                     return;
                 };
                 let moved = w.path != b.path;
+                // Resolve an unchecksummed mapping only for this file,
+                // after the full inventory was checked for ambiguous moves.
+                if !moved && b.local_inode == meta.inode && b.local_size == meta.size {
+                    match bytes {
+                        Some(Bytes::Matched) => return,
+                        Some(Bytes::Diverged { .. }) => {
+                            self.keep_for(Some(id()), &b.path, ConflictReason::LocalVersion);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let changed_remotely = remote_changed(b, &w.item);
                 if moved {
                     self.claimed.insert(w.path.clone());
@@ -544,7 +585,7 @@ impl Planner {
                     // After exclusion or migration, a path and timestamp cannot
                     // re-establish identity. Adopt only byte-verified matches.
                     if moved {
-                        self.keep(&b.path, ConflictReason::LocalVersion);
+                        self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::LocalVersion);
                     } else {
                         self.files.push(Op::DownloadOrAdopt(id()));
                     }
@@ -553,7 +594,7 @@ impl Planner {
                 if doc {
                     // Editing a generated shortcut never authorizes an overwrite.
                     if changed_locally {
-                        self.keep(&b.path, ConflictReason::LocalVersion);
+                        self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::LocalVersion);
                         return;
                     }
                     if moved {
@@ -563,11 +604,11 @@ impl Planner {
                         });
                         self.free(&b.path);
                     }
-                    if moved || changed_remotely {
+                    if moved || shortcut_refresh(b, &w.item).is_some() {
                         self.files.push(Op::Download(id()));
                     }
                 } else if changed_locally && changed_remotely {
-                    self.keep(&b.path, ConflictReason::LocalVersion);
+                    self.keep_for(Some(b.id.clone()), &b.path, ConflictReason::LocalVersion);
                 } else {
                     if moved {
                         self.moves.push(LocalMove {
@@ -580,14 +621,18 @@ impl Planner {
                     }
                     if changed_remotely {
                         self.files.push(Op::Download(id()));
-                    } else if changed_locally && w.item.capabilities.edit {
+                    } else if changed_locally && w.item.capabilities.edit
+                        || !moved && bytes == Some(Bytes::Touched)
+                    {
+                        // Equal bytes use checked adoption even on a read-only
+                        // item. That branch must never send an update.
                         self.files.push(Op::UploadUpdate {
                             source: *meta,
                             id: id(),
                             path: w.path.clone(),
                         });
                     } else if changed_locally {
-                        self.keep(&w.path, ConflictReason::ReadOnly);
+                        self.keep_for(Some(id()), &w.path, ConflictReason::ReadOnly);
                     } else if !moved && w.selection != b.selection {
                         self.files.push(Op::Record(id(), *meta));
                     }
@@ -602,6 +647,7 @@ impl Planner {
                 }
                 (Some(to), Some(w))
                     if w.path == b.path
+                        && !self.renamed.contains(&b.id)
                         && !remote_changed(b, &w.item)
                         && shortcut_refresh(b, &w.item).is_none() =>
                 {
@@ -631,8 +677,10 @@ impl Planner {
                 // Changed or moved in Drive since: someone still wants it.
                 (None, Some(w))
                     if missing == MissingFiles::Restore
+                        || self.renamed.contains(&b.id)
                         || w.path != b.path
-                        || remote_changed(b, &w.item) =>
+                        || remote_changed(b, &w.item)
+                        || doc && shortcut_refresh(b, &w.item).is_some() =>
                 {
                     self.claimed.insert(w.path.clone());
                     self.files.push(Op::DownloadMissing(id()));
@@ -841,6 +889,17 @@ impl Planner {
                         scanned,
                     },
                 );
+            }
+            // The folder may be held before it gets to its destination.
+            // New files do not yet have a row or a move source from which
+            // to recover the name seen in the physical inventory.
+            for op in &mut self.files {
+                if let Op::Keep {
+                    owner: None, path, ..
+                } = op
+                {
+                    *path = physical(path.clone());
+                }
             }
         }
         // A projected removal must follow the move establishing its parent
@@ -1145,6 +1204,14 @@ fn follow_folder_moves(
                     })
                     .map(|(path, _)| path.clone());
                 if let Some(to) = found {
+                    if planner.renamed.contains(&id) {
+                        // Both sides changed the folder name. The old
+                        // prefix still owns the saved children. Keep both
+                        // trees in conflict without releasing either name.
+                        planner.folder_clashes.insert(id.clone(), to.clone());
+                        planner.keep_for(Some(id.clone()), &b_path, ConflictReason::LocalVersion);
+                        continue;
+                    }
                     planner.dirs.push(Op::MoveRemote {
                         id: id.clone(),
                         to: to.clone(),
@@ -1340,7 +1407,13 @@ fn hold_moved_children(
         if candidates.is_empty() && !identities.contains(&0) {
             continue;
         }
-        planner.keep(&folder, ConflictReason::DeletionUnconfirmed);
+        planner.keep_for(
+            base.values()
+                .find(|row| row.path == folder)
+                .map(|row| row.id.clone()),
+            &folder,
+            ConflictReason::DeletionUnconfirmed,
+        );
         held.extend(
             base.values()
                 .filter(|b| b.path.starts_with(&folder))
@@ -1408,7 +1481,11 @@ fn trash_deleted_folders(
         let untouched = tracked.iter().all(|b| {
             !local.contains_key(&b.path)
                 && remote.get(&b.id).is_some_and(|w| {
-                    w.path == b.path && w.selection == b.selection && !remote_changed(b, &w.item)
+                    w.path == b.path
+                        && w.selection == b.selection
+                        && !remote_changed(b, &w.item)
+                        && !planner.renamed.contains(&b.id)
+                        && shortcut_refresh(b, &w.item).is_none()
                 })
         });
         let added_in_drive = remote.iter().any(|(id, w)| {
@@ -1417,9 +1494,17 @@ fn trash_deleted_folders(
                     .get(id)
                     .is_some_and(|prior| prior.path == w.path && prior.selection == w.selection)
         });
-        if !untouched || added_in_drive || remote_changed(folder, &remote[&folder.id].item) {
+        if !untouched
+            || added_in_drive
+            || planner.renamed.contains(&folder.id)
+            || remote_changed(folder, &remote[&folder.id].item)
+        {
             protected.push(folder.path.clone());
-            planner.keep(&folder.path, ConflictReason::DeletionUnconfirmed);
+            planner.keep_for(
+                Some(folder.id.clone()),
+                &folder.path,
+                ConflictReason::DeletionUnconfirmed,
+            );
             for b in tracked {
                 if !remote.contains_key(&b.id) && !local.contains_key(&b.path) {
                     // Incomplete provider trees never authorize forgetting an identity.
@@ -1448,38 +1533,6 @@ fn trash_deleted_folders(
     handled
 }
 
-pub(super) fn shortcut_digest(name: &str, url: &str) -> String {
-    use md5::{Digest, Md5};
-    use revolution_drive_domain::local_name::google_doc_shortcut;
-    let bytes = google_doc_shortcut(name, url);
-    Md5::digest(bytes.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// A title can change without a new provider timestamp, even when both
-/// titles project to the same numbered, escaped or truncated local name.
-pub(super) fn shortcut_refresh(saved: &SyncedItem, item: &DriveItem) -> Option<String> {
-    let ItemKind::GoogleDoc { url } = &item.kind else {
-        return None;
-    };
-    let digest = shortcut_digest(&item.name, url);
-    (saved.remote_md5.as_ref() != Some(&digest) || remote_changed(saved, item)).then_some(digest)
-}
-
-pub(super) fn remote_changed(synced: &SyncedItem, item: &DriveItem) -> bool {
-    match &item.kind {
-        ItemKind::File { md5: Some(md5), .. } if !md5.is_empty() => {
-            synced.remote_md5.as_ref() != Some(md5)
-        }
-        ItemKind::File { size, .. } => {
-            *size != synced.local_size || synced.remote_modified != item.modified
-        }
-        _ => synced.remote_modified != item.modified,
-    }
-}
-
 fn root_of<'r>(roots: &'r [Root], path: &Path) -> Option<&'r Root> {
     roots
         .iter()
@@ -1505,5 +1558,43 @@ pub(super) fn rename_prefix(local: &mut BTreeMap<PathBuf, LocalMetadata>, from: 
         if let Some(meta) = local.remove(&path) {
             local.insert(replace_prefix(&path, from, to), meta);
         }
+    }
+}
+/// The item an operation acts on, if any.
+pub(super) fn op_item(op: &Op) -> Option<&DriveItemId> {
+    match op {
+        Op::Forget(id)
+        | Op::Trash(id)
+        | Op::MakeLocalDir(id)
+        | Op::Download(id)
+        | Op::DownloadMissing(id)
+        | Op::DownloadOrAdopt(id)
+        | Op::Record(id, _)
+        | Op::RemoveLocal { id, .. }
+        | Op::MoveLocal { id, .. }
+        | Op::MoveRemote { id, .. }
+        | Op::UploadUpdate { id, .. } => Some(id),
+        Op::Keep { owner, .. } => owner.as_ref(),
+        Op::MakeRemoteDir { .. } | Op::UploadNew { .. } => None,
+    }
+}
+
+/// Path an operation is about, for failure reports.
+pub(super) fn op_path(op: &Op, remote: &BTreeMap<DriveItemId, Wanted>) -> Option<PathBuf> {
+    let of = |id: &DriveItemId| remote.get(id).map(|w| w.path.clone());
+    match op {
+        Op::Forget(_) => None,
+        Op::RemoveLocal { path, .. }
+        | Op::MakeRemoteDir { path, .. }
+        | Op::UploadUpdate { path, .. }
+        | Op::UploadNew { path, .. }
+        | Op::Keep { path, .. } => Some(path.clone()),
+        Op::MoveLocal { to, .. } | Op::MoveRemote { to, .. } => Some(to.clone()),
+        Op::Trash(id)
+        | Op::MakeLocalDir(id)
+        | Op::Download(id)
+        | Op::DownloadMissing(id)
+        | Op::DownloadOrAdopt(id)
+        | Op::Record(id, _) => of(id),
     }
 }

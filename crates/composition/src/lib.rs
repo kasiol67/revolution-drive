@@ -515,6 +515,7 @@ impl Services {
             &self.local.settings,
             &self.local.state,
         )
+        .with_accounts(&self.local.accounts)
     }
 }
 

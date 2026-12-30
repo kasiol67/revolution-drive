@@ -39,19 +39,20 @@ impl Change {
         Self::names(from.as_bytes(), to.as_bytes())
     }
 
-    fn names(from: &[u8], to: &[u8]) -> Self {
-        fn extension(name: &[u8]) -> Option<&[u8]> {
-            // A leading dot alone does not start a suffix. A second dot
-            // can be the separator, even immediately after the first.
-            if name == b".." {
-                return None;
-            }
-            let dot = name.iter().rposition(|b| *b == b'.')?;
-            (dot != 0).then_some(&name[dot + 1..])
+    pub(crate) fn extension(name: &[u8]) -> Option<&[u8]> {
+        // A leading dot alone does not start a suffix. A second dot
+        // can be the separator, even immediately after the first.
+        if name == b".." {
+            return None;
         }
+        let dot = name.iter().rposition(|b| *b == b'.')?;
+        (dot != 0).then_some(&name[dot + 1..])
+    }
+
+    fn names(from: &[u8], to: &[u8]) -> Self {
         if from == to {
             Self::Move
-        } else if extension(from) != extension(to) {
+        } else if Self::extension(from) != Self::extension(to) {
             Self::Extension
         } else {
             Self::Rename
@@ -68,6 +69,9 @@ impl Change {
 #[derive(Clone)]
 pub struct MassFile {
     fingerprint: [u8; 32],
+    // Only the rolling counter follows the local creation. Membership,
+    // equality, operation proof and reconciliation retain the Drive ID.
+    creation: Option<[u8; 32]>,
     pub drive: String,
     pub namespace: String,
     pub identity: String,
@@ -77,6 +81,9 @@ pub struct MassFile {
     /// Immediate containing folder, using a provider identity across clients.
     pub folder: Option<String>,
     pub plan: Option<std::sync::Arc<PlannedChange>>,
+    /// First observation of one member on one side, independent of grouping
+    /// and conflict decisions. Never a dispatch or receipt identity.
+    pub material: Option<[u8; 32]>,
 }
 
 impl PartialEq for MassFile {
@@ -191,6 +198,16 @@ impl PlannedChange {
 }
 
 impl MassFile {
+    /// An unpaired file is added once. A later change of name, bytes,
+    /// location or checksum availability must not refresh its addition.
+    pub fn pending_addition(tag: &str) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"mirror-addition-v1")
+            .chain_update(tag)
+            .finalize()
+            .into()
+    }
+
     fn new(drive: &str, domain: &str, parts: &[&str]) -> Result<Self, PortError> {
         if drive.is_empty() || parts.iter().any(|part| part.is_empty()) {
             return Err(PortError::isolation());
@@ -202,6 +219,7 @@ impl MassFile {
         }
         Ok(Self {
             fingerprint: digest.finalize().into(),
+            creation: None,
             drive: drive.into(),
             namespace: domain.into(),
             identity: parts.join(":"),
@@ -209,6 +227,7 @@ impl MassFile {
             provider: None,
             folder: None,
             plan: None,
+            material: None,
         })
     }
     pub fn item(drive: &str, id: &DriveItemId) -> Result<Self, PortError> {
@@ -226,9 +245,13 @@ impl MassFile {
     pub(crate) fn copy(drive: &str, id: &DriveItemId, evidence: &str) -> Result<Self, PortError> {
         Self::new(drive, "review-copy", &[id.as_str(), evidence])
     }
+    pub(crate) fn count_creation(&mut self, device: u64, inode: u64) -> Result<(), PortError> {
+        self.creation = Some(Self::local(&self.drive, device, inode)?.fingerprint);
+        Ok(())
+    }
     pub fn tag(&self, owner: &AccountId) -> String {
         let hash = Sha256::new()
-            .chain_update(self.fingerprint)
+            .chain_update(self.creation.unwrap_or(self.fingerprint))
             .chain_update(owner.as_str())
             .finalize();
         format!("v1:{hash:x}")
@@ -319,6 +342,7 @@ impl ConfirmedAddition {
         intent: &crate::ports::Intent,
         result: &DriveItemId,
         local: Option<&crate::ports::LocalMetadata>,
+        mappings: &[crate::ports::Mapping],
     ) -> Result<Option<Self>, PortError> {
         let drive = &intent.drive;
         let local_file = |meta: &crate::ports::LocalMetadata| {
@@ -332,7 +356,10 @@ impl ConfirmedAddition {
                 MassFile::copy(drive, result, &intent.revision)?,
                 local_file(meta)?,
             ),
-            ("create", Some(meta)) if intent.local_source() == Some(meta.inode) => {
+            ("create", Some(meta)) if intent.local_source() == Some(meta.inode)
+                && intent.source.is_none_or(|source| source==meta.into())
+                && mappings.iter().any(|entry| matches!(entry,crate::ports::Mapping::Save(row)
+                    if row.id==*result && row.path==intent.path && row.kind==crate::ports::SyncedKind::File && row.local_inode==meta.inode)) => {
                 (local_file(meta)?, MassFile::item(drive, result)?)
             }
             ("stream-create", _) => {
@@ -350,17 +377,146 @@ impl ConfirmedAddition {
         }))
     }
 
+    pub fn local_tag(&self) -> Option<&str> {
+        self.mirror_create.then_some(self.old.as_str())
+    }
+
     pub fn apply(self, rows: &mut [Observation]) {
         for (key, code, _) in rows {
             if *key == self.old
                 && (*code == Change::Addition as u8
-                    || (self.mirror_create && *code == Change::Move as u8))
+                    || (self.mirror_create
+                        && [
+                            Change::Move,
+                            Change::Rename,
+                            Change::Extension,
+                            Change::Replacement,
+                        ]
+                        .iter()
+                        .any(|change| *change as u8 == *code)))
             {
                 key.clone_from(&self.new);
             }
         }
     }
 }
+
+/// Observations are for classification only. They never authorize a write,
+/// establish a mapping or verify the source of a generated shortcut.
+#[derive(Clone, Default)]
+pub struct MirrorTitle {
+    /// Latest (projected leaf, raw provider name) and, when different,
+    /// the pair for the last mapped leaf.
+    pub names: Vec<(String, String)>,
+    /// Independent of title or path. Retain the last unpaired version or
+    /// a provider deviation from confirmed content.
+    pub pending: Option<PendingContent>,
+    /// Present in the account's first verified inventory.
+    pub initial: bool,
+    /// The provider addition was already explained by a verified echo.
+    /// No effect on the outstanding operation or later transitions.
+    pub creation_echo: Option<(u64, u64)>,
+    /// A unique local inode displaced from its saved leaf. Remember the
+    /// observed relative path until it changes again or the mapping catches up.
+    pub displaced: Option<(u64, String, String)>,
+    /// Operation and last observed path on the side being changed.
+    /// A first echo cannot explain a later return from a different path.
+    pub observed_move: Option<(String, std::path::PathBuf)>,
+    /// A successful same-byte adoption can update the mapping without a
+    /// transfer receipt. Its new inode cannot inherit the prior alias.
+    pub mapped_inode: Option<u64>,
+    /// Last single provider parent, for movements without a rename.
+    pub parent: Option<String>,
+}
+
+impl MirrorTitle {
+    /// Incoming binary deviations keep one non-scheduling age even
+    /// through a missing checksum. Prefer the strong identity. A prior
+    /// weak observation can be upgraded once on identical size and time.
+    pub fn replacement_ages(&self, tag: &str) -> Option<([u8; 32], [u8; 32])> {
+        self.mapped_inode.filter(|i| *i != 0)?;
+        let (strong, fallback) = self.pending?;
+        let key = |content: [u8; 32]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(b"mirror-provider-content-v1")
+                .chain_update(tag)
+                .chain_update(content)
+                .finalize()
+                .into()
+        };
+        Some((key(strong.unwrap_or(fallback)), key(fallback)))
+    }
+
+    /// A pending provider title can project to the same leaf as the
+    /// synchronized version. Keep the saved pair last until it is settled.
+    pub(crate) fn mapped(&self, saved: &crate::ports::SyncedItem) -> Option<&str> {
+        let leaf = saved.path.file_name()?.to_str()?;
+        let limit = if self
+            .mapped_inode
+            .is_some_and(|inode| inode != saved.local_inode)
+        {
+            1
+        } else {
+            2
+        };
+        self.names
+            .iter()
+            .take(limit)
+            .rev()
+            .find(|(prior, _)| prior == leaf)
+            .map(|(_, raw)| raw.as_str())
+    }
+}
+
+/// Strong content evidence when available and comparable size/time evidence.
+pub type PendingContent = (Option<[u8; 32]>, [u8; 32]);
+
+#[derive(Clone)]
+pub struct LocalTitle {
+    /// Exact non-scheduling age key of a verified outgoing replacement.
+    pub replacement_age: Option<[u8; 32]>,
+    /// Only for counting a repeated, verified same-content adoption.
+    pub adoption: Option<String>,
+    /// Physical ancestors can become suppressed before directory creation.
+    pub ancestors: Vec<(u64, u64, Option<String>)>,
+    pub selection: String,
+    pub path: String,
+    pub digest: String,
+}
+
+#[derive(Default)]
+pub struct MirrorTitles {
+    pub provider: BTreeMap<(String, String), MirrorTitle>,
+    /// Physical additions use device and inode. Mapped deviations use a
+    /// separate key scoped to the item and its confirmed content.
+    pub local: BTreeMap<String, LocalTitle>,
+}
+
+/// The available account inventory. Each step owns a disjoint range of counted
+/// memberships. Empty directories can require a delay without adding a file.
+pub struct MirrorBatch {
+    pub titles: MirrorTitles,
+    /// Mapped or listed objects excluded because a selected root is missing.
+    /// Their absence from this survey cannot cancel a prior observation.
+    pub omitted: BTreeSet<String>,
+    /// None surveys the batch without consuming wakes. Dispatch may
+    /// claim only versions already due when the whole batch was assessed.
+    pub deferred: Option<Waiting>,
+    pub owner: AccountId,
+    pub files: Vec<(MassFile, Change)>,
+    pub steps: Vec<MirrorStep>,
+}
+
+pub struct MirrorStep {
+    /// Drive identity or, for a new local file, its selected root.
+    pub subject: Option<String>,
+    pub version: [u8; 32],
+    pub protected: bool,
+    pub members: std::ops::Range<usize>,
+}
+
+pub const MIRROR_DELAY: u32 = 30;
+pub type Waiting = BTreeSet<[u8; 32]>;
 
 pub type Observation = (String, u8, u64);
 
@@ -391,6 +547,18 @@ pub fn merge(
     if owner.as_str().is_empty() {
         return Err(Incomplete::Identity);
     }
+    merge_batch(
+        history,
+        changes.iter().map(|(file, kind)| (owner, file, *kind)),
+        now,
+    )
+}
+
+pub fn merge_batch<'a>(
+    history: &[Observation],
+    changes: impl Iterator<Item = (&'a AccountId, &'a MassFile, Change)>,
+    now: u64,
+) -> Result<Vec<Observation>, Incomplete> {
     let mut latest = BTreeMap::new();
     let mut legacy = false;
     for row @ (key, kind, time) in history {
@@ -414,8 +582,11 @@ pub fn merge(
     if legacy {
         return Err(Incomplete::LegacyWindow);
     }
-    for (file, change) in changes {
-        latest.insert((file.tag(owner), *change as u8), now);
+    for (owner, file, change) in changes {
+        if owner.as_str().is_empty() {
+            return Err(Incomplete::Identity);
+        }
+        latest.insert((file.tag(owner), change as u8), now);
     }
     Ok(latest
         .into_iter()

@@ -538,6 +538,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             }
             let settings = services.local.get_settings().execute().map_err(app_error)?;
             let mut failed = false;
+            let mut requests = Vec::new();
             for account in accounts {
                 if settings.selection(&account.id).next().is_none() {
                     println!(
@@ -549,21 +550,30 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                     );
                     continue;
                 }
-                let show_progress = std::io::stderr().is_terminal();
-                let on_progress = |p: &SyncProgress| {
+                requests.push((
+                    account,
+                    SyncOptions {
+                        conflict_label: revolution_drive_composition::conflict_label(i18n),
+                        deletions,
+                    },
+                ));
+            }
+            let show_progress = std::io::stderr().is_terminal();
+            let results = services
+                .sync_account()
+                .run_batch(&requests, &[], &|_, p| {
                     if show_progress && p.files_total > 0 {
                         eprint!("\r\x1b[2K{}", progress_line(i18n, p));
                         let _ = std::io::stderr().flush();
                     }
-                };
-                let options = SyncOptions {
-                    conflict_label: revolution_drive_composition::conflict_label(i18n),
-                    deletions,
-                };
-                let result = services
-                    .sync_account()
-                    .execute(&account, &options, &on_progress)
-                    .await;
+                })
+                .await;
+            // Direct requests can also arm timers for observed peers.
+            if let Some(client) = Client::connect().await {
+                let _ = client.reconcile().await;
+            }
+            let results = results.map_err(app_error)?;
+            for ((account, _), result) in requests.into_iter().zip(results) {
                 if show_progress {
                     eprint!("\r\x1b[2K");
                 }
@@ -717,6 +727,9 @@ fn print_report(i18n: &Localizer, account: &Account, report: &SyncReport) -> boo
         );
     }
     println!("{}: {}", account.email, i18n.sync_summary(report));
+    if report.delayed > 0 {
+        println!("{}", i18n.tr("cli-sync-rerun"));
+    }
     !report.failures.is_empty()
 }
 

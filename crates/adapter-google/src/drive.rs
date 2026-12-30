@@ -234,7 +234,7 @@ impl GoogleDrive {
             .ok_or_else(PortError::isolation)?
             .sending(&prior.id)?;
         if active.patch.as_ref() != Some(proof)
-            || (active.intent.action == "update" && proof.route.is_empty())
+            || (active.intent.action == "update" && !token.has_mirror_route(&proof.route))
         {
             return Err(PortError::isolation());
         }
@@ -277,7 +277,7 @@ impl GoogleDrive {
         )
         .await?;
         if (matches!(active.intent.action.as_str(), "mkdir" | "create")
-            && active.intent.route.is_empty())
+            && !token.has_mirror_route(&active.intent.route))
             || root.root.as_str() != active.intent.drive
         {
             return Err(PortError::isolation());
@@ -304,7 +304,7 @@ impl GoogleDrive {
             .capabilities
             .as_ref()
             .and_then(|c| c.can_add_children);
-        let item = file.matching(parent)?;
+        let item = file.observed(token, Some(parent))?;
         if item.kind != ItemKind::Folder {
             return Err(PortError::isolation());
         }
@@ -486,7 +486,7 @@ impl GoogleDrive {
                 &[("fields", FILE_FIELDS)],
             )
             .await?;
-        let root = root.active()?;
+        let root = root.observed(token, None)?;
         if root.kind != ItemKind::Folder || root.id.as_str().is_empty() || !root.parents.is_empty()
         {
             return Err(PortError::new("drive.identity_mismatch"));
@@ -509,7 +509,7 @@ impl GoogleDrive {
                 &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
             )
             .await?;
-        file.matching(id)
+        file.observed(token, Some(id))
     }
 
     async fn children_at(
@@ -622,9 +622,22 @@ impl GoogleDrive {
         body: &serde_json::Value,
         guard: &(dyn Fn() -> Result<(), PortError> + Sync),
     ) -> Result<T, PortError> {
-        token.check().await?;
-        self.check_dispatch(token)?;
-        guard().map_err(PortError::before_upload)?;
+        let preflight = |e: PortError| {
+            if method == Method::PATCH {
+                e.before_mutation()
+            } else {
+                e
+            }
+        };
+        token.check().await.map_err(preflight)?;
+        self.check_dispatch(token).map_err(preflight)?;
+        guard().map_err(|e| {
+            if method == Method::PATCH {
+                e.before_mutation()
+            } else {
+                e.before_upload()
+            }
+        })?;
         let response = self
             .launch(
                 self.http
@@ -1086,22 +1099,25 @@ impl LiveFile {
         Ok(item)
     }
 
+    fn in_drive(&self, root: &Drive) -> bool {
+        let expected = match root.kind {
+            DriveKind::MyDrive => None,
+            DriveKind::Shared { .. } => Some(root.root.as_str()),
+        };
+        self.file.drive_id.as_deref() == expected
+    }
     fn recovery(
         self,
         id: &DriveItemId,
         root: &Drive,
     ) -> Result<(DriveItem, Option<u64>), PortError> {
-        let expected = match root.kind {
-            DriveKind::MyDrive => None,
-            DriveKind::Shared { .. } => Some(root.root.as_str()),
-        };
         let version = self
             .file
             .version
             .as_ref()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0);
-        if self.file.drive_id.as_deref() != expected
+        if !self.in_drive(root)
             || version.is_none()
             || self.file.modified_time.is_none()
             || self.file.capabilities.is_none()
@@ -1114,6 +1130,41 @@ impl LiveFile {
             return Err(PortError::new("drive.request_failed"));
         }
         Ok((item, version))
+    }
+
+    // Inspect positive Trash evidence before checksums, versions or
+    // attribution can short-circuit a recovery GET. Never apply this to a
+    // mutation reply, which may have an uncertain outcome.
+    fn check_read(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        root: Option<&Drive>,
+    ) -> Result<(), PortError> {
+        if self.file.id != id.as_str() || root.is_some_and(|drive| !self.in_drive(drive)) {
+            return Err(PortError::new("drive.identity_mismatch"));
+        }
+        if self.trashed {
+            token.check_trashed_item(&self.file.id)?;
+        }
+        Ok(())
+    }
+    // Only metadata GETs bind observations to a planned route. A
+    // mutation receipt or an unrelated ID cannot establish this change.
+    fn observed(
+        self,
+        token: &AccessToken,
+        expected: Option<&DriveItemId>,
+    ) -> Result<DriveItem, PortError> {
+        if let Some(id) = expected {
+            self.check_read(token, id, None)?;
+        } else if self.trashed && self.file.mime_type == FOLDER_MIME && self.file.parents.is_empty()
+        {
+            token.check_trashed_item(&self.file.id)?;
+        }
+        let item = self.active()?;
+        token.check_mirror_item(&item)?;
+        Ok(item)
     }
 
     fn active(self) -> Result<DriveItem, PortError> {
@@ -1314,6 +1365,7 @@ impl DriveService for GoogleDrive {
         if shared.id != id.as_str() || shared.name.is_empty() {
             return Err(PortError::isolation());
         }
+        token.check_mirror_folder(id, &shared.name)?;
         Ok(Drive {
             root: id.clone(),
             kind: DriveKind::Shared { name: shared.name },
@@ -1390,6 +1442,7 @@ impl DriveService for GoogleDrive {
                 &[("fields", PROOF_FIELDS), ("supportsAllDrives", "true")],
             )
             .await?;
+        file.check_read(token, &item.id, Some(&root))?;
         Ok(file.matches_sha256(sha256)
             && file.proves_patch(proof)
             && file.checked_receipt(&item.id, &root)? == *item)
@@ -1408,6 +1461,7 @@ impl DriveService for GoogleDrive {
                 &[("fields", PROOF_FIELDS), ("supportsAllDrives", "true")],
             )
             .await?;
+        file.check_read(token, id, Some(root))?;
         if !file.matches_sha256(sha256) {
             return Err(PortError::isolation());
         }
@@ -1427,6 +1481,7 @@ impl DriveService for GoogleDrive {
                 &[("fields", &fields), ("supportsAllDrives", "true")],
             )
             .await?;
+        file.check_read(token, id, Some(root))?;
         file.recovery(id, root)
     }
 
@@ -1745,6 +1800,19 @@ impl DriveService for GoogleDrive {
         to: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
+        self.move_checked(token, id, from, to, name, &|| Ok(()))
+            .await
+    }
+
+    async fn move_checked(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> Result<DriveItem, PortError> {
         let mut query = vec![("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
         if from != to {
             query.extend([
@@ -1754,15 +1822,40 @@ impl DriveService for GoogleDrive {
         }
         let body = serde_json::json!({ "name": name });
         let file: LiveFile = self
-            .send(
+            .send_checked(
                 token,
                 Method::PATCH,
                 endpoint(&["files", id.as_str()]),
                 &query,
                 &body,
+                guard,
             )
             .await?;
         file.matching(id)
+    }
+
+    async fn trash_checked(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> Result<(), PortError> {
+        // verified_trash has already checked the complete current revision
+        // and membership. An ambiguous PATCH stays in ID reconciliation.
+        let after: TrashState = self
+            .send_checked(
+                token,
+                Method::PATCH,
+                endpoint(&["files", id.as_str()]),
+                &[("fields", "id,trashed"), ("supportsAllDrives", "true")],
+                &serde_json::json!({"trashed":true}),
+                guard,
+            )
+            .await?;
+        if !after.confirmed(id) {
+            return Err(PortError::new("drive.trash_unconfirmed"));
+        }
+        Ok(())
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
@@ -2405,7 +2498,19 @@ mod transport {
             "late",
             "parent",
             "ancestor",
+            "rename",
+            "ancestor-rename",
+            "selection-moved",
+            "trash",
+            "trash-denied",
+            "ancestor-trash",
+            "unscoped-trash",
+            "wrong-trash-id",
+            "partial-rename",
+            "partial-ancestor",
+            "unscoped",
         ] {
+            let partial = matches!(scenario, "late" | "partial-rename" | "partial-ancestor");
             let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = socket.local_addr().unwrap().port();
             let mut parent_reads = 0;
@@ -2459,6 +2564,7 @@ mod transport {
                         let mut can_add = true;
                         match id {
                             "root" => {}
+                            "S" if scenario == "selection-moved" => parents.push("X"),
                             "S" | "X" => parents.push("root"),
                             "P" => {
                                 parent_reads += 1;
@@ -2469,18 +2575,36 @@ mod transport {
                                     "S"
                                 });
                                 can_edit = !(changed && scenario == "read-only");
-                                can_add = !(changed && scenario == "no-add");
+                                can_add =
+                                    !(changed && matches!(scenario, "no-add" | "trash-denied"));
                             }
                             _ => panic!("unexpected route lookup"),
                         }
                         let name = match (id, scenario) {
                             ("P", "late") if parent_reads >= 3 => "hidden.revolution-drive-part",
                             ("P", "parent") if parent_reads >= 2 => "hidden.revolution-drive-part",
+                            ("P", "rename" | "unscoped") if parent_reads >= 2 => "another",
+                            ("S", "ancestor-rename") => "another",
+                            ("P", "partial-rename") if parent_reads >= 3 => "another",
+                            ("S", "partial-ancestor") if parent_reads >= 3 => "another",
                             ("S", "ancestor") => "~$reserved",
                             _ => id,
                         };
+                        let trashed = (id == "P"
+                            && parent_reads >= 2
+                            && matches!(
+                                scenario,
+                                "trash" | "trash-denied" | "unscoped-trash" | "wrong-trash-id"
+                            ))
+                            || (id == "S" && scenario == "ancestor-trash");
+                        // Even another folder on the route is the wrong reply to a GET for P.
+                        let reply_id = if trashed && scenario == "wrong-trash-id" {
+                            "S"
+                        } else {
+                            id
+                        };
                         serde_json::json!({
-                            "id": id, "name": name, "parents": parents, "trashed": false,
+                            "id": reply_id, "name": name, "parents": parents, "trashed": trashed,
                             "mimeType": FOLDER_MIME,
                             "capabilities": {"canEdit": can_edit, "canAddChildren": can_add}
                         })
@@ -2495,7 +2619,23 @@ mod transport {
                 let first = drive.item(&token, &p).await.unwrap();
                 assert_eq!(first.parents, std::slice::from_ref(&selection));
                 let route = [p.clone(), selection];
-                if scenario == "late" {
+                let unscoped = matches!(scenario, "unscoped" | "unscoped-trash");
+                let token = if unscoped {
+                    token.clone()
+                } else {
+                    token.with_mirror_route(vec![
+                        first.clone(),
+                        DriveItem {
+                            id: route[1].clone(),
+                            name: "S".into(),
+                            parents: vec![DriveItemId::new("root")],
+                            ..first.clone()
+                        },
+                    ])
+                };
+                assert_eq!(token.has_mirror_route(&route), !unscoped);
+                assert!(!token.has_mirror_route(&route[1..]));
+                if partial {
                     struct Body;
                     impl FileReader for Body {
                         async fn read(&mut self, out: &mut [u8]) -> Result<usize, PortError> {
@@ -2545,17 +2685,24 @@ mod transport {
             })
             .await
             .unwrap();
-            assert_eq!(result.is_ok(), scenario == "same", "{scenario}");
+            assert_eq!(
+                result.is_ok(),
+                matches!(scenario, "same" | "unscoped"),
+                "{scenario}"
+            );
             assert_eq!(
                 writes,
-                usize::from(matches!(scenario, "same" | "late")),
+                usize::from(partial || matches!(scenario, "same" | "unscoped")),
                 "{scenario}"
             );
-            assert_eq!(
-                parent_reads,
-                2 + usize::from(scenario == "late"),
-                "{scenario}"
-            );
+            if scenario.contains("trash") {
+                assert_eq!(
+                    result.as_ref().is_err_and(|e| e.is_route_changed()),
+                    matches!(scenario, "trash" | "trash-denied" | "ancestor-trash"),
+                    "{scenario}"
+                );
+            }
+            assert_eq!(parent_reads, 2 + usize::from(partial), "{scenario}");
         }
     }
 
@@ -3367,40 +3514,78 @@ mod transport {
             let body = reply.to_string();
             let receipt = serde_json::from_str::<LiveFile>(&body);
             assert_eq!(receipt.is_ok_and(|f| f.matching(&id).is_ok()), valid);
-            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = Url::parse(&format!(
-                "http://{}/drive/v3/files/leaf",
-                socket.local_addr().unwrap()
-            ))
-            .unwrap();
-            let server = async move {
-                let (conn, _) = socket.accept().await.unwrap();
-                let mut stream = BufReader::new(conn);
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with("GET /drive/v3/files/leaf?"));
-                assert!(line.contains("trashed"));
-                loop {
-                    line.clear();
-                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let message = format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
+            if flag == Some(true) {
+                let read = serde_json::from_str::<LiveFile>(&body).unwrap();
+                let root = Drive {
+                    root: DriveItemId::new("root"),
+                    kind: DriveKind::MyDrive,
+                };
+                let token = AccessToken::new(format!("synthetic-{}", std::process::id()))
+                    .with_mirror_target(&id);
+                let error = read.check_read(&token, &id, Some(&root)).unwrap_err();
+                assert!(error.is_route_changed());
+                let error = error.before_upload();
+                assert!(error.is_isolation() && error.upload_failure().before_send);
+                let later = error.after_dispatch();
+                assert!(later.is_isolation() && !later.upload_failure().before_send);
+                let other = DriveItemId::new("foreign");
+                assert!(
+                    !read
+                        .check_read(&token, &other, None)
+                        .unwrap_err()
+                        .is_isolation()
                 );
-                stream.write_all(message.as_bytes()).await.unwrap();
-            };
-            let drive = GoogleDrive::new(crate::http_client());
-            let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
-            let (_, result) = timeout(Duration::from_secs(5), async {
-                tokio::join!(server, drive.item_at(&token, &id, url))
-            })
-            .await
-            .unwrap();
-            assert_eq!(result.is_ok(), valid);
+                assert!(
+                    read.check_read(&token.with_mirror_target(&other), &id, None)
+                        .is_ok()
+                );
+            }
+            for bound in [false, true] {
+                let body = body.clone();
+                let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = Url::parse(&format!(
+                    "http://{}/drive/v3/files/leaf",
+                    socket.local_addr().unwrap()
+                ))
+                .unwrap();
+                let server = async move {
+                    let (conn, _) = socket.accept().await.unwrap();
+                    let mut stream = BufReader::new(conn);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("GET /drive/v3/files/leaf?"));
+                    assert!(line.contains("trashed"));
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let message = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(message.as_bytes()).await.unwrap();
+                };
+                let drive = GoogleDrive::new(crate::http_client());
+                let token = AccessToken::new(format!("synthetic-{}", std::process::id()));
+                let token = if bound {
+                    token.with_mirror_target(&id)
+                } else {
+                    token
+                };
+                let (_, result) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(server, drive.item_at(&token, &id, url))
+                })
+                .await
+                .unwrap();
+                assert_eq!(result.is_ok(), valid);
+                assert_eq!(
+                    result.as_ref().is_err_and(|e| e.is_route_changed()),
+                    bound && flag == Some(true)
+                );
+            }
         }
     }
 
@@ -3462,6 +3647,48 @@ mod transport {
         }
         let partial = r#"{"incompleteSearch":true,"files":[]}"#;
         assert!(serde_json::from_str::<TrashList>(partial).is_err());
+    }
+
+    #[tokio::test]
+    async fn mirror_patch_guard_prevents_http_dispatch() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/drive/v3/files/target",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap();
+        let drive = GoogleDrive::new(crate::http_client());
+        let token = AccessToken::new("synthetic".to_owned());
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        for body in [
+            serde_json::json!({"trashed":true}),
+            serde_json::json!({"name":"next"}),
+        ] {
+            let blocked = || {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(PortError::isolation())
+            };
+            let request = drive.send_checked::<TrashState>(
+                &token,
+                Method::PATCH,
+                url.clone(),
+                &[],
+                &body,
+                &blocked,
+            );
+            assert!(
+                timeout(Duration::from_secs(2), request)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            timeout(Duration::from_millis(100), socket.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -228,6 +228,8 @@ pub struct FakeDrive {
     pub root_lists: Arc<AtomicUsize>,
     pub item_calls: Arc<AtomicUsize>,
     pub download_calls: Arc<AtomicUsize>,
+    pub before_sub_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub before_move_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub after_download_chunk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub root_gets: Arc<AtomicUsize>,
     pub fresh_reads: Arc<AtomicUsize>,
@@ -245,6 +247,7 @@ pub struct FakeDrive {
     pub final_parent_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub after_patch_proof: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     proof_read: std::sync::atomic::AtomicBool,
+    pub rename_on_base: std::sync::atomic::AtomicBool,
     pub before_recovery: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub during_ids: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub retry_folder: std::sync::atomic::AtomicBool,
@@ -280,6 +283,9 @@ pub struct FakeDrive {
     pub divergent_restore: std::sync::atomic::AtomicBool,
     pub yield_item: std::sync::atomic::AtomicBool,
     pub change_before_session: std::sync::atomic::AtomicBool,
+    pub rename_sample_on_get: std::sync::atomic::AtomicBool,
+    pub trash_sample_on_get: std::sync::atomic::AtomicBool,
+    pub move_parent_on_listing: std::sync::atomic::AtomicBool,
     pub change_before_write: std::sync::atomic::AtomicBool,
     pub lose_response: std::sync::atomic::AtomicBool,
     /// Uploads that reached Drive.
@@ -402,6 +408,8 @@ impl FakeDrive {
             root_lists: Default::default(),
             item_calls: Default::default(),
             download_calls: Default::default(),
+            before_sub_read: Default::default(),
+            before_move_send: Default::default(),
             after_download_chunk: Default::default(),
             root_gets: Default::default(),
             fresh_reads: Default::default(),
@@ -419,6 +427,7 @@ impl FakeDrive {
             final_parent_read: Default::default(),
             after_patch_proof: Default::default(),
             proof_read: Default::default(),
+            rename_on_base: Default::default(),
             before_recovery: Default::default(),
             during_ids: Default::default(),
             retry_folder: Default::default(),
@@ -451,6 +460,9 @@ impl FakeDrive {
             divergent_restore: std::sync::atomic::AtomicBool::new(false),
             yield_item: std::sync::atomic::AtomicBool::new(false),
             change_before_session: std::sync::atomic::AtomicBool::new(false),
+            rename_sample_on_get: std::sync::atomic::AtomicBool::new(false),
+            trash_sample_on_get: std::sync::atomic::AtomicBool::new(false),
+            move_parent_on_listing: std::sync::atomic::AtomicBool::new(false),
             change_before_write: std::sync::atomic::AtomicBool::new(false),
             lose_response: std::sync::atomic::AtomicBool::new(false),
             uploads: AtomicUsize::new(0),
@@ -684,6 +696,34 @@ impl FakeDrive {
         }
     }
 
+    fn snapshot(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
+        self.get(id).or_else(|err| {
+            let state = self.state();
+            if state
+                .bin
+                .values()
+                .any(|(_, hidden)| hidden.iter().any(|item| &item.id == id))
+            {
+                token.check_trashed_item(id.as_str())?;
+            }
+            if state
+                .personal_root
+                .as_ref()
+                .map_or(id.as_str() == "root", |root| root == id)
+                || state.shared_drives.iter().any(|(root, _)| root == id)
+            {
+                return Ok(DriveItem {
+                    id: id.clone(),
+                    name: "Drive".into(),
+                    kind: ItemKind::Folder,
+                    modified: std::time::UNIX_EPOCH,
+                    parents: vec![],
+                    capabilities: Capabilities::default(),
+                });
+            }
+            Err(err)
+        })
+    }
     fn get(&self, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.state()
             .items
@@ -771,6 +811,9 @@ impl DriveService for FakeDrive {
                     self.state().failing.insert(folder.clone());
                 }
                 4 => self.move_to("leaf", "deep"),
+                5 => self.subtree_race.store(6, Ordering::Relaxed),
+                6 => return Err(PortError::new("one incomplete listing")),
+                7 => self.subtree_race.store(1, Ordering::Relaxed),
                 _ => {}
             }
         }
@@ -785,6 +828,9 @@ impl DriveService for FakeDrive {
         id: &DriveItemId,
         root: &Drive,
     ) -> Result<(DriveItem, u64), PortError> {
+        if self.rename_on_base.swap(false, Ordering::Relaxed) {
+            self.rename(id.as_str(), "free.txt");
+        }
         let (item, v) = self.recovery_item(token, id, root).await?;
         Ok((item, v.unwrap_or_else(|| self.state().version.max(1))))
     }
@@ -826,6 +872,9 @@ impl DriveService for FakeDrive {
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
         self.fresh_reads.fetch_add(1, Ordering::Relaxed);
+        if folder.as_str() == "deep" && self.move_parent_on_listing.swap(false, Ordering::Relaxed) {
+            self.move_to("sub", "root");
+        }
         self.children(token, folder).await
     }
     async fn recovery_item(
@@ -850,6 +899,11 @@ impl DriveService for FakeDrive {
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.item_calls.fetch_add(1, Ordering::Relaxed);
         self.check(token)?;
+        if id.as_str() == "sub"
+            && let Some(hook) = self.before_sub_read.lock().unwrap().take()
+        {
+            hook();
+        }
         if id.as_str() == "docs"
             && !self.id_batches.lock().unwrap().is_empty()
             && let Some(hook) = self.first_parent_after_ids.lock().unwrap().take()
@@ -895,27 +949,18 @@ impl DriveService for FakeDrive {
                 delay: 120,
             }));
         }
+        if id.as_str() == "sample" && self.trash_sample_on_get.swap(false, Ordering::Relaxed) {
+            self.remove("sample");
+        }
+        if id.as_str() == "sample" && self.rename_sample_on_get.swap(false, Ordering::Relaxed) {
+            self.rename("sample", "sample.pdf");
+        }
         if id.as_str() == "sample" && self.change_before_write.swap(false, Ordering::Relaxed) {
             self.set_content("sample", "concurrent edit")
         }
-        let reply = self.get(id).or_else(|err| {
-            let state = self.state();
-            if state
-                .personal_root
-                .as_ref()
-                .map_or(id.as_str() == "root", |root| root == id)
-                || state.shared_drives.iter().any(|(root, _)| root == id)
-            {
-                return Ok(DriveItem {
-                    id: id.clone(),
-                    name: "Drive".into(),
-                    kind: ItemKind::Folder,
-                    modified: std::time::UNIX_EPOCH,
-                    parents: vec![],
-                    capabilities: Capabilities::default(),
-                });
-            }
-            Err(err)
+        let reply = self.snapshot(token, id).and_then(|item| {
+            token.check_mirror_item(&item)?;
+            Ok(item)
         });
         if self.yield_item.swap(false, Ordering::Relaxed) {
             tokio::task::yield_now().await;
@@ -1051,10 +1096,15 @@ impl DriveService for FakeDrive {
     async fn check_add_children(
         &self,
         token: &AccessToken,
-        _parent: &DriveItemId,
+        parent: &DriveItemId,
     ) -> Result<(), PortError> {
         self.check(token)?;
         self.child_permissions.fetch_add(1, Ordering::Relaxed);
+        match self.snapshot(token, parent) {
+            Ok(folder) => token.check_mirror_item(&folder)?,
+            Err(e) if e.is_isolation() => return Err(e),
+            Err(_) => {}
+        }
         if self.deny_children.load(Ordering::Relaxed) {
             return Err(PortError::new(crate::ports::UploadFailure {
                 permanent: true,
@@ -1197,7 +1247,10 @@ impl DriveService for FakeDrive {
                     state.item_mut(prior.id.as_str()).kind = file_kind(b"other");
                     state.contents.insert(prior.id.clone(), b"other".to_vec());
                 }
-                target.check_existing(&self.get(&prior.id)?)?;
+                let live = self
+                    .snapshot(token, &prior.id)
+                    .map_err(PortError::before_upload)?;
+                target.check_existing(&live)?;
                 self.record("update", &prior.id)
             }
         }
@@ -1221,6 +1274,11 @@ impl DriveService for FakeDrive {
                 break;
             }
             target.check_reviewed(self, token).await?;
+            if !bytes.is_empty()
+                && let UploadTarget::Existing(prior, _) = target
+            {
+                target.check_existing(&self.snapshot(token, &prior.id)?)?;
+            }
             content.check_source()?;
             bytes.extend_from_slice(&buf[..read]);
             self.sent_parts.fetch_add(1, Ordering::Relaxed);
@@ -1306,6 +1364,22 @@ impl DriveService for FakeDrive {
             self.proof_read.store(true, Ordering::Relaxed);
         }
         Ok(reply)
+    }
+
+    async fn move_checked(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> Result<DriveItem, PortError> {
+        if let Some(hook) = self.before_move_send.lock().unwrap().take() {
+            hook();
+        }
+        guard().map_err(PortError::before_mutation)?;
+        self.move_item(token, id, from, to, name).await
     }
 
     async fn move_item(
@@ -1686,10 +1760,14 @@ impl LocalFileSystem for FakeFileSystem {
         writer: FakeWriter,
         modified: SystemTime,
         journal: Option<&dyn crate::ports::Journal>,
+        refresh: impl std::future::Future<Output = Result<(), PortError>> + Send,
         check: impl FnOnce() -> Result<Option<Box<dyn Send + Sync>>, PortError> + Send,
     ) -> Result<LocalMetadata, PortError> {
         drop(journal.map(|j| j.begin_effect()).transpose()?);
-        let _admission = check()?;
+        let _admission = refresh
+            .await
+            .and_then(|()| check())
+            .map_err(PortError::before_mutation)?;
         let node = Node::File {
             content: writer.content,
             modified,

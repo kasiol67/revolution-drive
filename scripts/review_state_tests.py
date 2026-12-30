@@ -905,24 +905,162 @@ def _retained_history(h, doc):
     assert op.load_ledger(td) == doc
     raw = (td / op.LEDGER_FILE).read_bytes()
     assert raw == rs._compact_bytes(doc) and len(raw) <= rs.MAX_JSON_BYTES
+    # Exercise joint handoff, replay and close on a saved ledger over 1 MiB.
+    prior = doc["generation"]
+    while len(rs._compact_bytes(doc)) <= rs.MAX_JSON_BYTES:
+        for _ in range(8):
+            add_pair()
+    op.save_ledger(td, doc, expected_on_disk_generation=prior, repo_root=h.repo)
+    assert op.load_ledger(td) == doc
+    raw = (td / op.LEDGER_FILE).read_bytes()
+    assert rs.MAX_JSON_BYTES < len(raw) <= rs.MAX_TASK_LEDGER_BYTES
+    assert raw == rs._compact_bytes(doc)
+    op._expect_fail(rs.strict_json_loads, raw)
     boundary = {"text": ""}
     boundary["text"] = "x" * (rs.MAX_JSON_BYTES - len(rs._compact_bytes(boundary)))
     assert len(rs.bounded_state_bytes(boundary, ledger=True)) == rs.MAX_JSON_BYTES
-    op._expect_fail(rs.bounded_state_bytes, boundary)
+    assert rs.bounded_state_bytes(boundary) == rs.canonical_json_bytes(boundary)
+    boundary["text"] += "x"
+    assert len(rs.bounded_state_bytes(boundary, ledger=True)) == rs.MAX_JSON_BYTES + 1
+    boundary["text"] += "x" * (rs.MAX_TASK_LEDGER_BYTES - len(rs._compact_bytes(boundary)))
+    limit = rs.bounded_state_bytes(boundary, ledger=True)
+    assert len(limit) == rs.MAX_TASK_LEDGER_BYTES == 2097152
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / op.LEDGER_FILE
+        path.write_bytes(limit)
+        path.chmod(0o600)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert rs.read_ledger_file(fd) == boundary
+            op._expect_fail(rs._read_private_file_dirfd, fd, op.LEDGER_FILE)
+            # One trailing byte is still valid JSON, but exceeds this file's limit.
+            path.write_bytes(limit + b" ")
+            op._expect_fail(rs.read_ledger_bytes, fd)
+            op._expect_fail(rs.parse_ledger, limit + b" ")
+        finally:
+            os.close(fd)
     boundary["text"] += "x"
     op._expect_fail(rs.bounded_state_bytes, boundary, ledger=True)
     # A true overflow must still leave the durable pair and progress unchanged.
     import copy
     saved = [(td / name).read_bytes() for name in (op.LEDGER_FILE, rs.STATE_FILE, rs.PROGRESS_FILE)]
     doc = copy.deepcopy(doc)
-    while len(rs._compact_bytes(doc)) <= rs.MAX_JSON_BYTES:
-        for _ in range(8):
+    while len(rs._compact_bytes(doc)) <= rs.MAX_TASK_LEDGER_BYTES:
+        for _ in range(32):
             add_pair()
-    assert len(rs._compact_bytes(doc)) > rs.MAX_JSON_BYTES
+    assert len(rs._compact_bytes(doc)) > rs.MAX_TASK_LEDGER_BYTES
     op._expect_fail(op.save_ledger, td, doc, expected_on_disk_generation=op.load_ledger(td)["generation"],
                     repo_root=h.repo)
     assert saved == [(td / name).read_bytes() for name in (op.LEDGER_FILE, rs.STATE_FILE, rs.PROGRESS_FILE)]
     assert not (td / rs.HANDOFF_TX).exists()
+
+
+def _fill_review(doc, size, fid="retained"):
+    """Add a resolved synthetic history up to an exact canonical byte count."""
+    tree, now = doc["base_tree"], doc["updated_at"]
+    for status in ("NEW", "RESOLVED"):
+        rs._apply_findings(doc, "contract_review", tree, [_finding(fid, status)], now)
+    history = doc["findings"][fid]["history"]
+    # Each non-BMP character takes 12 ASCII bytes in both JSON encodings.
+    row = dict(history[0], status="OPEN", evidence=chr(0x10000) * 300)
+    initial = len(rs.canonical_json_bytes(doc))
+    history.insert(1, row)
+    step = len(rs.canonical_json_bytes(doc)) - initial
+    count, tail = divmod(size - initial, step)
+    assert count > 0
+    history[1:1] = [row] * (count - 1)
+    escaped, plain = divmod(tail, 12)
+    history[1] = dict(row, consequence=row["consequence"] + chr(0x10000) * escaped + "x" * plain)
+    assert len(rs.canonical_json_bytes(doc)) == size
+
+
+def _check_review_size(tmp):
+    import task_ops as op
+    h = Harness(tmp / "review-size")
+    task = "task-one"
+    assert h.init(risk="HIGH")[0] == 0
+    td = h.state_dir()
+    path = td / rs.STATE_FILE
+    assert rs.MAX_JSON_BYTES == 1048576 and rs.MAX_REVIEW_STATE_BYTES == 10485760
+    assert h.capture(task, 1)[0] == 0
+    request = dict(role="security", scope="FULL", session_mode="FRESH", verdict="CHANGES_REQUIRED",
+                   client="codex", reviewer_id="review-1", receipt_id="sec1", findings=[_finding("F1", "NEW")],
+                   candidate_tree=json.loads(path.read_bytes())["candidate"]["tree"])
+    assert h.review(task, 2, request)[0] == 0
+    prior = json.loads(path.read_bytes())
+    _fill_review(prior, rs.MAX_JSON_BYTES)
+    with rs.open_task_context(h.state_home, task, write=True) as (fd, _):
+        rs.write_state_file(fd, prior)
+    assert path.stat().st_size == rs.MAX_JSON_BYTES
+    evidence = {p: p.read_bytes() for p in (td / rs.EVIDENCE_DIR).iterdir()}
+    request.update(receipt_id="sec2", findings=[])
+    assert h.review(task, 3, request)[0] == 0
+    growth = path.stat().st_size - rs.MAX_JSON_BYTES
+    assert growth > 0
+    code, status = _run_cli(h.env, "status", "--task", task)
+    assert code == 0 and status["generation"] == 4 and status["open_findings"] == ["F1"]
+    current = json.loads(path.read_bytes())
+    assert current["receipts"][:-1] == prior["receipts"] and status["counters"] == prior["counters"]
+    assert current["findings"] == prior["findings"] and all(p.read_bytes() == data for p, data in evidence.items())
+    op._expect_fail(op._read_json_arg, str(path))
+    op._expect_fail(rs.strict_json_loads, path.read_bytes())
+    # Only the dedicated legacy review argument can read the larger document.
+    dest = tmp / "import"
+    dest.mkdir(mode=0o700)
+    upgrade = [sys.executable, "-IB", str(SCRIPTS_DIR / "task_ops.py"), "upgrade-t2",
+               "--review-state", str(path), "--output-dir", str(dest)]
+    result = sp.run(upgrade, cwd=h.repo, env=h.env, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert op.load_ledger(dest)["legacy_refs"]["receipts"] == current["receipts"]
+    assert (dest / op.LEDGER_FILE).stat().st_size <= rs.MAX_JSON_BYTES
+
+    # Another equal-width receipt would exceed the new limit by exactly one byte.
+    _fill_review(current, rs.MAX_REVIEW_STATE_BYTES - growth + 1, "more")
+    with rs.open_task_context(h.state_home, task, write=True) as (fd, _):
+        rs.write_state_file(fd, current)
+
+    def snapshot():
+        return (path.read_bytes(), rs.list_task_refs(h.repo, task, "sha256"),
+                {p: p.read_bytes() for p in (td / rs.EVIDENCE_DIR).iterdir()})
+
+    saved = snapshot()
+    request.update(receipt_id="sec3")
+    code, error = h.review(task, 4, request)
+    assert code == 1 and "state image exceeds size limit" in str(error) and snapshot() == saved
+    # Retry the same receipt ID with a one-byte shorter reviewer ID.
+    request["reviewer_id"] = "agent-3"
+    assert h.review(task, 4, request)[0] == 0
+    assert path.stat().st_size == rs.MAX_REVIEW_STATE_BYTES
+    assert _run_cli(h.env, "status", "--task", task)[1]["generation"] == 5
+    saved = snapshot()
+    # A new role would also create refs. The refusal must leave no evidence.
+    code, error = h.review(task, 5, dict(request, role="contract_review", reviewer_id="other", receipt_id="cr1"))
+    assert code == 1 and "state image exceeds size limit" in str(error) and snapshot() == saved
+    with rs.open_task_context(h.state_home, task, write=True) as (fd, _):
+        oversized = rs.read_state_file(fd)
+        oversized["scope_description"] += "x"
+        raw = rs.canonical_json_bytes(oversized)
+        assert len(raw) == rs.MAX_REVIEW_STATE_BYTES + 1
+        op._expect_fail(rs.write_state_file, fd, oversized)
+    assert snapshot() == saved
+    # Adding the first report cannot shrink the image by clearing a prior round.
+    other = Harness(tmp / "over-limit")
+    assert other.init()[0] == 0
+    other_path = other.state_dir() / rs.STATE_FILE
+    with rs.open_task_context(other.state_home, task, write=True) as (fd, _):
+        empty = rs.read_state_file(fd)
+        _fill_review(empty, rs.MAX_REVIEW_STATE_BYTES)
+        rs.write_state_file(fd, empty)
+    code, error = other.capture(task, 1)
+    assert code == 1 and "state image exceeds size limit" in str(error)
+    assert other_path.read_bytes() == rs.canonical_json_bytes(empty)
+    assert not list((other.state_dir() / rs.EVIDENCE_DIR).iterdir())
+    assert not rs.list_task_refs(other.repo, task, "sha256")
+    # Read a one-byte overflow without replacing the last good review.
+    other_path.write_bytes(raw)
+    code, error = _run_cli(other.env, "status", "--task", task)
+    assert code == 1 and "file exceeds size limit" in str(error)
+    assert snapshot() == saved
 
 
 def _check_joint_handoff(tmp):
@@ -962,6 +1100,19 @@ def _check_joint_handoff(tmp):
     assert code == 1 and "verified FULL" in str(rejected), rejected
     assert (td / rs.STATE_FILE).read_bytes() == before and not list((td / rs.EVIDENCE_DIR).iterdir())
     _retained_history(h, doc)
+    _fill_review(review, rs.MAX_REVIEW_STATE_BYTES - 1024)
+    with rs.open_task_context(h.state_home, "task-one", write=True) as (fd, _):
+        rs.write_state_file(fd, review)
+    # Reach the independent proof check after hashing the large review unchanged.
+    proof = _write_private_json(td / rs.EVIDENCE_DIR / "partial.json", dict(
+        review_generation=review["generation"], review_sha256=rs.sha256_bytes((td / rs.STATE_FILE).read_bytes()),
+        sources={}))
+    try:
+        op.reconcile_extension(td, proof_rel="evidence/partial.json", proof_sha256=rs.sha256_bytes(proof.read_bytes()))
+    except op.LedgerError as exc:
+        assert "incomplete owner evidence" in str(exc)
+    else:
+        raise AssertionError("incomplete proof accepted")
     prior = doc["generation"]
     op.begin_owner_pause(doc, event_id="audit-hold", expected_generation=prior, reason="independent audit")
     op.save_ledger(td, doc, expected_on_disk_generation=prior, repo_root=h.repo)
@@ -982,7 +1133,7 @@ def _check_joint_handoff(tmp):
         except OSError:
             pass
     journal = td / rs.HANDOFF_TX
-    assert rs.MAX_JSON_BYTES < journal.stat().st_size <= rs.MAX_HANDOFF_BYTES
+    assert 4 * rs.MAX_JSON_BYTES < journal.stat().st_size <= rs.MAX_HANDOFF_BYTES
     old = journal.read_bytes()
     before = [(td / name).read_bytes() for name in (op.LEDGER_FILE, rs.STATE_FILE, rs.PROGRESS_FILE)]
     journal.write_bytes(old.ljust(rs.MAX_HANDOFF_BYTES + 1))
@@ -1009,8 +1160,10 @@ def _check_joint_handoff(tmp):
             rs.cmd_handoff(parsed)
         except OSError:
             pass
+    assert 4 * rs.MAX_JSON_BYTES < journal.stat().st_size <= rs.MAX_HANDOFF_BYTES
     _reject_interrupted_drift(h, claim)
     assert _run_cli(h.env, *claim)[0] == 0
+    assert json.loads((td / rs.STATE_FILE).read_bytes())["findings"] == review["findings"]
     assert _run_cli(h.env, *claim)[0] == 1
     assert op.load_ledger(td)["writer"]["id"] == "a2"
     assert op.load_ledger(td)["events"][:len(doc["events"])] == doc["events"]
@@ -1934,6 +2087,10 @@ def _paired_control(tmp):
     comparison.write_bytes(b"{}")
     assert not resume(1)["ok"] and _run_cli(h.env, *close)[0] == 1 and not (td / rs.HANDOFF_TX).exists()
     comparison.write_bytes(held)
+    with rs.open_task_context(h.state_home, task, write=True) as (fd, _):
+        review = rs.read_state_file(fd)
+        _fill_review(review, 5 * rs.MAX_JSON_BYTES)
+        rs.write_state_file(fd, review)
     parsed = rs.build_parser().parse_args([*close, "--state-root", str(h.state_home)])
     with patch.dict(os.environ, h.env, clear=True), patch.object(rs, "update_refs_transaction", side_effect=OSError):
         try:
@@ -1941,7 +2098,29 @@ def _paired_control(tmp):
         except OSError:
             pass
     assert rs.list_task_refs(h.repo, task, "sha256")
-    assert rs.MAX_JSON_BYTES < (td / rs.HANDOFF_TX).stat().st_size <= rs.MAX_HANDOFF_BYTES
+    journal = td / rs.HANDOFF_TX
+    assert 4 * rs.MAX_JSON_BYTES < journal.stat().st_size <= rs.MAX_HANDOFF_BYTES
+    # Recovery must reject either oversized component before deleting refs or writing any image.
+    original = journal.read_bytes()
+    refs = rs.list_task_refs(h.repo, task, "sha256")
+    saved = {td / name: (td / name).read_bytes() for name in (op.LEDGER_FILE, rs.STATE_FILE, rs.PROGRESS_FILE)}
+    for side in ("review", "ledger"):
+        tx = json.loads(original)
+        if side == "review":
+            _fill_review(tx[side], rs.MAX_REVIEW_STATE_BYTES + 1, "overflow")
+        else:
+            entry = tx[side]["writer_history"][0]
+            remaining = rs.MAX_TASK_LEDGER_BYTES - len(rs._compact_bytes(tx[side]))
+            tx[side]["writer_history"].extend([entry] * (remaining // len(rs._compact_bytes(entry)) + 1))
+            assert len(rs._compact_bytes(tx[side])) > rs.MAX_TASK_LEDGER_BYTES
+        raw = rs._compact_bytes(tx)
+        assert len(raw) <= rs.MAX_HANDOFF_BYTES
+        journal.write_bytes(raw)
+        code, error = _run_cli(h.env, *close)
+        assert code == 1 and "state image exceeds size limit" in str(error), error
+        assert journal.read_bytes() == raw and rs.list_task_refs(h.repo, task, "sha256") == refs
+        assert all(p.read_bytes() == data for p, data in saved.items())
+    journal.write_bytes(original)
     _reject_interrupted_drift(h, close)
     original_write = rs._atomic_write_dirfd
     def interrupt(fd, name, data, **kw):
@@ -2655,6 +2834,7 @@ def run_checks() -> None:
             _check_a03_a04_a05_medium_lifecycle(tmp)
             _check_a06_a07_a08_a09_high_lifecycle(tmp)
             _check_a10_handoff(tmp)
+            _check_review_size(tmp)
             _check_joint_handoff(tmp)
             _check_a11_a12_diff_and_drift(tmp)
             _check_a13_evidence_integrity(tmp)

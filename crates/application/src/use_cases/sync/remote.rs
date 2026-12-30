@@ -64,7 +64,37 @@ pub(super) async fn list<D: DriveService>(
     ),
     AppError,
 > {
-    let mut drives = drive.drives(token).await.map_err(AppError::Drive)?;
+    let drives = drive.drives(token).await.map_err(AppError::Drive)?;
+    list_in(
+        (drive, token),
+        drives,
+        account,
+        settings,
+        state,
+        report,
+        survey_roots,
+    )
+    .await
+}
+
+/// A provider with no reachable drives cannot supply a survey. Once it
+/// responds, an incomplete traversal may hide part of a triggering batch.
+pub(super) async fn list_in<D: DriveService>(
+    (drive, token): (&D, &AccessToken),
+    mut drives: Vec<Drive>,
+    account: &Account,
+    settings: &Settings,
+    state: &HashMap<DriveItemId, SyncedItem>,
+    report: &mut SyncReport,
+    survey_roots: Option<&[Drive]>,
+) -> Result<
+    (
+        BTreeMap<DriveItemId, Wanted>,
+        Vec<Root>,
+        HashSet<DriveItemId>,
+    ),
+    AppError,
+> {
     if let Some(expected) = survey_roots {
         drives.sort_by(|a, b| a.root.cmp(&b.root));
         if drives != expected {
@@ -411,4 +441,41 @@ pub(super) fn has_local_copy(item: &DriveItem) -> bool {
         item.kind,
         ItemKind::Folder | ItemKind::File { .. } | ItemKind::GoogleDoc { .. }
     )
+}
+
+/// The plan already contains final paths. Only provider parent edges
+/// identify which items travelled with this particular folder.
+pub(super) fn provider_descendants(
+    remote: &BTreeMap<DriveItemId, Wanted>,
+    id: &DriveItemId,
+) -> Vec<DriveItemId> {
+    let mut descendants = Vec::new();
+    let mut children: HashMap<_, Vec<_>> = HashMap::new();
+    for row in remote.values() {
+        if row.item.id == row.selection || row.item.id == *id {
+            continue;
+        }
+        // Include every possible edge when withholding a move. The
+        // live listing below must prove a single parent for dispatch.
+        for parent in &row.item.parents {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(row.item.id.clone());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut pending = vec![id.clone()];
+    while let Some(folder) = pending.pop() {
+        for child in children.remove(&folder).into_iter().flatten() {
+            if !seen.insert(child.clone()) {
+                continue;
+            }
+            if remote[&child].item.kind == ItemKind::Folder {
+                pending.push(child.clone());
+            }
+            descendants.push(child);
+        }
+    }
+    descendants
 }

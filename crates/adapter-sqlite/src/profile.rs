@@ -114,16 +114,21 @@ impl Installation {
         MassStatus::Unavailable
     }
 
-    pub(crate) fn observe(
+    pub(crate) fn observe<'a>(
         &mut self,
-        owner: &revolution_drive_domain::AccountId,
-        changes: &[(mass_changes::MassFile, mass_changes::Change)],
+        changes: impl Iterator<
+            Item = (
+                &'a revolution_drive_domain::AccountId,
+                &'a mass_changes::MassFile,
+                mass_changes::Change,
+            ),
+        >,
         at: u64,
     ) -> Result<()> {
         if self.mass_held() {
             return Err("profile.paused".into());
         }
-        let result = match mass_changes::merge(&self.observations, owner, changes, at) {
+        let result = match mass_changes::merge_batch(&self.observations, changes, at) {
             Ok(rows) => {
                 self.observations = rows;
                 mass_changes::evaluate(&self.observations, at)
@@ -196,7 +201,7 @@ impl Lease {
     fn validate(&self, allow_manual: bool) -> Result<()> {
         self.validate_for(allow_manual, false)
     }
-    fn record(&self, allow_manual: bool) -> Result<Installation> {
+    pub(crate) fn record(&self, allow_manual: bool) -> Result<Installation> {
         use std::os::unix::fs::MetadataExt;
         let dir = storage::directory(&self.root, false)?;
         let current = dir.metadata()?;
@@ -684,9 +689,23 @@ pub(crate) fn start(
         }
         return Err(error);
     }
+    // A verified, pending approval needs exclusive startup. Damage to
+    // its witness must still stop clients already holding shared leases.
+    if !exclusive
+        && !super::segments::hold_damage(
+            root,
+            owner,
+            super::segments::recovered_creations(root, &installation),
+        )?
+        .is_empty()
+    {
+        return Err("mass.recovery_pending".into());
+    }
     lease.validate(true)?;
     let reader = storage::connect(&index_path, false, true)?;
     let state = SqliteSyncState {
+        #[cfg(any(test, feature = "legacy-fixtures"))]
+        clock: None,
         connection: Arc::new(Mutex::new(state)),
         lock_dir: locks,
         lease,

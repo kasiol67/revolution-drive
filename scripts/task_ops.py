@@ -25,7 +25,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import review_state as rs
 
-LEDGER_FILE = "task-ledger.json"
+LEDGER_FILE = rs.LEDGER_FILE
 RUNS_DIR = "runs"
 LEDGER_SCHEMA = 1
 WARN_75 = 0.75
@@ -2659,14 +2659,14 @@ def reconcile_extension(task_dir: Path, *, proof_rel: str, proof_sha256: str) ->
     task_fd, lock = _open_checked_task_dir(task_dir, write=True)
     try:
         proof = rs.strict_json_loads(rs.verify_evidence_file(task_fd, proof_rel, proof_sha256))
-        raw = rs._read_private_file_dirfd(task_fd, LEDGER_FILE)
-        old = rs.strict_json_loads(raw)
+        raw = rs.read_ledger_bytes(task_fd)
+        old = rs.parse_ledger(raw)
         _validate_ledger(old)
         review = rs.read_state_file(task_fd)
         _require(old["task_id"] == review["task_id"] == task_dir.name and old["writer"]["active"]
                  and all(old["writer"][k] == v for k, v in review["writer"].items())
                  and not review["closed"] and review["generation"] == proof["review_generation"]
-                 and hashlib.sha256(rs._read_private_file_dirfd(task_fd, rs.STATE_FILE)).hexdigest() == proof["review_sha256"],
+                 and hashlib.sha256(rs.read_review_state_bytes(task_fd)).hexdigest() == proof["review_sha256"],
                  "review authority mismatch")
         _require(set(proof["sources"]) == {"historic", "question", "decision"}, "incomplete owner evidence")
         for item in proof["sources"].values():
@@ -3013,8 +3013,7 @@ def _recover(
     # Hold exclusive task lock across ledger read, inspection, mutations, update-index, and save.
     task_fd, lock_fd = _open_checked_task_dir(task_dir, write=True, repo_root=repo_root)
     try:
-        raw_led = rs._read_private_file_dirfd(task_fd, LEDGER_FILE)
-        ledger = rs.strict_json_loads(raw_led)
+        ledger = rs.read_ledger_file(task_fd)
         _validate_ledger(ledger)
         _require(ledger["generation"] == expected_generation, "stale task generation")
         _require_active_writer(ledger)
@@ -3466,7 +3465,7 @@ def run_supervised_launch(
     out_name = f"{launch_id}.out"
     err_name = f"{launch_id}.err"
     try:
-        _require(rs.strict_json_loads(rs._read_private_file_dirfd(task_fd, LEDGER_FILE)) == ledger,
+        _require(rs.read_ledger_file(task_fd) == ledger,
                  "ledger changed before launch")
         _check_report_destination(task_fd, ledger, rp_abs, parent, planned or repair_plan)
         _check_worker_files(task_fd, ledger, {launch_id}, launching=True)
@@ -3957,8 +3956,7 @@ def _save_ledger_locked(task_fd: int, ledger: dict, *, expected_on_disk_generati
                      "prior review activity requires reconciliation")
         existing_doc = None
     else:
-        existing_raw = rs._read_private_file_dirfd(task_fd, LEDGER_FILE)
-        existing_doc = rs.strict_json_loads(existing_raw)
+        existing_doc = rs.read_ledger_file(task_fd)
         _validate_ledger(existing_doc)
     if existing_doc is not None:
         disk_gen = existing_doc["generation"]
@@ -4018,7 +4016,7 @@ def restore_progress(task_dir, writer):
     fd, lock = _open_checked_task_dir(task_dir, write=True)
     try:
         _require(rs.HANDOFF_TX not in os.listdir(fd), "interrupted handoff")
-        doc = rs.strict_json_loads(rs._read_private_file_dirfd(fd, LEDGER_FILE))
+        doc = rs.read_ledger_file(fd)
         _validate_ledger(doc)
         _matching_review(fd, doc)
         _require(doc["writer"]["active"] and doc["writer"]["id"] == writer, "wrong coordinator")
@@ -4032,13 +4030,12 @@ def load_ledger(task_dir: Path, *, repo_root: Path | None = None) -> dict:
     task_fd, lock_fd = _open_checked_task_dir(task_dir, write=False, repo_root=repo_root)
     try:
         _require(rs.HANDOFF_TX not in os.listdir(task_fd), "finish interrupted handoff")
-        raw = rs._read_private_file_dirfd(task_fd, LEDGER_FILE)
-        _matching_review(task_fd, rs.strict_json_loads(raw))
+        doc = rs.read_ledger_file(task_fd)
+        _matching_review(task_fd, doc)
     finally:
         if lock_fd >= 0:
             os.close(lock_fd)
         os.close(task_fd)
-    doc = rs.strict_json_loads(raw)
     _validate_ledger(doc)
     return doc
 
@@ -4310,15 +4307,15 @@ def _owner_choice_tests():
                 _expect_fail(advance, reserve_validation, **replacement)
             if selection == "custom":
                 # Exercise the actual CLI with a long, still-readable history.
-                for i in range(40):
-                    if len(rs.canonical_json_bytes(doc)) > rs.MAX_JSON_BYTES:
+                for i in range(60):
+                    if len(rs._compact_bytes(doc)) > rs.MAX_JSON_BYTES:
                         break
                     for j in range(7):
                         pos = str(doc["generation"])
                         begin_owner_pause(doc, event_id="hold-" + pos, reason=chr(0x10000) * 250,
                                           expected_generation=doc["generation"])
                         end_owner_pause(doc, event_id="end-" + pos, expected_generation=doc["generation"])
-                assert len(rs.canonical_json_bytes(doc)) > rs.MAX_JSON_BYTES
+                assert rs.MAX_JSON_BYTES < len(rs._compact_bytes(doc)) <= rs.MAX_TASK_LEDGER_BYTES
             save_ledger(directory, doc)
             current = load_ledger(directory)
             def invoke(command, event, generation, payload, expected):
@@ -5731,7 +5728,7 @@ def self_test() -> None:
                 target.symlink_to(real)
                 orig = None
             else:
-                target.write_bytes(b"x" * (rs.MAX_JSON_BYTES + 16))
+                target.write_bytes(b"x" * (rs.MAX_TASK_LEDGER_BYTES + 1))
                 target.chmod(0o600)
                 orig = None
             _expect_fail(save_ledger, td, led)
@@ -5754,7 +5751,7 @@ def _owner_transaction(args):
     fd, lock = _open_checked_task_dir(td, write=True)
     try:
         def load():
-            doc = rs.strict_json_loads(rs._read_private_file_dirfd(fd, LEDGER_FILE))
+            doc = rs.read_ledger_file(fd)
             _validate_ledger(doc)
             _matching_review(fd, doc)
             return doc
@@ -5801,9 +5798,9 @@ def _owner_transaction(args):
         os.close(fd)
 
 
-def _read_json_arg(path_str: str) -> dict:
-    raw = rs.read_private_input(path_str)
-    doc = rs.strict_json_loads(raw)
+def _read_json_arg(path_str: str, *, max_bytes: int = rs.MAX_JSON_BYTES) -> dict:
+    raw = rs.read_private_input(path_str, max_bytes=max_bytes)
+    doc = rs.strict_json_loads(raw, max_bytes=max_bytes)
     _require(isinstance(doc, dict), "JSON input must be an object")
     return doc
 
@@ -6051,7 +6048,7 @@ def main(argv: list[str] | None = None) -> int:
                         "redistribute": redistribute, "assign-grant": assign_grant, "assign-free": assign_free}[args.cmd]
             fd, lock = _open_checked_task_dir(td, write=True)
             try:
-                doc = rs.strict_json_loads(rs._read_private_file_dirfd(fd, LEDGER_FILE))
+                doc = rs.read_ledger_file(fd)
                 _validate_ledger(doc)
                 _matching_review(fd, doc)
                 loaded = doc["generation"]
@@ -6138,7 +6135,7 @@ def main(argv: list[str] | None = None) -> int:
                 if "proposal" in pending:
                     fd, lock = _open_checked_task_dir(td, write=False)
                     try:
-                        _require(rs._read_private_file_dirfd(fd, LEDGER_FILE) == rs.bounded_state_bytes(doc, ledger=True),
+                        _require(rs.read_ledger_bytes(fd) == rs.bounded_state_bytes(doc, ledger=True),
                                  "owner checkpoint changed")
                         name = f"budget-offer-{_offer_origin(doc)['generation']}.json"
                         if name in os.listdir(fd):
@@ -6216,7 +6213,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": True, "writer": doc["writer"], "generation": doc["generation"]}, sort_keys=True))
             return 0
         if args.cmd == "upgrade-t2":
-            legacy = _read_json_arg(args.review_state)
+            legacy = _read_json_arg(args.review_state, max_bytes=rs.MAX_REVIEW_STATE_BYTES)
             out_dir = Path(args.output_dir)
             _require(not (out_dir / LEDGER_FILE).exists(), "refusing to overwrite existing ledger in output-dir")
             res_spec = _read_json_arg(args.reserve_json) if args.reserve_json else None

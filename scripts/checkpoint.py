@@ -413,7 +413,7 @@ def _execute(args, repo, task, guard):
         def acquire():
             return locks.enter_context(rs.open_task_context(task.parents[2], task.name, write=True))
         fd, location = acquire()
-        ledger = rs.strict_json_loads(rs._read_private_file_dirfd(fd, ops.LEDGER_FILE))
+        ledger = rs.read_ledger_file(fd)
         ops._validate_ledger(ledger)
         state = rs.read_state_file(fd)
         test_cycle._check_pair(task, args.writer, ledger, state)
@@ -554,7 +554,7 @@ def _execute(args, repo, task, guard):
             check()
             digest = apply(repo, store, before, after, task=task, transfer=True, check=check)
             fd, location = acquire()
-            latest = rs.strict_json_loads(rs._read_private_file_dirfd(fd, ops.LEDGER_FILE))
+            latest = rs.read_ledger_file(fd)
             rs.require(not latest["paused"] and latest["writer"] == ledger["writer"]
                        and all(e["op"] in ("chat_delivery", "account_time")
                                for e in latest["events"][ledger["seq"]:]), "reconcile interrupted transfer")

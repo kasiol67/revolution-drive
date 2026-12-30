@@ -41,6 +41,7 @@ sync-part-copies = { $count ->
     [one] 1 conflict copy
    *[other] { $count } conflict copies
 }
+sync-part-delayed = Operations waiting for the safety delay: { $count }
 sync-part-nothing = nothing changed
 sync-conflict-copy = Changed here and in Google Drive; your version was kept as { $path }
 conflict-type-clash = Left as is: a file and a folder have the same name
@@ -158,6 +159,7 @@ cli-daemon-started = Revolution Drive is running and checks Google Drive every {
 cli-daemon-stopped = Revolution Drive stopped.
 cli-status-about = Show what Revolution Drive is doing in the background
 cli-status-not-running = Revolution Drive is not running in the background. Open the app, or run "revolution-drive daemon".
+cli-sync-rerun = Run the same sync command again after the safety delay if the background service is not running.
 cli-sync-requested = Asked the Revolution Drive running in the background to sync now.
 cli-daemon-already-running = Revolution Drive is already running in the background (the app in the system tray, or another "revolution-drive daemon").
 cli-sync-confirm-deletions = Move files deleted on this computer to the Google Drive trash, even if they are many

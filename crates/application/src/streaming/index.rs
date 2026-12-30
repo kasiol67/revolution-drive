@@ -877,7 +877,14 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
                 }
             };
             let proof = target
-                .prepare(&self.drive, token, self.journal(), &self.account, &[])
+                .prepare(
+                    &self.drive,
+                    token,
+                    self.journal(),
+                    &self.account,
+                    &[],
+                    &|_| true,
+                )
                 .await
                 .map_err(PortError::before_upload)?;
             let mut body = crate::ports::CheckedBody {

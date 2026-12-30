@@ -32,7 +32,7 @@ pub use drive::{
     creation_root, creation_route, receipt_route,
 };
 pub(crate) use drive::{
-    CheckedBody, check_destination, observation_root, observation_route, restore_checked,
+    CheckedBody, check_destination, mirror_route, observation_root, restore_checked,
     revision_evidence, same_move_content, verified_members, verified_trash,
 };
 pub use drive_index::{DriveIndex, IndexStatus};

@@ -7,7 +7,10 @@ use crate::{
     storage,
 };
 use revolution_drive_application::{
-    mass_changes::{Change, Counts, MassFile, PlannedChange, TOTAL_WINDOW},
+    mass_changes::{
+        Change, Counts, LocalTitle, MIRROR_DELAY, MassFile, MirrorBatch, MirrorTitles,
+        PlannedChange, TOTAL_WINDOW, Waiting,
+    },
     ports::{DownloadAttempt, DownloadReceipt, Operation, PortError},
 };
 use revolution_drive_domain::AccountId;
@@ -15,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
@@ -31,6 +34,8 @@ const MAX_BYTES: u64 = 512 << 20;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Seal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline: Option<Timeline>,
     format: u8,
     origin: String,
     incident: Option<String>,
@@ -56,6 +61,7 @@ impl Seal {
             by_rule: [0; 5],
         };
         Self {
+            timeline: None,
             format: 1,
             origin: p.id.clone(),
             incident: p.incident.clone(),
@@ -117,6 +123,15 @@ impl From<&PlannedChange> for Step {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Discovery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<[u8; 32]>,
+    // False on a 4.2 receipt, which did not have per-version timers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    timed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tick: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    context: bool,
     account: String,
     drive: String,
     plan: String,
@@ -160,6 +175,10 @@ impl Discovery {
             file.plan.as_ref().and_then(|p| p.members),
         ))?;
         Ok(Self {
+            version: None,
+            timed: false,
+            tick: None,
+            context: false,
             account: account.to_string(),
             drive: file.drive.clone(),
             plan,
@@ -207,6 +226,14 @@ struct Patch {
     marker_digest: String,
 }
 
+/// Only a new, validated SQL transition may advance mapping evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptEffect {
+    Replay,
+    First,
+    Restored,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Event<'a> {
     Link(&'a std::cell::OnceCell<String>, &'a str, &'a PlannedChange),
@@ -218,6 +245,7 @@ pub(crate) enum Event<'a> {
         &'a [Mapping],
         Option<&'a LocalMetadata>,
         Option<&'a DriveItem>,
+        &'a std::cell::Cell<ReceiptEffect>,
     ),
 }
 use revolution_drive_application::ports::{LocalMetadata, Mapping};
@@ -254,6 +282,8 @@ pub(crate) struct Work {
     saved: Vec<(String, Option<String>)>,
     proof: String,
     plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tick: Option<u64>,
     observed: u64,
     outcome: Outcome,
     result: Option<String>,
@@ -305,6 +335,7 @@ impl Work {
         }
         self.plan.clone_from(&previous.plan);
         self.observed = previous.observed;
+        self.tick = previous.tick;
         Ok(())
     }
     fn new(op: &Operation, at: u64, result: Option<String>) -> Result<Self> {
@@ -342,6 +373,7 @@ impl Work {
             proof,
             plan: None,
             observed: at,
+            tick: None,
             outcome: match op.phase.as_str() {
                 "sending" => Outcome::InFlight,
                 "uncertain" => Outcome::Uncertain,
@@ -356,13 +388,57 @@ impl Work {
 }
 
 #[derive(Serialize, Deserialize)]
+struct TitleRecord {
+    drive: String,
+    id: String,
+    names: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<revolution_drive_application::mass_changes::PendingContent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_echo: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced: Option<(u64, String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_move: Option<(String, std::path::PathBuf)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mapped_inode: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct LocalTitleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_age: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adoption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ancestors: Vec<(u64, u64, Option<String>)>,
+    tag: String,
+    selection: String,
+    path: String,
+    digest: String,
+}
+#[derive(Serialize, Deserialize)]
 enum Row {
+    LocalTitles {
+        owner: String,
+        entries: Vec<LocalTitleRecord>,
+    },
+    Titles {
+        owner: String,
+        entries: Vec<TitleRecord>,
+    },
+    Mirror(Timer),
     Transfer(Box<Transfer>),
     Observed(Discovery),
     Operation(Work),
     Tree {
         plan: String,
         at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tick: Option<u64>,
         part: usize,
         ids: String,
     },
@@ -549,7 +625,9 @@ impl<'a> Output<'a> {
         })
     }
     fn push(&mut self, row: &Row) -> Result<()> {
-        if let Row::Observed(event) = row {
+        if let Row::Observed(event) = row
+            && !event.context
+        {
             self.owners.insert(hash(&event.account)?);
             if event.step.action != "observation" {
                 self.seal.incoming |= event.step.incoming;
@@ -623,6 +701,9 @@ fn discover(
     if !seen.insert(event.dedup()?) {
         return Ok(());
     }
+    if event.context {
+        return out.push(&Row::Observed(event));
+    }
     let s = &event.step;
     if !s.complete {
         out.seal.incomplete = true;
@@ -639,25 +720,602 @@ fn discover(
     out.push(&Row::Observed(event))
 }
 
+const SECOND: u64 = 1_000_000_000;
+
+struct Clock {
+    epoch: String,
+    tick: u64,
+    delay: u32,
+}
+
+impl SqliteSyncState {
+    #[cfg(any(test, feature = "legacy-fixtures"))]
+    pub fn mirror_clock_fixture(&mut self, boot: &str, tick: u64, seconds: u32) {
+        self.clock = Some((
+            boot.into(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(tick)),
+            seconds,
+        ));
+    }
+
+    #[cfg(feature = "legacy-fixtures")]
+    pub fn advance_mirror_fixture(&self, tick: u64) {
+        self.clock
+            .as_ref()
+            .expect("synthetic clock")
+            .1
+            .store(tick, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn clock(&self) -> Result<Clock> {
+        #[cfg(any(test, feature = "legacy-fixtures"))]
+        if let Some((epoch, tick, delay)) = &self.clock {
+            return Ok(Clock {
+                epoch: epoch.clone(),
+                tick: tick.load(std::sync::atomic::Ordering::SeqCst),
+                delay: *delay,
+            });
+        }
+        // CLOCK_MONOTONIC is shared only within one boot and time namespace.
+        // On restricted desktops the fallback survives only this process.
+        static LOCAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let epoch = match (
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            std::fs::read_link("/proc/self/ns/time"),
+        ) {
+            (Ok(boot), Ok(ns)) if boot.trim().len() == 36 => hash(&(&self.lease.owner, boot, ns))?,
+            _ => {
+                if LOCAL.get().is_none() {
+                    let _ = LOCAL.set(profile::id()?);
+                }
+                LOCAL.get().ok_or("mass.clock")?.clone()
+            }
+        };
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let tick = u64::try_from(t.tv_sec)?
+            .checked_mul(SECOND)
+            .and_then(|s| s.checked_add(t.tv_nsec as u64))
+            .ok_or("mass.clock")?;
+        Ok(Clock {
+            epoch,
+            tick,
+            delay: MIRROR_DELAY,
+        })
+    }
+
+    pub(crate) fn observed_titles(
+        &self,
+        account: &AccountId,
+    ) -> Result<revolution_drive_application::mass_changes::MirrorTitles> {
+        let p = self.lease.record(false)?;
+        let mut titles = MirrorTitles::default();
+        read_rows(
+            &self.lease.root,
+            p.activity.as_ref().ok_or("mass.upgrade")?,
+            |row| {
+                if let Row::LocalTitles { owner, entries } = row {
+                    if owner == account.as_str() {
+                        for e in entries {
+                            if e.selection.is_empty()
+                                || e.path.is_empty()
+                                || e.digest.is_empty()
+                                || titles
+                                    .local
+                                    .insert(
+                                        e.tag,
+                                        LocalTitle {
+                                            replacement_age: e.replacement_age,
+                                            adoption: e.adoption,
+                                            ancestors: e.ancestors,
+                                            selection: e.selection,
+                                            path: e.path,
+                                            digest: e.digest,
+                                        },
+                                    )
+                                    .is_some()
+                            {
+                                return Err("mass.titles".into());
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if let Row::Titles { owner, entries } = row
+                    && owner == account.as_str()
+                {
+                    for entry in entries {
+                        if !(1..=2).contains(&entry.names.len())
+                            || titles
+                                .provider
+                                .insert(
+                                    (entry.drive, entry.id),
+                                    revolution_drive_application::mass_changes::MirrorTitle {
+                                        names: entry.names,
+                                        pending: entry.pending,
+                                        initial: entry.initial,
+                                        creation_echo: entry.creation_echo,
+                                        displaced: entry.displaced,
+                                        observed_move: entry.observed_move,
+                                        mapped_inode: entry.mapped_inode,
+                                        parent: entry.parent,
+                                    },
+                                )
+                                .is_some()
+                        {
+                            return Err("mass.titles".into());
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(titles)
+    }
+    pub(crate) fn remaining_delay(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<std::time::Duration>> {
+        let now = self.clock()?;
+        let p = self.lease.record(false)?;
+        let mut next = None;
+        read_rows(
+            &self.lease.root,
+            p.activity.as_ref().ok_or("mass.upgrade")?,
+            |row| {
+                if let Row::Mirror(timer) = row
+                    && timer.owner == account.as_str()
+                    && timer.waiting
+                {
+                    // A missing epoch requests an immediate fresh scan to rearm.
+                    let remaining = timer.remaining(&now).unwrap_or_default();
+                    next = Some(next.map_or(remaining, |v: u64| v.min(remaining)));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(next.map(std::time::Duration::from_nanos))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Timer {
+    // A verified restoration ends the absence even if there is no
+    // intervening scan before the same ID disappears again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_absence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+    owner: String,
+    version: [u8; 32],
+    epoch: String,
+    since: u64,
+    first: u64,
+    // Follows the counting timeline even when the owner cannot be scanned.
+    detected: Option<u64>,
+    expired: bool,
+    waiting: bool,
+}
+
+impl Timer {
+    fn restored_by(&self, receipt: Option<(&str, &str)>) -> bool {
+        self.local_absence
+            && receipt.is_some_and(|(owner, id)| {
+                self.owner == owner && self.subject.as_deref() == Some(id)
+            })
+    }
+    fn remaining(&self, now: &Clock) -> Option<u64> {
+        if self.epoch != now.epoch {
+            return None;
+        }
+        Some((u64::from(now.delay) * SECOND).saturating_sub(now.tick.checked_sub(self.since)?))
+    }
+}
+
+// One monotonic instant per compact observation, in the same order. Creation
+// receipts can change a tag in place, without changing its observation time.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Timeline {
+    epoch: String,
+    sampled: u64,
+    ticks: Vec<Option<u64>>,
+}
+
+type EventRef<'a> = (&'a AccountId, &'a MassFile, Change);
+
+type Detail<'a> = (EventRef<'a>, u64, Option<u64>, bool, Option<[u8; 32]>);
+struct Collected<'a> {
+    timers: Vec<Timer>,
+    fresh: Vec<EventRef<'a>>,
+    details: Vec<Detail<'a>>,
+}
+
+struct Scan<'a> {
+    batches: &'a [&'a MirrorBatch],
+    other: Vec<EventRef<'a>>,
+    waiting: Vec<Waiting>,
+}
+
+impl<'a> Scan<'a> {
+    fn collect(
+        &mut self,
+        root: &Path,
+        old: &Seal,
+        clock: &Clock,
+        now: u64,
+    ) -> Result<Collected<'a>> {
+        let mut owners = BTreeSet::new();
+        for b in self.batches {
+            if b.owner.as_str().is_empty() || !owners.insert(b.owner.as_str()) {
+                return Err("mass.account".into());
+            }
+        }
+        let mut prior = BTreeMap::new();
+        let mut legacy = BTreeMap::new();
+        let mut settled = BTreeSet::new();
+        let mut timers = Vec::new();
+        read_rows(root, old, |row| {
+            if let Row::Observed(event) = &row
+                && !event.timed
+                && !event.context
+                && owners.contains(event.account.as_str())
+            {
+                legacy.insert(
+                    event.dedup()?,
+                    (
+                        event.plan.clone(),
+                        event.at,
+                        clock.rebase(old, now, event.tick, event.at),
+                    ),
+                );
+            }
+            if let Row::Operation(work) = &row
+                && matches!(work.outcome, Outcome::Succeeded | Outcome::Cancelled)
+            {
+                settled.extend(work.plan.iter().cloned());
+            }
+            if let Row::Mirror(mut t) = row {
+                // Expiry is permanent for this detection, even if a reboot
+                // requires the independent safety delay to start again.
+                // Even an absent owner must rearm when the current sample
+                // regresses relative to our most recent observation.
+                if old
+                    .timeline
+                    .as_ref()
+                    .is_some_and(|s| s.epoch != clock.epoch || s.sampled > clock.moment())
+                {
+                    t.epoch.clear();
+                }
+                t.detected = clock.rebase(old, now, t.detected, t.first);
+                t.expired |= !clock.recent(now, t.detected, t.first);
+                if owners.contains(t.owner.as_str()) {
+                    prior.insert((t.owner.clone(), t.version), t);
+                } else {
+                    timers.push(t);
+                }
+            }
+            Ok(())
+        })?;
+        let mut fresh = self.other.clone();
+        let mut details: Vec<_> = fresh
+            .iter()
+            .copied()
+            .map(|event| (event, now, Some(clock.moment()), false, None))
+            .collect();
+        for batch in self.batches {
+            let mut held = Waiting::new();
+            let mut start = 0;
+            let mut versions = BTreeSet::new();
+            let mut ages = BTreeMap::new();
+            for step in &batch.steps {
+                if step.members.start != start {
+                    return Err("mass.members".into());
+                }
+                let rows = batch
+                    .files
+                    .get(step.members.clone())
+                    .ok_or("mass.members")?;
+                start = step.members.end;
+                if rows.is_empty() && !step.protected {
+                    continue;
+                }
+                // Both legs of a temporary swap may name one logical version.
+                if !versions.insert(step.version) {
+                    continue;
+                }
+                let key = (batch.owner.to_string(), step.version);
+                let mut new_step = false;
+                let mut timer = if let Some(t) = prior.remove(&key) {
+                    t
+                } else {
+                    // Import the age of an exact, still pending 4.2 discovery once.
+                    // A change in the plan or membership is a new detection.
+                    let mut imported = None;
+                    if !legacy.is_empty() {
+                        for (f, c) in rows {
+                            let tag = Discovery::new(&batch.owner, f, *c, now)?.dedup()?;
+                            let Some((plan, at, tick)) = legacy.get(&tag) else {
+                                imported = None;
+                                break;
+                            };
+                            if settled.contains(plan)
+                                || imported.is_some_and(|age| age != (*at, *tick))
+                            {
+                                imported = None;
+                                break;
+                            }
+                            imported = Some((*at, *tick));
+                        }
+                    }
+                    new_step = imported.is_none();
+                    let (first, detected) = imported.unwrap_or((now, Some(clock.moment())));
+                    Timer {
+                        local_absence: false,
+                        subject: None,
+                        owner: key.0,
+                        version: step.version,
+                        epoch: clock.epoch.clone(),
+                        since: clock.tick,
+                        first,
+                        detected,
+                        expired: false,
+                        waiting: false,
+                    }
+                };
+                let absence = |(f, k): &(MassFile, Change)| {
+                    *k == Change::Deletion && f.plan.as_ref().is_some_and(|p| !p.incoming)
+                };
+                timer.local_absence = rows.iter().any(absence);
+                timer.subject.clone_from(&step.subject);
+                if timer.remaining(clock).is_none() {
+                    timer.epoch.clone_from(&clock.epoch);
+                    timer.since = clock.tick;
+                }
+                let pending = step.protected && timer.remaining(clock) != Some(0);
+                timer.waiting = pending
+                    || timer.waiting
+                        && batch
+                            .deferred
+                            .as_ref()
+                            .is_none_or(|held| held.contains(&step.version));
+                if pending {
+                    held.insert(step.version);
+                }
+                // Replanning a step can change its shape, direction of repair
+                // or membership without observing any new file version.
+                // Member ages use a separate namespace and never schedule work.
+                for row @ (file, kind) in rows {
+                    let event = (&batch.owner, file, *kind);
+                    let mut changed = new_step;
+                    let age = if let Some(material) = file.material {
+                        // Accept the existing per-member key on the first
+                        // scan after upgrade. Keep only the best new age.
+                        let (tag, weak) = if *kind == Change::Replacement
+                            && file.namespace == "item"
+                            && file.plan.as_ref().is_some_and(|step| step.incoming)
+                        {
+                            batch
+                                .titles
+                                .provider
+                                .get(&(file.drive.clone(), file.identity.clone()))
+                                .and_then(|entry| entry.replacement_ages(&file.tag(&batch.owner)))
+                        } else {
+                            None
+                        }
+                        .unwrap_or((material, material));
+                        changed = false;
+                        ages.entry(tag).or_insert_with(|| {
+                            let mut marker = [tag, weak, material]
+                                .into_iter()
+                                .find_map(|k| prior.remove(&(batch.owner.to_string(), k)))
+                                .unwrap_or_else(|| {
+                                    changed = new_step;
+                                    timer.clone()
+                                });
+                            marker.version = tag;
+                            marker.local_absence = absence(row);
+                            marker.waiting = false;
+                            marker.subject = if file.namespace == "item" {
+                                Some(file.identity.clone())
+                            } else {
+                                step.subject.clone()
+                            };
+                            marker
+                        })
+                    } else {
+                        &timer
+                    };
+                    if changed {
+                        fresh.push(event);
+                    }
+                    details.push((
+                        event,
+                        age.first,
+                        age.detected,
+                        age.expired,
+                        Some(step.version),
+                    ));
+                }
+                timers.push(timer);
+            }
+            // Suppression, pending adoption or an unconfirmed echo can
+            // omit an Addition without retiring its observed identity.
+            // Retain only the non-scheduling age, never the vanished plan.
+            let mut retain_age = |tag, fallback: Option<[u8; 32]>| {
+                if !ages.contains_key(&tag)
+                    && let Some(mut marker) = std::iter::once(tag)
+                        .chain(fallback)
+                        .find_map(|key| prior.remove(&(batch.owner.to_string(), key)))
+                {
+                    // A stronger observation can replace the key even when
+                    // the held file has no newly scheduled step.
+                    marker.version = tag;
+                    timers.push(marker);
+                }
+            };
+            for (tag, entry) in &batch.titles.local {
+                if !tag.starts_with("mapped:") {
+                    retain_age(MassFile::pending_addition(tag), None);
+                } else if !tag.ends_with(":initial")
+                    && let Some(age) = entry.replacement_age
+                {
+                    // Only the exact prior replacement, never the vanished step.
+                    retain_age(age, None);
+                }
+            }
+            for ((drive, id), entry) in &batch.titles.provider {
+                if entry.pending.is_some() {
+                    let file = MassFile::item(drive, &DriveItemId::new(id.clone()))
+                        .map_err(|_| "mass.identity")?;
+                    let key = file.tag(&batch.owner);
+                    if entry.mapped_inode.is_none() {
+                        retain_age(MassFile::pending_addition(&key), None);
+                    } else if let Some((tag, weak)) = entry.replacement_ages(&key) {
+                        retain_age(tag, Some(weak));
+                    }
+                }
+            }
+            timers.extend(ages.into_values());
+            if start != batch.files.len() {
+                return Err("mass.members".into());
+            }
+            self.waiting.push(held);
+        }
+        // Preserve only timers of objects not surveyed. A change or
+        // a clean scan of an available sibling must still retire its old
+        // version, even if a different destination used to be unavailable.
+        timers.extend(prior.into_values().filter(|t| {
+            t.subject.as_ref().is_some_and(|id| {
+                self.batches
+                    .iter()
+                    .any(|b| b.owner.as_str() == t.owner && b.omitted.contains(id))
+            })
+        }));
+        Ok(Collected {
+            timers,
+            fresh,
+            details,
+        })
+    }
+}
+
+fn count(
+    p: &mut Installation,
+    old: &Seal,
+    fresh: &[EventRef<'_>],
+    now: u64,
+    clock: Option<&Clock>,
+) -> Result<Option<Timeline>> {
+    let Some(clock) = clock else {
+        p.observe(fresh.iter().copied(), now)?;
+        return Ok(None);
+    };
+    let mut ticks = BTreeMap::new();
+    if let Some(timeline) = &old.timeline {
+        if timeline.ticks.len() != p.observations.len() {
+            return Err("mass.clock".into());
+        }
+        for ((key, kind, at), prior) in p.observations.iter_mut().zip(&timeline.ticks) {
+            let Some(prior) = prior else { continue };
+            let tick = clock.translate(timeline, *prior);
+            // Ceiling preserves the exact inclusive boundary for integer
+            // windows even across a scan one nanosecond past the deadline.
+            *at = now.saturating_sub((clock.moment() - tick).div_ceil(SECOND));
+            let t = ticks.entry((key.clone(), *kind)).or_insert(tick);
+            *t = (*t).max(tick);
+        }
+    }
+    for (owner, f, kind) in fresh {
+        ticks.insert((f.tag(owner), *kind as u8), clock.moment());
+    }
+    p.observe(fresh.iter().copied(), now)?;
+    Ok(Some(Timeline {
+        sampled: clock.moment(),
+        epoch: clock.epoch.clone(),
+        ticks: p
+            .observations
+            .iter()
+            .map(|(key, kind, at)| {
+                ticks
+                    .get(&(key.clone(), *kind))
+                    .copied()
+                    .or_else(|| legacy_tick(clock, now, *at))
+            })
+            .collect(),
+    }))
+}
+
+// A 4.2 snapshot has seconds only. Import its existing age once.
+fn legacy_tick(clock: &Clock, now: u64, at: u64) -> Option<u64> {
+    clock
+        .moment()
+        .checked_sub(now.checked_sub(at)?.checked_mul(SECOND)?)
+}
+
+impl Clock {
+    // Leave room for an entire previous window even one tick into a new
+    // boot. Transfer deadlines use the raw clock and restart independently.
+    fn moment(&self) -> u64 {
+        self.tick.saturating_add((TOTAL_WINDOW + 1) * SECOND)
+    }
+    fn translate(&self, timeline: &Timeline, tick: u64) -> u64 {
+        let now = self.moment();
+        if timeline.epoch == self.epoch && timeline.sampled <= now && tick <= now {
+            return tick;
+        }
+        // Elapsed time across epochs is unknown. Preserve only the age
+        // already measured. Resetting that age can create a false alarm.
+        now.saturating_sub(timeline.sampled.saturating_sub(tick))
+    }
+    fn rebase(&self, old: &Seal, now: u64, tick: Option<u64>, at: u64) -> Option<u64> {
+        match (tick, &old.timeline) {
+            (Some(t), Some(timeline)) => Some(self.translate(timeline, t)),
+            _ => legacy_tick(self, now, at),
+        }
+    }
+    fn recent(&self, now: u64, tick: Option<u64>, at: u64) -> bool {
+        tick.map_or_else(
+            || now.saturating_sub(at) <= TOTAL_WINDOW,
+            |t| self.moment().saturating_sub(t) <= TOTAL_WINDOW * SECOND,
+        )
+    }
+}
+
 fn snapshot(
     root: &Path,
     p: &mut Installation,
     db: &Connection,
-    account: &AccountId,
-    changes: &[(MassFile, Change)],
+    scan: &mut Scan<'_>,
     now: u64,
+    clock: &Clock,
+    explicit: bool,
 ) -> Result<()> {
     let old = p.activity.clone().ok_or("mass.upgrade")?;
     let prior = p.observations.clone();
-    if changes.len() > MAX_ROWS {
+    let Collected {
+        timers,
+        fresh,
+        details,
+    } = scan.collect(root, &old, clock, now)?;
+    if details.len() > MAX_ROWS || timers.len() > MAX_ROWS {
         return Err("mass.capacity".into());
     }
-    p.observe(account, changes, now)?;
+    // Unavailable accounts use the same timeline as compact counters.
+    let live_tick = |tick, at| {
+        if explicit {
+            None
+        } else {
+            clock.rebase(&old, now, tick, at)
+        }
+    };
+    let recent = |tick, at| clock.recent(now, tick, at);
+    let timeline = count(p, &old, &fresh, now, (!explicit).then_some(clock))?;
     #[cfg(test)]
     if crate::segments::FAULT.get() == "mass-full" {
         return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
     }
     let mut seal = Seal::new(p, now);
+    seal.timeline = timeline;
     if let revolution_drive_application::mass_changes::MassStatus::Alarm(counts) = p.mass_status() {
         seal.rules = counts
             .rules()
@@ -678,8 +1336,34 @@ fn snapshot(
         let mut seen=BTreeSet::new();
         let mut retained=BTreeSet::new();
         let mut trees=BTreeSet::new();
-        for (file,kind) in changes {
-            let event=Discovery::new(account,file,*kind,now)?;
+        for t in timers{out.push(&Row::Mirror(t))?;}
+        // Replace only the accounts in this inventory. Keep title evidence
+        // independent of expiring counters and bound each serialized block.
+        for batch in scan.batches {
+            let mut entries=Vec::new();
+            for ((drive,id),title) in &batch.titles.provider {
+                entries.push(TitleRecord{drive:drive.clone(),id:id.clone(),names:title.names.clone(),pending:title.pending,initial:title.initial,creation_echo:title.creation_echo,displaced:title.displaced.clone(),observed_move:title.observed_move.clone(),mapped_inode:title.mapped_inode,parent:title.parent.clone()});
+                if entries.len()==128{
+                    out.push(&Row::Titles{owner:batch.owner.to_string(),entries:std::mem::take(&mut entries)})?;
+                }
+            }
+            if !entries.is_empty(){out.push(&Row::Titles{owner:batch.owner.to_string(),entries})?;}
+            let mut entries=Vec::new();
+            for (tag,current) in &batch.titles.local {
+                entries.push(LocalTitleRecord{replacement_age:current.replacement_age,adoption:current.adoption.clone(),ancestors:current.ancestors.clone(),tag:tag.clone(),selection:current.selection.clone(),path:current.path.clone(),digest:current.digest.clone()});
+                if entries.len()==128{
+                    out.push(&Row::LocalTitles{owner:batch.owner.to_string(),entries:std::mem::take(&mut entries)})?;
+                }
+            }
+            if !entries.is_empty(){out.push(&Row::LocalTitles{owner:batch.owner.to_string(),entries})?;}
+        }
+        for ((account,file,kind),at,since,expired,version) in details {
+            let mut event=Discovery::new(account,file,kind,at)?;
+            let tick=if explicit{None}else{since};
+            event.timed = !explicit; event.version=version;
+            event.tick=tick;
+            // Delays longer than the window still need exact receipt bindings.
+            event.context=expired || !recent(tick,at);
             if let Some(tree)=file.plan.as_ref().and_then(|p|p.manifest.as_deref())
                 && trees.insert(event.plan.clone()){
                 // Split on UTF-8 boundaries. The hash of the original sorted
@@ -688,26 +1372,51 @@ fn snapshot(
                 let mut part=0;
                 while !ids.is_empty(){
                     let cut=ids.floor_char_boundary(ids.len().min(256<<10));
-                    out.push(&Row::Tree{plan:event.plan.clone(),at:now,part,ids:ids[..cut].into()})?;
+                    out.push(&Row::Tree{plan:event.plan.clone(),at,tick,part,ids:ids[..cut].into()})?;
                     ids=&ids[cut..];
                     part+=1;
                 }
             }
             discover(&mut out,event,&mut seen,&mut folders)?;
         }
-        // Keep distinct earlier versions even if one category was counted
-        // only once. Skip exact rediscoveries in favour of the current time.
+        // A rescan preserves the first detection and the full current proof.
         read_rows(root,&old,|row|{
             match row {
-                Row::Observed(event) if now.checked_sub(event.at).ok_or("mass.clock")?<=TOTAL_WINDOW=>{
+                Row::LocalTitles{owner,mut entries}=>{
+                    if let Some(batch)=scan.batches.iter().find(|b|b.owner.as_str()==owner){
+                        entries.retain(|e|batch.omitted.contains(&e.selection) && !batch.titles.local.contains_key(&e.tag));
+                    }
+                    if !entries.is_empty(){out.push(&Row::LocalTitles{owner,entries})?;}
+                }
+                Row::Titles{owner,mut entries}=>{
+                    if let Some(batch)=scan.batches.iter().find(|b|b.owner.as_str()==owner){
+                        entries.retain(|e|batch.omitted.contains(&e.id) && !batch.titles.provider.contains_key(&(e.drive.clone(),e.id.clone())));
+                    }
+                    if !entries.is_empty(){out.push(&Row::Titles{owner,entries})?;}
+                }
+                Row::Observed(mut event) if !event.context && recent(live_tick(event.tick,event.at),event.at)=>{
+                    event.tick=live_tick(event.tick,event.at);
+                    // The first complete plan consumes the migration opportunity,
+                    // including when the account no longer has this change.
+                    event.timed |= scan.batches.iter().any(|b| b.owner.as_str()==event.account
+                        && (b.omitted.is_empty() || event.namespace=="item" && !b.omitted.contains(&event.identity)));
                     discover(&mut out,event,&mut seen,&mut folders)?;
                 },
-                Row::Tree{plan,at,part,ids} if now.checked_sub(at).ok_or("mass.clock")?<=TOTAL_WINDOW && !trees.contains(&plan)=>{
-                    out.push(&Row::Tree{plan,at,part,ids})?;
+                Row::Tree{plan,at,tick,part,ids} if recent(live_tick(tick,at),at) && !trees.contains(&plan)=>{
+                    out.push(&Row::Tree{plan,at,tick:live_tick(tick,at),part,ids})?;
                 },
-                Row::Transfer(t) if t.retain(now)?=>out.push(&Row::Transfer(t))?,
-                Row::Operation(work)=>{
-                    let recent=now.checked_sub(work.observed).ok_or("mass.clock")?<=TOTAL_WINDOW;
+                Row::Transfer(mut t)=>{
+                    // An in-flight row is bound by its exact hash until the
+                    // receiver settles. Never mutate it during observation.
+                    if let Some(at)=t.finished {
+                        t.tick=live_tick(t.tick,at);
+                        if !recent(t.tick,at){return Ok(());}
+                    }
+                    out.push(&Row::Transfer(t))?;
+                }
+                Row::Operation(mut work)=>{
+                    work.tick=live_tick(work.tick,work.observed);
+                    let recent=recent(work.tick,work.observed);
                     if matches!(work.outcome,Outcome::Succeeded|Outcome::Cancelled){
                         if recent{out.push(&Row::Operation(work))?;}
                     }else{
@@ -844,6 +1553,39 @@ impl SqliteSyncState {
         if changes.is_empty() {
             return self.check_dispatch();
         }
+        self.observe_scan(
+            Scan {
+                batches: &[],
+                other: changes
+                    .iter()
+                    .map(|(file, kind)| (account, file, *kind))
+                    .collect(),
+                waiting: Vec::new(),
+            },
+            now,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn mirror_scan(
+        &self,
+        batches: &[&MirrorBatch],
+    ) -> std::result::Result<Vec<Waiting>, PortError> {
+        self.observe_scan(
+            Scan {
+                batches,
+                other: Vec::new(),
+                waiting: Vec::new(),
+            },
+            None,
+        )
+    }
+
+    fn observe_scan(
+        &self,
+        mut scan: Scan<'_>,
+        now: Option<u64>,
+    ) -> std::result::Result<Vec<Waiting>, PortError> {
         let request = Request::announce(&self.lease.root).map_err(|e| {
             let emergency = &self.lease.emergency;
             let _ = emergency.set_len(0).and_then(|()| emergency.sync_all());
@@ -892,9 +1634,17 @@ impl SqliteSyncState {
             self.lease.validate_files(&p, false)?;
             let instant = match now {
                 Some(t) => t,
-                None => profile::now()?,
+                None => profile::now()?.max(p.activity.as_ref().map_or(0, |s| s.at)),
             };
-            snapshot(root, &mut p, &db, account, changes, instant)
+            snapshot(
+                root,
+                &mut p,
+                &db,
+                &mut scan,
+                instant,
+                &self.clock()?,
+                now.is_some(),
+            )
         })();
         if let Err(e) = outcome {
             if e.to_string() == "profile.legacy_window" {
@@ -911,7 +1661,8 @@ impl SqliteSyncState {
             return Err(PortError::new(e));
         }
         request.complete().map_err(PortError::new)?;
-        self.dispatch_locked()
+        self.dispatch_locked()?;
+        Ok(scan.waiting)
     }
 }
 
@@ -947,6 +1698,82 @@ impl Installation {
     }
 }
 
+/// Activation can roll back until recovery.json is retired. Publish the
+/// verified operation only on exclusive startup after that point, including
+/// empty folders without an operation in the counter history.
+pub(crate) fn recovered_creation(
+    root: &Path,
+    p: &mut Installation,
+    db: &Connection,
+    key: &str,
+) -> Result<()> {
+    use revolution_drive_application::mass_changes::ConfirmedAddition;
+    let op = db.query_row(
+        "SELECT o.* FROM operations o JOIN upload_budget b USING(operation_id)
+            WHERE o.operation_id=? AND o.phase='confirmed' AND o.item_id=o.result_id
+            AND o.attempts>0 AND b.terminal=1 AND b.reason='recovered' AND b.writes>0",
+        [key],
+        journal::read,
+    )?;
+    if p.mass_held() {
+        return Err("mass.recovery_pending".into());
+    }
+    let intent = &op.intent;
+    let id = op.planned.as_ref().ok_or("mass.recovery")?;
+    let saved = db.query_row(
+        "SELECT * FROM synced_items WHERE account_id=? AND item_id=?",
+        rusqlite::params![intent.account.as_str(), id.as_str()],
+        super::row_to_item,
+    )?;
+    // Activation verified the complete source revision. Its timestamp
+    // may predate the range of the SQL mapping. Never reconstruct it.
+    if saved.path != intent.path
+        || saved.local_inode == 0
+        || Some(&saved.selection) != intent.route.last()
+        || saved.path.file_name().and_then(|n| n.to_str()) != intent.provider_name.as_deref()
+    {
+        return Err("mass.recovery".into());
+    }
+    let local = match (intent.action.as_str(), saved.kind) {
+        ("mkdir", crate::SyncedKind::Folder) => None,
+        ("create", crate::SyncedKind::File)
+            if saved.remote_md5 == intent.digest
+                && intent.local_source() == Some(saved.local_inode) =>
+        {
+            intent.source.map(|s| LocalMetadata {
+                device: s.device,
+                inode: saved.local_inode,
+                size: saved.local_size,
+                modified: saved.local_modified,
+                is_dir: false,
+            })
+        }
+        _ => return Err("mass.recovery".into()),
+    };
+    let mappings = [Mapping::Save(saved)];
+    let binding = ConfirmedAddition::from_receipt(intent, id, local.as_ref(), &mappings)
+        .map_err(|_| "mass.identity")?;
+    if local.is_some() && binding.is_none() {
+        return Err("mass.recovery".into());
+    }
+    let proof = std::cell::Cell::new(ReceiptEffect::First);
+    // No intervening worker can run between sealing this receipt and
+    // acknowledging recovery. A restart can see an already sealed result.
+    if let Some(work) = prepare_receipt(
+        root,
+        p,
+        db,
+        Event::Result(&op, id, &mappings, local.as_ref(), None, &proof),
+    )? {
+        reserve(root, p)?;
+        if let Some(binding) = binding {
+            binding.apply(&mut p.observations);
+        }
+        receipt(root, p, work)?;
+    }
+    Ok(())
+}
+
 /// Called with SQL and installation authority still pinned. Do not copy
 /// arbitrary historical operations into the short observation window.
 pub(crate) fn prepare_receipt(
@@ -958,7 +1785,10 @@ pub(crate) fn prepare_receipt(
     let Some(s) = &p.activity else {
         return Ok(None);
     };
-    if s.rows == 0 {
+    if s.rows == 0
+        && !matches!(event, Event::Result(op, _, _, _, _, proof)
+        if proof.get() == ReceiptEffect::First && matches!(op.intent.action.as_str(), "create" | "move" | "mkdir"))
+    {
         if matches!(event, Event::Link(..)) {
             return Err("mass.unbound".into());
         }
@@ -978,6 +1808,96 @@ pub(crate) fn prepare_receipt(
     else {
         return Err("mass.missing_operation".into());
     };
+    let restored = match event {
+        Event::Result(_, id, _, _, _, proof) if proof.get() == ReceiptEffect::Restored => {
+            Some((actual.intent.account.as_str(), id.as_str()))
+        }
+        _ => None,
+    };
+    // The scan predates the new provider ID or leaf. Publish its exact
+    // pair with the mapping, even if the next scan sees a different raw
+    // title with the same projection. Never learn from a replay or a
+    // response that only reached the late evidence log.
+    let intent = &actual.intent;
+    // A verified local move consumes the independent displacement even
+    // when the destination equals the old mapping and inode. A temporary
+    // leg is never a new provider title.
+    let moved = match event {
+        Event::Result(_, id, mappings, _, _, proof)
+            if proof.get() == ReceiptEffect::Restored
+                || proof.get() == ReceiptEffect::First
+                    && matches!(
+                        intent.action.as_str(),
+                        "move-local" | "update" | "download" | "mkdir-local"
+                    ) =>
+        {
+            mappings.iter().find_map(|m| match m {
+                Mapping::Save(item) if &item.id == id && item.path == intent.path => {
+                    Some((intent, item))
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    let mut title = match event {
+        Event::Result(_, id, mappings, _, _, proof)
+            if proof.get() == ReceiptEffect::First
+                && matches!(intent.action.as_str(), "create" | "move" | "mkdir") =>
+        {
+            mappings
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Mapping::Save(item) if &item.id == id => Some(item),
+                    _ => None,
+                })
+                .filter(|item| {
+                    item.path == intent.path
+                        && (matches!(
+                            item.kind,
+                            crate::SyncedKind::File | crate::SyncedKind::Folder
+                        ) || item.kind == crate::SyncedKind::GoogleDoc
+                            && intent.action == "move"
+                            && intent.digest.is_some())
+                })
+                .and_then(|item| {
+                    let raw = intent.provider_name.as_ref().filter(|v| !v.is_empty())?;
+                    let leaf = item.path.file_name()?.to_str()?;
+                    Some((
+                        intent.account.as_str(),
+                        TitleRecord {
+                            drive: intent.drive.clone(),
+                            id: id.to_string(),
+                            names: vec![(leaf.to_owned(), raw.clone())],
+                            pending: None,
+                            initial: false,
+                            creation_echo: None,
+                            displaced: None,
+                            observed_move: None,
+                            mapped_inode: None,
+                            parent: intent.parent.as_ref().map(ToString::to_string),
+                        },
+                    ))
+                })
+        }
+        _ => None,
+    };
+    let binding = match event {
+        Event::Result(_, id, mappings, local, _, proof)
+            if proof.get() == ReceiptEffect::First && intent.action == "create" =>
+        {
+            revolution_drive_application::mass_changes::ConfirmedAddition::from_receipt(
+                intent, id, local, mappings,
+            )
+            .map_err(|_| "mass.identity")?
+        }
+        _ => None,
+    };
+    let local_tag = binding
+        .as_ref()
+        .and_then(|b| b.local_tag())
+        .map(|tag| (intent.account.as_str(), tag));
     let mut work = Work::new(&actual, profile::now()?, None)?;
     let link = match event {
         Event::Link(_, root, plan) => {
@@ -1008,7 +1928,7 @@ pub(crate) fn prepare_receipt(
                 plan.members,
             ))?)
         }
-        Event::Result(_, result, mappings, local, provider) => {
+        Event::Result(_, result, mappings, local, provider, _) => {
             work.record(result, mappings, local, provider);
             None
         }
@@ -1022,11 +1942,58 @@ pub(crate) fn prepare_receipt(
         }
     };
     if work.step.action == "mkdir" && work.outcome == Outcome::Succeeded && work.result.is_some() {
-        return bind_directory(root, s, &actual, work);
+        return bind_directory(root, s, &actual, work, title);
     }
     let mut found = false;
     let mut prior = None;
+    let mut versions = BTreeMap::new();
+    let mut clear = moved.is_some_and(|(intent, item)| {
+        intent.action == "move-local" && item.kind == crate::SyncedKind::Folder
+    });
     read_rows(root, s, |row| {
+        // A move receipt confirms a coordinate, not a transfer. Preserve
+        // the independently observed provider bytes across that rename.
+        if intent.action == "move"
+            && let Some((account, next)) = &mut title
+            && let Row::Titles { owner, entries } = &row
+            && owner == *account
+            && let Some(old) = entries
+                .iter()
+                .find(|e| e.drive == next.drive && e.id == next.id && e.mapped_inode.is_some())
+        {
+            next.pending = old.pending;
+            if old.pending.is_some() {
+                next.mapped_inode = old.mapped_inode;
+            }
+        }
+        clear |= matches!(&row,Row::Mirror(t) if t.restored_by(restored));
+        if let Some((intent, result)) = moved
+            && let Row::Titles { owner, entries } = &row
+            && owner == intent.account.as_str()
+            && entries.iter().any(|e| {
+                e.drive == intent.drive
+                    && e.id == result.id.as_str()
+                    && (e.names.len() > 1
+                        || e.pending.is_some()
+                        || e.displaced.is_some()
+                        || e.observed_move.is_some())
+            })
+        {
+            clear = true;
+        }
+        // Keep the full exact attempt evidence, while allowing a fresh
+        // timestamp for the same proven material update on retry.
+        if link.is_some()
+            && actual.intent.action == "update"
+            && let Row::Observed(e) = &row
+            && e.step.action == "update"
+            && e.account == actual.intent.account.as_str()
+            && e.drive == work.drive
+            && e.step.item == work.step.item
+            && let Some(version) = e.version
+        {
+            versions.insert(e.plan.clone(), version);
+        }
         match row {
             Row::Operation(earlier) if earlier.id == actual.id => {
                 if prior.replace(earlier).is_some() {
@@ -1034,7 +2001,10 @@ pub(crate) fn prepare_receipt(
                 }
             }
             Row::Observed(e) if Some(&e.plan) == link.as_ref() && e.drive == work.drive => {
-                work.observed = if found { work.observed.max(e.at) } else { e.at };
+                if !found || e.at >= work.observed {
+                    work.observed = e.at;
+                    work.tick = e.tick;
+                }
                 work.plan = Some(e.plan);
                 found = true;
             }
@@ -1049,7 +2019,10 @@ pub(crate) fn prepare_receipt(
         if let Some(key) = link {
             if !found
                 || previous.proof != work.proof
-                || previous.plan.as_ref().is_some_and(|p| p != &key)
+                || previous.plan.as_ref().is_some_and(|p| {
+                    p != &key
+                        && !matches!((versions.get(p),versions.get(&key)),(Some(a),Some(b)) if a==b)
+                })
                 || (!previous.drive.is_empty() && previous.drive != work.drive)
             {
                 return Err("mass.rebind".into());
@@ -1066,14 +2039,26 @@ pub(crate) fn prepare_receipt(
         if link.is_some() {
             return Err("mass.unbound".into());
         }
-        return Ok(None);
+        // A restore into a vacant name can have no linked download
+        // observation. Retire the timers without inventing a work row.
+        return if clear || title.is_some() || local_tag.is_some() {
+            replace_work(root, s, None, restored, title, moved, local_tag).map(Some)
+        } else {
+            Ok(None)
+        };
     }
-    replace_work(root, s, work).map(Some)
+    replace_work(root, s, Some(work), restored, title, moved, local_tag).map(Some)
 }
 
 /// Bind a pending native parent only to its own confirmed directory.
 /// A path reused by a different inode or a later creation cannot rebind it.
-fn bind_directory(root: &Path, s: &Seal, op: &Operation, work: Work) -> Result<Option<Prepared>> {
+fn bind_directory(
+    root: &Path,
+    s: &Seal,
+    op: &Operation,
+    work: Work,
+    title: Option<(&str, TitleRecord)>,
+) -> Result<Option<Prepared>> {
     storage::protect(root, 3 << 20)?.allocate_at(root, 3 << 20, |volume| {
         let mut out = Output::new(root, volume, s.clone())?;
         let mut changed = false;
@@ -1093,27 +2078,142 @@ fn bind_directory(root: &Path, s: &Seal, op: &Operation, work: Work) -> Result<O
                 }
                 discover(&mut out, event, &mut seen, &mut folders)
             }
+            Row::Titles { owner, mut entries } => {
+                if let Some((account, next)) = &title
+                    && owner == *account
+                {
+                    entries.retain(|e| e.drive != next.drive || e.id != next.id);
+                }
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                out.push(&Row::Titles { owner, entries })
+            }
             other => out.push(&other),
         })?;
-        if !changed {
+        if changed {
+            out.seal.folders = folders.len();
+            out.push(&Row::Operation(work))?;
+        }
+        // A newly created directory may not have any observed children.
+        // Persist its own receipt without inventing a linked operation.
+        if let Some((owner, next)) = title {
+            out.push(&Row::Titles {
+                owner: owner.to_owned(),
+                entries: vec![next],
+            })?;
+        } else if !changed {
             return Ok(None);
         }
-        out.seal.folders = folders.len();
-        out.push(&Row::Operation(work))?;
         out.stage().map(Some)
     })
 }
 
-fn replace_work(root: &Path, s: &Seal, work: Work) -> Result<Prepared> {
+fn replace_work(
+    root: &Path,
+    s: &Seal,
+    work: Option<Work>,
+    restored: Option<(&str, &str)>,
+    title: Option<(&str, TitleRecord)>,
+    moved: Option<(
+        &revolution_drive_application::ports::Intent,
+        &crate::SyncedItem,
+    )>,
+    local_tag: Option<(&str, &str)>,
+) -> Result<Prepared> {
     storage::protect(root, 3 << 20)?.allocate_at(root, 3 << 20, |volume| {
         let mut out = Output::new(root, volume, s.clone())?;
-        read_rows(root, s, |row| {
-            if !matches!(&row,Row::Operation(old) if old.id==work.id) {
-                out.push(&row)?;
+        read_rows(root, s, |row| match row {
+            Row::Operation(ref old) if work.as_ref().is_some_and(|w| w.id == old.id) => Ok(()),
+            Row::Mirror(ref t)
+                if t.restored_by(restored)
+                    || local_tag.is_some_and(|(owner, tag)| {
+                        owner == t.owner && t.version == MassFile::pending_addition(tag)
+                    }) =>
+            {
+                Ok(())
             }
-            Ok(())
+            Row::LocalTitles { owner, mut entries } => {
+                // Publication of a verified directory move also transports
+                // still-unpaired physical sources. Only an ancestor bound
+                // to this Drive ID and inode can explain a prefix change.
+                if let Some((intent, folder)) = moved
+                    && owner == intent.account.as_str()
+                    && intent.action == "move-local"
+                    && folder.kind == crate::SyncedKind::Folder
+                {
+                    for entry in &mut entries {
+                        if let Some(depth) = entry.ancestors.iter().position(|(_, inode, id)| {
+                            *inode == folder.local_inode
+                                && id.as_deref() == Some(folder.id.as_str())
+                        }) {
+                            let path = Path::new(&entry.path);
+                            let prefix = path.ancestors().nth(depth + 1).ok_or("mass.titles")?;
+                            let next = folder.path.join(path.strip_prefix(prefix)?);
+                            entry.path = next.to_str().ok_or("mass.titles")?.to_owned();
+                            entry.selection = folder.selection.to_string();
+                            entry.ancestors.truncate(depth + 1);
+                        }
+                    }
+                }
+                entries.retain(|entry| Some((owner.as_str(), entry.tag.as_str())) != local_tag);
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                out.push(&Row::LocalTitles { owner, entries })
+            }
+            Row::Titles { owner, mut entries } => {
+                if let Some((intent, saved)) = moved
+                    && owner == intent.account.as_str()
+                    && let Some(entry) = entries
+                        .iter_mut()
+                        .find(|e| e.drive == intent.drive && e.id == saved.id.as_str())
+                {
+                    if intent.action != "move-local" || entry.mapped_inode.is_none() {
+                        entry.pending = None;
+                    }
+                    entry.creation_echo = None;
+                    entry.displaced = None;
+                    entry.observed_move = None;
+                    entry.mapped_inode = entry.pending.and(entry.mapped_inode);
+                    if let Some((leaf, raw)) = entry.names.first()
+                        && Some(raw) == intent.provider_name.as_ref()
+                        && let Some(mapped) = intent.path.file_name().and_then(|v| v.to_str())
+                    {
+                        if leaf == mapped {
+                            entry.names.truncate(1);
+                        } else if intent.action == "move-local"
+                            && let Some((_, prior)) = entry.names.last()
+                        {
+                            // Interrupted swap. Only the local coordinate
+                            // changes on the temporary leg.
+                            let alias = (mapped.to_owned(), prior.clone());
+                            entry.names.truncate(1);
+                            entry.names.push(alias);
+                        }
+                    }
+                }
+                if let Some((account, next)) = &title
+                    && owner == *account
+                {
+                    entries.retain(|e| e.drive != next.drive || e.id != next.id);
+                }
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                out.push(&Row::Titles { owner, entries })
+            }
+            other => out.push(&other),
         })?;
-        out.push(&Row::Operation(work))?;
+        if let Some((owner, next)) = title {
+            out.push(&Row::Titles {
+                owner: owner.to_owned(),
+                entries: vec![next],
+            })?;
+        }
+        if let Some(work) = work {
+            out.push(&Row::Operation(work))?;
+        }
         out.stage()
     })
 }
@@ -1205,18 +2305,7 @@ fn late_mapping(
                         && file.size == source.size
                 })
         }
-        "create" => {
-            next.kind == SyncedKind::File
-                && intent.route.last() == Some(&next.selection)
-                && intent.local_source() == Some(next.local_inode)
-                && local.is_some_and(|file| {
-                    !file.is_dir
-                        && file.inode == next.local_inode
-                        && file.size == next.local_size
-                        && intent.revision
-                            == format!("source:{}:{}:{:?}", file.inode, file.size, file.modified)
-                })
-        }
+        "create" => local.is_some_and(|file| intent.matches_creation_mapping(file, next)),
         "download" => original
             .is_none_or(|prior| prior.kind == next.kind && prior.selection == next.selection),
         "mkdir" => intent.route.last() == Some(&next.selection),
@@ -1302,7 +2391,7 @@ impl SqliteSyncState {
             return Ok(());
         }
         match reply {
-            Event::Result(_, id, mappings, local, provider) => {
+            Event::Result(_, id, mappings, local, provider, _) => {
                 if current.intent.item.as_ref().or(current.planned.as_ref()) != Some(id)
                     || !late_evidence(&current, id, mappings, local, provider)
                 {
@@ -1359,7 +2448,7 @@ impl SqliteSyncState {
             }
             _ => return Ok(()),
         }
-        let mut staged = replace_work(root, seal, candidate)?;
+        let mut staged = replace_work(root, seal, Some(candidate), None, None, None, None)?;
         staged.seal.revision = seal.revision.checked_add(1).ok_or("mass.revision")?;
         arm(root, &p)?;
         receipt(root, &mut p, staged)
@@ -1391,6 +2480,8 @@ struct Transfer {
     operation: Option<String>,
     review: Option<String>,
     displaced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tick: Option<u64>,
     started: u64,
     finished: Option<u64>,
     at_alarm: Option<Reception>,
@@ -1438,16 +2529,11 @@ impl Transfer {
             review: a.review.map(|v| hash(&v)).transpose()?,
             displaced: a.displaced,
             started: profile::now()?,
+            tick: None,
             finished: None,
             at_alarm: None,
             outcome: Reception::InFlight,
         })
-    }
-    fn retain(&self, now: u64) -> Result<bool> {
-        match self.finished {
-            None => Ok(true),
-            Some(t) => Ok(now.checked_sub(t).ok_or("mass.clock")? <= TOTAL_WINDOW),
-        }
     }
     fn complete(&mut self, outcome: Reception, held: bool) -> Result<()> {
         self.finished = Some(profile::now()?);
@@ -1503,6 +2589,9 @@ impl PendingDownload<'_> {
                         return Err("mass.attempt".into());
                     }
                     t.complete(pending.take().ok_or("mass.duplicate")?, p.mass_held())?;
+                    if !p.mass_held() && seal.timeline.is_some() {
+                        t.tick = Some(self.state.clock()?.moment());
+                    }
                 }
                 out.push(&row)
             })?;
@@ -1531,17 +2620,25 @@ impl SqliteSyncState {
         let mut p = Installation::load(root)?;
         let seal = p.activity.as_ref().ok_or("mass.upgrade")?;
         let transfer = Transfer::new(attempt)?;
+        let clock = self.clock()?;
         let key = (transfer.attempt.clone(), hash(&transfer)?);
         let staged = storage::protect(root, 3 << 20)?.allocate_at(root, 3 << 20, |v| {
             let mut out = Output::new(root, v, seal.clone())?;
             read_rows(root, seal, |row| {
-                if let Row::Transfer(t) = &row {
-                    if t.attempt == transfer.attempt {
-                        return Err("mass.duplicate".into());
-                    }
-                    if !t.retain(transfer.started)? {
-                        return Ok(());
-                    }
+                if let Row::Transfer(t) = &row
+                    && let Some(at) = t.finished
+                    && !clock.recent(
+                        transfer.started,
+                        clock.rebase(seal, transfer.started, t.tick, at),
+                        at,
+                    )
+                {
+                    return Ok(());
+                }
+                if let Row::Transfer(t) = &row
+                    && t.attempt == transfer.attempt
+                {
+                    return Err("mass.duplicate".into());
                 }
                 out.push(&row)
             })?;
@@ -1645,19 +2742,31 @@ impl crate::Profile {
         arm(root, &p)?;
         p.observations[0].2 -= delta;
         let old = s.clone();
+        s.timeline = None;
         s.first -= delta;
         s.at -= delta;
         storage::protect(root, 3 << 20)?.allocate_at(root, 3 << 20, |v| {
             let mut out = Output::new(root, v, s)?;
             read_rows(root, &old, |mut row| {
                 match &mut row {
-                    Row::Observed(e) => e.at -= delta,
-                    Row::Tree { at, .. } => *at -= delta,
+                    Row::Mirror(_) | Row::Titles { .. } | Row::LocalTitles { .. } => {}
+                    Row::Observed(e) => {
+                        e.at -= delta;
+                        e.tick = None;
+                    }
+                    Row::Tree { at, tick, .. } => {
+                        *at -= delta;
+                        *tick = None;
+                    }
                     Row::Transfer(t) => {
+                        t.tick = None;
                         t.started = t.started.saturating_sub(delta);
                         t.finished = t.finished.map(|time| time.saturating_sub(delta));
                     }
-                    Row::Operation(op) => op.observed -= delta,
+                    Row::Operation(op) => {
+                        op.observed -= delta;
+                        op.tick = None;
+                    }
                 }
                 out.push(&row)
             })?;
@@ -1702,6 +2811,309 @@ mod tests {
             })
             .collect()
     }
+    fn batch(owner: &str, n: usize, kind: Change) -> MirrorBatch {
+        MirrorBatch {
+            titles: Default::default(),
+            omitted: Default::default(),
+            deferred: Some(Default::default()),
+            owner: AccountId::new(owner),
+            files: files("drive", n, kind),
+            steps: (0..n)
+                .map(|i| revolution_drive_application::mass_changes::MirrorStep {
+                    subject: Some(i.to_string()),
+                    version: [i as u8; 32],
+                    protected: kind != Change::Addition,
+                    members: i..i + 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn mirror_delay_is_per_version_across_reopen_and_clock_discontinuity() {
+        private_volume!();
+        for delay in [0, 10, 30, 60, 90] {
+            let tmp = tempfile::tempdir().unwrap();
+            let at = SECOND - 1;
+            let mut scan = batch("one", 2, Change::Replacement);
+            let mut check = |boot: &str, t: u64, version: u8, expected: &[u8]| {
+                scan.steps[0].version = [version; 32];
+                let mut state = Profile::initialize(tmp.path()).unwrap().0;
+                state.mirror_clock_fixture(boot, t, delay);
+                let held = state.observe_mirror(&[&scan]).unwrap();
+                assert_eq!(held[0], expected.iter().map(|n| [*n; 32]).collect());
+                state.mirror_wait(&scan.owner).unwrap()
+            };
+            if delay == 0 {
+                assert_eq!(check("a", at, 0, &[]), None);
+                continue;
+            }
+            let end = at + SECOND * u64::from(delay);
+            let both = &[0, 1];
+            assert_eq!(
+                check("a", at, 0, both),
+                Some(std::time::Duration::from_secs(delay.into()))
+            );
+            assert_eq!(
+                check("a", end - 1, 0, both),
+                Some(std::time::Duration::from_nanos(1))
+            );
+            check("a", end - 1, 2, &[1, 2]);
+            check("a", end, 0, &[0]);
+            check("a", end + 1, 0, &[0]);
+            check("b", end * 3, 0, both);
+            check("b", 1, 0, both);
+            check("b", end + 1, 0, &[]);
+        }
+    }
+
+    #[test]
+    fn mirror_first_detection_and_completed_evidence_survive_wall_time_jumps() {
+        private_volume!();
+        for elapsed in [30, 61] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = Profile::initialize(tmp.path()).unwrap().0;
+            let mut p = Installation::load(tmp.path()).unwrap();
+            let db = state.connection.lock().unwrap();
+            let prior = batch("prior", 49, Change::Deletion);
+            let done = batch("completed", 1, Change::Addition);
+            let new = batch("new", if elapsed == 30 { 1 } else { 50 }, Change::Deletion);
+            let base = profile::now().unwrap();
+            for (t, wall, batches) in [
+                (0, base, vec![&prior, &done]),
+                (elapsed, base + 3600, vec![&prior, &new]),
+            ] {
+                let mut scan = Scan {
+                    batches: &batches,
+                    other: Vec::new(),
+                    waiting: Vec::new(),
+                };
+                arm(tmp.path(), &p).unwrap();
+                snapshot(
+                    tmp.path(),
+                    &mut p,
+                    &db,
+                    &mut scan,
+                    wall,
+                    &Clock {
+                        epoch: "same".into(),
+                        tick: t * SECOND,
+                        delay: 90,
+                    },
+                    false,
+                )
+                .unwrap();
+            }
+            let seal = p.activity.as_ref().unwrap();
+            assert!(p.mass_held());
+            assert_eq!(seal.accounts, if elapsed == 30 { 3 } else { 1 });
+            assert_eq!(seal.first, if elapsed == 30 { base } else { base + 3600 });
+            let mut seen = 0;
+            read_rows(tmp.path(), seal, |r| {
+                if let Row::Observed(e) = r
+                    && e.account != "new"
+                {
+                    assert_eq!(e.at, base);
+                    assert_eq!(e.context, elapsed > 60);
+                    seen += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, if elapsed == 30 { 50 } else { 49 });
+        }
+    }
+
+    #[test]
+    fn mirror_legacy_age_and_expired_context_survive_rearming() {
+        private_volume!();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Profile::initialize(tmp.path()).unwrap().0;
+        let mut p = Installation::load(tmp.path()).unwrap();
+        let db = state.connection.lock().unwrap();
+        let legacy = batch("old", 199, Change::Addition);
+        let one = batch("one", 1, Change::Addition);
+        let prior = batch("prior", 49, Change::Deletion);
+        let alarm = batch("alarm", 50, Change::Deletion);
+        let base = profile::now().unwrap();
+        for (t, epoch, batches) in [
+            (0, "a", vec![&legacy]),
+            (59, "a", vec![]),
+            (61, "a", vec![&one]),
+            (63, "a", vec![&prior]),
+            (124, "a", vec![&prior]),
+            (125, "b", vec![&prior, &alarm]),
+        ] {
+            let mut scan = Scan {
+                batches: &batches,
+                other: Vec::new(),
+                waiting: Vec::new(),
+            };
+            arm(tmp.path(), &p).unwrap();
+            snapshot(
+                tmp.path(),
+                &mut p,
+                &db,
+                &mut scan,
+                base + t,
+                &Clock {
+                    epoch: epoch.into(),
+                    tick: (120 + t) * SECOND,
+                    delay: 90,
+                },
+                t == 0,
+            )
+            .unwrap();
+            assert_eq!(p.mass_held(), t == 125);
+            if t == 61 {
+                assert_eq!(p.observations.len(), 1);
+            }
+        }
+        let seal = p.activity.unwrap();
+        assert_eq!((seal.first, seal.accounts), (base + 125, 1));
+    }
+
+    #[test]
+    fn mirror_upgrade_and_absent_owner_keep_original_window() {
+        private_volume!();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Profile::initialize(tmp.path()).unwrap().0;
+        let mut p = Installation::load(tmp.path()).unwrap();
+        let db = state.connection.lock().unwrap();
+        let a = batch("a", 49, Change::Deletion);
+        let b = batch("b", 1, Change::Deletion);
+        let c = batch("c", 50, Change::Deletion);
+        let base = profile::now().unwrap();
+        for (t, epoch, batches) in [
+            (0, "boot", vec![]),
+            (59, "boot", vec![&a, &b]),
+            (60, "restart", vec![&b]),
+            (121, "restart", vec![&b]),
+            (122, "restart", vec![&a, &c]),
+        ] {
+            let mut scan = Scan {
+                batches: &batches,
+                other: if t == 0 {
+                    a.files.iter().map(|(f, k)| (&a.owner, f, *k)).collect()
+                } else {
+                    vec![]
+                },
+                waiting: vec![],
+            };
+            arm(tmp.path(), &p).unwrap();
+            snapshot(
+                tmp.path(),
+                &mut p,
+                &db,
+                &mut scan,
+                base + t,
+                &Clock {
+                    epoch: epoch.into(),
+                    tick: if t < 60 {
+                        (t + 120) * SECOND
+                    } else {
+                        (t - 60) * SECOND
+                    },
+                    delay: 90,
+                },
+                t == 0,
+            )
+            .unwrap();
+            assert_eq!(p.mass_held(), t == 122);
+            if t == 59 {
+                assert_eq!(scan.waiting[0].len(), 49);
+                assert_eq!(p.observations.len(), 50);
+            }
+            if t == 121 {
+                assert!(p.observations.is_empty());
+            }
+        }
+        let seal = p.activity.unwrap();
+        assert_eq!((seal.first, seal.accounts), (base + 122, 1));
+    }
+
+    #[test]
+    fn mirror_clean_scan_ends_import_and_partial_rollback_rearms() {
+        private_volume!();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = Profile::initialize(tmp.path()).unwrap().0;
+        let a = batch("a", 49, Change::Deletion);
+        let empty = batch("a", 0, Change::Deletion);
+        let b = batch("b", 1, Change::Deletion);
+        let mut p = Installation::load(tmp.path()).unwrap();
+        let base = profile::now().unwrap();
+        for (t, batches) in [(0, vec![]), (10, vec![&empty]), (40, vec![&a, &b])] {
+            let mut scan = Scan {
+                batches: &batches,
+                other: if t == 0 {
+                    a.files.iter().map(|(f, c)| (&a.owner, f, *c)).collect()
+                } else {
+                    vec![]
+                },
+                waiting: vec![],
+            };
+            arm(tmp.path(), &p).unwrap();
+            snapshot(
+                tmp.path(),
+                &mut p,
+                &state.connection.lock().unwrap(),
+                &mut scan,
+                base + t,
+                &Clock {
+                    epoch: "stable".into(),
+                    tick: t * SECOND,
+                    delay: 30,
+                },
+                t == 0,
+            )
+            .unwrap();
+            assert_eq!(p.mass_held(), t == 40);
+        }
+        drop(state);
+        let tmp = tempfile::tempdir().unwrap();
+        state = Profile::initialize(tmp.path()).unwrap().0;
+        for (time, waiting) in [(10, 1), (35, 1), (30, 1), (40, 1), (59, 1), (60, 0)] {
+            state.mirror_clock_fixture("stable", time * SECOND, 30);
+            assert_eq!(state.observe_mirror(&[&b]).unwrap()[0].len(), waiting);
+        }
+    }
+
+    #[test]
+    fn mirror_rediscovery_does_not_extend_deletion_window() {
+        private_volume!();
+        for age in [30 * SECOND, 30 * SECOND + 1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut state = Profile::initialize(tmp.path()).unwrap().0;
+            let first = batch("one", 49, Change::Deletion);
+            let last = batch("two", 1, Change::Deletion);
+            state.mirror_clock_fixture("boot", SECOND - 1, 30);
+            assert_eq!(state.observe_mirror(&[&first]).unwrap()[0].len(), 49);
+            state.mirror_clock_fixture("boot", SECOND - 1 + age, 30);
+            let r = state.observe_mirror(&[&first, &last]);
+            let p = Installation::load(tmp.path()).unwrap();
+            assert_eq!(p.mass_held(), age == 30 * SECOND);
+            if p.mass_held() {
+                assert!(r.is_err());
+                let MassStatus::Alarm(c) = p.mass_status() else {
+                    panic!()
+                };
+                assert_eq!(c.by_rule, [50, 0, 50, 0, 0]);
+            } else {
+                assert_eq!(
+                    r.unwrap().iter().map(Waiting::len).collect::<Vec<_>>(),
+                    [0, 1]
+                );
+                let c = revolution_drive_application::mass_changes::evaluate(
+                    &p.observations,
+                    p.activity.unwrap().at,
+                )
+                .unwrap();
+                assert_eq!(c.by_rule, [50, 0, 1, 0, 0]);
+                assert_eq!(c.categories[2], 50);
+            }
+        }
+    }
+
     fn pending(state: &SqliteSyncState) -> Operation {
         state
             .enqueue(Intent::provider(
@@ -1807,6 +3219,85 @@ mod tests {
             assert!(Profile::open(root).is_err());
             validate(first == 100);
         }
+    }
+
+    #[test]
+    fn late_mirror_creation_rejects_a_retimed_mapping_before_accepting_the_receipt() {
+        private_volume!();
+        use revolution_drive_application::ports::{SyncStateStore, SyncedItem, SyncedKind};
+        use std::time::{Duration, UNIX_EPOCH};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let state = Profile::initialize(root).unwrap().0;
+        let owner = AccountId::new("one");
+        let parent = DriveItemId::new("parent");
+        let id = DriveItemId::new("created");
+        let local = LocalMetadata {
+            device: 7,
+            inode: 123,
+            size: 11,
+            is_dir: false,
+            modified: UNIX_EPOCH,
+        };
+        let mut intent = Intent::provider(&owner, "create", None, Some(&parent), "file");
+        intent.path = "file".into();
+        intent.route = vec![parent.clone()];
+        intent.source = Some((&local).into());
+        intent.revision = format!("source:123:11:{:?}", local.modified);
+        intent.digest = Some("digest".into());
+        let op = state.bind(&state.enqueue(intent).unwrap(), &id).unwrap();
+        state.dispatch(&op).unwrap();
+        assert!(
+            state
+                .observe(&owner, &files("d", 50, Change::Deletion))
+                .is_err()
+        );
+        let evidence = || Installation::load(root).unwrap().activity.unwrap();
+        let alarm = evidence();
+        let before = state.pending(&owner).unwrap();
+        let mut row = SyncedItem {
+            id: id.clone(),
+            selection: parent,
+            path: op.intent.path.clone(),
+            kind: SyncedKind::File,
+            remote_modified: UNIX_EPOCH,
+            remote_md5: op.intent.digest.clone(),
+            local_size: local.size,
+            local_modified: local.modified + Duration::from_secs(1),
+            local_inode: local.inode,
+        };
+        assert!(
+            state
+                .confirm_observed(&op, &id, &[Mapping::Save(row.clone())], Some(&local))
+                .is_err()
+        );
+        assert_eq!(evidence().digest, alarm.digest);
+        row.local_modified = local.modified;
+        let mappings = [Mapping::Save(row)];
+        for _ in 0..2 {
+            assert!(
+                state
+                    .confirm_observed(&op, &id, &mappings, Some(&local))
+                    .is_err()
+            );
+            assert_eq!(evidence().revision, alarm.revision + 1);
+        }
+        let mut count = 0;
+        read_rows(root, &evidence(), |entry| {
+            if let Row::Operation(work) = entry
+                && work.id == op.id
+            {
+                assert_eq!(work.outcome, Outcome::Succeeded);
+                assert_eq!(work.at_alarm, Some(Outcome::InFlight));
+                count += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(state.items(&owner).unwrap().is_empty());
+        assert_eq!(state.pending(&owner).unwrap(), before);
+        assert!(state.check().is_err());
     }
 
     #[test]
@@ -2208,7 +3699,13 @@ mod tests {
                     Row::Observed(e) => {
                         assert!(keys.insert((e.account, e.drive, e.identity)));
                     }
-                    Row::Tree { .. } | Row::Transfer(_) => panic!(),
+                    Row::Mirror(_)
+                    | Row::LocalTitles { .. }
+                    | Row::Titles { .. }
+                    | Row::Tree { .. }
+                    | Row::Transfer(_) => {
+                        panic!()
+                    }
                     Row::Operation(w) => held.push((w.id, w.outcome, w.plan)),
                 }
                 Ok(())

@@ -665,7 +665,10 @@ async fn many_deletions_wait_for_confirmation() {
     }
 
     let result = w.try_sync(Deletions::Ask).await;
-    assert!(matches!(result, Err(AppError::MassDeletion { count: 30 })));
+    assert!(matches!(
+        result,
+        Err(AppError::MassDeletion { count: 30, .. })
+    ));
     assert!(w.drive.trashed().is_empty());
 
     let report = w.try_sync(Deletions::Trash).await.unwrap();
@@ -1171,4 +1174,54 @@ async fn rejects_inconsistent_download_lengths_with_correct_digest() {
         assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha"));
         assert!(w.drive.requests().is_empty());
     }
+}
+
+#[tokio::test]
+async fn hidden_local_deviation_requires_an_unambiguous_drive() {
+    use crate::mass_changes::{LocalTitle, MirrorTitles};
+    use observation::LocalVersions;
+    let w = world();
+    w.sync().await;
+    let owner = &w.account.id;
+    let id = DriveItemId::new("a");
+    let row = w
+        .state
+        .items(owner)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    let mut titles = MirrorTitles::default();
+    let marker = LocalVersions::key(owner, "root", &row).unwrap();
+    let selection = row.selection.to_string();
+    titles.local.insert(
+        marker,
+        LocalTitle {
+            replacement_age: None,
+            adoption: None,
+            ancestors: Vec::new(),
+            selection: selection.clone(),
+            path: row.path.to_string_lossy().into_owned(),
+            digest: crate::use_cases::fakes::md5_hex(b"other"),
+        },
+    );
+    let state = HashMap::from([(id.clone(), row)]);
+    let tracked = |previous: &MirrorTitles| {
+        LocalVersions::new(owner, previous, &state, &BTreeMap::new(), HashMap::new())
+            .unwrap()
+            .tracks(&id)
+    };
+    assert!(!tracked(&titles));
+    titles
+        .provider
+        .insert(("root".into(), selection), Default::default());
+    assert!(tracked(&titles));
+    titles
+        .provider
+        .insert(("other-drive".into(), id.to_string()), Default::default());
+    assert!(!tracked(&titles));
+    titles
+        .provider
+        .insert(("root".into(), id.to_string()), Default::default());
+    assert!(!tracked(&titles));
 }

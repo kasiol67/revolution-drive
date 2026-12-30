@@ -175,9 +175,20 @@ impl Tray {
     fn summary(&self) -> String {
         let current = match self.status.state.as_str() {
             _ if self.badge.0 == Some(Category::Mass) => "mass-held",
+            revolution_drive_adapter_dbus::STATE_WAITING => "sync-part-delayed",
             STATE_SYNCING => "tray-active",
             STATE_PAUSED => "status-paused",
             _ => "status-up-to-date",
+        };
+        // Desktop surfaces must never inherit the account or error details
+        // included in the full CLI status.
+        let activity = || {
+            if current == "sync-part-delayed" {
+                self.i18n
+                    .tr_args(current, [("count", self.status.files_total.into())])
+            } else {
+                self.i18n.tr(current)
+            }
         };
         match self.badge.0 {
             Some(category) => {
@@ -208,11 +219,11 @@ impl Tray {
                     }
                 }
                 if current != "status-up-to-date" {
-                    text.push_str(&format!(" · {}", self.i18n.tr(current)))
+                    text.push_str(&format!(" · {}", activity()))
                 }
                 text
             }
-            None => self.i18n.tr(current),
+            None => activity(),
         }
     }
 }
@@ -459,6 +470,34 @@ pub fn incident(app: &adw::Application, i18n: Localizer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_summary_keeps_counts_and_omits_account_errors() {
+        for language in ["en-US", "pl", "es", "pt-BR"] {
+            let i18n = Localizer::new(language);
+            let mut counts = [0; CATEGORY_COUNT];
+            counts[Category::Offline as usize] = 2;
+            let tray = Tray {
+                i18n,
+                host: None,
+                status: HostStatus {
+                    state: revolution_drive_adapter_dbus::STATE_WAITING.into(),
+                    files_total: 37,
+                    account: "private@example.invalid".into(),
+                    errors: vec![("private@example.invalid".into(), "secret detail".into())],
+                    ..Default::default()
+                },
+                actions: mpsc::unbounded_channel().0,
+                icons: Icons::render(),
+                badge: (Some(Category::Offline), counts),
+                shown: Shown(Arc::new(AtomicBool::new(true))),
+            };
+            let summary = tray.summary();
+            assert!(summary.contains("37") && summary.contains("(2)"));
+            assert!(summary.contains(&tray.i18n.tr(issue_title(Category::Offline))));
+            assert!(!summary.contains("private") && !summary.contains("secret"));
+        }
+    }
 
     #[test]
     fn overlays_override_activity_at_panel_sizes() {

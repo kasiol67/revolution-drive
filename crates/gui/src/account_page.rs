@@ -387,10 +387,15 @@ impl AccountPage {
                 let on_progress = move |p: &SyncProgress| {
                     let _ = sender.send(p.clone());
                 };
-                services
+                let result = services
                     .sync_account()
                     .execute(&account, &options, &on_progress)
-                    .await
+                    .await;
+                // Even a refused or idle request may have armed a peer's timer.
+                if let Some(client) = revolution_drive_adapter_dbus::Client::connect().await {
+                    let _ = client.reconcile().await;
+                }
+                result
             },
             move |result| {
                 ctx.end_sync(&id);
@@ -399,7 +404,9 @@ impl AccountPage {
                 state.refresh_selection();
                 match result {
                     Ok(report) => state.show_report(&report),
-                    Err(AppError::MassDeletion { count }) => state.ask_about_deletions(count),
+                    Err(AppError::MassDeletion { count, scope }) => {
+                        state.ask_about_deletions(count, scope)
+                    }
                     Err(e) => {
                         let message = state.ctx.i18n.app_error(&e);
                         state.sync_row.set_subtitle(&message);
@@ -411,7 +418,7 @@ impl AccountPage {
     }
 
     /// Many files were deleted here at once: trash them in Drive, or bring them back?
-    fn ask_about_deletions(self: &Rc<Self>, count: usize) {
+    fn ask_about_deletions(self: &Rc<Self>, count: usize, scope: [u8; 32]) {
         let i18n = &self.ctx.i18n;
         let dialog = adw::AlertDialog::new(
             Some(&i18n.tr_args("gui-deletions-title", [("count", FluentValue::from(count))])),
@@ -431,7 +438,7 @@ impl AccountPage {
             let Some(state) = weak.upgrade() else { return };
             match response {
                 "trash" => state.sync_with(Deletions::Trash),
-                "restore" => state.sync_with(Deletions::Restore),
+                "restore" => state.sync_with(Deletions::RestoreBatch(scope)),
                 _ => state.sync_row.set_subtitle(
                     &state
                         .ctx

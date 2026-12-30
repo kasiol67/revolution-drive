@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Mirror counts a return to the original local contents on older mappings even if the file is already missing from the first Drive listing.
+- Mirror preserves the age of a filtered local edit while restarting its safety delay when the file becomes eligible again.
+- Mirror counts returns to an earlier Google document target or local shortcut before a peer can write.
+- Mirror keeps both paths protected during recovery of an uncertain folder move between selections.
+- Preserve the identity of pending Mirror creations through gaps and filters. Include returning file contents and observations from a stopped account before releasing peer writes. Count provider renames and content changes after reselection and track children when a folder changes its title or parent before the move is applied.
+
+- Hold changes to existing Mirror data for 30 seconds from first detection of each version. Evaluate available Mirror accounts together, keep the delay across restarts and report waiting operations in the desktop and command line.
+
 - Continue authorized repairs across sessions with private Git checkpoints, explicit owner stops, regular Polish chat updates, reusable parent capacity under binding limits and fresh final review evidence.
 
 - Reject outdated folder responses after an index change. Keep read filters active on Stream handles that lost write access, including clean copies left open after a Trash operation.

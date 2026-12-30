@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS cursors (
 #[derive(Clone)]
 pub struct SqliteSyncState {
     connection: Arc<Mutex<Connection>>,
+    #[cfg(any(test, feature = "legacy-fixtures"))]
+    clock: Option<(String, Arc<std::sync::atomic::AtomicU64>, u32)>,
     lease: Arc<profile::Lease>,
     lock_dir: PathBuf,
 }

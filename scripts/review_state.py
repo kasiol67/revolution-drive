@@ -47,14 +47,17 @@ UNRESOLVED_STATUSES = frozenset({"NEW", "OPEN", "REOPENED"})
 PURPOSES = ("review", "pre_edit_consultation")
 REF_PREFIX = "refs/revolution-drive/reviews"
 STATE_FILE = "review-state.json"
+LEDGER_FILE = "task-ledger.json"
 PAIR_FILE = "budget-pair.json"
 PROGRESS_FILE = "POSTEP-PL.md"
 LOCK_FILE = ".review-state.lock"
 EVIDENCE_DIR = "evidence"
 
 MAX_JSON_BYTES = 1024 * 1024
-# A private transition contains two complete documents, nested indentation and ref metadata.
-MAX_HANDOFF_BYTES = 4 * MAX_JSON_BYTES
+MAX_TASK_LEDGER_BYTES = 2 * 1024 * 1024
+MAX_REVIEW_STATE_BYTES = 10 * 1024 * 1024
+# Compact images take at most 10 + 2 MiB, leaving 4 MiB for the request, hashes and four refs.
+MAX_HANDOFF_BYTES = 16 * 1024 * 1024
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_DIFF_BYTES = 2 * 1024 * 1024
 DEFAULT_LOCAL_RUN_LIMIT = 5
@@ -642,7 +645,7 @@ def verify_evidence_file(task_fd: int, rel_path: str, expected_sha: str, max_byt
 def _check_budget_continuity(fd):
     """Distinguish a legacy review from a paired task whose ledger disappeared."""
     names = set(os.listdir(fd))
-    if "task-ledger.json" in names:
+    if LEDGER_FILE in names:
         return
     require(not names.intersection({PAIR_FILE, HANDOFF_TX, "runs"}), "missing paired budget ledger")
     if PROGRESS_FILE in names:
@@ -660,10 +663,27 @@ def _check_budget_continuity(fd):
             os.close(evidence_fd)
 
 
+def read_ledger_bytes(task_fd: int) -> bytes:
+    """Only the fixed task ledger gets the larger private input allowance."""
+    return _read_private_file_dirfd(task_fd, LEDGER_FILE, max_bytes=MAX_TASK_LEDGER_BYTES)
+
+
+def parse_ledger(raw: bytes) -> dict:
+    return strict_json_loads(raw, max_bytes=MAX_TASK_LEDGER_BYTES)
+
+
+def read_ledger_file(task_fd: int) -> dict:
+    return parse_ledger(read_ledger_bytes(task_fd))
+
+
+def read_review_state_bytes(task_fd: int) -> bytes:
+    """Read the exact saved image for parsing or checksum verification."""
+    return _read_private_file_dirfd(task_fd, STATE_FILE, max_bytes=MAX_REVIEW_STATE_BYTES)
+
+
 def read_state_file(task_fd: int) -> dict:
     _check_budget_continuity(task_fd)
-    raw = _read_private_file_dirfd(task_fd, STATE_FILE, max_bytes=MAX_JSON_BYTES)
-    doc = strict_json_loads(raw, max_bytes=MAX_JSON_BYTES)
+    doc = strict_json_loads(read_review_state_bytes(task_fd), max_bytes=MAX_REVIEW_STATE_BYTES)
     validate_state_schema(doc)
     return doc
 
@@ -676,9 +696,11 @@ def _compact_bytes(doc: dict) -> bytes:
 def bounded_state_bytes(doc: dict, *, ledger=False) -> bytes:
     """Keep earlier images byte-identical. Bound even the compact ledger before installation."""
     raw = canonical_json_bytes(doc)
+    # Preserve the original formatting threshold for existing offers and replay.
     if ledger and len(raw) > MAX_JSON_BYTES:
         raw = _compact_bytes(doc)
-    require(len(raw) <= MAX_JSON_BYTES, "state image exceeds size limit")
+    limit = MAX_TASK_LEDGER_BYTES if ledger else MAX_REVIEW_STATE_BYTES
+    require(len(raw) <= limit, "state image exceeds size limit")
     return raw
 
 
@@ -1932,8 +1954,10 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
     correction = prev_cand is not None and (prev_cand["tree"] != tree or prev_cand["digest"] != digest)
     # Optional regression evidence binding
     ev_record = None
+    ev_name = None
     if "report_path" in payload and payload["report_path"] is not None:
         report_bytes = read_external_report(payload["report_path"])
+        report_sha = sha256_bytes(report_bytes)
         exit_code = validate_int(payload.get("exit_code"), "exit_code", minimum=0)
         allow_blocked = validate_bool(payload.get("record_blocked_evidence", False), "record_blocked_evidence")
         try:
@@ -1941,13 +1965,12 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
             worker = None
             if ver["regression_passed"]:
                 pending = dict(head=repo_info["head"], tree=tree, digest=digest, policy_id=new_policy,
-                               evidence=dict(report_sha256=sha256_bytes(report_bytes), exit_code=exit_code))
+                               evidence=dict(report_sha256=report_sha, exit_code=exit_code))
                 worker = _require_settled(task_fd, state, pending, ver, capturing=True)
-            ev_name = f"report-g{state['generation'] + 1}-{sha256_bytes(report_bytes)[:12]}.json"
-            rel, rsha = store_evidence_file(task_fd, ev_name, report_bytes)
+            ev_name = f"report-g{state['generation'] + 1}-{report_sha[:12]}.json"
             ev_record = {
-                "report_rel": rel,
-                "report_sha256": rsha,
+                "report_rel": f"{EVIDENCE_DIR}/{ev_name}",
+                "report_sha256": report_sha,
                 "exit_code": exit_code,
                 "verified": ver["regression_passed"],
                 "regression_verdict": ver["regression_verdict"],
@@ -1959,11 +1982,10 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
         except ReviewError:
             if not allow_blocked:
                 raise
-            ev_name = f"blocked-report-g{state['generation'] + 1}-{sha256_bytes(report_bytes)[:12]}.json"
-            rel, rsha = store_evidence_file(task_fd, ev_name, report_bytes)
+            ev_name = f"blocked-report-g{state['generation'] + 1}-{report_sha[:12]}.json"
             ev_record = {
-                "report_rel": rel,
-                "report_sha256": rsha,
+                "report_rel": f"{EVIDENCE_DIR}/{ev_name}",
+                "report_sha256": report_sha,
                 "exit_code": exit_code,
                 "verified": False,
                 "regression_verdict": "BLOCKED",
@@ -1997,6 +2019,10 @@ def _checkpoint_candidate(task_fd: int, state: dict, repo_info: dict, payload: d
     }
     state["generation"] += 1
     state["updated_at"] = now
+    if ev_name is not None:
+        # A size refusal must not strand immutable evidence and block a retry.
+        bounded_state_bytes(state)
+        store_evidence_file(task_fd, ev_name, report_bytes)
     write_state_file(task_fd, state)
     return {
         "ok": True,
@@ -2330,14 +2356,16 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
     if ev and "cycle_receipt_sha256" in ev:
         receipt_record["cycle_receipt_sha256"] = ev["cycle_receipt_sha256"]
     rc_bytes = canonical_json_bytes(receipt_record)
-    rc_rel, rc_sha = store_evidence_file(task_fd, f"receipt-{receipt_id}.json", rc_bytes)
-    receipt_record["receipt_rel"] = rc_rel
-    receipt_record["receipt_sha256"] = rc_sha
+    require(len(rc_bytes) <= MAX_JSON_BYTES, "receipt exceeds size limit")
+    rc_name = f"receipt-{receipt_id}.json"
+    receipt_record["receipt_rel"] = f"{EVIDENCE_DIR}/{rc_name}"
+    receipt_record["receipt_sha256"] = sha256_bytes(rc_bytes)
     state["receipts"].append(receipt_record)
     state["generation"] += 1
     state["updated_at"] = now
 
     bounded_state_bytes(state)
+    store_evidence_file(task_fd, rc_name, rc_bytes)
     # 1. Update Git refs atomically BEFORE replacing review-state.json (fail-closed ordering)
     update_refs_transaction(repo, ref_updates, [], state["object_format"])
     # 2. Atomically replace review-state.json
@@ -2349,7 +2377,7 @@ def _checkpoint_review(task_fd: int, state: dict, repo_info: dict, payload: dict
         "task_id": state["task_id"],
         "generation": state["generation"],
         "receipt_id": receipt_id,
-        "receipt_rel": rc_rel,
+        "receipt_rel": receipt_record["receipt_rel"],
         "role": role,
         "scope": scope,
         "session_mode": session_mode,
@@ -2884,10 +2912,10 @@ def _check_control_evidence(fd, ledger, control, commit, original):
 
 
 def _linked(fd, state, *, published_commit=None, closing=False):
-    if "task-ledger.json" not in os.listdir(fd):
+    if LEDGER_FILE not in os.listdir(fd):
         return None
     ops = _ops()
-    ledger = strict_json_loads(_read_private_file_dirfd(fd, ops.LEDGER_FILE))
+    ledger = read_ledger_file(fd)
     ops._validate_ledger(ledger)
     ops._matching_review(fd, ledger)
     _check_checkout(state, ledger, _closing_head(fd, state, ledger) if closing else published_commit)
@@ -2955,7 +2983,7 @@ def _finish_handoff(fd, args):
     # Validate both sides before changing either. Each file may already be durable.
     changes = []
     for name, value in ((ops.LEDGER_FILE, ledger), (STATE_FILE, state)):
-        before = _read_private_file_dirfd(fd, name)
+        before = read_review_state_bytes(fd) if name == STATE_FILE else read_ledger_bytes(fd)
         after = bounded_state_bytes(value, ledger=name == ops.LEDGER_FILE)
         if before != after:
             require(sha256_bytes(before) == tx["original"][name], "third state during handoff")
@@ -2992,7 +3020,8 @@ def _commit_handoff(fd, args, state, ledger):
         ops.claim_writer(ledger, client=args.client, writer_id=args.writer, **common)
     ops._account_time(ledger)
     digest = verify_index_matches_worktree(Path(state["checkout_path"]), Path(state["git_dir"]), state["object_format"])
-    original = {name: sha256_bytes(_read_private_file_dirfd(fd, name)) for name in (STATE_FILE, ops.LEDGER_FILE)}
+    original = {STATE_FILE: sha256_bytes(read_review_state_bytes(fd)),
+                ops.LEDGER_FILE: sha256_bytes(read_ledger_bytes(fd))}
     tx = dict(request=_handoff_key(args), original=original, ledger=ledger, review=state, digest=digest,
               refs=read_state_file(fd)["refs"])
     bounded_state_bytes(ledger, ledger=True)

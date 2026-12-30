@@ -117,7 +117,7 @@ impl Localizer {
                 "error-local-folder-missing",
                 [("path", path.display().to_string().into())],
             ),
-            AppError::MassDeletion { count } => self.tr_args(
+            AppError::MassDeletion { count, .. } => self.tr_args(
                 "error-mass-deletion",
                 [("count", FluentValue::from(*count))],
             ),
@@ -217,6 +217,7 @@ impl Localizer {
             ("sync-part-removed", report.removed),
             ("sync-part-trashed", report.trashed),
             ("sync-part-copies", report.conflict_copies.len()),
+            ("sync-part-delayed", report.delayed),
         ] {
             if n > 0 {
                 parts.push(count(id, n));

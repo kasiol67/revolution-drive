@@ -19,6 +19,7549 @@ use tempfile::TempDir;
 pub mod fakes;
 use fakes::{FakeAuth, FakeDrive, InMemoryCredentials, InMemorySettings, account};
 
+// Older transaction tests exercise the supported zero-delay policy. Keep
+// selection, counting, observation and all admission checks in that path.
+fn immediate(mut state: SqliteSyncState) -> SqliteSyncState {
+    state.mirror_clock_fixture("synthetic", 0, 0);
+    state
+}
+
+const SECOND: u64 = 1_000_000_000;
+async fn at_tick(
+    f: &Fixture,
+    tick: u64,
+    confirmed: &[(revolution_drive_domain::AccountId, ports::SyncedItem)],
+) -> Result<SyncReport, revolution_drive_application::AppError> {
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", tick, 30);
+    SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute_confirmed(&f.owner, &SyncOptions::default(), confirmed, &|_| {})
+        .await
+}
+
+#[tokio::test]
+async fn mirror_delays_both_directions_and_restarts_only_the_reedited_file() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().downloaded, 2);
+    let initial = f.drive.download_calls.load(Ordering::SeqCst);
+    let start = SECOND - 1;
+    fs::write(f.mapped("sample"), b"second").unwrap();
+    f.drive.set_content("child", "remote");
+    for elapsed in [0, 10, 25] {
+        if elapsed == 25 {
+            fs::write(f.mapped("sample"), b"latest").unwrap();
+        }
+        let report = at_tick(&f, start + elapsed * SECOND, &[]).await.unwrap();
+        assert_eq!(
+            (report.delayed, report.uploaded, report.downloaded),
+            (2, 0, 0)
+        );
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), initial);
+        assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+    }
+    assert_eq!(
+        at_tick(&f, start + 30 * SECOND - 1, &[])
+            .await
+            .unwrap()
+            .delayed,
+        2
+    );
+    let r = at_tick(&f, start + 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((r.delayed, r.downloaded, r.uploaded), (1, 1, 0));
+    f.check("child", "Sub/inner", b"remote");
+    assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), initial + 1);
+    let path = f.mapped("sample");
+    f.drive.set_content("sample", "first");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(123))
+        .unwrap();
+    assert_eq!(
+        at_tick(&f, start + 55 * SECOND - 1, &[])
+            .await
+            .unwrap()
+            .delayed,
+        1
+    );
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(
+        at_tick(&f, start + 55 * SECOND, &[])
+            .await
+            .unwrap()
+            .uploaded,
+        1
+    );
+    f.check("sample", "résumé.txt", b"latest");
+    let r = at_tick(&f, start + 55 * SECOND + 1, &[]).await.unwrap();
+    assert_eq!((r.uploaded, r.downloaded, r.delayed), (0, 0, 0));
+    assert_eq!(
+        f.drive.requests(),
+        [("A".into(), "update", "sample".into())]
+    );
+}
+
+#[tokio::test]
+async fn mirror_holds_a_parent_move_and_its_child_but_allows_independent_addition() {
+    private_volume!();
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.rename("sub", "Renamed");
+    fs::write(f.root.join("Sub/new"), b"child").unwrap();
+    fs::write(f.root.join("free"), b"independent").unwrap();
+    let r = at_tick(&f, 0, &[]).await.unwrap();
+    assert!(r.delayed >= 2);
+    assert_eq!((r.moved, r.uploaded), (0, 1));
+    assert_eq!(f.drive.requests(), [("A".into(), "create", "docs".into())]);
+    assert!(f.root.join("Sub/new").is_file());
+    assert!(!f.root.join("Renamed").exists());
+    let r = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((r.moved, r.uploaded, r.delayed), (1, 1, 0));
+    assert!(f.drive.find("sub", "new").is_some());
+    assert_eq!(fs::read(f.root.join("Renamed/new")).unwrap(), b"child");
+    let r = at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+    assert_eq!((r.moved, r.uploaded, r.delayed), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn mirror_expiry_revalidates_folder_trash_and_returned_files() {
+    private_volume!();
+    for returned in [true, false] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let confirmed = [f.evidence("sub")];
+        fs::remove_dir_all(f.root.join("Sub")).unwrap();
+        assert!(at_tick(&f, 1, &confirmed).await.unwrap().delayed > 0);
+        assert!(f.drive.requests().is_empty());
+        if returned {
+            fs::create_dir(f.root.join("Sub")).unwrap();
+            fs::write(f.root.join("Sub/inner"), b"returned").unwrap();
+        }
+        let r = at_tick(&f, 30 * SECOND + 1, &confirmed).await.unwrap();
+        if returned {
+            assert_eq!(r.trashed, 0);
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(fs::read(f.root.join("Sub/inner")).unwrap(), b"returned");
+        } else {
+            assert_eq!(r.trashed, 1);
+            assert_eq!(f.drive.requests(), [("A".into(), "trash", "sub".into())]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_fiftieth_confirmed_deletion_wins_before_or_at_expiry() {
+    private_volume!();
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_application::mass_changes::MassStatus;
+    for (elapsed, competing_edit, renamed, scenario) in [
+        (12, false, false, "unchanged"),
+        (30, false, false, "unchanged"),
+        (30, true, false, "unchanged"),
+        (30, false, true, "unchanged"),
+        (30, false, false, "removed"),
+        (30, false, false, "moved"),
+    ] {
+        let mut f = Fixture::new();
+        for i in 0..198 {
+            let name = format!("file{i}");
+            f.drive = f.drive.with_content("docs", &name, &name, "protected");
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().downloaded, 200);
+        let rows = f.state().items(&f.owner.id).unwrap();
+        let mut confirmed = Vec::new();
+        for i in 0..50 {
+            let name = format!("file{i}");
+            let entry = rows.iter().find(|r| r.id.as_str() == name).unwrap();
+            fs::remove_file(f.root.join(name)).unwrap();
+            confirmed.push((f.owner.id.clone(), entry.clone()));
+            if i == 48 {
+                let r = at_tick(&f, SECOND, &confirmed).await.unwrap();
+                assert_eq!((r.trashed, r.delayed), (0, 49));
+            }
+        }
+        if renamed {
+            f.drive.rename("file49", "moved");
+        }
+        if scenario == "removed" {
+            f.drive.remove("file49");
+        }
+        if scenario == "moved" {
+            f.drive = f.drive.with_folder("docs", "new", "new");
+            f.drive.move_to("file49", "new");
+        }
+        if competing_edit {
+            f.drive.set_content("file49", "independently edited");
+        }
+        let root = f.tmp.path().join("profile");
+        assert!(
+            at_tick(&f, (elapsed + 1) * SECOND, &confirmed)
+                .await
+                .is_err()
+        );
+        let Some(MassStatus::Alarm(c)) = Profile::mass_status(&root, None) else {
+            panic!()
+        };
+        assert_eq!(
+            c.by_rule,
+            [50, usize::from(competing_edit), 50, usize::from(renamed), 0]
+        );
+        let incident = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(root.join("installation.json")).unwrap(),
+            )
+            .unwrap()["incident"]
+                .clone()
+        };
+        let id = incident();
+        assert!(id.is_string());
+        assert!(Profile::open(&root).is_err());
+        assert_eq!(id, incident());
+        assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_zero_delay_collects_both_accounts_before_any_create() {
+    private_volume!();
+    use ports::CredentialStore;
+    use revolution_drive_application::mass_changes::MassStatus;
+    for reverse in [false, true] {
+        let f = Fixture::new();
+        let peer = account("B", "b@example.invalid");
+        let mut settings = f.settings.load().unwrap();
+        settings.select(&peer.id, DriveItemId::new("docs"));
+        f.settings.save(&settings).unwrap();
+        let credentials = InMemoryCredentials::with_token("A", FakeAuth::REFRESH_TOKEN);
+        credentials
+            .store(&peer.id, &ports::RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        let tokens = TokenProvider::new(FakeAuth::default(), credentials);
+        let drive = FakeDrive::new(f.owner.clone()).with_folder("root", "docs", "Docs");
+        let mut requests = vec![
+            (f.owner.clone(), SyncOptions::default()),
+            (peer, SyncOptions::default()),
+        ];
+        if reverse {
+            requests.reverse()
+        }
+        for (a, _) in &requests {
+            let dir = settings.account_dir(a).join("My Drive/Docs");
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..100 {
+                fs::write(dir.join(format!("same{i}")), b"new").unwrap()
+            }
+        }
+        let state = f.state();
+        let sync = SyncAccount::new(&tokens, &drive, &Filesystem, &f.settings, &state);
+        assert!(sync.run_batch(&requests, &[], &|_, _| {}).await.is_err());
+        assert!(drive.requests().is_empty());
+        assert!(drive.id_batches.lock().unwrap().is_empty());
+        let Some(MassStatus::Alarm(c)) = revolution_drive_adapter_sqlite::Profile::mass_status(
+            &f.tmp.path().join("profile"),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(c.by_rule, [200, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn mirror_zero_delay_reserves_the_whole_offline_deletion_batch() {
+    private_volume!();
+    use ports::CredentialStore;
+    use revolution_drive_application::mass_changes::MassStatus;
+    for (reverse, missing) in [(false, false), (true, false), (false, true)] {
+        let f = Fixture::new();
+        let other = account("B", "b@example.invalid");
+        let mut settings = f.settings.load().unwrap();
+        settings.select(&other.id, DriveItemId::new("other"));
+        if missing {
+            settings.select(&other.id, DriveItemId::new("zextra"));
+        }
+        f.settings.save(&settings).unwrap();
+        let credentials = InMemoryCredentials::with_token("A", FakeAuth::REFRESH_TOKEN);
+        credentials
+            .store(
+                &other.id,
+                &ports::RefreshToken::new(FakeAuth::REFRESH_TOKEN),
+            )
+            .await
+            .unwrap();
+        let tokens = TokenProvider::new(FakeAuth::default(), credentials);
+        let mut drive = FakeDrive::new(f.owner.clone())
+            .with_folder("root", "docs", "Docs")
+            .with_folder("root", "other", "Other")
+            .with_folder("root", "zextra", "Extra");
+        for folder in ["docs", "other"] {
+            for i in 0..100 {
+                let name = format!("file{i}");
+                drive = drive.with_content(folder, &format!("{folder}{i}"), &name, "synced");
+            }
+        }
+        let mut owners = [f.owner.clone(), other];
+        if reverse {
+            owners.reverse();
+        }
+        let accounts = fakes::InMemoryAccounts::with(owners.clone());
+        let state = f.state();
+        let sync = SyncAccount::new(&tokens, &drive, &Filesystem, &f.settings, &state)
+            .with_accounts(&accounts);
+        let all = owners.clone().map(|a| (a, SyncOptions::default()));
+        for r in sync.run_batch(&all, &[], &|_, _| {}).await.unwrap() {
+            assert_eq!(r.unwrap().downloaded, 100);
+        }
+        let mut confirmed = Vec::new();
+        for a in &owners {
+            let mut rows = state.items(&a.id).unwrap();
+            if missing && a.id.as_str() == "B" {
+                let extra = rows.iter().find(|row| row.id.as_str() == "zextra").unwrap();
+                fs::remove_dir(settings.account_dir(a).join(&extra.path)).unwrap();
+            }
+            rows.retain(|r| r.kind == ports::SyncedKind::File);
+            assert_eq!(rows.len(), 100);
+            for row in rows.into_iter().take(25) {
+                fs::remove_file(settings.account_dir(a).join(&row.path)).unwrap();
+                confirmed.push((a.id.clone(), row));
+            }
+        }
+        let run = || sync.execute_confirmed(&owners[0], &all[0].1, &confirmed, &|_| {});
+        let peer = state.try_lock(&owners[1].id).unwrap().unwrap();
+        assert!(matches!(
+            run().await,
+            Err(revolution_drive_application::AppError::SyncInProgress(_))
+        ));
+        drop(peer);
+        drive.fail_listing("docs");
+        drive.fail_listing("other");
+        assert!(run().await.is_err());
+        assert!(drive.requests().is_empty());
+        drive.resume_listing("docs");
+        drive.resume_listing("other");
+        if missing {
+            // The first selection of B was available. A failure reading
+            // the next selection must prevent A's first request.
+            drive.fail_listing("zextra");
+            assert!(run().await.is_err());
+            assert!(drive.requests().is_empty());
+            drive.resume_listing("zextra");
+        }
+        assert!(run().await.is_err());
+        let Some(MassStatus::Alarm(c)) = revolution_drive_adapter_sqlite::Profile::mass_status(
+            &f.tmp.path().join("profile"),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(c.by_rule, [50, 0, 50, 0, 0]);
+        assert!(drive.requests().is_empty() && drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_observing_a_peer_never_uses_its_uncertain_upload_probe() {
+    private_volume!();
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.mapped("sample"), "changed bytes").unwrap();
+    f.drive
+        .lose_response
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = at_tick(&f, 0, &[]).await.unwrap();
+    assert_eq!(r.delayed, 1);
+    assert_eq!(
+        at_tick(&f, 30 * SECOND, &[]).await.unwrap().failures.len(),
+        1
+    );
+    f.advance_upload_deadline();
+    let peer = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&peer.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let accounts = fakes::InMemoryAccounts::with([peer.clone(), f.owner.clone()]);
+    let state = f.state();
+    let before = state.uploads().unwrap().remove(0);
+    // B has no credentials, but A is available for detection.
+    assert!(
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .with_accounts(&accounts)
+            .execute(&peer, &SyncOptions::default(), &|_| {})
+            .await
+            .is_err()
+    );
+    let after = state.uploads().unwrap().remove(0);
+    assert_eq!(after.probes, before.probes);
+    assert_eq!(after.operation.attempts, before.operation.attempts);
+    assert_eq!(after.operation.phase, "uncertain");
+    assert_eq!(f.drive.requests().len(), 1);
+    drop(state);
+    use ports::Journal;
+    assert!(f.state().unresolved(&f.owner.id).unwrap().is_empty());
+    at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+    assert!(f.state().uploads().unwrap().is_empty());
+    assert_eq!(f.drive.raw("sample"), b"changed bytes");
+    assert_eq!(f.drive.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_swap_late_child_and_conflict_use_physical_sources() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("docs", "left", "Left")
+        .with_folder("docs", "right", "Right");
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.rename("left", "Right");
+    f.drive.rename("right", "Left");
+    f.drive.rename("sub", "Renamed");
+    assert!(at_tick(&f, 0, &[]).await.unwrap().delayed >= 3);
+    fs::write(f.root.join("Sub/new"), b"later").unwrap();
+    assert!(at_tick(&f, 25 * SECOND, &[]).await.unwrap().delayed >= 4);
+    let r = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((r.moved, r.uploaded), (2, 0));
+    assert_eq!(f.mapped("left"), f.root.join("Right"));
+    assert_eq!(f.mapped("right"), f.root.join("Left"));
+    assert!(f.root.join("Sub/new").exists());
+    let r = at_tick(&f, 55 * SECOND, &[]).await.unwrap();
+    assert_eq!((r.moved, r.uploaded, r.delayed), (1, 1, 0));
+    assert_eq!(fs::read(f.root.join("Renamed/new")).unwrap(), b"later");
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    fs::write(f.mapped("child"), b"my work").unwrap();
+    f.drive.rename("sub", "Elsewhere");
+    f.drive.set_content("child", "remote work");
+    let r = at_tick(&f, 0, &[]).await.unwrap();
+    assert!(
+        r.conflicts
+            .iter()
+            .any(|c| c.path == f.root.join("Sub/inner"))
+    );
+    f.drive.rename("sub", "Sub");
+    f.drive.set_content("child", "nested");
+    let r = at_tick(&f, 60 * SECOND, &[]).await.unwrap();
+    assert!(!r.conflicts.is_empty());
+    assert_eq!(r.uploaded, 0);
+    assert_eq!(fs::read(f.mapped("child")).unwrap(), b"my work");
+    assert_eq!(f.drive.raw("child"), b"nested");
+}
+
+#[tokio::test]
+async fn mirror_background_due_without_events_and_remote_timestamp_only() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_application::background::{BackgroundSync, TickOptions};
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone()]);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 0, 90);
+    let tokens = f.tokens();
+    let bg = BackgroundSync::new(&tokens, &f.drive, &Filesystem, &f.settings, &s, &accounts);
+    bg.tick(&TickOptions::default(), &|_| {}).await.unwrap();
+    let cursor = s.cursor(&f.owner.id).unwrap().unwrap();
+    fs::write(f.mapped("sample"), b"my changes").unwrap();
+    for tick in [0, 25 * SECOND, 90 * SECOND - 1, 90 * SECOND, 91 * SECOND] {
+        s.advance_mirror_fixture(tick);
+        if tick == 90 * SECOND {
+            let other = account("B", "b@example.invalid");
+            let peers = fakes::InMemoryAccounts::with([other.clone(), f.owner.clone()]);
+            // B has no credentials, A is observed only. A's timer must
+            // remain due with no new change-feed entry or local event.
+            let request = SyncAccount::new(&tokens, &f.drive, &Filesystem, &f.settings, &s)
+                .with_accounts(&peers);
+            assert!(
+                request
+                    .execute(&other, &SyncOptions::default(), &|_| {})
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                s.mirror_wait(&f.owner.id).unwrap(),
+                Some(std::time::Duration::ZERO)
+            );
+            assert_eq!(s.cursor(&f.owner.id).unwrap().as_ref(), Some(&cursor));
+        }
+        let options = TickOptions {
+            local_changes: tick == 0,
+            ..Default::default()
+        };
+        bg.tick(&options, &|_| {}).await.unwrap();
+        if tick < 90 * SECOND {
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(
+                s.mirror_wait(&f.owner.id).unwrap().unwrap().as_nanos(),
+                u128::from(90 * SECOND - tick)
+            );
+        } else {
+            assert_eq!(f.drive.raw("sample"), b"my changes");
+            assert_eq!(f.drive.requests().len(), 1);
+            assert!(s.mirror_wait(&f.owner.id).unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_restore_to_empty_names_and_late_local_disappearance() {
+    private_volume!();
+    use revolution_drive_application::use_cases::Deletions;
+    let mut f = Fixture::new();
+    for i in 0..28 {
+        let n = format!("n{i}");
+        f.drive = f.drive.with_content("docs", &n, &n, "restore");
+    }
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().downloaded, 30);
+    for i in 0..21 {
+        fs::remove_file(f.root.join(format!("n{i}"))).unwrap();
+    }
+    assert!(matches!(
+        at_tick(&f, 0, &[]).await,
+        Err(revolution_drive_application::AppError::MassDeletion { .. })
+    ));
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 1, 30);
+    let options = SyncOptions {
+        deletions: Deletions::Restore,
+        ..Default::default()
+    };
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &options, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!((r.downloaded, r.delayed), (21, 0));
+    drop(state);
+    assert_eq!(at_tick(&f, 2, &[]).await.unwrap().trashed, 0);
+    let path = f.mapped("sample");
+    f.drive.set_content("sample", "next");
+    assert_eq!(at_tick(&f, SECOND, &[]).await.unwrap().delayed, 1);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 31 * SECOND, 30);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert!(!r.conflicts.is_empty());
+    assert_eq!(r.downloaded, 0);
+    assert!(!path.exists());
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_discovery_counts_all_seventy_five_children_before_folder_trash() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..74 {
+        let n = format!("child{i}");
+        f.drive = f.drive.with_content("sub", &n, &n, "tracked");
+    }
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().downloaded, 76);
+    let approved = [f.evidence("sub")];
+    fs::remove_dir_all(f.root.join("Sub")).unwrap();
+    assert!(at_tick(&f, 0, &approved).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule, [75, 0, 75, 0, 0]);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_conflicting_local_deletion_is_not_an_authorization_to_restore() {
+    private_volume!();
+    use ports::Journal;
+    for renamed in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        fs::remove_file(f.mapped("sample")).unwrap();
+        if renamed {
+            f.drive.rename("sample", "renamed.pdf");
+        }
+        f.drive.set_content("sample", "changed");
+        for t in [0, 30, 61] {
+            let r = at_tick(&f, t * SECOND, &[]).await.unwrap();
+            assert!(!r.conflicts.is_empty());
+            assert_eq!((r.downloaded, r.trashed), (0, 0));
+            assert!(!f.root.join("résumé.txt").exists());
+            assert!(!f.root.join("renamed.pdf").exists());
+            assert_eq!(f.drive.raw("sample"), b"changed");
+            assert!(f.drive.requests().is_empty());
+            assert!(
+                f.state()
+                    .unresolved(&f.owner.id)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.item.as_ref().is_some_and(|id| id.as_str() == "sample"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_local_folder_requires_current_members_at_deadline() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.rename("sub", "Renamed");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let path = f.root.join("Sub/new");
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            if !path.exists() {
+                fs::write(&path, b"late").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.moved, 0);
+    assert_eq!(fs::read(path).unwrap(), b"late");
+    assert!(f.drive.requests().is_empty());
+    drop(s);
+
+    let f = two_selections().await;
+    f.pass().await;
+    let source = f.mapped("sub").join("private");
+    fs::rename(f.mapped("child"), &source).unwrap();
+    fs::write(&source, b"private change").unwrap();
+    f.drive.move_to("sub", "other");
+    f.drive.set_content("child", "remote edit");
+    let r = at_tick(&f, 0, &[]).await.unwrap();
+    assert!(r.conflicts.iter().any(|c| c.path == source));
+    assert!(
+        f.state()
+            .unresolved(&f.owner.id)
+            .unwrap()
+            .iter()
+            .any(|h| h.path.ends_with("Sub/private") && h.digest.is_some())
+    );
+
+    let mut f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive = f.drive.with_content("sub", "adopt", "new", "matching");
+    f.drive.rename("sub", "Renamed");
+    at_tick(&f, 0, &[]).await.unwrap();
+    fs::write(f.root.join("Sub/new"), "matching").unwrap();
+    at_tick(&f, 25 * SECOND, &[]).await.unwrap();
+    assert_eq!(at_tick(&f, 30 * SECOND, &[]).await.unwrap().moved, 0);
+    assert!(f.root.join("Sub/new").is_file());
+    assert_eq!(at_tick(&f, 55 * SECOND, &[]).await.unwrap().moved, 1);
+    assert_eq!(fs::read(f.root.join("Renamed/new")).unwrap(), b"matching");
+}
+
+#[tokio::test]
+async fn mirror_fresh_listing_can_trigger_the_alarm_at_publication() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..50 {
+        let name = format!("file{i}");
+        f.drive = f.drive.with_content("docs", &name, &name, "protected");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    for i in 0..49 {
+        f.drive.remove(&format!("file{i}"));
+    }
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 49);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.remove("file49")
+        })
+        .await;
+    assert!(r.is_err());
+    drop(s);
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule, [50, 0, 50, 0, 0]);
+    for i in 0..50 {
+        assert_eq!(
+            fs::read(f.root.join(format!("file{i}"))).unwrap(),
+            b"protected"
+        );
+    }
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_expiry_binds_renamed_bytes_and_local_parent() {
+    private_volume!();
+    for parent in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("child");
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        if parent {
+            f.drive.set_content("child", "remote")
+        } else {
+            f.drive.rename("child", "renamed")
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        let mut s = f.state();
+        s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if parent {
+                        let old = f.root.join("Old");
+                        fs::rename(f.root.join("Sub"), &old).unwrap();
+                        fs::create_dir(f.root.join("Sub")).unwrap();
+                        fs::rename(old.join("inner"), &path).unwrap();
+                    } else {
+                        fs::write(&path, "edited").unwrap();
+                        fs::File::options()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_modified(mtime)
+                            .unwrap();
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!((r.moved, r.downloaded), (0, 0));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            if parent { b"nested" } else { b"edited" }
+        );
+        assert!(!f.root.join("Sub/renamed").exists());
+        assert!(f.drive.requests().is_empty());
+        if !parent {
+            for t in [60, 90, 120] {
+                let r = at_tick(&f, t * SECOND, &[]).await.unwrap();
+                assert!(r.failures.is_empty() && r.conflicts.is_empty());
+            }
+            f.check("child", "Sub/renamed", b"edited");
+            assert_eq!(f.drive.requests(), [("A".into(), "update", "child".into())]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_directory_delay_includes_empty_and_unrepresentable_members() {
+    private_volume!();
+    use std::os::unix::ffi::OsStrExt;
+    let mut f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive = f.drive.with_folder("sub", "added", "empty");
+    f.drive.rename("sub", "Renamed");
+    at_tick(&f, 0, &[]).await.unwrap();
+    fs::create_dir(f.root.join("Sub/empty")).unwrap();
+    at_tick(&f, 25 * SECOND, &[]).await.unwrap();
+    assert_eq!(at_tick(&f, 30 * SECOND, &[]).await.unwrap().moved, 0);
+    assert!(f.root.join("Sub/empty").is_dir());
+    assert_eq!(at_tick(&f, 55 * SECOND, &[]).await.unwrap().moved, 1);
+    assert!(f.root.join("Renamed/empty").is_dir());
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.rename("sub", "Renamed");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let path = f
+        .root
+        .join("Sub")
+        .join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            fs::write(&path, b"late").unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.moved, 0);
+    assert_eq!(fs::read(path).unwrap(), b"late");
+    assert!(!f.root.join("Renamed").exists());
+}
+
+#[tokio::test]
+async fn mirror_group_restore_never_resolves_a_missing_edited_child() {
+    private_volume!();
+    use ports::Journal;
+    for renamed in [false, true] {
+        let mut f = Fixture::new();
+        for i in 0..21 {
+            let n = format!("n{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "restore");
+        }
+        f.pass().await;
+        for i in 0..21 {
+            fs::remove_file(f.root.join(format!("n{i}"))).unwrap();
+        }
+        fs::remove_dir_all(f.mapped("sub")).unwrap();
+        if renamed {
+            f.drive.rename("sub", "Moved");
+        }
+        f.drive.set_content("child", "independent");
+        assert!(matches!(
+            at_tick(&f, 0, &[]).await,
+            Err(revolution_drive_application::AppError::MassDeletion { .. })
+        ));
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref().is_some_and(|id| id.as_str() == "child"))
+        );
+        let options = SyncOptions {
+            deletions: revolution_drive_application::use_cases::Deletions::Restore,
+            ..Default::default()
+        };
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &options, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.downloaded, 21);
+        assert!(!r.conflicts.is_empty());
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref().is_some_and(|id| id.as_str() == "child"))
+        );
+        for path in ["Sub/inner", "Moved/inner"] {
+            assert!(!f.root.join(path).exists());
+        }
+        assert_eq!(f.drive.raw("child"), b"independent");
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_extension_batch_on_verification_preempts_local_removal() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        let n = format!("n{i}");
+        f.drive = f
+            .drive
+            .with_content("docs", &n, &format!("{n}.txt"), "preserved");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let path = f.mapped("sample");
+    f.drive.remove("sample");
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            for i in 0..30 {
+                f.drive.rename(&format!("n{i}"), &format!("n{i}.pdf"));
+            }
+        })
+        .await;
+    assert!(result.is_err());
+    drop(s);
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(fs::read(path).unwrap(), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_restore_scope_cannot_skip_detection_or_grow_after_the_question() {
+    private_volume!();
+    use revolution_drive_application::{AppError, use_cases::Deletions};
+    for ask in [true, false] {
+        let mut f = Fixture::new();
+        let n = if ask { 30 } else { 50 };
+        for i in 0..n {
+            let name = format!("n{i}");
+            f.drive = f.drive.with_content("docs", &name, &name, "preserved");
+        }
+        f.pass().await;
+        for i in 0..if ask { 21 } else { n } {
+            fs::remove_file(f.root.join(format!("n{i}"))).unwrap();
+        }
+        let deletions = if ask {
+            let Err(AppError::MassDeletion { count: 21, scope }) = at_tick(&f, 0, &[]).await else {
+                panic!()
+            };
+            fs::remove_file(f.root.join("n21")).unwrap();
+            Deletions::RestoreBatch(scope)
+        } else {
+            Deletions::Restore
+        };
+        let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(
+                &f.owner,
+                &SyncOptions {
+                    deletions,
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await;
+        if ask {
+            assert!(matches!(
+                result,
+                Err(AppError::MassDeletion { count: 22, .. })
+            ));
+        } else {
+            assert!(result.is_err());
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!()
+            };
+            assert_eq!(c.by_rule[2], 50);
+        }
+        assert!(!f.root.join("n0").exists());
+        assert!(!f.root.join("n21").exists());
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_ancestor_leaving_selection_prevents_download_and_trash() {
+    private_volume!();
+    for trash in [true, false] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let row = f.evidence("child");
+        let path = f.mapped("child");
+        if trash {
+            fs::remove_file(&path).unwrap()
+        } else {
+            f.drive.set_content("child", "remote")
+        }
+        let confirmed = if trash { vec![row] } else { Vec::new() };
+        assert_eq!(at_tick(&f, 0, &confirmed).await.unwrap().delayed, 1);
+        let mut s = f.state();
+        s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+            .execute_confirmed(&f.owner, &SyncOptions::default(), &confirmed, &|_| {
+                f.drive.move_to("sub", "root")
+            })
+            .await;
+        if let Ok(r) = result {
+            assert_eq!((r.downloaded, r.trashed), (0, 0));
+        }
+        if trash {
+            assert_eq!(f.drive.raw("child"), b"nested");
+        } else {
+            assert_eq!(fs::read(path).unwrap(), b"nested");
+        }
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_missing_tree_counts_known_deletions_even_with_a_new_provider_child() {
+    private_volume!();
+    for ambiguous in [false, true] {
+        let mut f = Fixture::new();
+        for i in 0..74 {
+            let n = format!("n{i}");
+            f.drive = f.drive.with_content("sub", &n, &n, "known");
+        }
+        at_tick(&f, 0, &[]).await.unwrap();
+        fs::remove_dir_all(f.mapped("sub")).unwrap();
+        f.drive = f.drive.with_content("sub", "added", "added", "new");
+        if ambiguous {
+            fs::write(f.mapped("sample"), "unrelated edit").unwrap();
+        }
+        assert_eq!(blocked_mirror(&f).await.by_rule[2], 75);
+        assert!(!f.root.join("Sub").exists());
+        assert_eq!(f.drive.raw("child"), b"nested");
+    }
+}
+
+#[tokio::test]
+async fn mirror_unchanged_retry_after_timestamp_refresh_is_not_delayed_again() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for provider in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("sample");
+        fs::write(&path, b"edited").unwrap();
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        f.drive.throttle_item.store(true, Ordering::Relaxed);
+        assert_eq!(
+            at_tick(&f, 30 * SECOND, &[]).await.unwrap().failures.len(),
+            1
+        );
+        f.drive.throttle_item.store(false, Ordering::Relaxed);
+        if provider {
+            f.drive.set_content("sample", "first")
+        } else {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123))
+                .unwrap();
+        }
+        let held = at_tick(&f, 34 * SECOND, &[]).await.unwrap();
+        assert_eq!(held.uploaded, 0);
+        assert!(f.drive.requests().is_empty());
+        f.advance_upload_deadline();
+        assert_eq!(at_tick(&f, 35 * SECOND, &[]).await.unwrap().uploaded, 1);
+        assert_eq!(at_tick(&f, 36 * SECOND, &[]).await.unwrap().uploaded, 0);
+        f.check("sample", "résumé.txt", b"edited");
+        assert_eq!(
+            f.drive.requests(),
+            [("A".into(), "update", "sample".into())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn mirror_fresh_listing_includes_returning_ids() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        let n = format!("n{i}");
+        f.drive = f
+            .drive
+            .with_content("docs", &n, &format!("{n}.txt"), "preserved");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let path = f.mapped("sample");
+    f.drive.remove("sample");
+    for i in 0..30 {
+        f.drive.move_to(&format!("n{i}"), "root");
+    }
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 31);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            for i in 0..30 {
+                f.drive
+                    .observed_coordinates(&format!("n{i}"), &format!("n{i}.pdf"), &["docs"]);
+            }
+        })
+        .await;
+    assert!(result.is_err());
+    drop(s);
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(fs::read(path).unwrap(), b"first");
+    for i in 0..30 {
+        assert_eq!(
+            fs::read(f.root.join(format!("n{i}.txt"))).unwrap(),
+            b"preserved"
+        );
+    }
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_get_that_completes_an_extension_alarm_preempts_sibling_moves() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..30 {
+        let n = format!("a{i:02}");
+        f.drive = f
+            .drive
+            .with_content("docs", &n, &format!("{n}.txt"), "preserved");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    for i in 0..30 {
+        let n = format!("a{i:02}");
+        let extension = if i == 0 { "txt" } else { "pdf" };
+        f.drive.rename(&n, &format!("b{i:02}.{extension}"));
+    }
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 30);
+    let mut s = f.state();
+    s.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &s)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.rename("a00", "b00.pdf")
+        })
+        .await;
+    assert!(result.is_err());
+    drop(s);
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    for i in 0..30 {
+        assert_eq!(
+            fs::read(f.root.join(format!("a{i:02}.txt"))).unwrap(),
+            b"preserved"
+        );
+    }
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_held_atomic_replacements_preempt_an_independent_download() {
+    private_volume!();
+    for atomic in [false, true] {
+        let mut f = Fixture::new();
+        for i in 0..100 {
+            let n = format!("edit{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "before");
+        }
+        f.pass().await;
+        for i in 0..100 {
+            let file = f.root.join(format!("edit{i}"));
+            if atomic {
+                let staged = f.root.join("staged");
+                fs::write(&staged, format!("changed {i}")).unwrap();
+                fs::rename(staged, file).unwrap();
+            } else {
+                fs::write(file, format!("changed {i}")).unwrap();
+            }
+        }
+        fs::write(f.root.join("separate"), b"new").unwrap();
+        f.drive = f
+            .drive
+            .with_content("docs", "provider", "provider", "also new");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule[1], 100);
+        assert!(!f.root.join("provider").exists());
+        assert_eq!(f.drive.raw("edit0"), b"before");
+        assert_eq!(fs::read(f.root.join("edit0")).unwrap(), b"changed 0");
+    }
+}
+
+#[tokio::test]
+async fn mirror_held_deletions_retain_both_directions_in_the_incident() {
+    private_volume!();
+    for missing_local in [true, false] {
+        let mut f = Fixture::new();
+        for i in 0..50 {
+            let n = format!("loss{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "before");
+        }
+        f.pass().await;
+        for i in 0..50 {
+            let n = format!("loss{i}");
+            if missing_local {
+                fs::remove_file(f.root.join(&n)).unwrap();
+                f.drive.set_content(&n, "remote");
+            } else {
+                fs::write(f.root.join(&n), "locally edited").unwrap();
+                f.drive.remove(&n);
+            }
+        }
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule, [50, 50, 50, 0, 0]);
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.tmp.path().join("profile/installation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["activity"]["incoming"], true);
+        assert_eq!(record["activity"]["outgoing"], true);
+    }
+}
+
+fn previous_deletions(f: &Fixture, state: &SqliteSyncState) {
+    use ports::{Change, Journal, MassFile};
+    let previous: Vec<_> = (0..49)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Deletion,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &previous).unwrap();
+}
+
+#[tokio::test]
+async fn mirror_trashed_update_recounts_at_session_chunk_and_lost_response_checks() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for stage in ["start", "resume", "verify"] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", "zz", "zz", "independent");
+        at_tick(&f, 0, &[]).await.unwrap();
+        let file = f.mapped("sample");
+        let sibling = f.mapped("zz");
+        fs::write(&file, b"local edit").unwrap();
+        fs::write(&sibling, b"second edit").unwrap();
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 2);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        previous_deletions(&f, &state);
+        let other = f.drive.reconnect();
+        let remove = Box::new(move || other.remove("sample"));
+        match stage {
+            "start" => *f.drive.before_session.lock().unwrap() = Some(remove),
+            "resume" => *f.drive.after_chunk.lock().unwrap() = Some(remove),
+            _ => {
+                // Only the first file is eligible when its reply is lost.
+                fs::write(&sibling, b"third edit").unwrap();
+                f.drive.lose_response.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    at_tick(&f, 30 * SECOND, &[]).await.unwrap().failures.len(),
+                    1
+                );
+                f.advance_upload_deadline();
+                state.mirror_clock_fixture("synthetic", 60 * SECOND, 30);
+                f.drive.trash_sample_on_get.store(true, Ordering::Relaxed);
+            }
+        }
+        let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await;
+        assert!(result.is_err(), "{stage}");
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(counts)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!("missing deletion alarm at {stage}")
+        };
+        assert_eq!(counts.by_rule[2], 50, "{stage}");
+        assert_eq!(fs::read(&file).unwrap(), b"local edit");
+        assert_eq!(f.drive.raw("zz"), b"independent");
+        assert!(!f.drive.has("sample"));
+        assert_eq!(f.drive.requests().len(), usize::from(stage != "start"));
+        let uploads = state.uploads().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let attempt = &uploads[0];
+        assert_eq!(
+            attempt.operation.intent.item,
+            Some(DriveItemId::new("sample"))
+        );
+        assert_eq!(
+            (attempt.writes, attempt.probes),
+            (u32::from(stage != "start"), u32::from(stage == "verify"))
+        );
+        assert_eq!(
+            attempt.operation.phase,
+            if stage == "start" {
+                "retry"
+            } else {
+                "uncertain"
+            }
+        );
+        if stage != "verify" {
+            assert_eq!(
+                f.drive.sent_parts.load(Ordering::Relaxed),
+                usize::from(stage == "resume")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_file_replaced_by_directory_keeps_the_conflict_and_counts_both_sides() {
+    private_volume!();
+    for case in ["local", "both", "moved", "retained", "folder"] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let state = f.state();
+        if case != "retained" {
+            previous_deletions(&f, &state);
+        }
+        let path = f.mapped("sample");
+        let relocated = f.root.join("relocated.txt");
+        // Keep the child inode allocated so that the replacement
+        // represents an independent file even on a recycling filesystem.
+        let _child = fs::File::open(f.mapped("child")).unwrap();
+        if case == "folder" {
+            fs::remove_file(f.mapped("child")).unwrap();
+            fs::remove_dir(f.root.join("Sub")).unwrap();
+            fs::write(f.root.join("Sub"), b"unmapped file").unwrap();
+        } else {
+            if case == "moved" {
+                fs::rename(&path, &relocated).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir(&path).unwrap();
+        }
+        if case == "both" {
+            f.drive.remove("sample");
+        }
+        if matches!(case, "local" | "both" | "folder") {
+            f.drive = f.drive.with_content("docs", "free", "free", "new");
+            let c = blocked_mirror(&f).await;
+            assert_eq!(c.by_rule[2], 50, "{case}");
+            assert!(!f.root.join("free").exists());
+            if case == "both" {
+                let record: serde_json::Value = serde_json::from_slice(
+                    &fs::read(f.tmp.path().join("profile/installation.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(record["activity"]["incoming"], true);
+                assert_eq!(record["activity"]["outgoing"], true);
+                let evidence = mirror_activity(&f.tmp.path().join("profile"));
+                for incoming in [true, false] {
+                    assert!(evidence.iter().any(|row| {
+                        let step = &row["Observed"]["step"];
+                        step["item"] == "sample"
+                            && step["action"] == "held"
+                            && step["incoming"] == incoming
+                    }));
+                }
+            }
+            if case == "folder" {
+                assert_eq!(fs::read(f.root.join("Sub")).unwrap(), b"unmapped file");
+                assert_eq!(c.categories[0], 2);
+            }
+        } else {
+            for _ in 0..2 {
+                let result = f.pass().await;
+                assert!(!result.conflicts.is_empty(), "{case}");
+                assert!(f.drive.requests().is_empty());
+                assert_eq!(f.drive.raw("sample"), b"first");
+                assert_eq!(
+                    observed_counts(&f).by_rule[2],
+                    if case == "moved" { 49 } else { 1 }
+                );
+            }
+            if case == "moved" {
+                assert_eq!(fs::read(relocated).unwrap(), b"first");
+            }
+        }
+        if case != "folder" {
+            assert!(path.is_dir());
+        }
+        assert!(f.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_last_session_check_can_supply_the_thirtieth_extension() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::Arc;
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.mapped("sample"), "local bytes").unwrap();
+    let state = f.state();
+    let previous: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &previous).unwrap();
+    let tokens = f.tokens();
+    let drive = Arc::new(f.drive);
+    let change = drive.clone();
+    *drive.before_session.lock().unwrap() =
+        Some(Box::new(move || change.rename("sample", "sample.pdf")));
+    let result = SyncAccount::new(&tokens, drive.as_ref(), &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await;
+    assert!(result.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert!(drive.requests().is_empty());
+    assert_eq!(drive.raw("sample"), b"first");
+}
+
+#[tokio::test]
+async fn mirror_batch_crossing_the_deadline_keeps_a_fresh_wakeup() {
+    private_volume!();
+    use ports::{CredentialStore, Journal};
+    let f = Fixture::new();
+    let other = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&other.id, DriveItemId::new("other"));
+    f.settings.save(&settings).unwrap();
+    let credentials = InMemoryCredentials::with_token("A", FakeAuth::REFRESH_TOKEN);
+    credentials
+        .store(
+            &other.id,
+            &ports::RefreshToken::new(FakeAuth::REFRESH_TOKEN),
+        )
+        .await
+        .unwrap();
+    let tokens = TokenProvider::new(FakeAuth::default(), credentials);
+    let drive = FakeDrive::new(f.owner.clone())
+        .with_folder("root", "docs", "Docs")
+        .with_folder("root", "other", "Other")
+        .with_content("other", "later", "later", "before");
+    let requests = [
+        (f.owner.clone(), SyncOptions::default()),
+        (other.clone(), SyncOptions::default()),
+    ];
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 0, 30);
+    let sync = SyncAccount::new(&tokens, &drive, &Filesystem, &f.settings, &state);
+    for report in sync.run_batch(&requests, &[], &|_, _| {}).await.unwrap() {
+        report.unwrap();
+    }
+    let path = settings.account_dir(&other).join("My Drive/Other/later");
+    fs::write(&path, "after").unwrap();
+    assert_eq!(
+        sync.run_batch(&requests, &[], &|_, _| {}).await.unwrap()[1]
+            .as_ref()
+            .unwrap()
+            .delayed,
+        1
+    );
+    state.advance_mirror_fixture(29 * SECOND);
+    sync.run_batch(&requests, &[], &|a, _| {
+        if a.id == f.owner.id {
+            state.advance_mirror_fixture(31 * SECOND)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        state.mirror_wait(&other.id).unwrap(),
+        Some(std::time::Duration::ZERO)
+    );
+    assert!(drive.requests().is_empty());
+    assert_eq!(
+        sync.execute(&other, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap()
+            .uploaded,
+        1
+    );
+    assert_eq!(drive.raw("later"), b"after");
+    assert_eq!(state.mirror_wait(&other.id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn mirror_outgoing_and_inherited_moves_compare_member_bytes() {
+    private_volume!();
+    for mode in [
+        "outgoing",
+        "incoming-folder",
+        "outgoing-folder",
+        "stationary",
+    ] {
+        let mut f = Fixture::new();
+        let parent = if mode == "outgoing" { "docs" } else { "sub" };
+        for i in 0..100 {
+            let n = format!("n{i}");
+            f.drive = f.drive.with_content(parent, &n, &n, "first");
+        }
+        f.pass().await;
+        for i in 0..100 {
+            let n = format!("n{i}");
+            let path = f.mapped(&n);
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, "other").unwrap();
+            fs::File::open(&path).unwrap().set_modified(time).unwrap();
+            if mode == "outgoing" {
+                fs::rename(path, f.root.join("Sub").join(n)).unwrap();
+            }
+        }
+        match mode {
+            "incoming-folder" => f.drive.rename("sub", "Renamed"),
+            "outgoing-folder" => fs::rename(f.root.join("Sub"), f.root.join("Renamed")).unwrap(),
+            _ => {}
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule[1], 100, "{mode}");
+        assert!(!f.root.join("free").exists());
+        let container = if mode == "outgoing-folder" {
+            "Renamed"
+        } else {
+            "Sub"
+        };
+        for i in 0..100 {
+            assert_eq!(
+                fs::read(f.root.join(container).join(format!("n{i}"))).unwrap(),
+                b"other"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_changed_bytes_hold_conflict_through_reopen_and_remote_return() {
+    private_volume!();
+    use ports::Journal;
+    for removed in [false, true] {
+        let mut f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let saved = f.evidence("sample").1;
+        let path = f.mapped("sample");
+        fs::write(&path, "other").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(saved.local_modified)
+            .unwrap();
+        if removed {
+            f.drive.remove("sample")
+        } else {
+            f.drive.set_content("sample", "cloud");
+        }
+        let report = at_tick(&f, SECOND, &[]).await.unwrap();
+        assert!(report.conflicts.iter().any(|c| c.path == path));
+        assert!(
+            f.state()
+                .unresolved(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|h| h.item.as_ref() == Some(&saved.id) && h.path == saved.path)
+        );
+        f.drive = f
+            .drive
+            .with_content("docs", "sample", "résumé.txt", "first");
+        fs::write(&path, "later").unwrap();
+        for t in [31, 61, 92] {
+            let report = at_tick(&f, t * SECOND, &[]).await.unwrap();
+            assert!(report.conflicts.iter().any(|c| c.path == path));
+            assert_eq!(fs::read(&path).unwrap(), b"later");
+            assert_eq!(f.drive.raw("sample"), b"first");
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_reserved_create_counts_once_before_and_after_reconciliation() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    for intervention in ["none", "edit", "missing"] {
+        let edited = intervention != "none";
+        let f = Fixture::new();
+        f.pass().await;
+        let previous: Vec<_> = (0..198 - usize::from(edited))
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Addition,
+                )
+            })
+            .collect();
+        f.state().observe(&f.owner.id, &previous).unwrap();
+        fs::write(f.root.join("pending.txt"), "once").unwrap();
+        f.drive.lose_response.store(true, Ordering::Relaxed);
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.failures.len(), 1);
+        let status = f.state().uploads().unwrap().remove(0);
+        let id = status.operation.planned.unwrap();
+        assert_eq!((status.writes, status.probes), (1, 0));
+        assert_eq!(f.drive.raw(id.as_str()), b"once");
+        if intervention == "edit" {
+            fs::write(f.mapped("sample"), b"independent edit").unwrap();
+        } else if intervention == "missing" {
+            fs::remove_dir_all(f.mapped("sub")).unwrap();
+        }
+        f.pass().await;
+        let pending = f.state().uploads().unwrap().remove(0);
+        assert_eq!((pending.writes, pending.probes), (1, 0));
+        if edited {
+            assert_eq!(
+                f.drive
+                    .requests()
+                    .iter()
+                    .filter(|(_, action, _)| *action == "create")
+                    .count(),
+                1
+            );
+            continue;
+        }
+        f.advance_upload_deadline();
+        f.pass().await;
+        assert!(f.state().uploads().unwrap().is_empty());
+        assert_eq!(
+            f.evidence(id.as_str()).1.path,
+            f.evidence("sample").1.path.with_file_name("pending.txt")
+        );
+        fs::write(f.root.join("next"), "another").unwrap();
+        let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await;
+        assert!(result.is_err());
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!()
+        };
+        assert_eq!(c.by_rule, [200, 0, 0, 0, 0]);
+        assert_eq!(f.drive.requests().len(), 1);
+        assert_eq!(*f.drive.id_batches.lock().unwrap(), [1]);
+    }
+}
+
+fn rewrite_in_place(path: &std::path::Path, bytes: &[u8]) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), bytes.len() as u64);
+    fs::write(path, bytes).unwrap();
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mirror_preserved_metadata_still_plans_the_verified_edit() {
+    private_volume!();
+    for moved in ["none", "child", "folder"] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        rewrite_in_place(&f.mapped("child"), b"edited");
+        match moved {
+            "child" => f.drive.rename("child", "new-name"),
+            "folder" => f.drive.rename("sub", "Renamed"),
+            _ => {}
+        }
+        let r = at_tick(&f, SECOND, &[]).await.unwrap();
+        assert!(r.delayed >= 1);
+        assert!(f.drive.requests().is_empty());
+        for t in [31, 61, 91] {
+            let report = at_tick(&f, t * SECOND, &[]).await.unwrap();
+            assert!(
+                report.failures.is_empty() && report.conflicts.is_empty(),
+                "{moved}"
+            );
+        }
+        assert_eq!(f.drive.raw("child"), b"edited", "{moved}");
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"edited");
+        assert_eq!(f.drive.requests(), [("A".into(), "update", "child".into())]);
+    }
+}
+
+#[tokio::test]
+async fn mirror_rechecks_new_member_bytes_before_moving_the_directory() {
+    private_volume!();
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    let source = f.root.join("Sub/new");
+    fs::write(&source, b"child").unwrap();
+    f.drive.rename("sub", "Renamed");
+    assert!(at_tick(&f, 0, &[]).await.unwrap().delayed >= 2);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let once = std::sync::Once::new();
+    let _ = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            once.call_once(|| rewrite_in_place(&source, b"other"))
+        })
+        .await;
+    assert!(!f.root.join("Renamed").exists());
+    assert_eq!(fs::read(&source).unwrap(), b"other");
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap().moved, 0);
+    assert!(source.exists());
+}
+
+#[tokio::test]
+async fn mirror_late_and_uncertain_file_edits_count_before_independent_work() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    for lost in [false, true] {
+        let mut f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let file = f.mapped("sample");
+        let child = f.mapped("child");
+        if lost {
+            fs::write(&file, b"sent bytes").unwrap();
+            f.drive.lose_response.store(true, Ordering::Relaxed);
+            at_tick(&f, 0, &[]).await.unwrap();
+            assert_eq!(
+                at_tick(&f, 30 * SECOND, &[]).await.unwrap().failures.len(),
+                1
+            );
+            fs::write(&file, b"new independent version").unwrap();
+            f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        } else {
+            f.drive.rename("child", "renamed-child");
+            f.drive.rename("sample", "renamed.txt");
+            at_tick(&f, 70 * SECOND, &[]).await.unwrap();
+        }
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 100 * SECOND, 30);
+        let previous: Vec<_> = (0..99)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Replacement,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &previous).unwrap();
+        let before = f.drive.requests();
+        let once = std::sync::Once::new();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if !lost {
+                        rewrite_in_place(&file, b"other");
+                        rewrite_in_place(&child, b"edited");
+                    }
+                })
+            })
+            .await;
+        assert!(r.is_err(), "{lost}");
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!()
+        };
+        assert!(c.by_rule[1] >= 100);
+        assert_eq!(f.drive.requests(), before);
+        assert!(file.exists() && child.exists() && !f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_partial_survey_preserves_only_the_omitted_versions() {
+    private_volume!();
+    let mut f = two_selections().await;
+    for i in 0..100 {
+        let name = format!("other{i}");
+        f.drive = f.drive.with_content("other", &name, &name, "known");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let other = f.mapped("other");
+    let hidden = f.tmp.path().join("unmounted");
+    let child = f.mapped("child");
+    for i in 0..49 {
+        fs::remove_file(other.join(format!("other{i}"))).unwrap();
+    }
+    // Do not introduce the independent ambiguity of a missing
+    // source plus an occupied destination with changed metadata.
+    rewrite_in_place(&other.join("other99"), b"edits");
+    rewrite_in_place(&child, b"edited");
+    assert!(at_tick(&f, 0, &[]).await.unwrap().delayed >= 51);
+    fs::rename(&other, &hidden).unwrap();
+    rewrite_in_place(&child, b"nested");
+    assert!(matches!(
+        at_tick(&f, 29 * SECOND, &[]).await,
+        Err(revolution_drive_application::AppError::LocalFolderMissing(
+            _
+        ))
+    ));
+    assert!(f.drive.requests().is_empty());
+    fs::rename(&hidden, &other).unwrap();
+    rewrite_in_place(&child, b"edited");
+    fs::remove_file(f.mapped("sample")).unwrap();
+    // The fiftieth deletion is outside the window. Only the edit in
+    // the temporarily absent selection retains its original timer.
+    let r = at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+    assert_eq!(r.uploaded, 1);
+    assert_eq!(f.drive.raw("other99"), b"edits");
+    assert_eq!(f.drive.raw("child"), b"nested");
+    assert!(f.drive.trashed().is_empty());
+    assert_eq!(at_tick(&f, 61 * SECOND, &[]).await.unwrap().uploaded, 1);
+    assert_eq!(f.drive.raw("child"), b"edited");
+    assert!(f.drive.trashed().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_unsent_edits_replan_without_pinning_the_file_or_parent() {
+    private_volume!();
+    use ports::Journal;
+    for (folder, preserve, claimed) in [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = if folder {
+            let target = f.root.join("Renamed");
+            fs::rename(f.mapped("sub"), &target).unwrap();
+            target.join("inner")
+        } else {
+            let child = f.mapped("child");
+            fs::write(&child, b"before").unwrap();
+            child
+        };
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let bytes: &[u8] = if preserve {
+            b"edited"
+        } else {
+            b"independent later version"
+        };
+        if claimed {
+            let at_send = path.clone();
+            *f.drive.before_move_send.lock().unwrap() =
+                Some(Box::new(move || rewrite_in_place(&at_send, b"edited")));
+        }
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if claimed {
+                        return;
+                    }
+                    if preserve {
+                        rewrite_in_place(&path, bytes)
+                    } else {
+                        fs::write(&path, bytes).unwrap()
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert!(
+            report.delayed > 0 && report.conflicts.is_empty() && report.failures.is_empty(),
+            "{folder}/{preserve}"
+        );
+        assert!(state.pending(&f.owner.id).unwrap().is_empty());
+        assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+        at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap();
+        assert!(f.drive.requests().is_empty());
+        for t in [60, 90, 120] {
+            let report = at_tick(&f, t * SECOND, &[]).await.unwrap();
+            assert!(
+                report.conflicts.is_empty() && report.failures.is_empty(),
+                "{folder}/{preserve}/{t}"
+            );
+        }
+        assert_eq!(f.drive.raw("child"), bytes);
+        assert_eq!(f.mapped("child"), path);
+        assert_eq!(f.drive.requests().len(), 1 + usize::from(folder));
+        assert_move_only(&at_tick(&f, 121 * SECOND, &[]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_delayed_missing_children_keep_the_parent_baseline() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..99 {
+        let name = format!("restore{i}");
+        f.drive = f.drive.with_content("sub", &name, &name, "unchanged");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let parent = f.evidence("sub");
+    fs::remove_dir_all(f.mapped("sub")).unwrap();
+    f.drive.rename("sub", "Renamed");
+    for t in [0, SECOND, 30 * SECOND - 1] {
+        let r = at_tick(&f, t, &[]).await.unwrap();
+        assert!(r.delayed >= 100 && r.conflicts.is_empty());
+        assert_eq!(f.evidence("sub"), parent);
+        assert!(!f.root.join("Renamed").exists());
+    }
+    f.drive.corrupt_download("child");
+    let report = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((report.downloaded, report.failures.len()), (99, 1));
+    f.drive.corrupt_download("absent");
+    at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+    assert_eq!(observed_counts(&f).by_rule[2], 0);
+    for t in [61, 91] {
+        at_tick(&f, t * SECOND, &[]).await.unwrap();
+    }
+    assert_eq!(fs::read(f.root.join("Renamed/inner")).unwrap(), b"nested");
+    assert!(f.drive.requests().is_empty());
+    assert_move_only(&at_tick(&f, 92 * SECOND, &[]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn mirror_delayed_move_keeps_new_parents_unallocated() {
+    private_volume!();
+    for outgoing in [false, true] {
+        let mut f = two_selections().await;
+        at_tick(&f, 0, &[]).await.unwrap();
+        let new = f.mapped("other").join("New/Nested");
+        if outgoing {
+            fs::create_dir_all(&new).unwrap();
+            fs::rename(f.mapped("sub"), new.join("Sub")).unwrap();
+        } else {
+            f.drive = f
+                .drive
+                .with_folder("other", "dest", "New")
+                .with_folder("dest", "nest", "Nested");
+            f.drive.move_to("sub", "nest");
+        }
+        for tick in [0, 30 * SECOND - 1] {
+            let r = at_tick(&f, tick, &[]).await.unwrap();
+            assert_eq!((r.moved, r.moved_in_drive), (0, 0));
+            assert!(f.drive.id_batches.lock().unwrap().is_empty());
+            assert!(r.delayed > 0 && f.drive.requests().is_empty());
+            if !outgoing {
+                assert!(!new.parent().unwrap().exists());
+            }
+        }
+        let r = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+        assert_eq!(
+            (r.moved, r.moved_in_drive),
+            (usize::from(!outgoing), usize::from(outgoing))
+        );
+        assert!(r.conflicts.is_empty() && r.failures.is_empty());
+        assert_eq!(f.mapped("child"), new.join("Sub/inner"));
+        assert_eq!(f.evidence("child").1.selection.as_str(), "other");
+        assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+        assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_held_updates_keep_their_own_observation_window() {
+    private_volume!();
+    for seconds in [30, 31] {
+        let mut f = Fixture::new();
+        for i in 0..100 {
+            let n = format!("edit{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "baseline");
+        }
+        at_tick(&f, 0, &[]).await.unwrap();
+        for i in 0..99 {
+            fs::write(f.root.join(format!("edit{i}")), b"other").unwrap();
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 99);
+        fs::write(f.root.join("edit99"), b"other").unwrap();
+        fs::write(f.root.join("unassigned"), b"new").unwrap();
+        let r = at_tick(&f, seconds * SECOND, &[]).await;
+        if seconds == 30 {
+            assert!(r.is_err());
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!()
+            };
+            assert_eq!(c.by_rule[1], 100);
+        } else {
+            assert!(!r.unwrap().conflicts.is_empty());
+            at_tick(&f, 32 * SECOND, &[]).await.unwrap();
+        }
+        assert_eq!(f.drive.raw("edit0"), b"baseline");
+        assert_eq!(fs::read(f.root.join("edit0")).unwrap(), b"other");
+    }
+}
+
+#[tokio::test]
+async fn mirror_grouped_deletions_keep_their_age_when_separated() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..198 {
+        let n = format!("known{i}");
+        f.drive = f
+            .drive
+            .with_content(if i < 48 { "sub" } else { "docs" }, &n, &n, "known");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let group = f.evidence("sub");
+    fs::remove_dir_all(f.root.join("Sub")).unwrap();
+    assert!(
+        at_tick(&f, 0, std::slice::from_ref(&group))
+            .await
+            .unwrap()
+            .delayed
+            > 0
+    );
+    fs::remove_file(f.root.join("known48")).unwrap();
+    fs::write(f.root.join("résumé.txt"), b"new longer bytes").unwrap();
+    let r = at_tick(&f, 31 * SECOND, &[group]).await.unwrap();
+    assert!(!r.conflicts.is_empty());
+    assert_eq!(f.drive.raw("known0"), b"known");
+    assert!(f.drive.trashed().is_empty());
+    at_tick(&f, 32 * SECOND, &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn mirror_exchange_counts_content_by_identity_even_if_path_bytes_match() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..98 {
+        let n = format!("edit{i}");
+        f.drive = f.drive.with_content("docs", &n, &n, "known");
+    }
+    f.drive = f
+        .drive
+        .with_content("docs", "alpha", "a.txt", "alpha")
+        .with_content("docs", "bravo", "b.pdf", "bravo");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let a = f.mapped("alpha");
+    let b = f.mapped("bravo");
+    let temp = f.tmp.path().join("exchange");
+    fs::rename(&a, &temp).unwrap();
+    fs::rename(&b, &a).unwrap();
+    fs::rename(temp, &b).unwrap();
+    rewrite_in_place(&a, b"alpha");
+    rewrite_in_place(&b, b"bravo");
+    for i in 0..98 {
+        rewrite_in_place(&f.root.join(format!("edit{i}")), b"later");
+    }
+    f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+    let counts = blocked_mirror(&f).await;
+    assert_eq!((counts.by_rule[1], counts.by_rule[4]), (100, 2));
+    assert!(!f.root.join("zz-free").exists());
+    assert_eq!(f.drive.raw("edit0"), b"known");
+}
+
+#[tokio::test]
+async fn mirror_touch_does_not_conflict_with_incoming_work_or_restart_its_delay() {
+    private_volume!();
+    use ports::Journal;
+    for remove in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let file = f.mapped("sample");
+        if remove {
+            f.drive.remove("sample");
+        } else {
+            f.drive.set_content("sample", "cloud");
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123))
+            .unwrap();
+        assert_eq!(at_tick(&f, 30 * SECOND - 1, &[]).await.unwrap().delayed, 1);
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        let done = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+        assert!(done.conflicts.is_empty());
+        if remove {
+            assert_eq!(done.removed, 1);
+            assert!(!file.exists());
+        } else {
+            assert_eq!(done.downloaded, 1);
+            f.check("sample", "résumé.txt", b"cloud");
+        }
+        assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+        assert!(f.state().unresolved(&f.owner.id).unwrap().is_empty());
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_live_rename_before_upload_replans_independent_edit() {
+    private_volume!();
+    use ports::Journal;
+    for second in [false, true] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let old = f.mapped("sample");
+        fs::write(&old, b"local edit").unwrap();
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if second {
+                        f.drive
+                            .rename_on_base
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        f.drive.rename("sample", "free.txt")
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert!(state.pending(&f.owner.id).unwrap().is_empty());
+        assert!(r.conflicts.is_empty() && state.unresolved(&f.owner.id).unwrap().is_empty());
+        at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap();
+        assert!(f.drive.requests().is_empty() && !f.root.join("free.txt").exists());
+        assert_eq!(fs::read(&old).unwrap(), b"local edit");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        let done = at_tick(&f, 60 * SECOND, &[]).await.unwrap();
+        assert_eq!((done.moved, done.uploaded), (1, 1));
+        f.check("sample", "free.txt", b"local edit");
+        assert_move_only(&at_tick(&f, 61 * SECOND, &[]).await.unwrap(), 0);
+        assert_eq!(f.drive.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn mirror_returned_regular_file_with_a_new_time_retires_the_prompt() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    f.pass().await;
+    let current = f.mapped("sample");
+    let parked = f.tmp.path().join("parked");
+    fs::rename(&current, &parked).unwrap();
+    assert_eq!(f.pass().await.conflicts.len(), 1);
+    assert_eq!(f.state().deletion_prompts(&f.owner.id).unwrap().len(), 1);
+    fs::rename(parked, &current).unwrap();
+    fs::File::open(&current)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123))
+        .unwrap();
+    f.pass().await;
+    assert!(f.state().deletion_prompts(&f.owner.id).unwrap().is_empty());
+    f.check("sample", "résumé.txt", b"first");
+    f.idle().await;
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_restored_member_can_complete_a_fresh_deletion_burst() {
+    private_volume!();
+    use revolution_drive_application::mass_changes::MassStatus;
+    let mut f = Fixture::new();
+    for i in 0..49 {
+        let n = format!("n{i}");
+        f.drive = f.drive.with_content("docs", &n, &n, "known");
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    let file = f.mapped("sample");
+    fs::remove_file(&file).unwrap();
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 0, 30);
+    let options = SyncOptions {
+        deletions: revolution_drive_application::use_cases::Deletions::Restore,
+        ..Default::default()
+    };
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &options, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(result.downloaded, 1);
+    drop(state);
+    f.check("sample", "résumé.txt", b"first");
+    fs::remove_file(file).unwrap();
+    for i in 0..49 {
+        fs::remove_file(f.root.join(format!("n{i}"))).unwrap();
+    }
+    f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+    assert!(at_tick(&f, 31 * SECOND, &[]).await.is_err());
+    let Some(MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[2], 50);
+    assert!(f.drive.requests().is_empty() && !f.root.join("zz-free").exists());
+    assert!(f.drive.trashed().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_incoming_name_counts_the_unmapped_physical_occupant_before_dispatch() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for scenario in ["file", "shortcut", "nested"] {
+        let mut f = Fixture::new();
+        let (id, destination) = match scenario {
+            "shortcut" => {
+                f.drive = f
+                    .drive
+                    .with_item("docs", "native", "prior.txt", native_kind());
+                ("native", "new.txt.html")
+            }
+            "nested" => ("child", "Sub/new.txt"),
+            _ => ("sample", "new.txt"),
+        };
+        at_tick(&f, 0, &[]).await.unwrap();
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        let source = f.mapped(id);
+        let original = fs::read(&source).unwrap();
+        let target = f.root.join(destination);
+        fs::write(&target, b"independent").unwrap();
+        if scenario == "nested" {
+            f.drive.rename("sub", "Renamed");
+        }
+        f.drive.rename(id, "new.txt");
+        for i in 0..198 {
+            let n = format!("cloud{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "new");
+        }
+        assert!(at_tick(&f, SECOND, &[]).await.is_err(), "{scenario}");
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(counts)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!("missing combined alarm for {scenario}")
+        };
+        assert_eq!(
+            (counts.total(), counts.categories[0]),
+            (200, 199),
+            "{scenario}"
+        );
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert!(f.drive.requests().is_empty() && f.drive.id_batches.lock().unwrap().is_empty());
+        assert_eq!(fs::read(source).unwrap(), original);
+        assert_eq!(fs::read(target).unwrap(), b"independent");
+        assert!(!f.root.join("cloud0").exists() && !f.root.join("Renamed").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_title_changes_with_equal_projection_and_timestamp_keep_their_deadline() {
+    private_volume!();
+    for missing in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item("docs", "native", "A.q/x", native_kind());
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("native");
+        let before = f.evidence("native");
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
+        f.drive.rename("native", "A.q／x");
+        for t in [0, 30 * SECOND - 1] {
+            let r = at_tick(&f, t, &[]).await.unwrap();
+            assert_eq!((r.delayed, r.downloaded), (1, 0));
+            assert_eq!(f.evidence("native"), before);
+            assert_eq!(path.exists(), !missing);
+            if !missing {
+                assert_eq!(fs::read(&path).unwrap(), shortcut_bytes("A.q/x"));
+            }
+            assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 1, 1]);
+        }
+        assert_eq!(at_tick(&f, 30 * SECOND, &[]).await.unwrap().downloaded, 1);
+        assert_eq!(fs::read(&path).unwrap(), shortcut_bytes("A.q／x"));
+        assert_eq!(f.mapped("native"), path);
+        assert_eq!(
+            f.evidence("native").1.remote_modified,
+            before.1.remote_modified
+        );
+        assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+        assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_native_outgoing_move_commits_the_regenerated_title_before_reopen() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("docs", "native", "A.txt", native_kind());
+    f.pass().await;
+    let renamed = f.root.join("B.txt.html");
+    fs::rename(f.mapped("native"), &renamed).unwrap();
+    let r = f.pass().await;
+    assert_eq!((r.moved_in_drive, r.downloaded), (1, 0));
+    assert_eq!(fs::read(&renamed).unwrap(), shortcut_bytes("B.txt"));
+    let saved = f.evidence("native").1;
+    let names = f.state().shortcut_titles(&f.owner.id).unwrap();
+    assert_eq!(
+        names.get(&("root".into(), saved.id, shortcut_md5("B.txt"))),
+        Some(&Some("B.txt".into()))
+    );
+    let requests = f.drive.requests();
+    assert_eq!(requests.len(), 1);
+    prior_mirror_changes(&f, 29, ports::Change::Extension);
+    let next = f.root.join("C.pdf.html");
+    fs::rename(&renamed, &next).unwrap();
+    f.drive.remove("native");
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    assert!(at_tick(&f, SECOND, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing extension alarm")
+    };
+    assert_eq!((c.by_rule[2], c.by_rule[4]), (1, 30));
+    assert_eq!(f.drive.requests(), requests);
+    assert_eq!(fs::read(next).unwrap(), shortcut_bytes("B.txt"));
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_second_title_transition_counts_before_the_old_plan_can_run() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for native in [true, false] {
+        for local in [true, false] {
+            for returned in [true, false] {
+                let mut f = Fixture::new();
+                f.drive = if native {
+                    f.drive.with_item("docs", "subject", "A.txt", native_kind())
+                } else {
+                    f.drive.with_content("docs", "subject", "A.txt", "preserve")
+                };
+                at_tick(&f, 0, &[]).await.unwrap();
+                let original = f.mapped("subject");
+                let bytes = fs::read(&original).unwrap();
+                let path = |title: &str| {
+                    f.root.join(if native {
+                        format!("{title}.html")
+                    } else {
+                        title.into()
+                    })
+                };
+                let interim = path("B.pdf");
+                let final_title = if returned { "A.txt" } else { "C.txt" };
+                let dest = path(final_title);
+                if local {
+                    fs::rename(&original, &interim).unwrap();
+                } else {
+                    f.drive.rename("subject", "B.pdf");
+                }
+                for tick in [0, 10 * SECOND] {
+                    assert!(at_tick(&f, tick, &[]).await.unwrap().delayed > 0);
+                    assert_eq!(observed_counts(&f).by_rule[4], 1);
+                    assert!(f.drive.requests().is_empty());
+                }
+                let tick = 31 * SECOND;
+                let mut state = f.state();
+                state.mirror_clock_fixture("synthetic", tick, 30);
+                let prior: Vec<_> = (0..29)
+                    .map(|i| {
+                        (
+                            MassFile::item("root", &DriveItemId::new(format!("earlier{i}")))
+                                .unwrap(),
+                            Change::Extension,
+                        )
+                    })
+                    .collect();
+                state.observe(&f.owner.id, &prior).unwrap();
+                drop(state);
+                if local {
+                    fs::rename(&interim, &dest).unwrap();
+                } else {
+                    f.drive.rename("subject", final_title);
+                }
+                f.drive = f.drive.with_content("docs", "free", "free", "independent");
+                assert!(at_tick(&f, tick, &[]).await.is_err());
+                let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                    revolution_drive_adapter_sqlite::Profile::mass_status(
+                        &f.tmp.path().join("profile"),
+                        None,
+                    )
+                else {
+                    panic!("missing second transition {native} {local} {returned}")
+                };
+                assert_eq!(c.by_rule[4], 30);
+                assert_eq!(
+                    fs::read(if local { dest } else { original }).unwrap(),
+                    bytes
+                );
+                assert!(f.drive.requests().is_empty() && !f.root.join("free").exists());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_lost_move_echo_needs_the_actual_provider_title() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("docs", "raw", "A.q／x", "data");
+    f.pass().await;
+    let target = f.root.join("B.q／x");
+    fs::rename(f.mapped("raw"), &target).unwrap();
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(r.failures.len(), 1);
+    assert_eq!(f.drive.find("docs", "B.q／x").unwrap().id.as_str(), "raw");
+    let requests = f.drive.requests();
+    let before = f.drive.download_calls.load(Ordering::SeqCst);
+    prior_mirror_changes(&f, 29, ports::Change::Extension);
+    f.drive.rename("raw", "B.q/x");
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    assert!(at_tick(&f, SECOND, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("unconfirmed movement masked a new title")
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(f.drive.requests(), requests);
+    assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+    assert_eq!(fs::read(target).unwrap(), b"data");
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_parent_only_moves_preserve_raw_titles_and_long_suffixes() {
+    private_volume!();
+    for native in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = if native {
+            f.drive.with_item("docs", "raw", "A.q/x", native_kind())
+        } else {
+            f.drive.with_content("docs", "raw", "A.q/x", "data")
+        };
+        f.pass().await;
+        let old = f.mapped("raw");
+        let bytes = fs::read(&old).unwrap();
+        let dest = f.root.join("Sub").join(old.file_name().unwrap());
+        fs::rename(&old, &dest).unwrap();
+        assert_eq!(f.pass().await.moved_in_drive, 1);
+        assert_eq!(f.drive.find("sub", "A.q/x").unwrap().id.as_str(), "raw");
+        assert_eq!(f.mapped("raw"), dest);
+        assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+        assert_move_only(&f.pass().await, 0);
+        assert_eq!(f.drive.requests().len(), 1);
+    }
+    let mut f = Fixture::new();
+    let ext = "abcdefghijklmnopq";
+    f.drive = f
+        .drive
+        .with_content("docs", "long", &format!("A.{ext}"), "known");
+    f.pass().await;
+    let local = f.root.join(format!("B.{ext}"));
+    fs::rename(f.mapped("long"), &local).unwrap();
+    let raw = format!("{}.{ext}", "c".repeat(251));
+    f.drive.rename("long", &raw);
+    prior_mirror_changes(&f, 29, ports::Change::Extension);
+    assert_move_only(&f.pass().await, 1);
+    assert_eq!(observed_counts(&f).by_rule[4], 29);
+    assert_eq!(fs::read(f.mapped("long")).unwrap(), b"known");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_confirmed_local_move_retires_only_its_displaced_leaf() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    f.pass().await;
+    let original = f.mapped("sample");
+    fs::rename(&original, f.root.join("B.pdf")).unwrap();
+    f.drive.rename("sample", "C.txt");
+    assert_move_only(&f.pass().await, 1);
+    assert_eq!(f.mapped("sample"), f.root.join("C.txt"));
+    let names = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+    assert!(names[&("root".into(), "sample".into())].displaced.is_none());
+    f.drive.rename("sample", "résumé.txt");
+    assert_eq!(at_tick(&f, 90 * SECOND, &[]).await.unwrap().delayed, 1);
+    assert_move_only(&at_tick(&f, 120 * SECOND, &[]).await.unwrap(), 1);
+    assert_move_only(&at_tick(&f, 121 * SECOND, &[]).await.unwrap(), 0);
+    assert_eq!(f.mapped("sample"), original);
+    assert_eq!(observed_counts(&f).by_rule[4], 0);
+    assert_eq!(fs::read(original).unwrap(), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_pending_move_cannot_hide_a_second_transition_on_either_side() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    for mode in [
+        "local",
+        "remote",
+        "remote-echo",
+        "remote-missing-echo",
+        "local-echo",
+        "local-missing-echo",
+        "local-original-echo",
+        "local-source-echo",
+        "drive-rename-echo",
+        "disk-rename-echo",
+        "local-drive-rename-echo",
+        "local-disk-rename-echo",
+    ] {
+        let local = mode.starts_with("local");
+        let incoming = mode.starts_with("local-");
+        let before_move = mode == "local-source-echo";
+        let rename_only = before_move || mode.ends_with("-rename-echo");
+        let original = if rename_only || mode == "local-original-echo" {
+            "A.pdf"
+        } else {
+            "A.q／x"
+        };
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", "raw", original, "data");
+        f.pass().await;
+        let target = f.root.join("B／stem.q／x");
+        let intermediate = f.root.join(if mode == "local-original-echo" {
+            original
+        } else {
+            "C.pdf"
+        });
+        if incoming {
+            let (owner, saved) = f.evidence("raw");
+            f.drive.rename("raw", "B／stem.q／x");
+            let mut intent = ports::Intent::provider(
+                &owner,
+                "move-local",
+                Some(&saved.id),
+                Some(&saved.selection),
+                "B／stem.q／x",
+            );
+            intent.drive = "root".into();
+            intent.path = "My Drive/Docs/B／stem.q／x".into();
+            intent.revision = saved.revision();
+            let state = f.state();
+            let op = state.enqueue(intent).unwrap();
+            state.dispatch(&op).unwrap();
+            if !before_move {
+                fs::rename(f.root.join(original), &target).unwrap();
+            }
+        } else {
+            fs::rename(f.mapped("raw"), &target).unwrap();
+            f.drive.lose_response.store(true, Ordering::Relaxed);
+            let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(r.failures.len(), 1);
+        }
+        let requests = f.drive.requests();
+        assert_eq!(requests.len(), usize::from(!incoming));
+        if mode == "local-missing-echo" {
+            f.drive.remove("raw");
+        }
+        let peer = account("B", "b@example.invalid");
+        let mut settings = f.settings.load().unwrap();
+        settings.select(&peer.id, DriveItemId::new("docs"));
+        f.settings.save(&settings).unwrap();
+        let accounts = fakes::InMemoryAccounts::with([peer.clone(), f.owner.clone()]);
+        if mode == "remote-missing-echo" {
+            f.drive
+                .observed_coordinates("raw", "B／stem.q／x", &["root"]);
+            assert!(
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .with_accounts(&accounts)
+                    .execute(&peer, &SyncOptions::default(), &|_| {})
+                    .await
+                    .is_err()
+            );
+            let titles = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+            assert!(
+                titles[&("root".into(), "raw".into())]
+                    .observed_move
+                    .is_none()
+            );
+            f.drive
+                .observed_coordinates("raw", "B／stem.q／x", &["docs"]);
+        }
+        if mode.ends_with("echo") {
+            assert!(
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .with_accounts(&accounts)
+                    .execute(&peer, &SyncOptions::default(), &|_| {})
+                    .await
+                    .is_err()
+            );
+            let titles = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+            assert!(
+                titles[&("root".into(), "raw".into())]
+                    .observed_move
+                    .is_some(),
+                "{mode}"
+            );
+            if mode != "local-missing-echo" {
+                assert_eq!(
+                    observed_counts(&f).by_rule[4],
+                    usize::from(rename_only || mode == "local-original-echo")
+                );
+            }
+        }
+        if !rename_only {
+            if local {
+                fs::rename(&target, &intermediate).unwrap();
+            } else {
+                f.drive.rename("raw", "B／stem.q/x");
+            }
+            assert!(
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                    .with_accounts(&accounts)
+                    .execute(&peer, &SyncOptions::default(), &|_| {})
+                    .await
+                    .is_err()
+            );
+            assert_eq!(observed_counts(&f).by_rule[4], 1);
+        }
+        let mut state = f.state();
+        let tick = 31 * SECOND;
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let prior: Vec<_> = (0..29)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Extension,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &prior).unwrap();
+        if rename_only {
+            let path = match mode {
+                "drive-rename-echo" | "local-drive-rename-echo" => {
+                    f.drive.rename("raw", "C.q／x");
+                    target.clone()
+                }
+                "disk-rename-echo" | "local-disk-rename-echo" => {
+                    let path = f.root.join("C.q／x");
+                    fs::rename(&target, &path).unwrap();
+                    path
+                }
+                _ => {
+                    fs::rename(f.root.join(original), &intermediate).unwrap();
+                    intermediate.clone()
+                }
+            };
+            assert!(
+                SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+                    .with_accounts(&accounts)
+                    .execute(&peer, &SyncOptions::default(), &|_| {})
+                    .await
+                    .is_err()
+            );
+            assert_eq!(observed_counts(&f).by_rule[4], 29);
+            assert_eq!(observed_counts(&f).by_rule[3], 30);
+            assert_eq!(observed_counts(&f).categories[5], 0);
+            assert_eq!(fs::read(path).unwrap(), b"data");
+            assert_eq!(f.drive.requests(), requests);
+            continue;
+        }
+        drop(state);
+        if local {
+            fs::rename(&intermediate, &target).unwrap();
+        } else {
+            f.drive.rename(
+                "raw",
+                if mode == "remote" {
+                    "B/stem.q／x"
+                } else {
+                    "B／stem.q／x"
+                },
+            );
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        assert!(at_tick(&f, tick, &[]).await.is_err());
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!("missing pending transition alarm {mode}")
+        };
+        assert_eq!(c.by_rule[4], 30);
+        assert_eq!(f.drive.requests(), requests);
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert_eq!(fs::read(target).unwrap(), b"data");
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_simultaneous_binary_renames_follow_the_raw_drive_title() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("docs", "raw", "A.q/x", "owned");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let old = f.mapped("raw");
+    let user = f.root.join("B.txt");
+    fs::rename(&old, &user).unwrap();
+    f.drive.rename("raw", "A.q／x");
+    for tick in [0, 10 * SECOND, 30 * SECOND - 1] {
+        assert_eq!(at_tick(&f, tick, &[]).await.unwrap().delayed, 1);
+        assert!(f.drive.requests().is_empty() && !old.exists());
+        assert_eq!(fs::read(&user).unwrap(), b"owned");
+    }
+    assert_move_only(&at_tick(&f, 30 * SECOND, &[]).await.unwrap(), 1);
+    assert_eq!(fs::read(&old).unwrap(), b"owned");
+    assert_eq!(f.mapped("raw"), old);
+    assert_eq!(f.drive.find("docs", "A.q／x").unwrap().id.as_str(), "raw");
+    assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+    assert!(f.drive.requests().is_empty() && !user.exists());
+}
+
+#[tokio::test]
+async fn mirror_missing_tree_never_trashes_a_changed_title_with_the_same_projection() {
+    private_volume!();
+    for native in [true, false] {
+        for folder in [true, false] {
+            let mut f = Fixture::new();
+            let parent = if folder { "sub" } else { "docs" };
+            f.drive = if native {
+                f.drive.with_item(parent, "raw", "A.q/x", native_kind())
+            } else {
+                f.drive.with_content(parent, "raw", "A.q/x", "owned")
+            };
+            at_tick(&f, 0, &[]).await.unwrap();
+            let item = if folder { "sub" } else { "raw" };
+            let confirmed = [f.evidence(item)];
+            if folder {
+                fs::remove_dir_all(f.mapped(item)).unwrap();
+            } else {
+                fs::remove_file(f.mapped(item)).unwrap();
+            }
+            assert!(at_tick(&f, 0, &confirmed).await.unwrap().delayed > 0);
+            f.drive.rename("raw", "A.q／x");
+            for tick in [30 * SECOND, 31 * SECOND, 60 * SECOND, 91 * SECOND] {
+                let r = at_tick(&f, tick, &confirmed).await.unwrap();
+                assert_eq!(r.trashed, 0);
+                assert!(f.drive.trashed().is_empty() && f.drive.requests().is_empty());
+                assert_eq!(f.drive.find(parent, "A.q／x").unwrap().id.as_str(), "raw");
+                assert!(f.drive.has("sub"));
+            }
+            if !native {
+                assert_eq!(f.drive.raw("raw"), b"owned");
+            }
+            if !folder {
+                let restored = fs::read(f.mapped("raw")).unwrap();
+                if native {
+                    assert_eq!(restored, shortcut_bytes("A.q／x"));
+                } else {
+                    assert_eq!(restored, b"owned");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_confirmed_shortcut_receipt_survives_a_new_projection_or_url() {
+    private_volume!();
+    use ports::Journal;
+    for url_changed in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item("docs", "native", "A.txt", native_kind());
+        f.pass().await;
+        let (name, url) = if url_changed {
+            let url = "https://example.invalid/doc/new-location";
+            f.drive.set_kind(
+                "native",
+                revolution_drive_domain::ItemKind::GoogleDoc { url: url.into() },
+            );
+            ("A.txt", url)
+        } else {
+            let dest = f.root.join("B.pdf");
+            fs::rename(f.mapped("native"), &dest).unwrap();
+            assert_eq!(f.pass().await.moved_in_drive, 1);
+            let saved = f.evidence("native").1;
+            let receipts = f.state().shortcut_titles(&f.owner.id).unwrap();
+            assert_eq!(
+                receipts.get(&("root".into(), saved.id, shortcut_md5("B.pdf"))),
+                Some(&Some("B.pdf".into()))
+            );
+            assert_eq!(fs::read(dest).unwrap(), shortcut_bytes("B.pdf"));
+            ("B.pdf", SHORTCUT_URL)
+        };
+        let requests = f.drive.requests();
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        for _ in 0..2 {
+            let r = f.pass().await;
+            assert!(r.conflicts.is_empty());
+            assert_eq!(f.mapped("native"), f.root.join(format!("{name}.html")));
+            assert_eq!(
+                fs::read(f.mapped("native")).unwrap(),
+                revolution_drive_domain::local_name::google_doc_shortcut(name, url).as_bytes()
+            );
+            assert_eq!(fs::read(f.root.join("free")).unwrap(), b"independent");
+            assert_eq!(f.drive.requests(), requests);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_folder_receipt_survives_absence_even_without_children() {
+    private_volume!();
+    use ports::Journal;
+    for empty in [true, false] {
+        let f = Fixture::new();
+        f.pass().await;
+        let leaf = "A.q／x";
+        let path = f.root.join(leaf);
+        fs::create_dir(&path).unwrap();
+        if !empty {
+            fs::write(path.join("data"), b"known").unwrap();
+        }
+        f.pass().await;
+        let id = f.drive.find("docs", leaf).unwrap().id;
+        let confirm = [f.evidence(id.as_str())];
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+        assert_eq!(titles[&("root".into(), id.to_string())].names[0].1, leaf);
+        let before = f.drive.requests();
+        fs::remove_dir_all(path).unwrap();
+        f.drive.rename(id.as_str(), "A.q/x");
+        for t in [0, 30, 31, 61] {
+            let r = at_tick(&f, t * SECOND, &confirm).await.unwrap();
+            assert_eq!(r.trashed, 0);
+            assert!(f.drive.trashed().is_empty());
+            assert_eq!(f.drive.requests(), before);
+            assert_eq!(f.drive.find("docs", "A.q/x").unwrap().id, id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_legacy_ambiguous_absence_cannot_establish_its_own_trash_proof() {
+    private_volume!();
+    use ports::Journal;
+    for (folder, leaf) in [
+        (true, "A.q／x"),
+        (false, "A.q／x"),
+        (false, "Budget (2).xlsx"),
+        (false, "Budget (2025) final.xlsx"),
+    ] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        f.drive = if folder {
+            f.drive.with_folder("docs", "legacy", leaf)
+        } else {
+            f.drive.with_content("docs", "legacy", leaf, "first")
+        };
+        let (owner, mut row) = f.evidence(if folder { "sub" } else { "sample" });
+        let live = f.drive.find("docs", leaf).unwrap();
+        row.id = live.id;
+        row.path.set_file_name(leaf);
+        row.remote_modified = live.modified;
+        row.local_inode += 100000;
+        f.state().upsert(&owner, &row).unwrap();
+        let confirm = [(owner, row)];
+        if leaf.contains("final") {
+            assert_eq!(at_tick(&f, 0, &confirm).await.unwrap().delayed, 1);
+            assert!(f.drive.requests().is_empty());
+            continue;
+        }
+        for t in [0, 30, 91] {
+            assert!(matches!(at_tick(&f,t*SECOND,&confirm).await,
+                Err(revolution_drive_application::AppError::Storage(e)) if e.is_isolation()));
+            assert!(
+                !f.state()
+                    .mirror_titles(&f.owner.id)
+                    .unwrap()
+                    .provider
+                    .contains_key(&("root".into(), "legacy".into()))
+            );
+            assert!(f.drive.requests().is_empty() && f.drive.has("legacy"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_settled_projection_is_the_baseline_for_the_next_local_rename() {
+    private_volume!();
+    for action in ["restore", "adopt", "update", "download", "second-absence"] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", "raw", "A.q/x", "known");
+        f.pass().await;
+        let path = f.mapped("raw");
+        f.drive.rename("raw", "A.q／x");
+        let bytes = match action {
+            "restore" | "second-absence" => {
+                fs::remove_file(&path).unwrap();
+                "known"
+            }
+            "download" => {
+                f.drive.set_content("raw", "latest");
+                "latest"
+            }
+            _ => {
+                let tmp = f.root.join("replacement");
+                let bytes = if action == "adopt" {
+                    "known"
+                } else {
+                    "changed"
+                };
+                fs::write(&tmp, bytes).unwrap();
+                fs::rename(tmp, &path).unwrap();
+                bytes
+            }
+        };
+        let report = f.pass().await;
+        assert!(report.conflicts.is_empty(), "{action}");
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        assert_eq!(f.drive.raw("raw"), bytes.as_bytes());
+        if action == "second-absence" {
+            let confirm = [f.evidence("raw")];
+            f.drive.rename("raw", "A.q/x");
+            fs::remove_file(&path).unwrap();
+            assert_eq!(f.run(&confirm).await.trashed, 0);
+            assert!(f.drive.requests().is_empty() && f.drive.has("raw"));
+            continue;
+        }
+        let target = f.root.join("B.txt");
+        fs::rename(path, &target).unwrap();
+        assert_eq!(f.pass().await.moved_in_drive, 1, "{action}");
+        assert_eq!(f.drive.find("docs", "B.txt").unwrap().id.as_str(), "raw");
+        assert_eq!(fs::read(target).unwrap(), bytes.as_bytes());
+        f.idle().await;
+    }
+}
+
+#[tokio::test]
+async fn mirror_folder_projection_counts_members_and_keeps_raw_parent_moves() {
+    private_volume!();
+    for action in ["incoming", "outgoing", "both"] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_folder("docs", "dir", "A.q/x")
+            .with_content("dir", "entry", "child", "known");
+        f.pass().await;
+        let old = f.mapped("dir");
+        let new = f
+            .root
+            .join(if action == "both" { "B" } else { "Sub/A.q／x" });
+        if action != "incoming" {
+            fs::rename(&old, &new).unwrap();
+        }
+        if action != "outgoing" {
+            f.drive.rename("dir", "A.q／x");
+        }
+        match action {
+            "incoming" => {
+                prior_mirror_changes(&f, 198, ports::Change::Addition);
+                f.drive = f.drive.with_content("docs", "free", "free", "independent");
+                let c = blocked_mirror(&f).await;
+                assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 1, 0));
+                assert!(!f.root.join("free").exists());
+                assert_eq!(fs::read(old.join("child")).unwrap(), b"known");
+            }
+            "outgoing" => {
+                assert_eq!(f.pass().await.moved_in_drive, 1);
+                assert_eq!(f.drive.find("sub", "A.q/x").unwrap().id.as_str(), "dir");
+                assert_eq!(f.mapped("entry"), new.join("child"));
+                f.idle().await;
+            }
+            _ => {
+                for _ in 0..2 {
+                    assert!(!f.pass().await.conflicts.is_empty());
+                    assert!(f.drive.requests().is_empty() && !old.exists());
+                    assert_eq!(f.drive.find("docs", "A.q／x").unwrap().id.as_str(), "dir");
+                    assert_eq!(fs::read(new.join("child")).unwrap(), b"known");
+                }
+            }
+        }
+        assert_eq!(f.drive.raw("entry"), b"known");
+    }
+}
+
+#[tokio::test]
+async fn mirror_legacy_local_history_survives_loss_of_provider_identity() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    f.pass().await;
+    let (owner, mut row) = f.evidence("sample");
+    let file = f.root.join("A.txt");
+    fs::write(&file, b"first").unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    row.id = DriveItemId::new("legacy");
+    row.path.set_file_name("A.txt");
+    row.local_inode = meta.ino();
+    row.local_modified = meta.modified().unwrap();
+    f.state().upsert(&owner, &row).unwrap();
+    fs::rename(&file, f.root.join("B.pdf")).unwrap();
+    assert!(!f.pass().await.conflicts.is_empty());
+    assert_eq!(observed_counts(&f).by_rule[4], 1);
+    let mut state = f.state();
+    let tick = 31 * SECOND;
+    state.mirror_clock_fixture("synthetic", tick, 30);
+    let prior: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&owner, &prior).unwrap();
+    drop(state);
+    fs::rename(f.root.join("B.pdf"), f.root.join("C.txt")).unwrap();
+    assert!(at_tick(&f, tick, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing local transition alarm")
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(fs::read(f.root.join("C.txt")).unwrap(), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_uncertain_local_parent_change_counts_a_return_without_rename() {
+    private_volume!();
+    use ports::{Change, Intent, Journal, MassFile};
+    let f = Fixture::new();
+    f.pass().await;
+    let (owner, saved) = f.evidence("sample");
+    let source = f.mapped("sample");
+    let target = f.root.join("Sub/résumé.txt");
+    f.drive.move_to("sample", "sub");
+    let mut intent = Intent::provider(
+        &owner,
+        "move-local",
+        Some(&saved.id),
+        Some(&DriveItemId::new("sub")),
+        "résumé.txt",
+    );
+    intent.drive = "root".into();
+    intent.path = "My Drive/Docs/Sub/résumé.txt".into();
+    intent.revision = saved.revision();
+    let state = f.state();
+    let op = state.enqueue(intent).unwrap();
+    state.dispatch(&op).unwrap();
+    fs::rename(&source, &target).unwrap();
+    drop(state);
+    f.drive.remove("sample");
+    let peer = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&peer.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let accounts = fakes::InMemoryAccounts::with([peer.clone(), f.owner.clone()]);
+    assert!(
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .with_accounts(&accounts)
+            .execute(&peer, &SyncOptions::default(), &|_| {})
+            .await
+            .is_err()
+    );
+    let titles = f.state().mirror_titles(&owner).unwrap().provider;
+    assert_eq!(
+        titles[&("root".into(), "sample".into())].observed_move,
+        Some((op.id, op.intent.path))
+    );
+    let tick = 61 * SECOND;
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", tick, 30);
+    let prior: Vec<_> = (0..199)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&owner, &prior).unwrap();
+    drop(state);
+    fs::rename(&target, &source).unwrap();
+    assert!(at_tick(&f, tick, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing local return")
+    };
+    assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 1, 0));
+    assert_eq!(fs::read(source).unwrap(), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_parent_title_does_not_refresh_a_held_child_move() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for change in ["repeated", "returned", "late-parent"] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("docs", "dir", "A.q/x");
+        f.pass().await;
+        let path = f.mapped("child");
+        fs::write(&path, b"local edit").unwrap();
+        f.drive.set_content("child", "remote edit");
+        f.drive.move_to("child", "dir");
+        if change != "late-parent" {
+            f.drive.rename("dir", "A.q／x");
+        }
+        assert!(!f.pass().await.conflicts.is_empty());
+        assert_eq!(observed_counts(&f).categories[5], 1);
+        let mut state = f.state();
+        let tick = 61 * SECOND;
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let prior: Vec<_> = (0..199)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Addition,
+                )
+            })
+            .collect();
+        if change != "late-parent" {
+            state.observe(&f.owner.id, &prior).unwrap();
+        }
+        drop(state);
+        match change {
+            "returned" => {
+                f.drive.move_to("child", "sub");
+                assert!(at_tick(&f, tick, &[]).await.is_err());
+                let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                    revolution_drive_adapter_sqlite::Profile::mass_status(
+                        &f.tmp.path().join("profile"),
+                        None,
+                    )
+                else {
+                    panic!("missing return to previous parent")
+                };
+                assert_eq!((c.total(), c.categories[5]), (200, 1));
+            }
+            "late-parent" => {
+                f.drive.rename("dir", "A.q／x");
+                for now in [tick, tick + SECOND] {
+                    assert!(!at_tick(&f, now, &[]).await.unwrap().conflicts.is_empty());
+                    assert_eq!(observed_counts(&f).total(), 1);
+                    assert!(discoveries(&f).iter().any(|e| {
+                        e["identity"] == "child"
+                            && e["kind"] == 5
+                            && e["context"] != true
+                            && e["step"]["incoming"] == true
+                            && e["folder"] == "dir"
+                            && e["provider"][1]
+                                .as_str()
+                                .is_some_and(|s| s.contains("/ancestors/"))
+                    }));
+                }
+            }
+            _ => {
+                assert!(!at_tick(&f, tick, &[]).await.unwrap().conflicts.is_empty());
+                assert_eq!(observed_counts(&f).total(), 199);
+            }
+        }
+        assert_eq!(fs::read(path).unwrap(), b"local edit");
+        assert_eq!(f.drive.raw("child"), b"remote edit");
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_return_before_dispatch_counts_file_and_folder_members() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for folder in [true, false] {
+        for incoming in [true, false] {
+            let mut f = Fixture::new();
+            f.drive = f.drive.with_folder("docs", "other", "Other");
+            f.pass().await;
+            // Capture the synchronized path before the alarm blocks
+            // opening the profile, including readback via Fixture::mapped.
+            let child_path = f.mapped("child");
+            let item = if folder { "sub" } else { "child" };
+            let source = f.mapped(item);
+            let target = f.mapped("other").join(source.file_name().unwrap());
+            if incoming {
+                f.drive.move_to(item, "other");
+            } else {
+                fs::rename(&source, &target).unwrap();
+            }
+            assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+            assert!(f.drive.requests().is_empty());
+            let tick = 61 * SECOND;
+            let mut state = f.state();
+            state.mirror_clock_fixture("synthetic", tick, 30);
+            let prior: Vec<_> = (0..199)
+                .map(|i| {
+                    (
+                        MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                        Change::Addition,
+                    )
+                })
+                .collect();
+            state.observe(&f.owner.id, &prior).unwrap();
+            drop(state);
+            if incoming {
+                f.drive.move_to(item, if folder { "docs" } else { "sub" });
+            } else {
+                fs::rename(&target, &source).unwrap();
+            }
+            assert!(at_tick(&f, tick, &[]).await.is_err());
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!("missing return to the recorded parent {folder} {incoming}")
+            };
+            assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 1, 0));
+            assert!(
+                revolution_drive_adapter_sqlite::Profile::initialize(&f.tmp.path().join("profile"))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&child_path).unwrap(), b"nested");
+            assert_eq!(f.drive.find("sub", "inner").unwrap().id.as_str(), "child");
+            assert_eq!(f.drive.raw("child"), b"nested");
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_uncertain_local_folder_keeps_later_provider_movement_of_an_edited_child() {
+    private_volume!();
+    use ports::{Change, Intent, Journal, MassFile};
+    let f = Fixture::new();
+    f.pass().await;
+    let (owner, saved) = f.evidence("sub");
+    let source = f.mapped("sub");
+    let target = f.root.join("B");
+    f.drive.rename("sub", "B");
+    let mut intent = Intent::provider(
+        &owner,
+        "move-local",
+        Some(&saved.id),
+        Some(&saved.selection),
+        "B",
+    );
+    intent.drive = "root".into();
+    intent.path = "My Drive/Docs/B".into();
+    intent.revision = saved.revision();
+    let state = f.state();
+    let op = state.enqueue(intent).unwrap();
+    state.dispatch(&op).unwrap();
+    fs::rename(source, &target).unwrap();
+    fs::write(target.join("inner"), b"local edit").unwrap();
+    drop(state);
+    let peer = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&peer.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let accounts = fakes::InMemoryAccounts::with([peer.clone(), f.owner.clone()]);
+    assert!(
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .with_accounts(&accounts)
+            .execute(&peer, &SyncOptions::default(), &|_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(observed_counts(&f).by_rule[1], 1);
+    let tick = 61 * SECOND;
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", tick, 30);
+    let prior: Vec<_> = (0..199)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&owner, &prior).unwrap();
+    drop(state);
+    f.drive.rename("sub", "C");
+    assert!(at_tick(&f, tick, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing folder movement")
+    };
+    assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 1, 0));
+    assert_eq!(fs::read(target.join("inner")).unwrap(), b"local edit");
+    assert_eq!(f.drive.raw("child"), b"nested");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_second_folder_title_with_the_pending_projection_preempts_download() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    for repeated in [false, true] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let old = f.mapped("child");
+        f.drive.rename("sub", "A.q/x");
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        let tick = 61 * SECOND;
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let prior: Vec<_> = (0..198)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Addition,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &prior).unwrap();
+        drop(state);
+        if !repeated {
+            f.drive.rename("sub", "A.q／x");
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let result = at_tick(&f, tick, &[]).await;
+        if repeated {
+            assert!(result.unwrap().failures.is_empty());
+            assert_eq!(fs::read(f.root.join("free")).unwrap(), b"independent");
+            assert_eq!(fs::read(f.root.join("A.q／x/inner")).unwrap(), b"nested");
+            assert_eq!(observed_counts(&f).total(), 199);
+        } else {
+            assert!(result.is_err());
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!("missing pending parent alarm")
+            };
+            assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 1, 0));
+            assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+            assert!(!f.root.join("free").exists());
+            assert_eq!(fs::read(&old).unwrap(), b"nested");
+        }
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_rename_with_the_pending_extension_does_not_refresh_its_window() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for native in [true, false] {
+        for incoming in [true, false] {
+            let mut f = Fixture::new();
+            f.drive = if native {
+                f.drive.with_item("docs", "subject", "A.txt", native_kind())
+            } else {
+                f.drive.with_content("docs", "subject", "A.txt", "preserve")
+            };
+            f.pass().await;
+            let source = f.mapped("subject");
+            let bytes = fs::read(&source).unwrap();
+            let pending = f.root.join(if native { "B.pdf.html" } else { "B.pdf" });
+            let final_path = f.root.join(if native { "C.pdf.html" } else { "C.pdf" });
+            if incoming {
+                f.drive.rename("subject", "B.pdf");
+            } else {
+                fs::rename(&source, &pending).unwrap();
+            }
+            assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+            let mut state = f.state();
+            state.mirror_clock_fixture("synthetic", 31 * SECOND, 30);
+            let prior: Vec<_> = (0..29)
+                .map(|i| {
+                    (
+                        MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                        Change::Extension,
+                    )
+                })
+                .collect();
+            state.observe(&f.owner.id, &prior).unwrap();
+            drop(state);
+            if incoming {
+                f.drive.rename("subject", "C.pdf");
+            } else {
+                fs::rename(&pending, &final_path).unwrap();
+            }
+            for tick in [31 * SECOND, 61 * SECOND - 1] {
+                assert!(at_tick(&f, tick, &[]).await.unwrap().delayed > 0);
+                assert!(f.drive.requests().is_empty() && !pending.exists());
+                assert_eq!(
+                    fs::read(if incoming { &source } else { &final_path }).unwrap(),
+                    bytes
+                );
+                let counts = observed_counts(&f);
+                assert_eq!((counts.by_rule[3], counts.by_rule[4]), (30, 29));
+                if tick == 31 * SECOND {
+                    assert_eq!(counts.categories[4], 30);
+                }
+            }
+            assert!(
+                at_tick(&f, 61 * SECOND, &[])
+                    .await
+                    .unwrap()
+                    .failures
+                    .is_empty()
+            );
+            assert_eq!(f.mapped("subject"), final_path);
+            assert_eq!(
+                f.drive.find("docs", "C.pdf").unwrap().id.as_str(),
+                "subject"
+            );
+            assert_eq!(
+                fs::read(final_path).unwrap(),
+                if native {
+                    shortcut_bytes("C.pdf")
+                } else {
+                    bytes
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_shortcut_url_is_an_independent_replacement_before_first_write() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for (url_changed, renamed) in [(true, false), (true, true), (false, true)] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item("docs", "native", "A.txt", native_kind());
+        f.pass().await;
+        let old = f.mapped("native");
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        prior_mirror_changes(&f, 99, ports::Change::Replacement);
+        if url_changed {
+            f.drive.set_kind(
+                "native",
+                revolution_drive_domain::ItemKind::GoogleDoc {
+                    url: "https://example.invalid/doc/new-location".into(),
+                },
+            );
+        }
+        if renamed {
+            f.drive.rename("native", "B.pdf");
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        if url_changed {
+            let counts = blocked_mirror(&f).await;
+            assert_eq!(
+                counts.by_rule,
+                [101, 100, 0, usize::from(renamed), usize::from(renamed)]
+            );
+            assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+            assert!(!f.root.join("free").exists());
+            assert_eq!(fs::read(old).unwrap(), shortcut_bytes("A.txt"));
+        } else {
+            f.pass().await;
+            let counts = observed_counts(&f);
+            assert_eq!(counts.by_rule, [101, 99, 0, 1, 1]);
+            assert_eq!(
+                fs::read(f.mapped("native")).unwrap(),
+                shortcut_bytes("B.pdf")
+            );
+            assert_eq!(fs::read(f.root.join("free")).unwrap(), b"independent");
+        }
+    }
+}
+
+async fn observe_pending_files(f: &Fixture, tick: u64) {
+    let requests = f.drive.requests();
+    let peer = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&peer.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone(), peer.clone()]);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", tick, 30);
+    assert!(
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .with_accounts(&accounts)
+            .execute(&peer, &SyncOptions::default(), &|_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(f.drive.requests(), requests);
+}
+
+#[tokio::test]
+async fn mirror_unpaired_additions_count_their_next_title_before_any_write() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for (incoming, native) in [(true, false), (true, true), (false, false)] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        if native {
+            f.drive = f.drive.with_item("docs", "subject", "A.txt", native_kind());
+        } else if incoming {
+            f.drive = f.drive.with_content("docs", "subject", "A.txt", "keep");
+        } else {
+            fs::write(f.root.join("A.txt"), b"keep").unwrap();
+        }
+        observe_pending_files(&f, 0).await;
+        assert_eq!(observed_counts(&f).total(), 1);
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        if incoming {
+            f.drive.rename("subject", "B.pdf");
+        } else {
+            fs::rename(f.root.join("A.txt"), f.root.join("B.pdf")).unwrap();
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule, [31, 0, 0, 30, 30]);
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert!(f.drive.id_batches.lock().unwrap().is_empty());
+        assert!(!f.root.join("free").exists());
+        if !incoming {
+            assert_eq!(fs::read(f.root.join("B.pdf")).unwrap(), b"keep");
+        }
+    }
+}
+
+// Execute only the peer, while collecting the original account's pending
+// observations. A failed login must never stand in for a protection veto.
+struct LivePeer {
+    f: Fixture,
+    peer: Account,
+    tokens: TokenProvider<FakeAuth, InMemoryCredentials>,
+    path: PathBuf,
+}
+impl LivePeer {
+    async fn start(mapped_folder: bool) -> Self {
+        use ports::CredentialStore;
+        let mut f = Fixture::new();
+        let peer = account("B", "b@example.invalid");
+        let mut settings = f.settings.load().unwrap();
+        settings.select(&peer.id, DriveItemId::new("other"));
+        f.settings.save(&settings).unwrap();
+        let path = settings.account_dir(&peer).join("My Drive/Other/later");
+        let credentials = InMemoryCredentials::with_token("A", FakeAuth::REFRESH_TOKEN);
+        credentials
+            .store(&peer.id, &ports::RefreshToken::new(FakeAuth::REFRESH_TOKEN))
+            .await
+            .unwrap();
+        let tokens = TokenProvider::new(FakeAuth::default(), credentials);
+        f.drive = FakeDrive::new(f.owner.clone())
+            .with_folder("root", "outside", "Outside")
+            .with_folder("root", "docs", "Docs")
+            .with_content("docs", "sample", "sample.txt", "first")
+            .with_folder("root", "other", "Other")
+            .with_content("other", "later", "later", "before");
+        if mapped_folder {
+            f.drive = f.drive.with_folder("docs", "fresh", "Old");
+        }
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 0, 30);
+        let requests = [
+            (f.owner.clone(), SyncOptions::default()),
+            (peer.clone(), SyncOptions::default()),
+        ];
+        let sync = SyncAccount::new(&tokens, &f.drive, &Filesystem, &f.settings, &state);
+        for r in sync.run_batch(&requests, &[], &|_, _| {}).await.unwrap() {
+            assert_eq!(r.unwrap().downloaded, 1);
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert!(f.drive.requests().is_empty());
+        Self {
+            f,
+            peer,
+            tokens,
+            path,
+        }
+    }
+    async fn owner_scan(
+        &self,
+        tick: u64,
+    ) -> Result<SyncReport, revolution_drive_application::AppError> {
+        let mut state = self.f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        SyncAccount::new(
+            &self.tokens,
+            &self.f.drive,
+            &Filesystem,
+            &self.f.settings,
+            &state,
+        )
+        .execute(&self.f.owner, &SyncOptions::default(), &|_| {})
+        .await
+    }
+    async fn scan(&self, tick: u64) -> Result<SyncReport, revolution_drive_application::AppError> {
+        let mut state = self.f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let accounts = fakes::InMemoryAccounts::with([self.peer.clone(), self.f.owner.clone()]);
+        SyncAccount::new(
+            &self.tokens,
+            &self.f.drive,
+            &Filesystem,
+            &self.f.settings,
+            &state,
+        )
+        .with_accounts(&accounts)
+        .execute(&self.peer, &SyncOptions::default(), &|_| {})
+        .await
+    }
+    // A real incident prevents Profile::initialize. Inspect the durable
+    // mapping without opening a worker or acknowledging the incident.
+    fn binding(&self, account: &Account, id: &str) -> Option<(String, i64, i64)> {
+        use rusqlite::{Connection, OpenFlags, OptionalExtension};
+        let db = Connection::open_with_flags(
+            self.f.tmp.path().join("profile/state.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row("SELECT path,local_inode,local_size FROM synced_items WHERE account_id=?1 AND item_id=?2",
+             [account.id.as_str(),id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().unwrap()
+    }
+    fn tags(&self) -> std::collections::BTreeSet<String> {
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.f.tmp.path().join("profile/installation.json")).unwrap(),
+        )
+        .unwrap();
+        record["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn prior(&self, tick: u64, n: usize, change: ports::Change) {
+        use ports::Journal;
+        let mut state = self.f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let prior: Vec<_> = (0..n)
+            .map(|i| {
+                (
+                    ports::MassFile::item("root", &DriveItemId::new(format!("earlier{i}")))
+                        .unwrap(),
+                    change,
+                )
+            })
+            .collect();
+        state.observe(&self.f.owner.id, &prior).unwrap();
+    }
+    async fn due(
+        &self,
+        tick: u64,
+        alarm: bool,
+        free: bool,
+    ) -> revolution_drive_application::mass_changes::Counts {
+        use std::sync::atomic::Ordering;
+        let before = self.f.drive.download_calls.load(Ordering::SeqCst);
+        let requests = self.f.drive.requests();
+        let batches = self.f.drive.id_batches.lock().unwrap().clone();
+        let creates = self.f.drive.create_ids.lock().unwrap().clone();
+        let before_peer = self.binding(&self.peer, "later").unwrap();
+        let before_owner = self.binding(&self.f.owner, "sample").unwrap();
+        assert_eq!(before_peer.0, "My Drive/Other/later");
+        assert_eq!(before_peer.2, 6);
+        let result = self.scan(tick).await;
+        assert_eq!(self.binding(&self.f.owner, "sample").unwrap(), before_owner);
+        assert!(self.binding(&self.f.owner, "later").is_none());
+        assert!(self.binding(&self.f.owner, "free").is_none());
+        assert!(self.binding(&self.peer, "sample").is_none());
+        assert_eq!(self.binding(&self.peer, "free").is_some(), free && !alarm);
+        let peer = self.binding(&self.peer, "later").unwrap();
+        assert_eq!(peer.0, before_peer.0);
+        assert_eq!(peer.1, before_peer.1);
+        assert_eq!(*self.f.drive.id_batches.lock().unwrap(), batches);
+        assert_eq!(*self.f.drive.create_ids.lock().unwrap(), creates);
+        let independent = self.path.with_file_name("free");
+        assert_eq!(fs::read(&self.path).unwrap(), b"after");
+        if alarm {
+            assert!(
+                result.is_err(),
+                "unblocked peer, counts: {:?}, writes: {:?}",
+                observed_counts(&self.f).by_rule,
+                self.f.drive.requests()
+            );
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(counts)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &self.f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!("an unavailable account is not an alarm")
+            };
+            assert_eq!(peer, before_peer);
+            assert!(
+                revolution_drive_adapter_sqlite::Profile::initialize(
+                    &self.f.tmp.path().join("profile")
+                )
+                .is_err()
+            );
+            assert_eq!(self.f.drive.requests(), requests);
+            assert_eq!(self.f.drive.download_calls.load(Ordering::SeqCst), before);
+            assert_eq!(self.f.drive.raw("later"), b"before");
+            assert!(!independent.exists());
+            counts
+        } else {
+            assert_eq!(peer.2, 5);
+            let report = result.unwrap();
+            assert!(report.failures.is_empty() && report.conflicts.is_empty());
+            assert_eq!((report.uploaded, report.downloaded), (1, usize::from(free)));
+            let counts = observed_counts(&self.f);
+            assert_eq!(self.f.drive.raw("later"), b"after");
+            let log = self.f.drive.requests();
+            assert_eq!(&log[..requests.len()], requests);
+            assert!(matches!(&log[requests.len()..], [(_, "update", id)] if id == "later"));
+            if free {
+                assert_eq!(fs::read(independent).unwrap(), b"independent");
+            }
+            let saved = self.f.state().items(&self.peer.id).unwrap();
+            assert!(
+                saved
+                    .iter()
+                    .any(|row| row.id.as_str() == "later" && row.local_size == 5)
+            );
+            let transfers = self.f.drive.download_calls.load(Ordering::SeqCst);
+            let idle = self.scan(tick + 1).await.unwrap();
+            assert!(idle.failures.is_empty() && idle.conflicts.is_empty());
+            assert_eq!(
+                self.f.drive.download_calls.load(Ordering::SeqCst),
+                transfers
+            );
+            assert_eq!((idle.uploaded, idle.downloaded, idle.delayed), (0, 0, 0));
+            assert_eq!(self.f.drive.requests().len(), requests.len() + 1);
+            counts
+        }
+    }
+}
+
+fn filter_sample(f: &Fixture, hidden: bool) {
+    use revolution_drive_domain::local_name::TemporaryFiles;
+    let mut settings = f.settings.load().unwrap();
+    settings.temporary = TemporaryFiles::new(!hidden, vec!["sample.txt".into()]).unwrap();
+    f.settings.save(&settings).unwrap();
+}
+
+#[tokio::test]
+async fn mirror_filtered_edit_rearms_its_delay_without_refreshing_its_age() {
+    private_volume!();
+    use ports::Journal;
+    let live = LivePeer::start(false).await;
+    let f = &live.f;
+    let path = f.mapped("sample");
+    let before = live.binding(&f.owner, "sample").unwrap();
+    rewrite_in_place(&path, b"local");
+    assert_eq!(live.owner_scan(0).await.unwrap().delayed, 1);
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    filter_sample(f, true);
+    for tick in [SECOND, 32 * SECOND] {
+        let hidden = live.owner_scan(tick).await.unwrap();
+        assert_eq!((hidden.uploaded, hidden.delayed), (0, 0));
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        assert!(state.mirror_wait(&f.owner.id).unwrap().is_none());
+    }
+    filter_sample(f, false);
+    for tick in [61 * SECOND, 91 * SECOND - 1] {
+        let shown = live.owner_scan(tick).await.unwrap();
+        assert_eq!((shown.uploaded, shown.delayed), (0, 1));
+        assert_eq!(survey_counts(f).by_rule[1], 0);
+        assert_eq!(live.binding(&f.owner, "sample").unwrap(), before);
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(f.drive.requests().is_empty());
+    }
+    assert_eq!(live.owner_scan(91 * SECOND).await.unwrap().uploaded, 1);
+    assert_eq!(f.drive.raw("sample"), b"local");
+    assert_eq!(fs::read(path).unwrap(), b"local");
+    assert_eq!(live.owner_scan(122 * SECOND).await.unwrap().uploaded, 0);
+    assert_eq!(survey_counts(f).by_rule[1], 0);
+    assert!(matches!(f.drive.requests().as_slice(),[(_, "update", id)] if id=="sample"));
+}
+
+async fn filtered_edit_peer(after: &[u8], alarm: bool) {
+    let live = LivePeer::start(false).await;
+    let f = &live.f;
+    let path = f.mapped("sample");
+    let original = live.binding(&f.owner, "sample").unwrap();
+    rewrite_in_place(&path, b"local");
+    live.scan(0).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    filter_sample(f, true);
+    live.scan(SECOND).await.unwrap();
+    assert_eq!(live.binding(&f.owner, "sample").unwrap(), original);
+    if after != b"local" {
+        rewrite_in_place(&path, after);
+    }
+    let tick = 61 * SECOND;
+    fs::write(&live.path, "after").unwrap();
+    assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+    live.prior(tick - 1, 98, ports::Change::Replacement);
+    live.scan(tick - 1).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 99);
+    assert!(f.drive.requests().is_empty());
+    filter_sample(f, false);
+    let counts = live.due(tick, alarm, false).await;
+    assert_eq!(counts.by_rule[1], 99 + usize::from(alarm));
+    assert_eq!(live.binding(&f.owner, "sample").unwrap(), original);
+    assert_eq!(fs::read(path).unwrap(), after);
+    assert_eq!(f.drive.raw("sample"), b"first");
+}
+
+#[tokio::test]
+async fn mirror_filtered_edit_allows_a_peer_after_an_unchanged_return() {
+    private_volume!();
+    filtered_edit_peer(b"local", false).await;
+}
+
+#[tokio::test]
+async fn mirror_filtered_edit_blocks_a_peer_on_new_or_restored_bytes() {
+    private_volume!();
+    for after in [b"newer", b"first"] {
+        filtered_edit_peer(after, true).await;
+    }
+}
+
+#[tokio::test]
+async fn mirror_visible_absence_retires_the_local_replacement_age() {
+    private_volume!();
+    let live = LivePeer::start(false).await;
+    let f = &live.f;
+    let path = f.mapped("sample");
+    let outside = f.tmp.path().join("outside");
+    let before = live.binding(&f.owner, "sample").unwrap();
+    rewrite_in_place(&path, b"local");
+    assert_eq!(live.owner_scan(0).await.unwrap().delayed, 1);
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    fs::rename(&path, &outside).unwrap();
+    assert_eq!(live.owner_scan(SECOND).await.unwrap().delayed, 1);
+    assert_eq!(survey_counts(f).by_rule[2], 1);
+    fs::rename(&outside, &path).unwrap();
+    assert_eq!(live.owner_scan(61 * SECOND).await.unwrap().delayed, 1);
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    assert_eq!(live.binding(&f.owner, "sample").unwrap(), before);
+    assert_eq!(fs::read(path).unwrap(), b"local");
+    assert_eq!(f.drive.raw("sample"), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+async fn mapped_shortcut_return(local: bool) {
+    use ports::Journal;
+    use revolution_drive_domain::ItemKind;
+    use rusqlite::{Connection, OpenFlags};
+    use std::os::unix::fs::MetadataExt;
+    for alarm in [true, false] {
+        let mut live = LivePeer::start(false).await;
+        live.f.drive = live
+            .f
+            .drive
+            .with_item("docs", "native", "A.txt", native_kind());
+        live.owner_scan(0).await.unwrap();
+        live.owner_scan(31 * SECOND).await.unwrap();
+        let f = &live.f;
+        let path = f.mapped("native");
+        let before = live.binding(&f.owner, "native").unwrap();
+        let original = shortcut_bytes("A.txt");
+        let meta = fs::metadata(&path).unwrap();
+        let same_identity = || {
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(after.ino(), meta.ino());
+            assert_eq!(after.len(), meta.len());
+            assert_eq!(after.modified().unwrap(), meta.modified().unwrap());
+        };
+        let held = || {
+            let db = Connection::open_with_flags(
+                f.tmp.path().join("profile/state.sqlite3"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.prepare("SELECT 1 FROM conflicts WHERE account_id=?1 AND item_id='native' AND path=?2 AND reason='local-version' AND decision IS NULL").unwrap()
+                .exists(rusqlite::params![f.owner.id.as_str(),&before.0]).unwrap()
+        };
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let stamp = f.drive.find("docs", "A.txt").unwrap().modified;
+        let tick = 92 * SECOND;
+        let mut altered = original.clone();
+        altered[0] ^= 1;
+        if local {
+            rewrite_in_place(&path, &altered);
+            same_identity();
+        } else {
+            f.drive.set_kind(
+                "native",
+                ItemKind::GoogleDoc {
+                    url: "https://example.invalid/doc/second".into(),
+                },
+            );
+        }
+        live.scan(31 * SECOND).await.unwrap();
+        assert_eq!(held(), local);
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+        assert_eq!(
+            titles.provider[&("root".into(), "native".into())]
+                .pending
+                .is_some(),
+            !local
+        );
+        let check_privacy = || {
+            let activity =
+                fs::read_to_string(f.tmp.path().join("profile/mass-activity/1-0.data")).unwrap();
+            assert!(!activity.contains(SHORTCUT_URL));
+            assert!(!activity.contains("https://example.invalid/doc/second"));
+        };
+        check_privacy();
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(62 * SECOND).await.unwrap().delayed, 1);
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        live.prior(
+            tick - 1,
+            97 + usize::from(alarm),
+            ports::Change::Replacement,
+        );
+        assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+        assert_eq!(survey_counts(f).by_rule[1], 98 + usize::from(alarm));
+        if local {
+            assert_eq!(fs::read(&path).unwrap(), altered);
+            rewrite_in_place(&path, &original);
+            same_identity();
+        } else {
+            f.drive.set_kind("native", native_kind());
+        }
+        assert_eq!(f.drive.find("docs", "A.txt").unwrap().modified, stamp);
+        let counts = live.due(tick, alarm, false).await;
+        check_privacy();
+        assert_eq!(held(), local);
+        same_identity();
+        assert_eq!(counts.by_rule[1], 99 + usize::from(alarm));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(live.binding(&f.owner, "native").unwrap(), before);
+        assert!(live.binding(&live.peer, "native").is_none());
+        assert!(
+            matches!(f.drive.find("docs","A.txt").unwrap().kind, ItemKind::GoogleDoc{url} if url==SHORTCUT_URL)
+        );
+        if !alarm {
+            let again = live.scan(tick + 31 * SECOND).await.unwrap();
+            assert_eq!((again.uploaded, again.downloaded, again.delayed), (0, 0, 0));
+            assert_eq!(survey_counts(f).by_rule[1], 0);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_shortcut_url_return_precedes_a_peer_write() {
+    private_volume!();
+    mapped_shortcut_return(false).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_shortcut_local_return_precedes_a_peer_write() {
+    private_volume!();
+    mapped_shortcut_return(true).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_shortcut_title_is_not_a_new_target() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("docs", "native", "A.txt", native_kind());
+    f.pass().await;
+    let before = f.evidence("native").1;
+    for (tick, title) in [(1, "B.pdf"), (62, "A.txt"), (123, "A.txt")] {
+        f.drive.rename("native", title);
+        observe_pending_files(&f, tick * SECOND).await;
+        let counts = survey_counts(&f);
+        assert_eq!(counts.by_rule[1], 0);
+        assert_eq!(counts.by_rule[3], usize::from(tick != 123));
+        assert_eq!(counts.by_rule[4], usize::from(tick != 123));
+        assert_eq!(f.evidence("native").1, before);
+        assert_eq!(
+            fs::read(f.mapped("native")).unwrap(),
+            shortcut_bytes("A.txt")
+        );
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_shortcut_acknowledgement_retires_the_prior_target() {
+    private_volume!();
+    use ports::Journal;
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_item("docs", "native", "A.txt", native_kind());
+    f.pass().await;
+    let url = "https://example.invalid/doc/b";
+    f.drive.set_kind(
+        "native",
+        revolution_drive_domain::ItemKind::GoogleDoc { url: url.into() },
+    );
+    let pending = || {
+        f.state().mirror_titles(&f.owner.id).unwrap().provider[&("root".into(), "native".into())]
+            .pending
+            .is_some()
+    };
+    at_tick(&f, 0, &[]).await.unwrap();
+    assert!(pending());
+    at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+    assert!(!pending());
+    let html = revolution_drive_domain::local_name::google_doc_shortcut("A.txt", url);
+    assert_eq!(fs::read(f.mapped("native")).unwrap(), html.as_bytes());
+    assert_eq!(
+        f.evidence("native").1.remote_md5,
+        Some(fakes::md5_hex(html.as_bytes()))
+    );
+    let quiet = at_tick(&f, 62 * SECOND, &[]).await.unwrap();
+    assert_eq!((quiet.uploaded, quiet.downloaded, quiet.delayed), (0, 0, 0));
+    assert_eq!(survey_counts(&f).by_rule[1], 0);
+    assert!(!pending());
+    f.drive.set_kind("native", native_kind());
+    observe_pending_files(&f, 93 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    assert_eq!(fs::read(f.mapped("native")).unwrap(), html.as_bytes());
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_absent_reserved_create_keeps_its_proven_name_and_counting_identity() {
+    private_volume!();
+    use ports::{Journal, LocalFileSystem};
+    use std::sync::atomic::Ordering;
+    for alarm in [true, false] {
+        let live = LivePeer::start(false).await;
+        let f = &live.f;
+        let path = f.root.join("pending.txt");
+        fs::write(&path, "once").unwrap();
+        f.drive.lose_response.store(true, Ordering::Relaxed);
+        assert_eq!(live.owner_scan(0).await.unwrap().failures.len(), 1);
+        let creation = live.tags();
+        assert_eq!(creation.len(), 1);
+        let local_tag = creation.first().unwrap();
+        let pending = f.state().uploads().unwrap().remove(0);
+        let id = pending.operation.planned.as_ref().unwrap();
+        let key = ("root".to_owned(), id.to_string());
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(0).await.unwrap().delayed, 1);
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+        let original = &titles.provider[&key];
+        assert!(original.creation_echo.is_some());
+        let provider_tag = ports::MassFile::item("root", id).unwrap().tag(&f.owner.id);
+        let prior_tags = live.tags();
+        assert!(!prior_tags.contains(&provider_tag));
+        f.drive.move_to(id.as_str(), "outside");
+        assert_eq!(live.scan(SECOND).await.unwrap().delayed, 1);
+        let saved = f.state().mirror_titles(&f.owner.id).unwrap();
+        let kept = &saved.provider[&key];
+        assert_eq!(kept.creation_echo, original.creation_echo);
+        assert_eq!(kept.names, original.names);
+        assert_eq!(kept.pending, original.pending);
+        assert_eq!(live.tags(), prior_tags);
+        assert!(
+            !f.state()
+                .items(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|r| &r.id == id)
+        );
+        let paused = f.state().uploads().unwrap().remove(0);
+        assert_eq!((paused.writes, paused.probes), (1, 0));
+        assert_eq!(paused.operation, pending.operation);
+        live.prior(
+            30 * SECOND,
+            28 + usize::from(alarm),
+            ports::Change::Extension,
+        );
+        f.drive.rename(id.as_str(), "pending.pdf");
+        f.drive.move_to(id.as_str(), "docs");
+        let c = live.due(30 * SECOND, alarm, false).await;
+        let ext = 29 + usize::from(alarm);
+        assert_eq!(c.by_rule, [ext + 1, 1, 0, ext, ext]);
+        assert!(live.tags().contains(local_tag));
+        assert!(!live.tags().contains(&provider_tag));
+        assert!(live.binding(&f.owner, id.as_str()).is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"once");
+        assert_eq!(f.drive.raw(id.as_str()), b"once");
+        if alarm {
+            continue;
+        }
+        // Restore the exact creation, then replay its acknowledgement
+        // after another observation. Only the first receipt may rebind.
+        f.drive.rename(id.as_str(), "pending.txt");
+        f.advance_upload_deadline();
+        assert_eq!(live.owner_scan(62 * SECOND).await.unwrap().uploaded, 0);
+        assert!(f.state().uploads().unwrap().is_empty());
+        let mapped = f.evidence(id.as_str()).1;
+        let confirmed = f.state().mirror_titles(&f.owner.id).unwrap();
+        let row = &confirmed.provider[&key];
+        assert!(row.creation_echo.is_none() && row.pending.is_none());
+        assert!(confirmed.local.is_empty());
+        assert!(live.tags().contains(&provider_tag));
+        assert!(!live.tags().contains(local_tag));
+        f.drive.rename(id.as_str(), "later.csv");
+        live.scan(63 * SECOND).await.unwrap();
+        let latest = f.state().mirror_titles(&f.owner.id).unwrap();
+        assert_eq!(latest.provider[&key].names[0].1, "later.csv");
+        let before = observed_counts(f);
+        let tags = live.tags();
+        let meta = Filesystem.metadata(&path).unwrap().unwrap();
+        f.state()
+            .confirm_observed(
+                &pending.operation,
+                id,
+                &[ports::Mapping::Save(mapped.clone())],
+                Some(&meta),
+            )
+            .unwrap();
+        assert_eq!(f.evidence(id.as_str()).1, mapped);
+        let replayed = f.state().mirror_titles(&f.owner.id).unwrap();
+        assert_eq!(replayed.provider[&key].names, latest.provider[&key].names);
+        assert_eq!(observed_counts(f).by_rule, before.by_rule);
+        assert_eq!(live.tags(), tags);
+        assert_eq!(
+            f.drive
+                .requests()
+                .iter()
+                .filter(|(_, action, _)| *action == "create")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn mirror_reservation_alone_cannot_unify_a_different_provider_file() {
+    private_volume!();
+    use ports::Journal;
+    let live = LivePeer::start(false).await;
+    let f = &live.f;
+    fs::write(f.root.join("pending.txt"), "once").unwrap();
+    f.drive
+        .lose_response
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(live.owner_scan(0).await.unwrap().failures.len(), 1);
+    let id = f
+        .state()
+        .uploads()
+        .unwrap()
+        .remove(0)
+        .operation
+        .planned
+        .unwrap();
+    f.drive.set_content(id.as_str(), "else");
+    live.scan(SECOND).await.unwrap();
+    let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+    assert!(
+        titles.provider[&("root".to_owned(), id.to_string())]
+            .creation_echo
+            .is_none()
+    );
+    assert!(
+        !f.state()
+            .items(&f.owner.id)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id)
+    );
+    assert_eq!(fs::read(f.root.join("pending.txt")).unwrap(), b"once");
+    assert_eq!(f.drive.raw(id.as_str()), b"else");
+    let queue = f.state().uploads().unwrap().remove(0);
+    assert_eq!((queue.writes, queue.probes), (1, 0));
+    assert_eq!(observed_counts(f).total(), 2);
+    assert_eq!(live.tags().len(), 2);
+    assert!(
+        live.tags()
+            .contains(&ports::MassFile::item("root", &id).unwrap().tag(&f.owner.id))
+    );
+}
+
+#[tokio::test]
+async fn mirror_parent_transition_counts_each_child_with_or_without_mappings() {
+    private_volume!();
+    use ports::Journal;
+    for folder in [false, true] {
+        for child in [true, false] {
+            for alarm in [true, false] {
+                let mut live = LivePeer::start(folder).await;
+                let original = live.f.mapped("sample");
+                if folder {
+                    live.f.drive.rename("fresh", "A.q/x");
+                } else {
+                    live.f.drive = live.f.drive.with_folder("docs", "fresh", "A.q/x");
+                }
+                if child {
+                    live.f.drive.move_to("sample", "fresh");
+                } else {
+                    live.f.drive = live
+                        .f
+                        .drive
+                        .with_content("fresh", "newchild", "new.txt", "nested");
+                }
+                live.scan(0).await.unwrap();
+                let key = ("root".into(), "fresh".to_owned());
+                assert_eq!(
+                    live.f
+                        .state()
+                        .mirror_titles(&live.f.owner.id)
+                        .unwrap()
+                        .provider[&key]
+                        .names[0]
+                        .1,
+                    "A.q/x"
+                );
+                fs::write(&live.path, "after").unwrap();
+                assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+                // The peer edit is one of 198 (control 197) unrelated files.
+                let tick = 61 * SECOND;
+                live.prior(tick - 1, 196 + usize::from(alarm), ports::Change::Addition);
+                assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+                assert_eq!(observed_counts(&live.f).total(), 197 + usize::from(alarm));
+                live.f.drive.rename("fresh", "A.q／x");
+                live.f.drive = live
+                    .f
+                    .drive
+                    .with_content("other", "free", "free", "independent");
+                let c = live.due(tick, alarm, true).await;
+                assert_eq!(
+                    (c.total(), c.categories[5], c.by_rule[4]),
+                    (199 + usize::from(alarm), 1, 0)
+                );
+                assert_eq!(fs::read(&original).unwrap(), b"first");
+                assert!(!live.f.root.join("A.q／x").exists());
+                assert_eq!(live.f.drive.raw("sample"), b"first");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_transition_replaces_the_grandparent_at_the_same_path() {
+    private_volume!();
+    use ports::Journal;
+    for alarm in [true, false] {
+        let mut live = LivePeer::start(true).await;
+        let original = live.f.mapped("sample");
+        live.f.drive = live.f.drive.with_folder("docs", "p", "Parent");
+        live.f.drive.move_to("fresh", "p");
+        live.f.drive.move_to("sample", "fresh");
+        live.scan(0).await.unwrap();
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+        let tick = 61 * SECOND;
+        live.prior(tick - 1, 196 + usize::from(alarm), ports::Change::Addition);
+        assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+        assert_eq!(observed_counts(&live.f).total(), 197 + usize::from(alarm));
+        let key = ("root".into(), "fresh".to_owned());
+        assert_eq!(
+            live.f
+                .state()
+                .mirror_titles(&live.f.owner.id)
+                .unwrap()
+                .provider[&key]
+                .parent
+                .as_deref(),
+            Some("p")
+        );
+        live.f.drive = live.f.drive.with_folder("docs", "q", "Parent");
+        live.f.drive.move_to("fresh", "q");
+        live.f.drive.move_to("p", "outside");
+        live.f.drive = live
+            .f
+            .drive
+            .with_content("other", "free", "free", "independent");
+        let c = live.due(tick, alarm, true).await;
+        assert_eq!(
+            (c.total(), c.categories[5], c.by_rule[4]),
+            (199 + usize::from(alarm), 1, 0)
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"first");
+        assert!(!live.f.root.join("Parent").exists());
+        assert_eq!(live.f.drive.raw("sample"), b"first");
+    }
+}
+
+#[tokio::test]
+async fn mirror_absent_reserved_create_cannot_be_adopted_while_filtered() {
+    private_volume!();
+    use ports::{Journal, LocalFileSystem};
+    use revolution_drive_domain::local_name::TemporaryFiles;
+    let mut live = LivePeer::start(false).await;
+    let f = &mut live.f;
+    fs::write(f.root.join("pending.txt"), "once").unwrap();
+    f.drive
+        .lose_response
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(live.owner_scan(0).await.unwrap().failures.len(), 1);
+    let pending = live.f.state().uploads().unwrap().remove(0);
+    let id = pending.operation.planned.clone().unwrap();
+    let requests = live.f.drive.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        live.f.drive.create_ids.lock().unwrap().as_slice(),
+        std::slice::from_ref(&id)
+    );
+    live.scan(SECOND).await.unwrap();
+    let key = ("root".to_owned(), id.to_string());
+    let titles = live.f.state().mirror_titles(&live.f.owner.id).unwrap();
+    let echo = titles.provider[&key].creation_echo.unwrap();
+    assert!(
+        !live
+            .f
+            .state()
+            .items(&live.f.owner.id)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id)
+    );
+    let mut settings = live.f.settings.load().unwrap();
+    settings.temporary = TemporaryFiles::new(false, vec!["pending.txt".into()]).unwrap();
+    live.f.settings.save(&settings).unwrap();
+    live.f.drive.rename(id.as_str(), "pending.pdf");
+    fs::write(live.f.root.join("pending.pdf"), "once").unwrap();
+    let occupant = Filesystem
+        .metadata(&live.f.root.join("pending.pdf"))
+        .unwrap()
+        .unwrap();
+    assert_ne!((occupant.device, occupant.inode), echo);
+
+    live.f.drive = live
+        .f
+        .drive
+        .with_content("docs", "free", "free", "independent");
+    for tick in [2 * SECOND, 3 * SECOND] {
+        live.owner_scan(tick).await.unwrap();
+        let f = &live.f;
+        assert!(
+            !f.state()
+                .items(&f.owner.id)
+                .unwrap()
+                .iter()
+                .any(|r| r.id == id)
+        );
+        assert_eq!(fs::read(f.root.join("pending.txt")).unwrap(), b"once");
+        assert_eq!(fs::read(f.root.join("pending.pdf")).unwrap(), b"once");
+        assert_eq!(fs::read(f.root.join("free")).unwrap(), b"independent");
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+        assert_eq!(titles.provider[&key].creation_echo, Some(echo));
+        let queue = f.state().uploads().unwrap().remove(0);
+        assert_eq!((queue.writes, queue.probes), (1, 0));
+        assert_eq!(queue.operation, pending.operation);
+        assert_eq!(f.drive.requests(), requests);
+        assert_eq!(f.drive.raw(id.as_str()), b"once");
+        assert_eq!(titles.provider[&key].names[0].1, "pending.pdf");
+        let (tag, row) = titles
+            .local
+            .iter()
+            .find(|(_, row)| std::path::Path::new(&row.path).ends_with("pending.pdf"))
+            .unwrap();
+        assert!(row.adoption.is_none());
+        assert_eq!(observed_counts(f).by_rule[4], 1);
+        assert!(live.tags().contains(tag));
+    }
+}
+
+#[tokio::test]
+async fn mirror_reselected_file_counts_the_provider_title_without_a_local_binding() {
+    private_volume!();
+    use ports::Journal;
+    for alarm in [true, false] {
+        let live = LivePeer::start(false).await;
+        let f = &live.f;
+        let path = f.mapped("sample");
+        fs::write(&path, "local").unwrap();
+        let docs = DriveItemId::new("docs");
+        let state = f.state();
+        let select = ChangeSelection::new(&live.tokens, &f.drive, &f.settings, &Filesystem, &state);
+        assert!(
+            select
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap()
+                .kept
+                .contains(&path)
+        );
+        select.select(&f.owner, &docs).await.unwrap();
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(0).await.unwrap().delayed, 1);
+        let key = ("root".to_owned(), "sample".to_owned());
+        assert_eq!(f.evidence("sample").1.local_inode, 0);
+        assert_eq!(
+            f.state().mirror_titles(&f.owner.id).unwrap().provider[&key].names[0].1,
+            "sample.txt"
+        );
+        live.prior(
+            30 * SECOND,
+            28 + usize::from(alarm),
+            ports::Change::Extension,
+        );
+        f.drive.rename("sample", "sample.pdf");
+        let c = live.due(30 * SECOND, alarm, false).await;
+        assert_eq!(c.by_rule[4], 29 + usize::from(alarm));
+        assert_eq!(c.by_rule[3], 29 + usize::from(alarm));
+        let (saved, inode, _) = live.binding(&f.owner, "sample").unwrap();
+        assert_eq!(saved, "My Drive/Docs/sample.txt");
+        assert_eq!(inode, 0);
+        if !alarm {
+            assert_eq!(f.evidence("sample").1.local_inode, 0);
+        }
+        assert_eq!(fs::read(path).unwrap(), b"local");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(!f.root.join("sample.pdf").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_transition_after_an_unapplied_child_extension() {
+    private_volume!();
+    for alarm in [true, false] {
+        let mut live = LivePeer::start(true).await;
+        let original = live.f.mapped("sample");
+        live.f.drive.move_to("sample", "fresh");
+        live.f.drive.rename("sample", "sample.pdf");
+        live.scan(0).await.unwrap();
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+        let tick = 61 * SECOND;
+        live.prior(tick - 1, 196 + usize::from(alarm), ports::Change::Addition);
+        assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+        assert_eq!(observed_counts(&live.f).total(), 197 + usize::from(alarm));
+        live.f.drive.rename("fresh", "New");
+        live.f.drive = live
+            .f
+            .drive
+            .with_content("other", "free", "free", "independent");
+        let c = live.due(tick, alarm, true).await;
+        assert_eq!(
+            (c.total(), c.categories[5], c.by_rule[4]),
+            (199 + usize::from(alarm), 1, 0)
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"first");
+        assert!(!live.f.root.join("New").exists());
+        assert_eq!(live.f.drive.raw("sample"), b"first");
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_transition_crosses_nested_selections_in_either_id_order() {
+    private_volume!();
+    for inner in ["a", "z"] {
+        for alarm in [true, false] {
+            let mut live = LivePeer::start(false).await;
+            live.f.drive = live
+                .f
+                .drive
+                .with_folder("docs", "fresh", "A.q/x")
+                .with_folder("fresh", inner, "Inner")
+                .with_content(inner, "newchild", "new.txt", "nested");
+            let mut settings = live.f.settings.load().unwrap();
+            settings.select(&live.f.owner.id, DriveItemId::new(inner));
+            live.f.settings.save(&settings).unwrap();
+            live.scan(0).await.unwrap();
+            fs::write(&live.path, "after").unwrap();
+            assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+            let tick = 61 * SECOND;
+            live.prior(tick - 1, 196 + usize::from(alarm), ports::Change::Addition);
+            assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+            assert_eq!(survey_counts(&live.f).total(), 197 + usize::from(alarm));
+            live.f.drive.rename("fresh", "A.q／x");
+            live.f.drive = live
+                .f
+                .drive
+                .with_content("other", "free", "free", "independent");
+            let c = live.due(tick, alarm, true).await;
+            assert_eq!(
+                (c.total(), c.categories[5], c.by_rule[4]),
+                (199 + usize::from(alarm), 1, 0)
+            );
+            assert_eq!(live.f.drive.raw("newchild"), b"nested");
+            assert!(!live.f.root.join("A.q／x").exists());
+        }
+    }
+}
+
+// A quiet survey advances the clock even if it leaves no events.
+fn survey_counts(f: &Fixture) -> revolution_drive_application::mass_changes::Counts {
+    use revolution_drive_application::mass_changes::{Observation, evaluate};
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join("profile/installation.json")).unwrap())
+            .unwrap();
+    let events: Vec<Observation> = serde_json::from_value(record["observations"].clone()).unwrap();
+    evaluate(&events, record["activity"]["at"].as_u64().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn mirror_reselected_file_counts_new_bytes_without_a_local_binding() {
+    private_volume!();
+    use ports::Journal;
+    for alarm in [true, false] {
+        let live = LivePeer::start(false).await;
+        let f = &live.f;
+        let path = f.mapped("sample");
+        fs::write(&path, "local").unwrap();
+        let docs = DriveItemId::new("docs");
+        let state = f.state();
+        let select = ChangeSelection::new(&live.tokens, &f.drive, &f.settings, &Filesystem, &state);
+        assert!(
+            select
+                .deselect(&f.owner, &docs, LocalCopies::Remove)
+                .unwrap()
+                .kept
+                .contains(&path)
+        );
+        select.select(&f.owner, &docs).await.unwrap();
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(0).await.unwrap().delayed, 1);
+        let key = ("root".to_owned(), "sample".to_owned());
+        assert_eq!(f.evidence("sample").1.local_inode, 0);
+        assert_eq!(
+            f.state().mirror_titles(&f.owner.id).unwrap().provider[&key].names[0].1,
+            "sample.txt"
+        );
+        live.prior(
+            30 * SECOND,
+            97 + usize::from(alarm),
+            ports::Change::Replacement,
+        );
+        f.drive.set_content("sample", "other");
+        let c = live.due(30 * SECOND, alarm, false).await;
+        assert_eq!(c.by_rule[1], 99 + usize::from(alarm));
+        assert_eq!(live.binding(&f.owner, "sample").unwrap().1, 0);
+        if !alarm {
+            let again = live.scan(61 * SECOND).await.unwrap();
+            assert_eq!((again.uploaded, again.downloaded, again.delayed), (0, 0, 0));
+            assert_eq!(survey_counts(f).by_rule[1], 0);
+        }
+        assert_eq!(fs::read(path).unwrap(), b"local");
+        assert_eq!(f.drive.raw("sample"), b"other");
+    }
+}
+
+#[tokio::test]
+async fn mirror_reselected_file_retains_a_digest_through_checksum_gaps_and_returns() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_domain::ItemKind;
+    let live = LivePeer::start(false).await;
+    let f = &live.f;
+    let path = f.mapped("sample");
+    fs::write(&path, "local").unwrap();
+    let docs = DriveItemId::new("docs");
+    let state = f.state();
+    let select = ChangeSelection::new(&live.tokens, &f.drive, &f.settings, &Filesystem, &state);
+    assert!(
+        select
+            .deselect(&f.owner, &docs, LocalCopies::Remove)
+            .unwrap()
+            .kept
+            .contains(&path)
+    );
+    select.select(&f.owner, &docs).await.unwrap();
+
+    let publish = |bytes: &str| {
+        f.drive.undigested("sample", bytes, true, false);
+        f.drive.set_kind(
+            "sample",
+            ItemKind::File {
+                size: 5,
+                md5: Some(fakes::md5_hex(bytes.as_bytes())),
+            },
+        );
+    };
+    publish("other");
+    live.scan(0).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    let at_first = f.drive.find("docs", "sample.txt").unwrap().modified;
+    f.drive
+        .set_kind("sample", ItemKind::File { size: 5, md5: None });
+    live.scan(31 * SECOND).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 0);
+    publish("other");
+    live.scan(32 * SECOND).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 0);
+    publish("first");
+    assert_eq!(
+        f.drive.find("docs", "sample.txt").unwrap().modified,
+        at_first
+    );
+    live.scan(62 * SECOND).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+    let row = &titles.provider[&("root".to_owned(), "sample".to_owned())];
+    assert!(row.pending.is_some() && row.creation_echo.is_none());
+    assert_eq!(row.mapped_inode, Some(0));
+    assert_eq!(f.evidence("sample").1.local_inode, 0);
+    assert_eq!(fs::read(path).unwrap(), b"local");
+    assert_eq!(f.drive.raw("sample"), b"first");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_parent_transition_distinguishes_its_own_echo_from_a_later_return() {
+    private_volume!();
+    use ports::Journal;
+    for lost in [false, true] {
+        let f = Fixture::new();
+        f.pass().await;
+        fs::rename(f.root.join("Sub"), f.root.join("Moved")).unwrap();
+        f.drive
+            .lose_response
+            .store(lost, std::sync::atomic::Ordering::Relaxed);
+        let response =
+            SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+                .execute(&f.owner, &SyncOptions::default(), &|_| {})
+                .await
+                .unwrap();
+        assert_eq!(response.failures.len(), usize::from(lost));
+        let requests = f.drive.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(f.drive.find("docs", "Moved").unwrap().id.as_str(), "sub");
+        assert_eq!(f.state().pending(&f.owner.id).unwrap().is_empty(), !lost);
+        if lost {
+            observe_pending_files(&f, 61 * SECOND).await;
+        } else {
+            assert_eq!(response.moved_in_drive, 1);
+            assert_eq!(f.mapped("child"), f.root.join("Moved/inner"));
+            let idle = at_tick(&f, 61 * SECOND, &[]).await.unwrap();
+            assert!(idle.failures.is_empty() && idle.conflicts.is_empty());
+            assert_eq!((idle.moved, idle.moved_in_drive, idle.delayed), (0, 0, 0));
+        }
+        assert_eq!(survey_counts(&f).total(), 0);
+        f.drive.rename("sub", "Sub");
+        if lost {
+            observe_pending_files(&f, 62 * SECOND).await;
+        } else {
+            assert_eq!(at_tick(&f, 62 * SECOND, &[]).await.unwrap().delayed, 1);
+        }
+        let counts = survey_counts(&f);
+        assert_eq!(
+            (counts.total(), counts.categories[5], counts.by_rule[4]),
+            (1, 1, 0)
+        );
+        assert_eq!(f.drive.requests(), requests);
+        assert_eq!(fs::read(f.root.join("Moved/inner")).unwrap(), b"nested");
+        assert_eq!(f.drive.raw("child"), b"nested");
+        if !lost {
+            assert_move_only(&at_tick(&f, 92 * SECOND, &[]).await.unwrap(), 1);
+            assert_move_only(&at_tick(&f, 93 * SECOND, &[]).await.unwrap(), 0);
+            assert_eq!(f.mapped("child"), f.root.join("Sub/inner"));
+            assert_eq!(fs::read(f.mapped("child")).unwrap(), b"nested");
+            assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+            assert_eq!(f.drive.requests(), requests);
+        }
+    }
+}
+
+async fn legacy_return_without_title(alarm: bool, reappears: bool) {
+    use ports::{Change, Journal};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+    let mut live = LivePeer::start(false).await;
+    let f = &live.f;
+    // A profile may predate title history. The item is already absent
+    // from Drive on its first survey and never changes its local name.
+    let (owner, mut row) = f.evidence("sample");
+    let path = f.root.join("legacy.txt");
+    fs::write(&path, b"first").unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    row.id = DriveItemId::new("legacy");
+    row.path.set_file_name("legacy.txt");
+    row.local_inode = meta.ino();
+    row.local_modified = meta.modified().unwrap();
+    f.state().upsert(&owner, &row).unwrap();
+    let original = live.binding(&f.owner, "legacy").unwrap();
+    assert!(!f.drive.has("legacy"));
+    assert!(
+        !f.state()
+            .mirror_titles(&owner)
+            .unwrap()
+            .provider
+            .contains_key(&("root".into(), "legacy".into()))
+    );
+    let unchanged_metadata = || {
+        let current = fs::metadata(&path).unwrap();
+        assert_eq!(current.ino(), meta.ino());
+        assert_eq!(current.len(), meta.len());
+        assert_eq!(current.modified().unwrap(), meta.modified().unwrap());
+    };
+    rewrite_in_place(&path, b"other");
+    unchanged_metadata();
+    live.scan(0).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    let titles = f.state().mirror_titles(&owner).unwrap();
+    let (marker, edit) = titles
+        .local
+        .iter()
+        .find(|(k, r)| k.starts_with("mapped:") && r.path == original.0)
+        .unwrap();
+    assert_eq!(edit.digest, fakes::md5_hex(b"other"));
+    fs::write(&live.path, "after").unwrap();
+    assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+    assert_eq!(survey_counts(f).by_rule[1], 1);
+    let tick = 61 * SECOND;
+    live.prior(tick - 1, 97 + usize::from(alarm), Change::Replacement);
+    live.scan(tick - 1).await.unwrap();
+    assert_eq!(survey_counts(f).by_rule[1], 98 + usize::from(alarm));
+    assert!(f.drive.requests().is_empty());
+    assert_eq!(
+        f.state().mirror_titles(&owner).unwrap().local[marker].digest,
+        edit.digest
+    );
+    rewrite_in_place(&path, b"first");
+    unchanged_metadata();
+    if reappears {
+        live.f.drive = live
+            .f
+            .drive
+            .with_content("docs", "legacy", "legacy.txt", "first");
+    }
+    let f = &live.f;
+    let downloads = f.drive.download_calls.load(Ordering::SeqCst);
+    let counts = live.due(tick, alarm, false).await;
+    assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), downloads);
+    unchanged_metadata();
+    assert_eq!(counts.by_rule[1], 99 + usize::from(alarm));
+    assert_eq!(live.binding(&f.owner, "legacy").unwrap(), original);
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(f.drive.has("legacy"), reappears);
+    if reappears {
+        assert_eq!(f.drive.raw("legacy"), b"first");
+    }
+    if !alarm {
+        assert!(
+            !f.state()
+                .mirror_titles(&owner)
+                .unwrap()
+                .local
+                .contains_key(marker)
+        );
+        let again = live.scan(92 * SECOND).await.unwrap();
+        assert_eq!((again.uploaded, again.downloaded, again.delayed), (0, 0, 0));
+        assert_eq!(survey_counts(f).by_rule[1], 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_legacy_content_return_allows_a_peer_at_99() {
+    private_volume!();
+    legacy_return_without_title(false, false).await;
+}
+
+#[tokio::test]
+async fn mirror_legacy_content_return_stops_a_peer_at_100() {
+    private_volume!();
+    legacy_return_without_title(true, false).await;
+}
+
+#[tokio::test]
+async fn mirror_legacy_content_return_with_a_reappearing_item() {
+    private_volume!();
+    for alarm in [false, true] {
+        legacy_return_without_title(alarm, true).await;
+    }
+}
+
+async fn mapped_content_return(incoming: bool, atomic: bool, missing: bool) {
+    for alarm in [true, false] {
+        let live = LivePeer::start(false).await;
+        let f = &live.f;
+        let path = f.mapped("sample");
+        let before = live.binding(&f.owner, "sample").unwrap();
+        let write = |bytes: &str| {
+            if incoming {
+                f.drive.undigested("sample", bytes, true, false);
+                f.drive.set_kind(
+                    "sample",
+                    revolution_drive_domain::ItemKind::File {
+                        md5: Some(fakes::md5_hex(bytes.as_bytes())),
+                        size: bytes.len() as u64,
+                    },
+                );
+            } else {
+                rewrite_in_place(&path, bytes.as_bytes());
+            }
+        };
+        write("other");
+        live.scan(0).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+        // Only B is new. Rediscovery of A does not refresh its first change.
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        let tick = 61 * SECOND;
+        live.prior(
+            tick - 1,
+            97 + usize::from(alarm),
+            ports::Change::Replacement,
+        );
+        assert_eq!(live.scan(tick - 1).await.unwrap().delayed, 1);
+        assert_eq!(survey_counts(f).by_rule[1], 98 + usize::from(alarm));
+        if missing {
+            f.drive.remove("sample");
+        }
+        if atomic {
+            use std::os::unix::fs::MetadataExt;
+            let prior = path.metadata().unwrap();
+            let temp = f.root.join(".writing");
+            fs::write(&temp, b"first").unwrap();
+            fs::File::open(&temp)
+                .unwrap()
+                .set_modified(prior.modified().unwrap())
+                .unwrap();
+            fs::rename(&temp, &path).unwrap();
+            let current = path.metadata().unwrap();
+            assert_ne!(prior.ino(), current.ino());
+            assert_eq!(prior.modified().unwrap(), current.modified().unwrap());
+        } else {
+            write("first");
+        }
+        let c = live.due(tick, alarm, false).await;
+        assert_eq!(c.by_rule[1], 99 + usize::from(alarm));
+        assert_eq!(live.binding(&f.owner, "sample").unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        if missing {
+            assert!(!f.drive.has("sample"));
+        } else {
+            assert_eq!(f.drive.raw("sample"), b"first");
+        }
+        if !alarm {
+            let again = live.scan(92 * SECOND).await.unwrap();
+            assert_eq!((again.uploaded, again.downloaded, again.delayed), (0, 0, 0));
+            assert_eq!(survey_counts(f).by_rule[1], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_return_on_drive_before_dispatch() {
+    private_volume!();
+    mapped_content_return(true, false, false).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_return_on_disk_before_dispatch() {
+    private_volume!();
+    mapped_content_return(false, false, false).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_return_through_atomic_save() {
+    private_volume!();
+    mapped_content_return(false, true, false).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_return_with_a_missing_provider_item() {
+    private_volume!();
+    mapped_content_return(false, false, true).await;
+    mapped_content_return(false, true, true).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_checksum_gap_does_not_refresh_a_replacement() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    for weak_first in [false, true] {
+        let live = LivePeer::start(false).await;
+        let f = &live.f;
+        f.drive.undigested("sample", "other", true, false);
+        let known = ItemKind::File {
+            size: 5,
+            md5: Some(fakes::md5_hex(b"other")),
+        };
+        if !weak_first {
+            f.drive.set_kind("sample", known.clone());
+        }
+        live.scan(0).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        f.drive
+            .set_kind("sample", ItemKind::File { size: 5, md5: None });
+        live.scan(31 * SECOND).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 0);
+        f.drive.set_kind(
+            "sample",
+            ItemKind::File {
+                size: 5,
+                md5: Some(String::new()),
+            },
+        );
+        live.scan(32 * SECOND).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 0);
+        f.drive.set_kind("sample", known);
+        live.scan(62 * SECOND).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 0);
+        assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+        assert_eq!(f.drive.raw("sample"), b"other");
+        f.drive.undigested("sample", "third", true, false);
+        f.drive.set_kind(
+            "sample",
+            ItemKind::File {
+                size: 5,
+                md5: Some(fakes::md5_hex(b"third")),
+            },
+        );
+        live.scan(63 * SECOND).await.unwrap();
+        assert_eq!(survey_counts(f).by_rule[1], 1);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_needs_bytes_to_confirm_a_return() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    let known = ItemKind::File {
+        size: 5,
+        md5: Some(fakes::md5_hex(b"first")),
+    };
+    f.drive.undigested("sample", "first", true, false);
+    f.drive.set_kind("sample", known.clone());
+    f.pass().await;
+    let base = f.evidence("sample").1;
+    f.drive.set_content("sample", "other");
+    observe_pending_files(&f, SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    f.drive.undigested("sample", "other", true, false);
+    assert_eq!(
+        f.drive.find("docs", "résumé.txt").unwrap().modified,
+        base.remote_modified
+    );
+    observe_pending_files(&f, 32 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 0);
+    f.drive.undigested("sample", "first", true, false);
+    f.drive.set_kind("sample", known);
+    observe_pending_files(&f, 63 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    assert_eq!(f.evidence("sample").1, base);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_strong_versions_after_a_weak_baseline() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    f.drive.undigested("sample", "first", true, false);
+    f.pass().await;
+    let saved = f.evidence("sample").1;
+    assert!(saved.remote_md5.is_none());
+    f.drive.set_content("sample", "other");
+    observe_pending_files(&f, SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    f.drive.undigested("sample", "third", true, false);
+    f.drive.set_kind(
+        "sample",
+        ItemKind::File {
+            size: 5,
+            md5: Some(fakes::md5_hex(b"third")),
+        },
+    );
+    assert_eq!(
+        f.drive.find("docs", "résumé.txt").unwrap().modified,
+        saved.remote_modified
+    );
+    observe_pending_files(&f, 32 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    observe_pending_files(&f, 63 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 0);
+    assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+    assert_eq!(f.drive.raw("sample"), b"third");
+    assert_eq!(f.evidence("sample").1, saved);
+    assert!(f.drive.requests().is_empty());
+}
+
+async fn peer_after_uncertain_download(returned: bool) {
+    use ports::{Change, Journal};
+    use std::sync::atomic::Ordering;
+    for alarm in [true, false] {
+        let mut live = LivePeer::start(false).await;
+        live.f.drive = live
+            .f
+            .drive
+            .with_content("docs", "subject", "subject.txt", "first");
+        assert_eq!(live.owner_scan(0).await.unwrap().downloaded, 1);
+        let f = &live.f;
+        let subject = f.mapped("subject");
+        let sample = f.mapped("sample");
+        let target = subject.with_extension("pdf");
+        let saved = f.evidence("sample").1;
+        if returned {
+            rewrite_in_place(&subject, b"other");
+            live.scan(0).await.unwrap();
+            assert_eq!(survey_counts(f).by_rule[1], 1);
+        }
+        fs::write(&live.path, "after").unwrap();
+        assert_eq!(live.scan(31 * SECOND).await.unwrap().delayed, 1);
+        let tick = 61 * SECOND;
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", tick, 30);
+        let mut intent = ports::Intent::provider(
+            &f.owner.id,
+            "download",
+            Some(&saved.id),
+            Some(&DriveItemId::new("docs")),
+            "sample.txt",
+        );
+        intent.drive = "root".into();
+        intent.revision = saved.revision();
+        intent.path = saved.path;
+        intent.digest = Some(fakes::md5_hex(b"unacknowledged"));
+        let operation = state.enqueue(intent).unwrap();
+        state.dispatch(&operation).unwrap();
+        state.uncertain(&operation).unwrap();
+        if returned {
+            live.prior(tick - 1, 97 + usize::from(alarm), Change::Replacement);
+        } else {
+            live.prior(tick - 1, 28 + usize::from(alarm), Change::Extension);
+        }
+        let requests = [
+            (f.owner.clone(), SyncOptions::default()),
+            (live.peer.clone(), SyncOptions::default()),
+        ];
+        let sync = SyncAccount::new(&live.tokens, &f.drive, &Filesystem, &f.settings, &state);
+        let progress = |_: &Account, _: &revolution_drive_application::use_cases::SyncProgress| {};
+        let work = sync.run_batch(&requests, &[], &progress);
+        tokio::pin!(work);
+        let calls = f.drive.children_calls.load(Ordering::SeqCst);
+        let downloads = f.drive.download_calls.load(Ordering::SeqCst);
+        let before = live.binding(&live.peer, "later").unwrap();
+        let mut changed = false;
+        // A.root, A.docs, B.root, B.other. FakeDrive yields after
+        // capturing B's listing, after A's initial local scan and before
+        // A's reconciliation scan. No sleep or cross-thread scheduling.
+        let result = std::future::poll_fn(|cx| {
+            let poll = work.as_mut().poll(cx);
+            if !changed && f.drive.children_calls.load(Ordering::SeqCst) == calls + 4 {
+                assert!(poll.is_pending());
+                if returned {
+                    rewrite_in_place(&subject, b"first");
+                } else {
+                    fs::rename(&subject, &target).unwrap();
+                }
+                changed = true;
+            }
+            poll
+        })
+        .await;
+        assert!(changed);
+        // A conflict from the reconciliation pass distinguishes this
+        // alarm from an accidental intervention before the first survey.
+        let db = rusqlite::Connection::open_with_flags(
+            f.tmp.path().join("profile/state.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let unknown:i64=db.query_row("SELECT count(*) FROM operations o JOIN conflicts c ON c.account_id=o.account_id AND c.item_id=o.item_id AND c.path=o.path AND c.revision=o.revision WHERE o.operation_id=?1 AND o.phase='uncertain' AND o.attempts=1 AND c.reason='unknown-outcome' AND c.decision IS NULL",[&operation.id],|r|r.get(0)).unwrap();
+        assert_eq!(unknown, 1);
+        drop(db);
+        let (rule, limit) = if returned { (1, 100) } else { (4, 30) };
+        if alarm {
+            assert!(
+                result.is_err(),
+                "peer escaped: {:?}, writes {:?}",
+                survey_counts(f).by_rule,
+                f.drive.requests()
+            );
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!("expected a protection incident")
+            };
+            assert_eq!(c.by_rule[rule], limit);
+            assert!(f.drive.requests().is_empty());
+            assert_eq!(live.binding(&live.peer, "later").unwrap(), before);
+            assert_eq!(f.drive.raw("later"), b"before");
+        } else {
+            let mut reports = result.unwrap().into_iter();
+            let held = reports.next().unwrap().unwrap();
+            assert!(held.conflicts.iter().any(|c| c.path == sample));
+            assert_eq!(reports.next().unwrap().unwrap().uploaded, 1);
+            assert_eq!(survey_counts(f).by_rule[rule], limit - 1);
+            assert!(matches!(f.drive.requests().as_slice(),[(_, "update",id)] if id=="later"));
+            assert_eq!(f.drive.raw("later"), b"after");
+            assert_eq!(live.binding(&live.peer, "later").unwrap().2, 5);
+            let pending = f.state().pending(&f.owner.id).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, operation.id);
+            assert_eq!(pending[0].phase, "uncertain");
+            assert_eq!(pending[0].attempts, 1);
+        }
+        assert_eq!(fs::read(&sample).unwrap(), b"first");
+        assert_eq!(
+            fs::read(if returned { &subject } else { &target }).unwrap(),
+            b"first"
+        );
+        assert_eq!(fs::read(&live.path).unwrap(), b"after");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert_eq!(f.drive.raw("subject"), b"first");
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), downloads);
+    }
+}
+
+#[tokio::test]
+async fn mirror_reconciliation_observes_an_independent_rename_on_a_stopped_account() {
+    private_volume!();
+    peer_after_uncertain_download(false).await;
+}
+
+#[tokio::test]
+async fn mirror_reconciliation_observes_returned_bytes_on_a_stopped_account() {
+    private_volume!();
+    peer_after_uncertain_download(true).await;
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_confirmation_retires_deviations() {
+    private_volume!();
+    for incoming in [true, false] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let path = f.mapped("sample");
+        if incoming {
+            f.drive.set_content("sample", "other");
+        } else {
+            rewrite_in_place(&path, b"other");
+        }
+        assert_eq!(at_tick(&f, SECOND, &[]).await.unwrap().delayed, 1);
+        let done = at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+        assert_eq!(
+            (done.uploaded, done.downloaded),
+            (usize::from(!incoming), usize::from(incoming))
+        );
+        let writes = f.drive.requests();
+        let idle = at_tick(&f, 92 * SECOND, &[]).await.unwrap();
+        assert_move_only(&idle, 0);
+        assert_eq!(survey_counts(&f).total(), 0);
+        assert_eq!(fs::read(path).unwrap(), b"other");
+        assert_eq!(f.drive.raw("sample"), b"other");
+        assert_eq!(f.drive.requests(), writes);
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_first_checksum_requires_a_verified_comparison() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    f.drive.undigested("sample", "first", true, false);
+    f.pass().await;
+    let saved = f.evidence("sample").1;
+    assert!(saved.remote_md5.is_none());
+    let mut previous = None;
+    for (tick, bytes, count) in [
+        (1, "first", 0),
+        (32, "first", 0),
+        (63, "other", 1),
+        (94, "other", 0),
+        (125, "first", 1),
+        (156, "first", 0),
+    ] {
+        f.drive.undigested("sample", bytes, true, false);
+        f.drive.set_kind(
+            "sample",
+            ItemKind::File {
+                size: 5,
+                md5: Some(fakes::md5_hex(bytes.as_bytes())),
+            },
+        );
+        assert_eq!(
+            f.drive.find("docs", "résumé.txt").unwrap().modified,
+            saved.remote_modified
+        );
+        observe_pending_files(&f, tick * SECOND).await;
+        assert_eq!(survey_counts(&f).by_rule[1], count, "at {tick}");
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+        let digest = titles.provider[&("root".into(), "sample".into())]
+            .pending
+            .unwrap()
+            .0
+            .unwrap();
+        if let Some(old) = previous {
+            assert_eq!(digest != old, count == 1);
+        }
+        previous = Some(digest);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(f.evidence("sample").1, saved);
+        assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+        assert_eq!(f.drive.raw("sample"), bytes.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_tracks_local_returns_after_the_first_checksum() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    f.drive.undigested("sample", "first", true, false);
+    f.pass().await;
+    let saved = f.evidence("sample").1;
+    assert!(saved.remote_md5.is_none());
+    let path = f.mapped("sample");
+    f.drive.set_kind(
+        "sample",
+        ItemKind::File {
+            size: 5,
+            md5: Some(fakes::md5_hex(b"first")),
+        },
+    );
+    for (tick, bytes, count) in [
+        (1, "first", 0),
+        (2, "first", 0),
+        (32, "other", 1),
+        (63, "other", 0),
+        (94, "first", 1),
+        (125, "first", 0),
+        (156, "third", 1),
+        (187, "other", 1),
+        (218, "first", 1),
+    ] {
+        rewrite_in_place(&path, bytes.as_bytes());
+        if tick == 2 {
+            let later = fs::metadata(&path).unwrap().modified().unwrap()
+                + std::time::Duration::from_secs(2);
+            fs::File::open(&path).unwrap().set_modified(later).unwrap();
+        }
+        if tick == 32 {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(saved.local_modified)
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().modified().unwrap(),
+                saved.local_modified
+            );
+        }
+        observe_pending_files(&f, tick * SECOND).await;
+        assert_eq!(survey_counts(&f).by_rule[1], count, "at {tick}");
+        if tick == 32 {
+            let rows = discoveries(&f);
+            let observed: Vec<_> = rows
+                .iter()
+                .filter(|e| e["identity"] == "sample" && e["context"] != true)
+                .collect();
+            assert!(observed.iter().any(|e| e["step"]["incoming"] == false));
+            assert!(
+                observed
+                    .iter()
+                    .all(|e| e["step"]["incoming"] == false && e["step"]["action"] == "held")
+            );
+        }
+        assert_eq!(f.evidence("sample").1, saved);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        assert_eq!(f.drive.raw("sample"), b"first");
+    }
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(stamp + std::time::Duration::from_secs(2))
+        .unwrap();
+    observe_pending_files(&f, 249 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 0);
+    assert_eq!(f.evidence("sample").1, saved);
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_first_checksum_cannot_clear_a_missing_neighbour() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    for confirm in [false, true] {
+        let f = Fixture::new();
+        f.drive.undigested("sample", "first", true, false);
+        f.pass().await;
+        let missing = f.mapped("child");
+        let touched = f.mapped("sample");
+        let child = f.evidence("child");
+        let sample = f.evidence("sample");
+        assert!(sample.1.remote_md5.is_none());
+        f.drive.set_kind(
+            "sample",
+            ItemKind::File {
+                size: 5,
+                md5: Some(fakes::md5_hex(b"first")),
+            },
+        );
+        fs::remove_file(&missing).unwrap();
+        let stamp = fs::metadata(&touched).unwrap().modified().unwrap();
+        fs::File::open(&touched)
+            .unwrap()
+            .set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
+        let confirmations = if confirm {
+            std::slice::from_ref(&child)
+        } else {
+            &[][..]
+        };
+        let report = f.run(confirmations).await;
+        for path in [&missing, &touched] {
+            assert!(report.conflicts.iter().any(|c| &c.path == path));
+        }
+        assert_eq!(f.evidence("child"), child);
+        assert_eq!(f.evidence("sample"), sample);
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert!(!missing.exists());
+        assert_eq!(fs::read(&touched).unwrap(), b"first");
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_keeps_a_late_checksum_at_a_new_timestamp() {
+    private_volume!();
+    use revolution_drive_domain::ItemKind;
+    let f = Fixture::new();
+    f.drive.undigested("sample", "first", true, false);
+    f.pass().await;
+    let saved = f.evidence("sample").1;
+    assert!(saved.remote_md5.is_none());
+    f.drive.set_content("sample", "first");
+    let stamp = f.drive.find("docs", "résumé.txt").unwrap().modified;
+    assert_ne!(stamp, saved.remote_modified);
+    for (tick, hash) in [
+        (1, Some(fakes::md5_hex(b"first"))),
+        (32, None),
+        (63, Some(String::new())),
+        (94, Some(fakes::md5_hex(b"first"))),
+    ] {
+        f.drive
+            .set_kind("sample", ItemKind::File { size: 5, md5: hash });
+        assert_eq!(f.drive.find("docs", "résumé.txt").unwrap().modified, stamp);
+        observe_pending_files(&f, tick * SECOND).await;
+        assert_eq!(survey_counts(&f).by_rule[1], 0, "at {tick}");
+        assert_eq!(f.evidence("sample").1, saved);
+        assert!(f.drive.requests().is_empty());
+    }
+    f.drive.set_content("sample", "other");
+    observe_pending_files(&f, 125 * SECOND).await;
+    assert_eq!(survey_counts(&f).by_rule[1], 1);
+    assert_eq!(f.evidence("sample").1, saved);
+    assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"first");
+    assert_eq!(f.drive.raw("sample"), b"other");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_mapped_content_identifies_an_edit_before_the_first_checksum() {
+    private_volume!();
+    for separate in [false, true] {
+        let f = Fixture::new();
+        f.drive.undigested("sample", "first", true, false);
+        f.pass().await;
+        let saved = f.evidence("sample").1;
+        assert!(saved.remote_md5.is_none());
+        observe_pending_files(&f, SECOND).await;
+        assert_eq!(survey_counts(&f).by_rule[1], 0);
+        rewrite_in_place(&f.mapped("sample"), b"other");
+        if separate {
+            observe_pending_files(&f, 32 * SECOND).await;
+            assert_eq!(survey_counts(&f).by_rule[1], 1);
+            assert!(
+                discoveries(&f)
+                    .iter()
+                    .any(|e| e["identity"] == "sample" && e["step"]["incoming"] == false)
+            );
+        }
+        f.drive.set_kind(
+            "sample",
+            revolution_drive_domain::ItemKind::File {
+                size: 5,
+                md5: Some(fakes::md5_hex(b"first")),
+            },
+        );
+        observe_pending_files(&f, 63 * SECOND).await;
+        assert_eq!(survey_counts(&f).by_rule[1], usize::from(!separate));
+        if !separate {
+            let rows = discoveries(&f);
+            let mut changes = rows
+                .iter()
+                .filter(|e| e["identity"] == "sample" && e["context"] != true)
+                .peekable();
+            assert!(changes.peek().is_some());
+            assert!(
+                changes.all(|e| e["step"]["incoming"] == false && e["step"]["action"] == "held")
+            );
+        }
+        assert_eq!(f.evidence("sample").1, saved);
+        assert_eq!(fs::read(f.mapped("sample")).unwrap(), b"other");
+        assert_eq!(f.drive.raw("sample"), b"first");
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_unpaired_folder_child_keeps_its_ancestor_observation() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    f.pass().await;
+    f.drive.rename("sub", "A.q/x");
+    f.drive = f.drive.with_content("sub", "late", "A.txt", "unpaired");
+    assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+    assert!(!f.root.join("Sub/A.txt").exists());
+    let before = f.drive.download_calls.load(Ordering::SeqCst);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 61 * SECOND, 30);
+    let prior: Vec<_> = (0..197)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &prior).unwrap();
+    drop(state);
+    f.drive.rename("sub", "A.q／x");
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    assert!(at_tick(&f, 61 * SECOND, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing alarm for unmapped descendant")
+    };
+    assert_eq!((c.total(), c.categories[5], c.by_rule[4]), (200, 2, 0));
+    assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+    assert!(f.drive.requests().is_empty() && !f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_pending_changes_keep_one_identity_after_verified_creation() {
+    private_volume!();
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.root.join("A.txt"), b"before").unwrap();
+    observe_pending_files(&f, 0).await;
+    fs::rename(f.root.join("A.txt"), f.root.join("B.pdf")).unwrap();
+    fs::write(f.root.join("B.pdf"), b"edited").unwrap();
+    observe_pending_files(&f, SECOND).await;
+    assert_eq!(observed_counts(&f).by_rule, [1, 1, 0, 1, 1]);
+    observe_pending_files(&f, 10 * SECOND).await;
+    fs::rename(f.root.join("B.pdf"), f.root.join("C.pdf")).unwrap();
+    assert_eq!(at_tick(&f, 32 * SECOND, &[]).await.unwrap().uploaded, 1);
+    let counts = observed_counts(&f);
+    assert_eq!(counts.by_rule, [1, 0, 0, 1, 0]);
+    assert_eq!(counts.categories, [1, 1, 0, 1, 1, 0]);
+    let id = f.drive.find("docs", "C.pdf").unwrap().id;
+    assert_eq!(f.drive.raw(id.as_str()), b"edited");
+    use ports::Journal;
+    assert!(
+        f.state()
+            .mirror_titles(&f.owner.id)
+            .unwrap()
+            .local
+            .is_empty()
+    );
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join("profile/installation.json")).unwrap())
+            .unwrap();
+    let tag = ports::MassFile::item("root", &id).unwrap().tag(&f.owner.id);
+    let rows = evidence["observations"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row[0] == tag));
+    assert_eq!(at_tick(&f, 33 * SECOND, &[]).await.unwrap().uploaded, 0);
+    assert_eq!(observed_counts(&f).total(), 1);
+    assert_eq!(f.drive.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_unpaired_title_survives_initial_survey_adoption_and_filtering() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for scenario in [
+        "initial",
+        "adopt",
+        "adopt-first",
+        "local-filter",
+        "remote-filter",
+        "inaccessible",
+    ] {
+        let mut f = Fixture::new();
+        if scenario != "initial" {
+            f.pass().await;
+        }
+        let local = matches!(scenario, "adopt" | "adopt-first" | "local-filter");
+        if local {
+            fs::write(f.root.join("A.txt"), b"keep").unwrap();
+        }
+        if !local || scenario == "adopt-first" {
+            f.drive = f.drive.with_content("docs", "subject", "A.txt", "keep");
+        }
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        observe_pending_files(&f, 0).await;
+        let mut leaf = "A.txt";
+        if scenario == "inaccessible" {
+            let item = f.drive.find("docs", leaf).unwrap();
+            f.drive.hide_content("subject");
+            observe_pending_files(&f, 0).await;
+            f.drive.set_kind("subject", item.kind);
+        }
+        if scenario.ends_with("filter") {
+            if local {
+                fs::rename(f.root.join(leaf), f.root.join("hold.tmp")).unwrap();
+            } else {
+                f.drive.rename("subject", "hold.tmp");
+            }
+            observe_pending_files(&f, 0).await;
+            assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+            leaf = "hold.tmp";
+        }
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        if local {
+            fs::rename(f.root.join(leaf), f.root.join("B.pdf")).unwrap();
+        } else {
+            f.drive.rename("subject", "B.pdf");
+        }
+        if scenario == "adopt" {
+            f.drive = f.drive.with_content("docs", "independent", "B.pdf", "keep");
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(
+            (counts.by_rule[3], counts.by_rule[4]),
+            (30, 30),
+            "{scenario}"
+        );
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert!(f.drive.id_batches.lock().unwrap().is_empty());
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_pending_creation_echo_cannot_retire_the_physical_title() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.root.join("pending.txt"), "once").unwrap();
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().uploaded, 0);
+    let response = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    let pending = f.state().uploads().unwrap().remove(0);
+    assert_eq!((pending.writes, pending.probes), (1, 0));
+    assert_eq!(response.uploaded, 0);
+    assert_eq!(f.state().mirror_titles(&f.owner.id).unwrap().local.len(), 1);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let prior: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                ports::MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                ports::Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &prior).unwrap();
+    drop(state);
+    let requests = f.drive.requests();
+    fs::rename(f.root.join("pending.txt"), f.root.join("pending.pdf")).unwrap();
+    assert!(at_tick(&f, 30 * SECOND, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing alarm after creation echo")
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(f.drive.requests(), requests);
+    assert_eq!(fs::read(f.root.join("pending.pdf")).unwrap(), b"once");
+}
+
+#[tokio::test]
+async fn mirror_unpaired_files_distinguish_replacement_from_checksum_availability() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.pass().await;
+    f.drive = f.drive.with_content("docs", "subject", "before", "keep");
+    observe_pending_files(&f, 0).await;
+    let item = f.drive.find("docs", "before").unwrap();
+    for md5 in [None, Some(String::new())] {
+        f.drive.set_kind(
+            "subject",
+            revolution_drive_domain::ItemKind::File { size: 4, md5 },
+        );
+        observe_pending_files(&f, 0).await;
+        assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+    }
+    f.drive.set_kind("subject", item.kind);
+    observe_pending_files(&f, 0).await;
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+    prior_mirror_changes(&f, 99, ports::Change::Replacement);
+    f.drive.set_content("subject", "edit");
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule, [100, 100, 0, 0, 0]);
+    assert!(!f.root.join("before").exists());
+}
+
+#[tokio::test]
+async fn mirror_pending_checksum_loss_cannot_refresh_an_expired_addition() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.pass().await;
+    f.drive = f.drive.with_content("docs", "subject", "before", "keep");
+    observe_pending_files(&f, 0).await;
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 61 * SECOND, 30);
+    let prior: Vec<_> = (0..199)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &prior).unwrap();
+    drop(state);
+    f.drive.set_kind(
+        "subject",
+        revolution_drive_domain::ItemKind::File { size: 4, md5: None },
+    );
+    observe_pending_files(&f, 61 * SECOND).await;
+    assert_eq!(observed_counts(&f).by_rule, [199, 0, 0, 0, 0]);
+    assert!(
+        revolution_drive_adapter_sqlite::Profile::initialize(&f.tmp.path().join("profile")).is_ok()
+    );
+    assert!(!f.root.join("before").exists());
+    f.drive.rename("subject", "later.pdf");
+    assert!(at_tick(&f, 61 * SECOND, &[]).await.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing alarm after an independent rename")
+    };
+    assert_eq!(c.categories, [199, 0, 0, 1, 1, 0]);
+    assert_eq!(c.by_rule, [200, 0, 0, 1, 1]);
+}
+
+#[tokio::test]
+async fn mirror_unconfirmed_create_echo_cannot_hide_a_later_provider_return() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.root.join("pending.txt"), "once").unwrap();
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().failures.len(), 1);
+    let pending = f.state().uploads().unwrap().remove(0);
+    let id = pending.operation.planned.unwrap();
+    let requests = f.drive.requests();
+    observe_pending_files(&f, 0).await;
+    assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+    f.drive.rename(id.as_str(), "pending.pdf");
+    observe_pending_files(&f, SECOND).await;
+    assert_eq!(observed_counts(&f).by_rule[4], 1);
+    assert_eq!(observed_counts(&f).total(), 1);
+    f.drive.rename(id.as_str(), "pending.txt");
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 32 * SECOND, 30);
+    ports::Journal::observe(
+        &state,
+        &f.owner.id,
+        &[(
+            ports::MassFile::item("root", &DriveItemId::new("reference")).unwrap(),
+            ports::Change::Addition,
+        )],
+    )
+    .unwrap();
+    drop(state);
+    observe_pending_files(&f, 32 * SECOND).await;
+    let sample = observed_counts(&f);
+    assert_eq!(sample.by_rule[4], 1);
+    let pending = f.state().uploads().unwrap().remove(0);
+    assert_eq!((pending.writes, pending.probes), (1, 0));
+    assert_eq!(f.drive.requests(), requests);
+}
+
+#[tokio::test]
+async fn mirror_filtered_folder_retains_the_last_eligible_pending_child_name() {
+    private_volume!();
+    for folder in ["Sub", "New"] {
+        let f = Fixture::new();
+        f.pass().await;
+        let original = f.root.join(folder);
+        if folder == "New" {
+            fs::create_dir(&original).unwrap();
+        }
+        fs::write(original.join("A.txt"), b"keep").unwrap();
+        observe_pending_files(&f, 0).await;
+        let suppressed = f.root.join(".goutputstream-hidden");
+        fs::rename(&original, &suppressed).unwrap();
+        observe_pending_files(&f, 0).await;
+        assert_eq!(observed_counts(&f).by_rule, [1, 0, 0, 0, 0]);
+        fs::rename(suppressed.join("A.txt"), suppressed.join("B.pdf")).unwrap();
+        fs::rename(&suppressed, &original).unwrap();
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        let counts = blocked_mirror(&f).await;
+        assert_eq!((counts.by_rule[3], counts.by_rule[4]), (30, 30));
+        assert!(f.drive.id_batches.lock().unwrap().is_empty());
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.tmp.path().join("profile/installation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["activity"]["folders"], 1);
+        assert_eq!(fs::read(original.join("B.pdf")).unwrap(), b"keep");
+    }
+}
+
+#[tokio::test]
+async fn mirror_peer_initial_inventory_cannot_exempt_later_additions() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    observe_pending_files(&f, 0).await;
+    observe_pending_files(&f, 0).await;
+    for i in 0..200 {
+        let id = format!("new{i}");
+        f.drive = f.drive.with_content("docs", &id, &id, "new");
+    }
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule, [200, 0, 0, 0, 0]);
+    assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), 0);
+    assert!(!f.root.join("new0").exists());
+}
+
+#[tokio::test]
+async fn mirror_confirmed_parent_does_not_repeat_a_pending_child_move() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    f.drive.rename("sub", "Renamed");
+    fs::write(f.root.join("Sub/new"), "once").unwrap();
+    assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    let response = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((response.moved, response.failures.len()), (1, 1));
+    let titles = f.state().mirror_titles(&f.owner.id).unwrap().local;
+    assert_eq!(titles.len(), 1);
+    assert!(std::path::Path::new(&titles.values().next().unwrap().path).ends_with("Renamed/new"));
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 61 * SECOND, 30);
+    let prior: Vec<_> = (0..199)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &prior).unwrap();
+    drop(state);
+    observe_pending_files(&f, 61 * SECOND).await;
+    assert_eq!(observed_counts(&f).total(), 199);
+    let source = f.root.join("Renamed/new");
+    fs::rename(&source, source.with_extension("pdf")).unwrap();
+    observe_pending_files(&f, 61 * SECOND).await;
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!("missing alarm after new local rename")
+    };
+    assert_eq!((c.total(), c.by_rule[4]), (200, 1));
+    assert_eq!(f.drive.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_repeated_verified_adoption_counts_one_identity_in_both_directions() {
+    private_volume!();
+    for content in [false, true] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        fs::write(f.root.join("A.txt"), b"keep").unwrap();
+        f.drive = f.drive.with_content("docs", "subject", "A.txt", "keep");
+        observe_pending_files(&f, 0).await;
+        assert_eq!(observed_counts(&f).total(), 1);
+        prior_mirror_changes(&f, 28, ports::Change::Extension);
+        let to = f.root.join("B.pdf");
+        fs::rename(f.root.join("A.txt"), &to).unwrap();
+        f.drive.rename("subject", "B.pdf");
+        if content {
+            fs::write(&to, b"edit").unwrap();
+            f.drive.set_content("subject", "edit");
+        }
+        observe_pending_files(&f, 0).await;
+        assert_eq!(
+            observed_counts(&f).by_rule,
+            [29, usize::from(content), 0, 29, 29]
+        );
+        f.pass().await;
+        assert_eq!(f.mapped("subject"), to);
+        assert!(f.drive.requests().is_empty());
+        assert_eq!(observed_counts(&f).total(), 29);
+    }
+}
+
+#[tokio::test]
+async fn mirror_repeated_shortcut_adoption_does_not_invent_content_changes() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.pass().await;
+    let before = f.root.join("A.txt.html");
+    fs::write(&before, shortcut_bytes("A.txt")).unwrap();
+    f.drive = f.drive.with_item("docs", "subject", "A.txt", native_kind());
+    observe_pending_files(&f, 0).await;
+    assert_eq!(observed_counts(&f).total(), 1);
+    prior_mirror_changes(&f, 99, ports::Change::Replacement);
+    f.drive.rename("subject", "B.pdf");
+    let to = f.root.join("B.pdf.html");
+    fs::rename(before, &to).unwrap();
+    fs::write(&to, shortcut_bytes("B.pdf")).unwrap();
+    observe_pending_files(&f, 0).await;
+    assert_eq!(observed_counts(&f).by_rule, [100, 99, 0, 1, 1]);
+    f.pass().await;
+    assert_eq!(f.mapped("subject"), to);
+    assert_eq!(fs::read(to).unwrap(), shortcut_bytes("B.pdf"));
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_renaming_both_sides_of_an_unconfirmed_echo_counts_one_file() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    fs::write(f.root.join("pending.txt"), "once").unwrap();
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().failures.len(), 1);
+    let status = f.state().uploads().unwrap().remove(0);
+    let id = status.operation.planned.unwrap();
+    observe_pending_files(&f, 0).await;
+    prior_mirror_changes(&f, 28, ports::Change::Extension);
+    fs::rename(f.root.join("pending.txt"), f.root.join("pending.pdf")).unwrap();
+    f.drive.rename(id.as_str(), "pending.pdf");
+    observe_pending_files(&f, 0).await;
+    assert_eq!(observed_counts(&f).by_rule, [29, 0, 0, 29, 29]);
+    let status = f.state().uploads().unwrap().remove(0);
+    assert_eq!((status.writes, status.probes), (1, 0));
+    assert_eq!(f.drive.requests().len(), 1);
+    assert_eq!(fs::read(f.root.join("pending.pdf")).unwrap(), b"once");
+}
+
+#[tokio::test]
+async fn mirror_folder_moves_keep_the_original_creation_identity_until_receipt() {
+    private_volume!();
+    use ports::{Change, Journal, LocalFileSystem, MassFile};
+    use std::sync::atomic::Ordering;
+    for incoming in [true, false] {
+        for tick in [0, 61 * SECOND] {
+            let f = Fixture::new();
+            f.pass().await;
+            let path = f.root.join("Sub/new");
+            fs::write(&path, "once").unwrap();
+            f.drive.lose_response.store(true, Ordering::Relaxed);
+            assert_eq!(at_tick(&f, 0, &[]).await.unwrap().failures.len(), 1);
+            let op = f.state().uploads().unwrap().remove(0).operation;
+            let intent = &op.intent;
+            let mut meta = Filesystem.metadata(&path).unwrap().unwrap();
+            assert!(intent.matches_creation(&meta));
+            meta.device ^= 1;
+            assert!(!intent.matches_creation(&meta));
+            let id = op.planned.as_ref().unwrap();
+            let mut row = f.evidence("child").1;
+            row.id = id.clone();
+            row.path = intent.path.clone();
+            row.local_modified = meta.modified;
+            row.local_inode = meta.inode;
+            row.local_size = meta.size;
+            row.remote_md5 = intent.digest.clone();
+            let mut misplaced = row.clone();
+            misplaced.selection = DriveItemId::new("different-selection");
+            let mut valid = meta;
+            valid.device ^= 1;
+            assert!(
+                f.state()
+                    .confirm_observed(&op, id, &[ports::Mapping::Save(misplaced)], Some(&valid))
+                    .is_err()
+            );
+            let mut retimed = row.clone();
+            valid.modified += std::time::Duration::from_secs(1);
+            retimed.local_modified = valid.modified;
+            assert!(
+                f.state()
+                    .confirm_observed(&op, id, &[ports::Mapping::Save(retimed)], Some(&valid))
+                    .is_err()
+            );
+            let effects = [ports::Mapping::Save(row)];
+            assert!(f.state().confirm_observed(&op, id, &[], None).is_err());
+            for local in [Some(&meta), None] {
+                assert!(
+                    f.state()
+                        .confirm_observed(&op, id, &effects, local)
+                        .is_err()
+                );
+                assert_eq!(f.state().uploads().unwrap().remove(0).operation, op);
+                assert!(
+                    !f.state()
+                        .items(&f.owner.id)
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.id == *id)
+                );
+            }
+            observe_pending_files(&f, 0).await;
+            let mut state = f.state();
+            state.mirror_clock_fixture("synthetic", tick, 30);
+            let prior: Vec<_> = (0..197)
+                .map(|i| {
+                    (
+                        MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                        Change::Addition,
+                    )
+                })
+                .collect();
+            state.observe(&f.owner.id, &prior).unwrap();
+            drop(state);
+            if incoming {
+                f.drive.rename("sub", "Renamed");
+            } else {
+                fs::rename(f.root.join("Sub"), f.root.join("Renamed")).unwrap();
+            }
+            observe_pending_files(&f, tick).await;
+            assert_eq!(observed_counts(&f).total(), 199);
+            let record: serde_json::Value = serde_json::from_slice(
+                &fs::read(f.tmp.path().join("profile/installation.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["activity"]["folders"], 1);
+            let status = f.state().uploads().unwrap().remove(0);
+            assert_eq!((status.writes, status.probes), (1, 0));
+            assert_eq!(f.drive.requests().len(), 1);
+            let parent = if incoming { "Sub" } else { "Renamed" };
+            assert_eq!(fs::read(f.root.join(parent).join("new")).unwrap(), b"once");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_recovered_pre_epoch_creation_keeps_one_observation() {
+    private_volume!();
+    restore_bound_create(false, false, "ancient").await;
+}
+
+#[tokio::test]
+async fn mirror_legacy_create_queue_keeps_its_original_identity_and_budget() {
+    private_volume!();
+    use ports::{Journal, LocalFileSystem};
+    let f = Fixture::new();
+    f.pass().await;
+    let path = f.root.join("pending.txt");
+    fs::write(&path, "once").unwrap();
+    let meta = Filesystem.metadata(&path).unwrap().unwrap();
+    let folder = DriveItemId::new("docs");
+    let state = f.state();
+    let intent = ports::Intent {
+        account: f.owner.id.clone(),
+        drive: "root".into(),
+        route: vec![folder.clone()],
+        item: None,
+        parent: Some(folder),
+        replacement: None,
+        provider_name: Some("pending.txt".into()),
+        action: "create".into(),
+        path: "pending.txt".into(),
+        source: None,
+        revision: format!("source:{}:{}:{:?}", meta.inode, meta.size, meta.modified),
+        digest: Some(Filesystem.cleanup_digest(&path).unwrap()),
+        stage: None,
+        version: None,
+    };
+    let original = state.enqueue(intent.clone()).unwrap();
+    let mut proposed = intent;
+    proposed.source = Some((&meta).into());
+    assert_eq!(state.enqueue(proposed.clone()).unwrap(), original);
+    proposed.digest = Some("different".into());
+    assert!(state.enqueue(proposed).is_err());
+    let uploads = state.uploads().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].operation, original);
+    assert_eq!((uploads[0].writes, uploads[0].probes), (0, 0));
+    assert!(f.drive.requests().is_empty());
+    let id = DriveItemId::new("legacy-result");
+    let op = state.bind(&original, &id).unwrap();
+    state.dispatch(&op).unwrap();
+    let saved = ports::SyncedItem {
+        id: id.clone(),
+        selection: DriveItemId::new("docs"),
+        path: op.intent.path.clone(),
+        kind: ports::SyncedKind::File,
+        remote_modified: meta.modified,
+        remote_md5: op.intent.digest.clone(),
+        local_size: meta.size,
+        local_modified: meta.modified,
+        local_inode: meta.inode,
+    };
+    for bad in [
+        ports::SyncedItem {
+            local_size: meta.size + 1,
+            ..saved.clone()
+        },
+        ports::SyncedItem {
+            local_modified: meta.modified + std::time::Duration::from_secs(1),
+            ..saved.clone()
+        },
+    ] {
+        assert!(
+            state
+                .confirm_observed(&op, &id, &[ports::Mapping::Save(bad)], Some(&meta))
+                .is_err()
+        );
+        assert_eq!(state.uploads().unwrap()[0].operation.phase, "sending");
+    }
+    state
+        .confirm_observed(
+            &op,
+            &id,
+            &[ports::Mapping::Save(saved.clone())],
+            Some(&meta),
+        )
+        .unwrap();
+    assert!(state.uploads().unwrap().is_empty());
+    assert!(state.items(&f.owner.id).unwrap().contains(&saved));
+}
+
+#[tokio::test]
+async fn mirror_manual_creation_retry_checks_the_queued_revision_before_rearming() {
+    private_volume!();
+    use ports::AccountRepository;
+    use revolution_drive_adapter_sqlite::Profile;
+    use revolution_drive_composition::{LocalServices, problems::Request};
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    f.pass().await;
+    let path = f.root.join("pending.txt");
+    fs::write(&path, "same bytes").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let original = file.metadata().unwrap().modified().unwrap();
+    f.drive.fail_uploads.store(true, Ordering::Relaxed);
+    for _ in 0..4 {
+        let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .execute(&f.owner, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        f.advance_upload_deadline();
+    }
+    let before = f.state().uploads().unwrap().remove(0);
+    assert!(before.terminal);
+    assert_eq!(before.writes, 4);
+    let accounts = revolution_drive_adapter_config::TomlAccountRepository::new(
+        f.tmp.path().join("accounts.toml"),
+    );
+    accounts.save(&f.owner).unwrap();
+    let (state, index) = Profile::open(&f.tmp.path().join("profile")).unwrap();
+    let services = LocalServices {
+        accounts,
+        settings: f.settings,
+        fs: Filesystem,
+        state,
+        index: std::sync::Arc::new(index),
+    };
+    let snapshot = services.problem_snapshot(Request::Inspect).unwrap();
+    let issue = snapshot
+        .view
+        .issues
+        .iter()
+        .find(|i| i.upload.is_some())
+        .unwrap();
+    let lang = revolution_drive_i18n::Localizer::new("en-US");
+    file.set_modified(original + std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(services.request_retry(&snapshot, issue, &lang).is_err());
+    assert_eq!(services.state.uploads().unwrap().remove(0), before);
+    file.set_modified(original).unwrap();
+    services.request_retry(&snapshot, issue, &lang).unwrap();
+    let after = services.state.uploads().unwrap().remove(0);
+    assert!(!after.terminal);
+    assert_eq!(after.operation, before.operation);
+    assert_eq!(after.writes, 4);
+    assert_eq!(f.drive.requests().len(), 4);
+}
+
+fn prior_mirror_changes(f: &Fixture, n: usize, change: ports::Change) {
+    use ports::{Journal, MassFile};
+    let previous: Vec<_> = (0..n)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                change,
+            )
+        })
+        .collect();
+    f.state().observe(&f.owner.id, &previous).unwrap();
+}
+
+#[tokio::test]
+async fn mirror_adopted_shortcut_requires_a_verifiable_original_before_dispatch() {
+    private_volume!();
+    use ports::Journal;
+    use std::sync::atomic::Ordering;
+    for deleted in [true, false] {
+        let mut f = Fixture::new();
+        let old = if deleted { "A.txt" } else { "A.q/x" };
+        let leaf = if deleted {
+            "A.txt.html"
+        } else {
+            "A.q／x.html"
+        };
+        f.drive = f.drive.with_item("docs", "native", old, native_kind());
+        fs::create_dir_all(&f.root).unwrap();
+        let original = f.root.join(leaf);
+        fs::write(&original, shortcut_bytes(old)).unwrap();
+        assert!(f.pass().await.conflicts.is_empty());
+        assert_eq!(f.mapped("native"), original);
+        let saved = f.evidence("native");
+        assert!(f.state().shortcut_titles(&f.owner.id).unwrap().is_empty());
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        let dest = f.root.join("B.pdf.html");
+        fs::rename(&original, &dest).unwrap();
+        if deleted {
+            f.drive.remove("native");
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        if deleted {
+            for tick in [SECOND, 91 * SECOND] {
+                assert!(matches!(at_tick(&f, tick, &[]).await,
+                    Err(revolution_drive_application::AppError::Storage(e)) if e.is_isolation()));
+                assert_eq!(f.evidence("native"), saved);
+            }
+        } else {
+            // The live provider name and URL still verify the lossy original.
+            assert_eq!(blocked_mirror(&f).await.by_rule[4], 30);
+        }
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert!(f.drive.requests().is_empty() && f.drive.id_batches.lock().unwrap().is_empty());
+        assert!(f.drive.trashed().is_empty() && !f.root.join("free").exists());
+        assert_eq!(fs::read(dest).unwrap(), shortcut_bytes(old));
+    }
+}
+
+#[tokio::test]
+async fn mirror_held_file_uses_the_raw_title_after_provider_loss() {
+    private_volume!();
+    use ports::Journal;
+    for prior_absence in [false, true] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_content("docs", "projected", "A.q/x", "known");
+        f.pass().await;
+        let old = f.mapped("projected");
+        f.drive.remove("projected");
+        if prior_absence {
+            for t in [0, SECOND] {
+                assert_eq!(at_tick(&f, t, &[]).await.unwrap().delayed, 1);
+            }
+        }
+        let history = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+        assert_eq!(
+            history[&("root".into(), "projected".into())].names[0].1,
+            "A.q/x"
+        );
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        let dest = f.root.join("B.q／x");
+        fs::rename(&old, &dest).unwrap();
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!((counts.by_rule[2], counts.by_rule[4]), (1, 30));
+        assert_eq!(fs::read(dest).unwrap(), b"known");
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_confirmed_outgoing_title_precedes_the_next_inventory() {
+    private_volume!();
+    use ports::Journal;
+    use revolution_drive_application::mass_changes::MassStatus;
+    use std::sync::atomic::Ordering;
+    for create in [true, false] {
+        let mut f = Fixture::new();
+        if !create {
+            f.drive = f.drive.with_content("docs", "prior", "Old.q／x", "known");
+        }
+        f.pass().await;
+        let leaf = "A.q／x";
+        let path = f.root.join(leaf);
+        if create {
+            fs::write(&path, "known").unwrap();
+            assert_eq!(f.pass().await.uploaded, 1);
+        } else {
+            fs::rename(f.mapped("prior"), &path).unwrap();
+            assert_eq!(f.pass().await.moved_in_drive, 1);
+        }
+        let id = f.drive.find("docs", leaf).unwrap().id;
+        assert_eq!(f.mapped(id.as_str()), path);
+        let history = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+        assert_eq!(
+            history[&("root".into(), id.to_string())].names,
+            vec![(leaf.to_owned(), leaf.to_owned())]
+        );
+        let requests = f.drive.requests();
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        prior_mirror_changes(&f, 29, ports::Change::Extension);
+        f.drive.rename(id.as_str(), "A.q/x");
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        assert!(at_tick(&f, SECOND, &[]).await.is_err());
+        let Some(MassStatus::Alarm(counts)) = revolution_drive_adapter_sqlite::Profile::mass_status(
+            &f.tmp.path().join("profile"),
+            None,
+        ) else {
+            panic!("missing extension alarm")
+        };
+        assert_eq!(counts.by_rule[4], 30);
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert_eq!(f.drive.requests(), requests);
+        assert_eq!(fs::read(path).unwrap(), b"known");
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_held_subtree_counts_relocated_shortcuts_and_independent_deletions() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    for shortcut in [true, false] {
+        let mut f = Fixture::new();
+        let (id, folder) = if shortcut {
+            f.drive = f.drive.with_folder("docs", "extra", "Extra").with_item(
+                "extra",
+                "native",
+                "A.txt",
+                native_kind(),
+            );
+            ("native", "extra")
+        } else {
+            ("child", "sub")
+        };
+        f.pass().await;
+        let old = f.mapped(id);
+        let bytes = fs::read(&old).unwrap();
+        let dest = f.root.join(old.file_name().unwrap());
+        fs::rename(&old, &dest).unwrap();
+        fs::remove_dir(f.mapped(folder)).unwrap();
+        if shortcut {
+            prior_mirror_changes(&f, 198, ports::Change::Addition);
+        } else {
+            f.drive.remove(id);
+            prior_mirror_changes(&f, 49, ports::Change::Deletion);
+        }
+        let before = f.drive.download_calls.load(Ordering::SeqCst);
+        f.drive = f
+            .drive
+            .with_content("docs", "zz-free", "zz-free", "independent");
+        let counts = blocked_mirror(&f).await;
+        if shortcut {
+            assert_eq!(
+                (counts.total(), counts.categories[0], counts.categories[5]),
+                (200, 199, 1)
+            );
+        } else {
+            assert_eq!(counts.by_rule[2], 50);
+        }
+        assert_eq!(f.drive.download_calls.load(Ordering::SeqCst), before);
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+        assert!(!f.root.join("zz-free").exists() && f.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_deleted_native_document_keeps_the_local_title_observation() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for (old, new, alarm) in [
+        ("A.txt", "A.pdf", true),
+        ("A.txt", "B.txt", false),
+        ("A.q/x", "B.q／x", true),
+    ] {
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_item("docs", "native", old, native_kind());
+        f.pass().await;
+        let previous: Vec<_> = (0..29)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Extension,
+                )
+            })
+            .collect();
+        f.state().observe(&f.owner.id, &previous).unwrap();
+        let target = f.root.join(format!("{new}.html"));
+        fs::rename(f.mapped("native"), &target).unwrap();
+        f.drive.remove("native");
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = if alarm {
+            let counts = blocked_mirror(&f).await;
+            assert!(!f.root.join("free").exists());
+            counts
+        } else {
+            let report = f.pass().await;
+            assert!(!report.conflicts.is_empty());
+            assert_eq!(fs::read(f.root.join("free")).unwrap(), b"independent");
+            observed_counts(&f)
+        };
+        assert_eq!(counts.by_rule[2], 1);
+        assert_eq!(counts.by_rule[3], 30);
+        assert_eq!(counts.by_rule[4], 29 + usize::from(alarm));
+        assert_eq!(fs::read(target).unwrap(), shortcut_bytes(old));
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_held_original_and_its_new_occupant_are_distinct_files() {
+    private_volume!();
+    let mut f = Fixture::new();
+    f.pass().await;
+    let original = f.mapped("sample");
+    let moved = f.root.join("backup.txt");
+    fs::rename(&original, &moved).unwrap();
+    fs::write(&original, b"separate").unwrap();
+    for i in 0..198 {
+        let n = format!("cloud{i}");
+        f.drive = f.drive.with_content("docs", &n, &n, "new");
+    }
+    let counts = blocked_mirror(&f).await;
+    assert_eq!((counts.by_rule[0], counts.by_rule[3]), (200, 1));
+    assert_eq!(fs::read(original).unwrap(), b"separate");
+    assert_eq!(fs::read(moved).unwrap(), b"first");
+    assert!(!f.root.join("cloud0").exists());
+}
+
+#[tokio::test]
+async fn mirror_touch_after_a_local_rename_keeps_the_original_deadline() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    let dest = f.root.join("first.pdf");
+    fs::rename(f.mapped("sample"), &dest).unwrap();
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    fs::File::open(&dest)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(at_tick(&f, 30 * SECOND - 1, &[]).await.unwrap().delayed, 1);
+    assert!(f.drive.requests().is_empty());
+    let done = at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+    assert_eq!((done.moved_in_drive, done.uploaded), (1, 0));
+    f.check("sample", "first.pdf", b"first");
+    assert!(f.state().unresolved(&f.owner.id).unwrap().is_empty());
+    assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+    assert_eq!(f.drive.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_verified_touch_allows_an_unrelated_addition_even_when_read_only() {
+    private_volume!();
+    use ports::Journal;
+    for edit in [true, false] {
+        let f = Fixture::new();
+        f.drive.set_capabilities(
+            "sample",
+            revolution_drive_domain::Capabilities {
+                edit,
+                ..Default::default()
+            },
+        );
+        at_tick(&f, 0, &[]).await.unwrap();
+        fs::File::open(f.mapped("sample"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        fs::write(f.root.join("independent"), b"new").unwrap();
+        let r = at_tick(&f, SECOND, &[]).await.unwrap();
+        assert_eq!((r.uploaded, r.delayed), (1, 0));
+        assert!(r.conflicts.is_empty() && f.state().unresolved(&f.owner.id).unwrap().is_empty());
+        assert_eq!(f.drive.requests().len(), 1);
+        assert!(f.drive.find("docs", "independent").is_some());
+        f.check("sample", "résumé.txt", b"first");
+        assert_move_only(&at_tick(&f, 31 * SECOND, &[]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_rename_during_preflight_replans_the_child_without_charging_a_retry() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    let path = f.mapped("child");
+    fs::write(&path, "independent local change").unwrap();
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let once = std::sync::Once::new();
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            once.call_once(|| f.drive.rename("sub", "Renamed"))
+        })
+        .await
+        .unwrap();
+    assert!(r.conflicts.is_empty() && state.unresolved(&f.owner.id).unwrap().is_empty());
+    assert!(state.pending(&f.owner.id).unwrap().is_empty());
+    assert!(state.uploads().unwrap().is_empty());
+    at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap();
+    assert!(f.drive.requests().is_empty() && path.exists());
+    assert_eq!(f.drive.raw("child"), b"nested");
+    let done = at_tick(&f, 60 * SECOND, &[]).await.unwrap();
+    assert_eq!((done.moved, done.uploaded), (1, 1));
+    f.check("child", "Renamed/inner", b"independent local change");
+    assert_move_only(&at_tick(&f, 61 * SECOND, &[]).await.unwrap(), 0);
+    assert_eq!(f.drive.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_occupied_swaps_count_each_original_extension() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..15 {
+        for suffix in ["txt", "pdf"] {
+            let n = format!("n{i}.{suffix}");
+            f.drive = f.drive.with_content("docs", &n, &n, "same");
+        }
+    }
+    at_tick(&f, 0, &[]).await.unwrap();
+    for i in 0..15 {
+        let a = f.root.join(format!("n{i}.txt"));
+        let b = f.root.join(format!("n{i}.pdf"));
+        let temp = f.tmp.path().join("exchange");
+        fs::rename(&a, &temp).unwrap();
+        fs::rename(&b, &a).unwrap();
+        fs::rename(temp, b).unwrap();
+    }
+    f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+    let c = blocked_mirror(&f).await;
+    assert_eq!((c.by_rule[3], c.by_rule[4]), (30, 30));
+    assert!(!f.root.join("zz-free").exists());
+    assert_eq!(fs::read(f.root.join("n0.txt")).unwrap(), b"same");
+    assert_eq!(f.drive.raw("n0.pdf"), b"same");
+}
+
+#[tokio::test]
+async fn mirror_binary_titles_count_provider_suffixes_after_reopen() {
+    private_volume!();
+    for (same_leaf, excursion) in [(false, false), (true, false), (true, true)] {
+        let mut f = Fixture::new();
+        for i in 0..30 {
+            f.drive =
+                f.drive
+                    .with_content("docs", &format!("title{i}"), &format!("a{i}.q/x"), "known");
+        }
+        at_tick(&f, 0, &[]).await.unwrap();
+        at_tick(&f, 91 * SECOND, &[]).await.unwrap();
+        if excursion {
+            for i in 0..30 {
+                f.drive.move_to(&format!("title{i}"), "root");
+            }
+            assert_eq!(at_tick(&f, 92 * SECOND, &[]).await.unwrap().delayed, 30);
+        }
+        let name = if same_leaf { "a" } else { "b" };
+        for i in 0..30 {
+            f.drive.observed_coordinates(
+                &format!("title{i}"),
+                &format!("{name}{i}.q／x"),
+                &["docs"],
+            );
+        }
+        f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+        let c = blocked_mirror(&f).await;
+        assert_eq!((c.by_rule[3], c.by_rule[4]), (30, 30));
+        assert_eq!(fs::read(f.root.join("a0.q／x")).unwrap(), b"known");
+        assert!(!f.root.join("zz-free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_parent_move_replans_one_sided_member_drift() {
+    private_volume!();
+    use ports::Journal;
+    for bytes in ["nested", "independent provider bytes"] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        fs::rename(f.root.join("Sub"), f.root.join("Renamed")).unwrap();
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| f.drive.set_content("child", bytes))
+            })
+            .await
+            .unwrap();
+        assert!(r.conflicts.is_empty() && f.drive.requests().is_empty());
+        assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+        assert_eq!(fs::read(f.root.join("Renamed/inner")).unwrap(), b"nested");
+        drop(state);
+        for at in [31, 60, 90, 120] {
+            let r = at_tick(&f, at * SECOND, &[]).await.unwrap();
+            assert!(r.conflicts.is_empty() && r.failures.is_empty());
+        }
+        assert_eq!(f.drive.requests(), [("A".into(), "move", "sub".into())]);
+        f.check("child", "Renamed/inner", bytes.as_bytes());
+        assert_move_only(&at_tick(&f, 121 * SECOND, &[]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_moving_parent_does_not_refresh_pending_extension_events() {
+    private_volume!();
+    for incoming in [true, false] {
+        let mut f = Fixture::new();
+        for i in 0..30 {
+            let id = format!("title{i}");
+            f.drive = f
+                .drive
+                .with_content("sub", &id, &format!("{id}.txt"), "preserved");
+        }
+        at_tick(&f, 0, &[]).await.unwrap();
+        let rename = |i| {
+            let id = format!("title{i}");
+            if incoming {
+                f.drive.rename(&id, &format!("{id}.pdf"));
+            } else {
+                fs::rename(
+                    f.root.join(format!("Sub/{id}.txt")),
+                    f.root.join(format!("Sub/{id}.pdf")),
+                )
+                .unwrap();
+            }
+        };
+        for i in 0..29 {
+            rename(i);
+        }
+        let report = at_tick(&f, 0, &[]).await.unwrap();
+        assert_eq!(report.delayed, 29);
+        assert_eq!(observed_counts(&f).by_rule[4], 29);
+        rename(29);
+        if incoming {
+            f.drive.rename("sub", "Renamed");
+        } else {
+            fs::rename(f.root.join("Sub"), f.root.join("Renamed")).unwrap();
+        }
+        at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+        at_tick(&f, 32 * SECOND, &[]).await.unwrap();
+        assert_eq!(f.drive.raw("title29"), b"preserved");
+        assert!(f.drive.trashed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_short_body_recounts_before_a_sibling_download() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for body in ["x", "the response is larger than advertised"] {
+        let mut f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        f.drive.set_content("sample", "planned content");
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 0, 30);
+        let events: Vec<_> = (0..29)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Extension,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &events).unwrap();
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        f.drive = f
+            .drive
+            .with_content("docs", "zz-free", "zz-free", "independent");
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                f.drive.set_content("sample", body);
+                f.drive.rename("sample", "new.pdf");
+            })
+            .await;
+        assert!(r.is_err());
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!()
+        };
+        assert_eq!(c.by_rule[4], 30);
+        assert_eq!(fs::read(f.root.join("résumé.txt")).unwrap(), b"first");
+        assert!(!f.root.join("zz-free").exists());
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_folder_survey_failure_blocks_the_next_effect() {
+    private_volume!();
+    for trash in [true, false] {
+        let mut f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let confirmed = [f.evidence("sub")];
+        if trash {
+            fs::remove_dir_all(f.root.join("Sub")).unwrap();
+        } else {
+            fs::rename(f.root.join("Sub"), f.root.join("Renamed")).unwrap();
+        }
+        assert!(at_tick(&f, 0, &confirmed).await.unwrap().delayed > 0);
+        f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute_confirmed(&f.owner, &SyncOptions::default(), &confirmed, &|_| {
+                f.drive.fail_listing("sub")
+            })
+            .await;
+        assert!(r.is_err());
+        assert_eq!(f.drive.raw("child"), b"nested");
+        assert!(!f.root.join("zz-free").exists());
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_rename_rescans_the_last_folder_read() {
+    private_volume!();
+    use ports::Journal;
+    for removed in [true, false] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_folder("sub", "deep", "Deep")
+            .with_content("deep", "leaf", "leaf.txt", "old");
+        at_tick(&f, 0, &[]).await.unwrap();
+        if removed {
+            f.drive.rename("sub", "Renamed");
+        } else {
+            f.drive.rename("child", "latest");
+        }
+        assert!(at_tick(&f, 0, &[]).await.unwrap().delayed > 0);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if removed {
+                        let path = f.root.join("Sub/Deep/leaf.txt");
+                        *f.drive.before_sub_read.lock().unwrap() =
+                            Some(Box::new(move || fs::remove_file(path).unwrap()));
+                    } else {
+                        f.drive.rename("sub", "Renamed");
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert!(!f.root.join("Renamed").exists());
+        assert!(f.root.join("Sub/inner").exists());
+        assert!(f.drive.requests().is_empty());
+        assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+        if removed {
+            assert!(!f.root.join("Sub/Deep/leaf.txt").exists());
+            assert_eq!(f.drive.raw("leaf"), b"old");
+        } else {
+            at_tick(&f, 60 * SECOND, &[]).await.unwrap();
+            f.check("child", "Renamed/latest", b"nested");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_last_trash_membership_refusal_is_not_an_uncertain_send() {
+    private_volume!();
+    use ports::Journal;
+    for mode in [5, 7] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_folder("sub", "deep", "Deep")
+            .with_content("deep", "leaf", "leaf.txt", "old");
+        at_tick(&f, 0, &[]).await.unwrap();
+        let confirmed = [f.evidence("sub")];
+        fs::remove_dir_all(f.root.join("Sub")).unwrap();
+        assert!(at_tick(&f, 0, &confirmed).await.unwrap().delayed > 0);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute_confirmed(&f.owner, &SyncOptions::default(), &confirmed, &|_| {
+                f.drive
+                    .subtree_race
+                    .store(mode, std::sync::atomic::Ordering::Relaxed);
+            })
+            .await
+            .unwrap();
+        if mode == 7 {
+            assert_eq!(f.drive.raw("leaf"), b"new remote edit");
+        } else {
+            assert_eq!(f.drive.raw("leaf"), b"old");
+        }
+        assert!(f.drive.requests().is_empty());
+        assert!(
+            state
+                .pending(&f.owner.id)
+                .unwrap()
+                .iter()
+                .all(|op| op.intent.action != "trash")
+        );
+        drop(state);
+        let r = at_tick(&f, 61 * SECOND, &confirmed).await.unwrap();
+        if mode == 7 {
+            assert!(f.drive.trashed().is_empty());
+        } else {
+            assert_eq!(r.trashed, 1);
+            assert_eq!(f.drive.requests(), [("A".into(), "trash", "sub".into())]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_changed_plan_does_not_refresh_the_same_deletion() {
+    private_volume!();
+    for ambiguous in [false, true] {
+        let mut f = Fixture::new();
+        for i in 0..198 {
+            let n = format!("tracked{i}");
+            f.drive = f.drive.with_content("docs", &n, &n, "known");
+        }
+        at_tick(&f, 0, &[]).await.unwrap();
+        // Allocate before removing anything, so the new name cannot
+        // accidentally reuse the inode of a deleted file.
+        let staged = f.tmp.path().join("waiting");
+        fs::write(&staged, b"other").unwrap();
+        for i in 0..49 {
+            fs::remove_file(f.root.join(format!("tracked{i}"))).unwrap();
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 49);
+        fs::remove_file(f.root.join("tracked49")).unwrap();
+        if ambiguous {
+            fs::write(f.mapped("sample"), b"new longer bytes").unwrap();
+        } else {
+            fs::rename(staged, f.root.join("unassigned")).unwrap();
+        }
+        let report = at_tick(&f, 31 * SECOND, &[]).await.unwrap();
+        assert!(!report.conflicts.is_empty());
+        assert!(f.drive.requests().is_empty());
+        assert!(f.drive.trashed().is_empty());
+        assert_eq!(f.drive.raw("tracked0"), b"known");
+        at_tick(&f, 32 * SECOND, &[]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mirror_final_provider_change_replans_without_an_indefinite_hold() {
+    private_volume!();
+    use ports::Journal;
+    for rename in [true, false] {
+        let f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        if rename {
+            f.drive.rename("sample", "second.txt");
+        } else {
+            fs::write(f.mapped("sample"), "local").unwrap();
+        }
+        assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let once = std::sync::Once::new();
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    if rename {
+                        f.drive.rename("sample", "third.txt");
+                    } else {
+                        f.drive.set_content("sample", "first");
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert!(state.unresolved(&f.owner.id).unwrap().is_empty());
+        assert!(f.drive.requests().is_empty() && !f.root.join("second.txt").exists());
+        if rename {
+            assert_eq!(at_tick(&f, 60 * SECOND - 1, &[]).await.unwrap().delayed, 1);
+            assert_eq!(at_tick(&f, 60 * SECOND, &[]).await.unwrap().moved, 1);
+            f.check("sample", "third.txt", b"first");
+        } else {
+            assert_eq!(at_tick(&f, 31 * SECOND, &[]).await.unwrap().uploaded, 1);
+            assert_eq!(f.drive.raw("sample"), b"local");
+        }
+        assert_move_only(&at_tick(&f, 61 * SECOND, &[]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mirror_second_creation_parent_can_complete_the_batch_before_any_id_request() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    for change in ["rename", "move", "trash", "trash-alone"] {
+        let alarm = matches!(change, "rename" | "trash");
+        let mut f = Fixture::new();
+        f.drive = f.drive.with_folder("docs", "other", "Other");
+        at_tick(&f, 0, &[]).await.unwrap();
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 0, 30);
+        if alarm {
+            let previous: Vec<_> = (0..197)
+                .map(|i| {
+                    (
+                        MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                        Change::Addition,
+                    )
+                })
+                .collect();
+            state.observe(&f.owner.id, &previous).unwrap();
+        }
+        fs::write(f.root.join("a"), b"first").unwrap();
+        fs::write(f.root.join("Sub/b"), b"second").unwrap();
+        let before = f.drive.child_permissions.load(Ordering::Relaxed);
+        let once = std::sync::Once::new();
+        let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| match change {
+                    "rename" => f.drive.rename("sub", "Renamed"),
+                    "move" => f.drive.move_to("sub", "other"),
+                    _ => f.drive.remove("sub"),
+                })
+            })
+            .await;
+        assert_eq!(
+            f.drive.child_permissions.load(Ordering::Relaxed) - before,
+            2
+        );
+        assert!(f.drive.requests().is_empty() && f.drive.id_batches.lock().unwrap().is_empty());
+        assert_eq!(fs::read(f.root.join("a")).unwrap(), b"first");
+        assert_eq!(fs::read(f.root.join("Sub/b")).unwrap(), b"second");
+        if alarm {
+            assert!(result.is_err());
+            let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+                revolution_drive_adapter_sqlite::Profile::mass_status(
+                    &f.tmp.path().join("profile"),
+                    None,
+                )
+            else {
+                panic!()
+            };
+            assert_eq!(c.total(), 200);
+            assert_eq!(c.by_rule[2], usize::from(change == "trash"));
+        } else {
+            assert_eq!(result.unwrap().uploaded, 0);
+            state
+                .parent_ready(&f.owner.id, &DriveItemId::new("sub"))
+                .unwrap();
+            assert!(state.pending(&f.owner.id).unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_ancestor_rename_at_expiry_stops_the_combined_batch() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.drive = f.drive.with_content("sub", "sibling", "sibling", "old");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 0, 30);
+    let earlier: Vec<_> = (0..198)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Addition,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &earlier).unwrap();
+    f.drive.set_content("child", "new");
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.rename("sub", "Renamed")
+        })
+        .await;
+    assert!(r.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.total(), 200);
+    assert_eq!(fs::read(f.root.join("Sub/inner")).unwrap(), b"nested");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_failed_verification_cannot_release_an_independent_download() {
+    private_volume!();
+    let mut f = two_selections().await;
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive.remove("sample");
+    at_tick(&f, 0, &[]).await.unwrap();
+    f.drive = f.drive.with_content("docs", "zz-free", "zz-free", "new");
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {
+            f.drive.fail_listing("other")
+        })
+        .await;
+    assert!(r.is_err());
+    assert_eq!(fs::read(f.root.join("résumé.txt")).unwrap(), b"first");
+    assert!(!f.root.join("zz-free").exists());
+}
+
+#[tokio::test]
+async fn mirror_ignored_sibling_does_not_hide_a_running_timer() {
+    private_volume!();
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    fs::write(f.root.join("Sub/scratch.tmp"), b"private").unwrap();
+    f.drive.rename("sub", "Renamed");
+    for tick in [0, 30 * SECOND - 1] {
+        let r = at_tick(&f, tick, &[]).await.unwrap();
+        assert!(r.delayed > 0);
+        assert!(f.root.join("Sub/inner").exists());
+    }
+    fs::remove_file(f.root.join("Sub/scratch.tmp")).unwrap();
+    assert_eq!(at_tick(&f, 30 * SECOND, &[]).await.unwrap().moved, 1);
+    f.check("child", "Renamed/inner", b"nested");
+}
+
+#[tokio::test]
+async fn mirror_local_refusals_recount_before_the_next_operation() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for mode in [
+        "download",
+        "remove",
+        "move",
+        "member",
+        "missing-member",
+        "live-member",
+        "same-member",
+        "touch",
+    ] {
+        let mut f = Fixture::new();
+        at_tick(&f, 0, &[]).await.unwrap();
+        let file = if mode.ends_with("member") {
+            f.mapped("child")
+        } else {
+            f.mapped("sample")
+        };
+        let (count, kind) = if matches!(mode, "download" | "missing-member") {
+            (49, Change::Deletion)
+        } else {
+            (99, Change::Replacement)
+        };
+        match mode {
+            "download" => f.drive.set_content("sample", "cloud"),
+            "remove" => f.drive.remove("sample"),
+            "touch" => {}
+            "member" | "missing-member" | "live-member" | "same-member" => {
+                f.drive.rename("sub", "Renamed")
+            }
+            _ => f.drive.rename("sample", "new-title.txt"),
+        }
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 30 * SECOND, 30);
+        let previous: Vec<_> = (0..count)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    kind,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &previous).unwrap();
+        // Establish the timer without populating the independent target.
+        at_tick(&f, 30 * SECOND, &[]).await.unwrap();
+        f.drive = f
+            .drive
+            .with_content("docs", "zz-free", "zz-free", "independent");
+        if mode == "touch" {
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123))
+                .unwrap();
+        }
+        state.mirror_clock_fixture("synthetic", 60 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| match mode {
+                    "download" | "missing-member" => fs::remove_file(&file).unwrap(),
+                    "member" => {
+                        let tmp = f.tmp.path().join("replacement");
+                        fs::write(&tmp, b"independent").unwrap();
+                        fs::rename(tmp, &file).unwrap();
+                    }
+                    "same-member" => rewrite_in_place(&file, b"edited"),
+                    "remove" | "touch" => rewrite_in_place(&file, b"other"),
+                    _ => fs::write(&file, b"independent edit").unwrap(),
+                })
+            })
+            .await;
+        assert!(r.is_err(), "{mode}");
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!("{mode}")
+        };
+        assert_eq!(
+            c.by_rule[if matches!(mode, "download" | "missing-member") {
+                2
+            } else {
+                1
+            }],
+            count + 1
+        );
+        assert!(f.drive.requests().is_empty());
+        assert!(!f.root.join("zz-free").exists(), "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn mirror_pending_upload_does_not_hide_an_independent_rename() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.pass().await;
+    let path = f.mapped("sample");
+    fs::write(&path, "accepted bytes").unwrap();
+    f.drive
+        .lose_response
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(r.failures.len(), 1);
+    let new = path.with_extension("pdf");
+    fs::rename(&path, &new).unwrap();
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 90 * SECOND, 30);
+    let previous: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &previous).unwrap();
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    let r = at_tick(&f, 90 * SECOND, &[]).await;
+    assert!(r.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(f.drive.requests().len(), 1);
+    assert_eq!(fs::read(new).unwrap(), b"accepted bytes");
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_unresolved_child_blocks_entire_folder_swap_before_temporary_name() {
+    private_volume!();
+    use ports::Journal;
+    for id in ["second", "child"] {
+        let mut f = Fixture::new();
+        f.drive = f
+            .drive
+            .with_folder("docs", "other", "Other")
+            .with_content("other", "second", "sibling", "two");
+        f.pass().await;
+        let path = f.mapped(id);
+        let bytes = if id == "second" { "new" } else { "edited" };
+        rewrite_in_place(&path, bytes.as_bytes());
+        f.drive.remove(id);
+        f.drive.rename("sub", "Other");
+        f.drive.rename("other", "Sub");
+        for _ in 0..2 {
+            let report = f.pass().await;
+            assert_eq!(report.moved, 0);
+            assert!(report.conflicts.iter().any(|c| c.path == path));
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+            assert_eq!(f.mapped(id), path);
+            assert_eq!(f.mapped("sub"), f.root.join("Sub"));
+            assert_eq!(f.mapped("other"), f.root.join("Other"));
+            assert_eq!(fs::read_dir(&f.root).unwrap().count(), 3);
+            assert!(f.state().pending(&f.owner.id).unwrap().is_empty());
+            assert!(f.drive.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_visible_siblings_count_when_a_temporary_file_blocks_a_move() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..100 {
+        let n = format!("known{i}");
+        f.drive = f.drive.with_content("sub", &n, &n, "known");
+    }
+    f.pass().await;
+    fs::write(f.root.join("Sub/scratch.tmp"), b"private").unwrap();
+    f.drive.rename("sub", "Renamed");
+    for i in 0..100 {
+        f.drive.set_content(&format!("known{i}"), "different");
+    }
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule[1], 100);
+    assert_eq!(fs::read(f.root.join("Sub/known0")).unwrap(), b"known");
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_unknown_trash_or_download_cannot_explain_a_new_local_version() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    for trash in [true, false] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        let path = f.mapped("sample");
+        let saved = f.evidence("sample");
+        let mut state = f.state();
+        if trash {
+            fs::remove_file(&path).unwrap();
+            f.drive
+                .lose_response
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+                .execute_confirmed(&f.owner, &SyncOptions::default(), &[saved], &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(r.failures.len(), 1);
+        } else {
+            // Simulate interruption between dispatch and acknowledgement
+            // of a local replacement, with an independent third version.
+            let mut intent = ports::Intent::provider(
+                &f.owner.id,
+                "download",
+                Some(&saved.1.id),
+                Some(&DriveItemId::new("docs")),
+                "résumé.txt",
+            );
+            intent.drive = "root".into();
+            intent.revision = saved.1.revision();
+            intent.path = saved.1.path;
+            intent.digest = Some("d41d8cd98f00b204e9800998ecf8427e".into());
+            let operation = state.enqueue(intent).unwrap();
+            state.dispatch(&operation).unwrap();
+            state.uncertain(&operation).unwrap();
+        }
+        fs::write(&path, b"independent version").unwrap();
+        let requests = f.drive.requests();
+        assert_eq!(requests.len(), usize::from(trash));
+        state.mirror_clock_fixture("synthetic", 90 * SECOND, 30);
+        let previous: Vec<_> = (0..99)
+            .map(|i| {
+                (
+                    MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                    Change::Replacement,
+                )
+            })
+            .collect();
+        state.observe(&f.owner.id, &previous).unwrap();
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let r = at_tick(&f, 90 * SECOND, &[]).await;
+        assert!(r.is_err());
+        let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+            revolution_drive_adapter_sqlite::Profile::mass_status(
+                &f.tmp.path().join("profile"),
+                None,
+            )
+        else {
+            panic!()
+        };
+        assert_eq!(c.by_rule[1], 100);
+        assert_eq!(f.drive.requests(), requests);
+        assert_eq!(fs::read(path).unwrap(), b"independent version");
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_a_lost_move_cannot_explain_new_local_content() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    let mut f = Fixture::new();
+    f.pass().await;
+    let moved = f.root.join("moved");
+    fs::rename(f.mapped("sample"), &moved).unwrap();
+    f.drive
+        .lose_response
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(r.failures.len(), 1);
+    rewrite_in_place(&moved, b"other");
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 90 * SECOND, 30);
+    let previous: Vec<_> = (0..99)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Replacement,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &previous).unwrap();
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    let r = at_tick(&f, 90 * SECOND, &[]).await;
+    assert!(r.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[1], 100);
+    assert_eq!(f.drive.requests().len(), 1);
+    assert_eq!(fs::read(moved).unwrap(), b"other");
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_parent_move_rejects_late_changes_to_carried_conflict() {
+    private_volume!();
+    for outgoing in [false, true] {
+        let f = two_selections().await;
+        at_tick(&f, 0, &[]).await.unwrap();
+        let old = f.mapped("child");
+        let parent = f.mapped("sub");
+        let dest = f.mapped("other").join("Sub");
+        rewrite_in_place(&old, b"edited");
+        f.drive.remove("child");
+        if outgoing {
+            fs::rename(&parent, &dest).unwrap()
+        } else {
+            f.drive.move_to("sub", "other");
+        }
+        at_tick(&f, SECOND, &[]).await.unwrap();
+        let physical = if outgoing { dest.join("inner") } else { old };
+        let mut state = f.state();
+        state.mirror_clock_fixture("synthetic", 31 * SECOND, 30);
+        let once = std::sync::Once::new();
+        let _ = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+            .execute(&f.owner, &SyncOptions::default(), &|_| {
+                once.call_once(|| {
+                    rewrite_in_place(&physical, b"latest");
+                })
+            })
+            .await;
+        assert_eq!(fs::read(physical).unwrap(), b"latest");
+        assert_eq!(f.mapped("sub"), parent);
+        assert!(f.drive.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mirror_delayed_parent_carries_only_the_original_child_conflict() {
+    private_volume!();
+    use ports::Journal;
+    for conflict in ["together", "earlier", "mtime"] {
+        for outgoing in [false, true] {
+            let f = two_selections().await;
+            at_tick(&f, 0, &[]).await.unwrap();
+            let old = f.mapped("child");
+            let dest = f.mapped("other").join("Sub");
+            if conflict == "mtime" {
+                fs::write(&old, b"edited").unwrap();
+            } else {
+                rewrite_in_place(&old, b"edited");
+            }
+            f.drive.remove("child");
+            if conflict == "earlier" {
+                let report = at_tick(&f, 0, &[]).await.unwrap();
+                assert!(report.conflicts.iter().any(|c| c.path == old));
+            }
+            if outgoing {
+                fs::rename(f.mapped("sub"), &dest).unwrap()
+            } else {
+                f.drive.move_to("sub", "other");
+            }
+            let path = dest.join("inner");
+            for t in [1, 30, 31, 62] {
+                let report = at_tick(&f, t * SECOND, &[]).await.unwrap();
+                let physical = if t < 31 && !outgoing { &old } else { &path };
+                assert!(
+                    report.conflicts.iter().any(|c| c.path == *physical),
+                    "{outgoing} {t}"
+                );
+                assert_eq!(fs::read(physical).unwrap(), b"edited");
+                let holds = f.state().unresolved(&f.owner.id).unwrap();
+                assert!(holds.iter().any(|h| {
+                    h.item.as_ref().is_some_and(|id| id.as_str() == "child")
+                        && h.reason == "remote-deletion"
+                        && physical.ends_with(&h.path)
+                }));
+                assert_eq!(f.drive.requests().len(), usize::from(outgoing && t >= 31));
+            }
+            assert_eq!(f.mapped("child"), path, "{conflict} {outgoing}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_incoming_moves_detect_metadata_preserving_edits() {
+    private_volume!();
+    let mut f = Fixture::new();
+    for i in 0..100 {
+        let n = format!("n{i}");
+        f.drive = f.drive.with_content("docs", &n, &n, "first");
+    }
+    f.pass().await;
+    for i in 0..100 {
+        let n = format!("n{i}");
+        let path = f.mapped(&n);
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "other").unwrap();
+        fs::File::open(&path).unwrap().set_modified(time).unwrap();
+        f.drive.move_to(&n, "sub");
+    }
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    let counts = blocked_mirror(&f).await;
+    assert_eq!(counts.by_rule[1], 100);
+    assert!(!f.root.join("free").exists());
+    for i in 0..100 {
+        assert_eq!(fs::read(f.root.join(format!("n{i}"))).unwrap(), b"other");
+    }
+}
+
+#[tokio::test]
+async fn mirror_reconciliation_observes_new_extensions_before_another_effect() {
+    private_volume!();
+    use ports::{Change, Journal, MassFile};
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    f.pass().await;
+    fs::write(f.mapped("sample"), "local bytes").unwrap();
+    f.drive.lose_response.store(true, Ordering::Relaxed);
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    assert_eq!(
+        at_tick(&f, 30 * SECOND, &[]).await.unwrap().failures.len(),
+        1
+    );
+    f.advance_upload_deadline();
+    let mut state = f.state();
+    state.mirror_clock_fixture("synthetic", 31 * SECOND, 30);
+    let previous: Vec<_> = (0..29)
+        .map(|i| {
+            (
+                MassFile::item("root", &DriveItemId::new(format!("earlier{i}"))).unwrap(),
+                Change::Extension,
+            )
+        })
+        .collect();
+    state.observe(&f.owner.id, &previous).unwrap();
+    f.drive = f.drive.with_content("docs", "free", "free", "independent");
+    let before = f.drive.requests();
+    f.drive.rename_sample_on_get.store(true, Ordering::Relaxed);
+    let result = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &state)
+        .execute(&f.owner, &SyncOptions::default(), &|_| {})
+        .await;
+    assert!(!f.drive.rename_sample_on_get.load(Ordering::Relaxed));
+    assert!(result.is_err());
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&f.tmp.path().join("profile"), None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.by_rule[4], 30);
+    assert_eq!(f.drive.requests(), before);
+    assert!(!f.root.join("free").exists());
+}
+
+#[tokio::test]
+async fn mirror_folder_trash_checks_parent_after_reading_members() {
+    private_volume!();
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    f.drive = f
+        .drive
+        .with_folder("sub", "deep", "Deep")
+        .with_content("deep", "leaf", "leaf", "before");
+    at_tick(&f, 0, &[]).await.unwrap();
+    let confirmed = [f.evidence("deep")];
+    fs::remove_dir_all(f.mapped("deep")).unwrap();
+    assert!(at_tick(&f, 1, &confirmed).await.unwrap().delayed > 0);
+    f.drive
+        .move_parent_on_listing
+        .store(true, Ordering::Relaxed);
+    let _ = at_tick(&f, 30 * SECOND + 1, &confirmed).await;
+    assert!(!f.drive.move_parent_on_listing.load(Ordering::Relaxed));
+    assert!(f.drive.requests().is_empty() && f.drive.trashed().is_empty());
+    assert_eq!(f.drive.raw("leaf"), b"before");
+}
+
+#[tokio::test]
+async fn mirror_unassigned_local_files_count_before_any_independent_download() {
+    private_volume!();
+    for parent in ["root", "renamed", "two"] {
+        let mut f = Fixture::new();
+        f.pass().await;
+        fs::write(f.mapped("sample"), "local edit").unwrap();
+        for i in 0..199 {
+            let dir = match parent {
+                "renamed" => f.root.join("Sub"),
+                "two" => f.root.join(format!("new{}", i % 2)),
+                _ => f.root.clone(),
+            };
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("pending{i}")), b"local").unwrap();
+        }
+        if parent == "renamed" {
+            f.drive.rename("sub", "Renamed");
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(
+            counts.by_rule,
+            [201 + usize::from(parent == "renamed"), 1, 0, 0, 0]
+        );
+        assert_eq!(counts.categories[0], 200);
+        assert!(!f.root.join("free").exists());
+    }
+}
+
+#[tokio::test]
+async fn mirror_both_renames_and_quarantined_moves_preserve_original_extensions() {
+    private_volume!();
+    for outside in [false, true] {
+        let mut f = Fixture::new();
+        for i in 0..30 {
+            let n = format!("n{i}");
+            f.drive = f.drive.with_content(
+                if outside { "sub" } else { "docs" },
+                &n,
+                &format!("{n}.txt"),
+                "preserved",
+            );
+        }
+        f.pass().await;
+        for i in 0..30 {
+            let n = format!("n{i}");
+            fs::rename(f.mapped(&n), f.root.join(format!("local{i}.pdf"))).unwrap();
+            if !outside {
+                f.drive.rename(&n, &format!("provider{i}.pdf"));
+            }
+        }
+        if outside {
+            fs::remove_dir_all(f.mapped("sub")).unwrap();
+        }
+        f.drive = f.drive.with_content("docs", "free", "free", "independent");
+        let counts = blocked_mirror(&f).await;
+        assert_eq!(counts.by_rule[4], 30);
+        assert!(!f.root.join("free").exists());
+        for i in 0..30 {
+            assert_eq!(
+                fs::read(f.root.join(format!("local{i}.pdf"))).unwrap(),
+                b"preserved"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mirror_quarantined_folder_cannot_hide_a_child_conflict() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    f.pass().await;
+    let child = f.evidence("child").1;
+    fs::remove_dir_all(f.mapped("sub")).unwrap();
+    fs::write(f.root.join("separate"), b"candidate").unwrap();
+    f.drive.set_content("child", "independent change");
+    let report = f.pass().await;
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.path == f.root.join("Sub/inner"))
+    );
+    assert!(
+        f.state()
+            .unresolved(&f.owner.id)
+            .unwrap()
+            .iter()
+            .any(|h| h.item.as_ref() == Some(&child.id) && h.path == child.path)
+    );
+    fs::remove_file(f.root.join("separate")).unwrap();
+    f.drive.set_content("child", "nested");
+    let _ = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(
+            &f.owner,
+            &SyncOptions {
+                deletions: revolution_drive_application::use_cases::Deletions::Restore,
+                ..Default::default()
+            },
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    assert!(!f.root.join("Sub/inner").exists());
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_observing_a_peer_persists_untracked_content_collision() {
+    private_volume!();
+    use ports::Journal;
+    let f = Fixture::new();
+    fs::create_dir_all(&f.root).unwrap();
+    let path = f.root.join("résumé.txt");
+    fs::write(&path, "my local copy").unwrap();
+    let peer = account("B", "b@example.invalid");
+    let mut settings = f.settings.load().unwrap();
+    settings.select(&peer.id, DriveItemId::new("docs"));
+    f.settings.save(&settings).unwrap();
+    let accounts = fakes::InMemoryAccounts::with([f.owner.clone(), peer.clone()]);
+    assert!(
+        SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+            .with_accounts(&accounts)
+            .execute(&peer, &SyncOptions::default(), &|_| {})
+            .await
+            .is_err()
+    );
+    assert!(
+        f.state()
+            .unresolved(&f.owner.id)
+            .unwrap()
+            .iter()
+            .any(|h| h.item.as_ref() == Some(&DriveItemId::new("sample")))
+    );
+    f.drive.remove("sample");
+    assert!(f.pass().await.conflicts.iter().any(|c| c.path == path));
+    assert_eq!(fs::read(path).unwrap(), b"my local copy");
+    assert!(f.drive.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mirror_combined_window_retains_one_completed_update_before_later_alarm() {
+    private_volume!();
+    let f = Fixture::new();
+    at_tick(&f, 0, &[]).await.unwrap();
+    fs::write(f.mapped("sample"), b"written before alert").unwrap();
+    assert_eq!(at_tick(&f, 0, &[]).await.unwrap().delayed, 1);
+    assert_eq!(at_tick(&f, 30 * SECOND, &[]).await.unwrap().uploaded, 1);
+    for i in 0..199 {
+        fs::write(f.root.join(format!("pending{i}")), b"new").unwrap();
+    }
+    assert!(at_tick(&f, 60 * SECOND, &[]).await.is_err());
+    let root = f.tmp.path().join("profile");
+    let Some(revolution_drive_application::mass_changes::MassStatus::Alarm(c)) =
+        revolution_drive_adapter_sqlite::Profile::mass_status(&root, None)
+    else {
+        panic!()
+    };
+    assert_eq!(c.categories, [199, 1, 0, 0, 0, 0]);
+    assert_eq!(c.by_rule, [200, 0, 0, 0, 0]);
+    assert_eq!(
+        f.drive.requests(),
+        [("A".into(), "update", "sample".into())]
+    );
+    assert_eq!(f.drive.raw("sample"), b"written before alert");
+    assert!(f.drive.id_batches.lock().unwrap().is_empty());
+    assert!(
+        mirror_activity(&root)
+            .iter()
+            .any(|row| row["Operation"]["outcome"] == "Succeeded")
+    );
+}
+
 struct Fixture {
     tmp: TempDir,
     owner: Account,
@@ -54,9 +7597,11 @@ impl Fixture {
     }
 
     fn state(&self) -> SqliteSyncState {
-        revolution_drive_adapter_sqlite::Profile::initialize(&self.tmp.path().join("profile"))
-            .unwrap()
-            .0
+        immediate(
+            revolution_drive_adapter_sqlite::Profile::initialize(&self.tmp.path().join("profile"))
+                .unwrap()
+                .0,
+        )
     }
 
     fn tokens(&self) -> TokenProvider<FakeAuth, InMemoryCredentials> {
@@ -1128,6 +8673,12 @@ async fn fs03_interrupted_swap_preserves_selected_temporary_file() {
     assert!(report.conflicts.iter().any(|c| c.path == edit));
     let step = f.evidence("a").1;
     let temp = other.join(".revolution-drive-move-a");
+    let titles = f.state().mirror_titles(&f.owner.id).unwrap().provider;
+    assert!(
+        titles[&("root".into(), "a".into())]
+            .names
+            .contains(&(".revolution-drive-move-a".into(), "a".into()))
+    );
     assert_eq!(f.mapped("a"), temp);
     assert_eq!(step.local_inode, a.local_inode);
     assert_eq!(f.evidence("z").1, z);
@@ -1199,6 +8750,30 @@ async fn cross_folder(outgoing: bool, interrupted: bool) {
         if !outgoing || interrupted {
             f.drive.move_to("sub", parent);
         }
+        let receipt = |operation: &str| {
+            use rusqlite::{Connection, OpenFlags};
+            let db = Connection::open_with_flags(
+                f.tmp.path().join("profile/state.sqlite3"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_one(
+                "SELECT o.phase, o.attempts, c.decision FROM operations o
+                 JOIN conflicts c ON c.account_id=o.account_id AND c.item_id=o.item_id
+                 AND c.path=o.path AND c.revision=o.revision AND c.reason='unknown-outcome'
+                 WHERE o.operation_id=?1",
+                [operation],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let operation = op.as_ref().map(|op| op.id.clone());
         if let Some(op) = op {
             let prior = state.items(&owner).unwrap();
             let bad = prior
@@ -1233,6 +8808,10 @@ async fn cross_folder(outgoing: bool, interrupted: bool) {
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].phase, "uncertain");
             assert_eq!(pending[0].attempts, 1);
+            assert_eq!(receipt(&pending[0].id), ("uncertain".into(), 1, None));
+            // The one ambiguous operation protects both paths. No phantom
+            // child conflict should survive in the reopened profile.
+            assert!(f.state().unresolved(&owner).unwrap().is_empty());
             assert_eq!(f.evidence("sub").1, saved);
             assert_eq!(f.drive.requests().len(), before);
             f.drive.observed_coordinates("leaf", "leaf", &["deep"]);
@@ -1277,6 +8856,13 @@ async fn cross_folder(outgoing: bool, interrupted: bool) {
         assert_eq!(fs::read(dest.join("inner")).unwrap(), b"nested");
         assert_eq!(fs::read(dest.join("Deep/leaf")).unwrap(), b"bytes");
         assert!(f.state().pending(&owner).unwrap().is_empty());
+        if let Some(id) = operation {
+            assert_eq!(
+                receipt(&id),
+                ("confirmed".into(), 1, Some("verified".into()))
+            );
+            assert!(f.state().unresolved(&owner).unwrap().is_empty());
+        }
         assert_move_only(&f.pass().await, 0);
     }
 }
@@ -4058,9 +11644,11 @@ async fn fs09_duplicate_survivors_and_other_account() {
             FakeAuth::scoped("B"),
             InMemoryCredentials::with_token("B", FakeAuth::REFRESH_TOKEN),
         );
-        let state = revolution_drive_adapter_sqlite::Profile::open(&f.tmp.path().join("profile"))
-            .unwrap()
-            .0;
+        let state = immediate(
+            revolution_drive_adapter_sqlite::Profile::open(&f.tmp.path().join("profile"))
+                .unwrap()
+                .0,
+        );
         let report = SyncAccount::new(&tokens, &drive_b, &Filesystem, &f.settings, &state)
             .execute(&b, &SyncOptions::default(), &|_| {})
             .await
@@ -5578,7 +13166,7 @@ async fn stream_rejects_an_unverified_digest_without_replaying() {
 #[tokio::test]
 async fn stale_or_incomplete_subtree_holds_every_mapping() {
     private_volume!();
-    for mode in [0, 1, 2, 3] {
+    for mode in [0, 1, 2, 3, 5] {
         let mut f = Fixture::new();
         f.drive = f
             .drive
@@ -5596,10 +13184,18 @@ async fn stale_or_incomplete_subtree_holds_every_mapping() {
             .store(mode, std::sync::atomic::Ordering::Relaxed);
         let report = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
             .execute_confirmed(&f.owner, &SyncOptions::default(), &[folder], &|_| {})
-            .await
-            .unwrap();
-        assert!(!report.conflicts.is_empty());
-        assert_eq!(report.failures.is_empty(), mode != 3);
+            .await;
+        if mode == 3 {
+            // The verification and the fresh inventory both failed.
+            assert!(matches!(
+                report,
+                Err(revolution_drive_application::AppError::Storage(_))
+            ));
+        } else {
+            let report = report.unwrap();
+            assert!(!report.conflicts.is_empty());
+            assert_eq!(report.failures.is_empty(), mode != 5);
+        }
         assert!(f.drive.requests().is_empty());
         assert_eq!(f.evidence("leaf"), before);
     }
@@ -5753,7 +13349,7 @@ async fn mass_shortcut_rebuild_retains_both_receipts_for_one_rename() {
 #[tokio::test]
 async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
     private_volume!();
-    for local in ["moved", "present", "missing"] {
+    for local in ["moved", "present", "missing", "both"] {
         let mut f = Fixture::new();
         for i in 0..30 {
             f.drive = f.drive.with_item(
@@ -5770,6 +13366,7 @@ async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
             let from = f.root.join(format!("d{i}.txt.html"));
             match local {
                 "moved" => fs::rename(from, f.root.join(format!("Sub/d{i}.txt.html"))).unwrap(),
+                "both" => fs::rename(from, f.root.join(format!("local{i}.enc.html"))).unwrap(),
                 "missing" => fs::remove_file(from).unwrap(),
                 _ => assert!(from.is_file()),
             }
@@ -5796,7 +13393,11 @@ async fn shortcut_extensions_agree_for_moved_present_and_missing_copies() {
             } else {
                 f.root.clone()
             };
-            let original = folder.join(format!("d{i}.txt.html"));
+            let original = if local == "both" {
+                folder.join(format!("local{i}.enc.html"))
+            } else {
+                folder.join(format!("d{i}.txt.html"))
+            };
             if local == "missing" {
                 assert!(!original.exists());
             } else {
@@ -6705,11 +14306,33 @@ async fn restored_children_of_a_moved_folder_keep_their_content_identity() {
     fs::remove_file(f.mapped("sample")).unwrap();
     f.drive.rename("sample", "renamed.pdf");
     f.drive.set_content("sample", "changed");
-    f.pass().await;
+    // A group Restore is not a decision for an independently edited file.
+    // The extension, rename and edit must still be counted.
+    let restore = SyncOptions {
+        deletions: revolution_drive_application::use_cases::Deletions::Restore,
+        ..Default::default()
+    };
+    let r = SyncAccount::new(&f.tokens(), &f.drive, &Filesystem, &f.settings, &f.state())
+        .execute(&f.owner, &restore, &|_| {})
+        .await
+        .unwrap();
+    assert!(r.failures.is_empty());
     let counts = observed_counts(&f);
     assert_eq!(counts.total(), 1);
-    assert_eq!(counts.categories, [0, 1, 0, 1, 1, 0]);
+    assert_eq!(counts.categories, [0, 1, 1, 1, 1, 0]);
+    assert!(!r.conflicts.is_empty());
+    assert!(!f.root.join("renamed.pdf").exists());
+    assert_eq!(f.drive.raw("sample"), b"changed");
+    assert!(f.drive.requests().is_empty());
+    // Positive control. Without a competing deletion the same renamed
+    // revision still reaches the exact mapping and local bytes.
+    let f = Fixture::new();
+    f.pass().await;
+    f.drive.rename("sample", "renamed.pdf");
+    f.drive.set_content("sample", "changed");
+    f.pass().await;
     f.check("sample", "renamed.pdf", b"changed");
+    assert_eq!(observed_counts(&f).categories, [0, 1, 0, 1, 1, 0]);
     assert!(f.drive.requests().is_empty());
 }
 
@@ -6783,6 +14406,24 @@ async fn recreated_folder_with_a_newer_child_keeps_the_warning_without_a_stale_p
             .iter()
             .any(|c| c.path == f.root.join("Sub"))
     );
+    assert!(!f.mapped("child").exists());
+    assert_eq!(f.drive.raw("child"), b"remote edit");
+    assert!(f.drive.requests().is_empty());
+    // Keep the recovery and warning checks for a newer, newly added
+    // member with no competing deletion of that particular file.
+    let mut f = Fixture::new();
+    f.drive.set_content("child", "remote edit");
+    f.pass().await;
+    fs::remove_dir_all(f.mapped("sub")).unwrap();
+    f.drive = f.drive.with_content("sub", "added", "added", "new");
+    let report = f.pass().await;
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.path == f.root.join("Sub"))
+    );
+    assert_eq!(fs::read(f.mapped("added")).unwrap(), b"new");
     assert_eq!(fs::read(f.mapped("child")).unwrap(), b"remote edit");
     f.idle().await;
     f.state().create_backup().unwrap();
@@ -9514,6 +17155,12 @@ async fn restore_with_parent_check(folder: bool, selected: bool, name: &str, den
         fs::create_dir(f.root.join(name)).unwrap();
     } else {
         fs::write(f.root.join("recovered.txt"), "once").unwrap();
+        if name == "ancient" {
+            fs::File::open(f.root.join("recovered.txt"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(1))
+                .unwrap();
+        }
     }
     f.drive
         .lose_response
@@ -9531,6 +17178,30 @@ async fn restore_with_parent_check(folder: bool, selected: bool, name: &str, den
         .operation
         .planned
         .unwrap();
+    if folder && !denied {
+        use ports::{Journal, LocalFileSystem};
+        let op = f.state().uploads().unwrap().remove(0).operation;
+        let mut row = f.evidence("sub").1;
+        row.id = planned.clone();
+        row.path = op.intent.path.clone();
+        row.local_inode = Filesystem
+            .metadata(&f.root.join(name))
+            .unwrap()
+            .unwrap()
+            .inode;
+        row.selection = DriveItemId::new("other-selection");
+        assert!(
+            f.state()
+                .confirm_observed(&op, &planned, &[], None)
+                .is_err()
+        );
+        assert!(
+            f.state()
+                .confirm_observed(&op, &planned, &[ports::Mapping::Save(row)], None)
+                .is_err()
+        );
+        assert_eq!(f.state().uploads().unwrap().remove(0).operation, op);
+    }
     let root = f.tmp.path().join("profile");
     if selected {
         let old = recovery::health(&root)
@@ -9566,6 +17237,21 @@ async fn restore_with_parent_check(folder: bool, selected: bool, name: &str, den
     review.acknowledge();
     assert!(review.ready());
     review.approve(&root, capture().await.unwrap()).unwrap();
+    let journal_cut = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(root.join("installation.json")).unwrap(),
+        )
+        .unwrap()["journal"]["cut"]
+            .clone()
+    };
+    let approved = journal_cut();
+    assert!(approved["position"].as_i64().is_some_and(|n| n > 0));
+    if !selected && !denied {
+        let reader = fs::File::open(&root).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(Profile::open(&root).is_err());
+        drop(reader);
+    }
     assert!(f.state().uploads().unwrap().is_empty());
     assert_eq!(
         f.state()
@@ -9576,9 +17262,33 @@ async fn restore_with_parent_check(folder: bool, selected: bool, name: &str, den
             .count(),
         1
     );
+    if !selected && !denied {
+        use ports::Journal;
+        let leaf = if folder { name } else { "recovered.txt" };
+        let titles = f.state().mirror_titles(&f.owner.id).unwrap();
+        assert!(titles.local.is_empty());
+        assert!(
+            titles
+                .provider
+                .iter()
+                .any(|((_, id), row)| id == planned.as_str()
+                    && row.names == [(leaf.to_owned(), leaf.to_owned())])
+        );
+        let reader = fs::File::open(&root).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(Profile::open(&root).is_ok());
+    }
+    assert_eq!(journal_cut(), approved);
     f.idle().await;
     assert_eq!(f.drive.requests().len(), 1);
     assert_eq!(*f.drive.id_batches.lock().unwrap(), [1]);
+    if !folder && !selected && !denied {
+        prior_mirror_changes(&f, 198, ports::Change::Addition);
+        fs::rename(f.root.join("recovered.txt"), f.root.join("renamed.pdf")).unwrap();
+        observe_pending_files(&f, 0).await;
+        assert_eq!(observed_counts(&f).by_rule, [199, 0, 0, 1, 1]);
+        assert_eq!(f.drive.requests().len(), 1);
+    }
 
     if selected {
         let dir = root.join("backups/pre-recovery");

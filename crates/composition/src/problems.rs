@@ -260,7 +260,7 @@ impl LocalServices {
                 return self.state.retry_upload(op);
             }
             let valid = match op.intent.action.as_str() {
-                "create" => op.intent.local_source() == Some(meta.inode),
+                "create" => op.intent.matches_creation_revision(&meta),
                 "update" => self.state.items(&account.id)?.iter().any(|saved| {
                     Some(&saved.id) == op.intent.item.as_ref()
                         && saved.path == op.intent.path

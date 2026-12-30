@@ -123,7 +123,7 @@ pub async fn receipt_route(
     parent: &DriveItemId,
     expected: &[DriveItemId],
 ) -> Result<Drive, PortError> {
-    checked_route(drive, token, parent, expected, Route::Receipt).await
+    checked_route(drive, token, parent, expected, Route::Receipt, &|_| true).await
 }
 
 /// Verify every selected ancestor, even when both the old and new
@@ -134,7 +134,7 @@ pub async fn creation_route(
     parent: &DriveItemId,
     expected: &[DriveItemId],
 ) -> Result<Drive, PortError> {
-    checked_route(drive, token, parent, expected, Route::Creation).await
+    checked_route(drive, token, parent, expected, Route::Creation, &|_| true).await
 }
 
 enum Route {
@@ -143,14 +143,21 @@ enum Route {
     Observation,
 }
 
-/// A rename needs the same live ancestry but adds no child.
-pub(crate) async fn observation_route(
+/// Mirror has a projected name for each folder in the selected path.
+pub(crate) async fn mirror_route(
     drive: &impl DriveService,
     token: &AccessToken,
     parent: &DriveItemId,
     expected: &[DriveItemId],
+    creation: bool,
+    matches: &(dyn Fn(&DriveItem) -> bool + Sync),
 ) -> Result<Drive, PortError> {
-    checked_route(drive, token, parent, expected, Route::Observation).await
+    let purpose = if creation {
+        Route::Creation
+    } else {
+        Route::Observation
+    };
+    checked_route(drive, token, parent, expected, purpose, matches).await
 }
 
 /// Identify the source drive without treating a parent ID as a drive or
@@ -160,9 +167,11 @@ pub(crate) async fn observation_root<D: DriveService + ?Sized>(
     token: &AccessToken,
     parent: &DriveItemId,
 ) -> Result<DriveItemId, PortError> {
-    Ok(checked_route(drive, token, parent, &[], Route::Observation)
-        .await?
-        .root)
+    Ok(
+        checked_route(drive, token, parent, &[], Route::Observation, &|_| true)
+            .await?
+            .root,
+    )
 }
 
 async fn checked_route<D: DriveService + ?Sized>(
@@ -171,6 +180,7 @@ async fn checked_route<D: DriveService + ?Sized>(
     parent: &DriveItemId,
     expected: &[DriveItemId],
     purpose: Route,
+    matches: &(dyn Fn(&DriveItem) -> bool + Sync),
 ) -> Result<Drive, PortError> {
     // Folder exclusions apply even when temporary files are permitted.
     // The same ID can acquire a protected name during a resumable upload.
@@ -179,7 +189,7 @@ async fn checked_route<D: DriveService + ?Sized>(
     let mut id = parent.clone();
     for depth in 0..256 {
         if expected.get(depth).is_some_and(|want| want != &id) {
-            return Err(PortError::isolation());
+            return Err(PortError::route_changed());
         }
         if id.as_str().is_empty() || !seen.insert(id.clone()) {
             return Err(PortError::isolation());
@@ -189,6 +199,10 @@ async fn checked_route<D: DriveService + ?Sized>(
         } else {
             drive.item(token, &id).await?
         };
+        token.check_mirror_item(&folder)?;
+        if depth < expected.len() && folder.id == id && !matches(&folder) {
+            return Err(PortError::route_changed());
+        }
         if folder.id != id
             || folder.kind != revolution_drive_domain::ItemKind::Folder
             || !policy.permits_provider(&folder.name, &folder.kind)
@@ -199,9 +213,11 @@ async fn checked_route<D: DriveService + ?Sized>(
             return Err(PortError::isolation());
         }
         if folder.parents.is_empty() {
+            if depth + 1 < expected.len() {
+                return Err(PortError::route_changed());
+            }
             let root = drive.drive_root(token, &id).await?;
             if matches!(&root.kind, revolution_drive_domain::DriveKind::Shared{name} if !policy.permits_provider(name, &folder.kind))
-                || depth + 1 < expected.len()
                 || root.root != id
             {
                 return Err(PortError::isolation());
@@ -245,16 +261,52 @@ impl UploadTarget<'_> {
         journal: Option<&dyn super::Journal>,
         owner: &revolution_drive_domain::AccountId,
         route: &[DriveItemId],
+        matches: &(dyn Fn(&DriveItem) -> bool + Sync),
     ) -> Result<Option<super::PatchProof>, PortError> {
-        let (Self::Existing(prior, reviewed), Some(journal)) = (self, journal) else {
+        let (Self::Existing(..), Some(journal)) = (self, journal) else {
             return Ok(None);
+        };
+        let (observed, root, base) = self.read_update(drive, token, route, matches).await?;
+        self.check_existing(&observed)?;
+        self.bind_update(drive, token, (journal, owner), route, matches, (root, base))
+            .await
+    }
+
+    /// The provider read is independent of the queue claim. Mirror must
+    /// be able to replan a rename before charging its first write.
+    pub(crate) async fn read_update(
+        self,
+        drive: &impl DriveService,
+        token: &AccessToken,
+        route: &[DriveItemId],
+        matches: &(dyn Fn(&DriveItem) -> bool + Sync),
+    ) -> Result<(DriveItem, Drive, u64), PortError> {
+        let Self::Existing(prior, _) = self else {
+            return Err(PortError::isolation());
         };
         let [parent] = prior.parents.as_slice() else {
             return Err(PortError::isolation());
         };
-        let root = creation_route(drive, token, parent, route).await?;
+        let root = mirror_route(drive, token, parent, route, true, matches).await?;
         let (observed, base) = drive.update_base(token, &prior.id, &root).await?;
-        self.check_existing(&observed)?;
+        Ok((observed, root, base))
+    }
+
+    pub(crate) async fn bind_update(
+        self,
+        drive: &impl DriveService,
+        token: &AccessToken,
+        (journal, owner): (&dyn super::Journal, &revolution_drive_domain::AccountId),
+        route: &[DriveItemId],
+        matches: &(dyn Fn(&DriveItem) -> bool + Sync),
+        (root, base): (Drive, u64),
+    ) -> Result<Option<super::PatchProof>, PortError> {
+        let Self::Existing(prior, reviewed) = self else {
+            return Err(PortError::isolation());
+        };
+        let [parent] = prior.parents.as_slice() else {
+            return Err(PortError::isolation());
+        };
         if reviewed.is_some_and(|(r, v)| *r != root || v != base) {
             return Err(PortError::isolation());
         }
@@ -267,7 +319,10 @@ impl UploadTarget<'_> {
         }
         if op.intent.action == "update"
             && (route.is_empty()
-                || creation_route(drive, token, parent, route).await?.root != root.root)
+                || mirror_route(drive, token, parent, route, true, matches)
+                    .await?
+                    .root
+                    != root.root)
         {
             return Err(PortError::isolation());
         }
@@ -289,6 +344,11 @@ pub(crate) async fn check_destination(
     journal.check_request(owner)?;
     journal.parent_ready(owner, parent)?;
     let result = drive.check_add_children(token, parent).await;
+    // The response disproved the old plan. It did not deny permission
+    // and cannot clear or consume an independent retry budget.
+    if result.as_ref().is_err_and(|e| e.is_route_changed()) {
+        return result;
+    }
     journal.parent_result(
         owner,
         parent,
@@ -562,14 +622,46 @@ pub trait DriveService: Sync {
         to: &DriveItemId,
         name: &str,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
+        self.move_protected(token, item, from, to, name, &|| Ok(()))
+    }
+
+    fn move_protected(
+        &self,
+        token: &AccessToken,
+        item: &DriveItem,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
         async move {
             if !revision_evidence(item)
                 || !item.parents.contains(from)
-                || self.item(token, &item.id).await? != *item
+                || self
+                    .item(token, &item.id)
+                    .await
+                    .map_err(PortError::before_mutation)?
+                    != *item
             {
-                return Err(PortError::isolation());
+                return Err(PortError::isolation().before_mutation());
             }
-            self.move_item(token, &item.id, from, to, name).await
+            self.move_checked(token, &item.id, from, to, name, guard)
+                .await
+        }
+    }
+
+    fn move_checked(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        from: &DriveItemId,
+        to: &DriveItemId,
+        name: &str,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send {
+        async move {
+            guard().map_err(PortError::before_mutation)?;
+            self.move_item(token, id, from, to, name).await
         }
     }
 
@@ -684,8 +776,19 @@ pub trait DriveService: Sync {
     ) -> impl Future<Output = Result<(), PortError>> + Send {
         async move {
             let entries = verified_trash(self, token, item, parent, scope).await?;
-            guard(&entries)?;
-            self.trash(token, &item.id).await
+            self.trash_checked(token, &item.id, &|| guard(&entries))
+                .await
+        }
+    }
+    fn trash_checked(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        guard: &(dyn Fn() -> Result<(), PortError> + Sync),
+    ) -> impl Future<Output = Result<(), PortError>> + Send {
+        async move {
+            guard().map_err(PortError::before_mutation)?;
+            self.trash(token, id).await
         }
     }
 
